@@ -15,59 +15,29 @@
   </a>
 </p>
 
-QNGG is a CGO-Free, modern, secure JavaScript runtime for Go applications, built on the [QuickJS-NG](https://github.com/quickjs-ng/quickjs) engine and the [Wasmtime](https://wasmtime.dev/) WebAssembly runtime.
+QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (v0.18.0) and [Wasmtime](https://wasmtime.dev/). It runs modern ES2023 JavaScript (and optional TypeScript) inside isolated WebAssembly instances with sub-millisecond startup, context-based interruption, and rich Go–JS interoperability.
 
-QNGG allows you to run JavaScript code safely and efficiently, with full support for ES2023 features, async/await, and Go-JS interoperability.
-
-## About this fork
-
-QNGG is a maintained fork of [fastschema/qjs](https://github.com/fastschema/qjs), which is no longer maintained. Compared to upstream it:
-
-- Runs QuickJS on **Wasmtime** instead of Wazero. Wasmtime's C API is called through [purego](https://github.com/ebitengine/purego) (a vendored port of [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)), so builds still need no cgo.
-- Tracks the latest **QuickJS-NG** release (currently v0.18.0), built with wasi-sdk 34.
-- Requires **Go 1.27** and decodes JSON with `encoding/json/v2`.
-- Is **sandboxed by default**: no filesystem, no output and interruptible calls unless configured otherwise.
-- Has a smaller, redesigned API: one ownership rule for values, `context.Context` on every call that runs JavaScript, errors instead of silent failures and panics, and `Value.As[T]()` for conversions.
-- Fixes memory bugs inherited from upstream, such as leaked strings, property names and eval buffers, use-after-free in `JSONStringify`, a double free in `Await`, heap corruption when converting objects, and Go functions and ProxyValues that were never released.
-- Crosses the Go/WebAssembly boundary less often: Go functions are native QuickJS closures, type checks and property access take one call each, temporary buffers come from a per-runtime scratch area instead of malloc, and struct layouts are cached per type.
-
-| `go test -bench .` (Apple M1 Ultra) | QJS on Wazero | QNGG |
-| --- | --- | --- |
-| RuntimeNew | 17 ms | 0.40 ms |
-| EvalFactorial | 97 ms | 52 ms (39 ms with `DisableInterruption`) |
-| GoFunctionCall | 168 ms | 4.8 ms |
-| ValueProperties | 503 µs | 88 µs |
-
-Coming from fastschema/qjs? See the [migration guide](docs/migration.md).
+> Coming from `fastschema/qjs`? See [About This Fork](#about-this-fork) and the [migration guide](docs/migration.md).
 
 ## Features
 
-- **JavaScript ES2023** via QuickJS-NG, including modules, async/await and top-level await.
-- **TypeScript**: the optional `typescript` package compiles `.ts` files and imports with the Go port of the TypeScript 7 compiler.
-- **Sandboxed**: QuickJS runs in its own WebAssembly instance and only gets the capabilities you grant.
-- **Interruptible**: cancel a call's context or give it a deadline to stop runaway scripts, even `for (;;) {}`.
-- **Go-JS interoperability**: convert structs, maps, slices, functions and channels both ways, or share Go values by reference with ProxyValues.
-- **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
-- **Fast startup**: a new runtime takes well under a millisecond, so one per request or per tenant is affordable.
+- **ES2023 JavaScript** via QuickJS-NG, including ES modules, `async`/`await`, and top-level `await`.
+- **Optional TypeScript**: the `typescript` package compiles `.ts`/`.mts` files and imports using the Go port of TypeScript 7.
+- **Sandboxed by default**: each runtime runs in its own WebAssembly instance with no filesystem, no environment variables, no network access, and discarded output unless explicitly granted.
+- **Interruptible execution**: cancel a `context.Context` or set a deadline to stop runaway scripts — even infinite loops like `for (;;) {}`.
+- **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
+- **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
+- **Fast startup**: a new runtime starts in well under a millisecond, making per-request or per-tenant isolation practical.
 
-QNGG fits plugin systems, user-defined rules and formulas, templating, and
-running code you do not trust.
+QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
-## Installation
+## Quick Start
+
+Requires **Go 1.27** or later. The Wasmtime shared library is embedded, so nothing else needs to be installed (see [Wasmtime Native Library](#wasmtime-native-library)).
 
 ```bash
 go get github.com/ironpark/qngg
 ```
-
-QNGG requires Go 1.27 or later. The Wasmtime native library is embedded, so
-there is nothing else to install (see [Wasmtime native library](#wasmtime-native-library)).
-
-## Example Usage
-
-The snippets below assume a runtime `rt` and a context `ctx`, and return
-errors from the enclosing function.
-
-### Basic Execution
 
 ```go
 package main
@@ -100,20 +70,34 @@ func main() {
 }
 ```
 
+## Contents
+
+- [Core Concepts](#core-concepts) — [Values and Memory](#values-and-memory), [Errors](#errors), [Timeouts and Cancellation](#timeouts-and-cancellation)
+- [Go-JS Interoperability](#go-js-interoperability) — [Go Functions](#go-functions), [Calling JavaScript from Go](#calling-javascript-from-go), [Type Conversions](#type-conversions), [ProxyValue](#proxyvalue)
+- [Async and Concurrency](#async-and-concurrency) — [Async Operations](#async-operations), [Runtime Pool](#runtime-pool)
+- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation)
+- [API Reference](#api-reference) — [Core Types](#core-types), [Key Methods](#key-methods), [Configuration](#configuration)
+- [Performance](#performance) — [Compared with goja and v8go](#compared-with-goja-and-v8go), [Optimization Tips](#optimization-tips)
+- [Architecture and Security](#architecture-and-security) — [Architecture](#architecture), [Security](#security), [Wasmtime Native Library](#wasmtime-native-library), [Verifying the Binaries](#verifying-the-binaries)
+- [About This Fork](#about-this-fork)
+- [Building from Source](#building-from-source)
+- [License](#license) & [Acknowledgments](#acknowledgments)
+
+---
+
+*The code snippets below assume an existing runtime `rt` and context `ctx`, and return errors from an enclosing function.*
+
+## Core Concepts
+
 ### Values and Memory
 
-JavaScript values live in the QuickJS heap, not Go's, so the Go garbage
-collector cannot release them. One rule covers every method:
+JavaScript values live in the QuickJS heap rather than Go's, so the Go garbage collector cannot free them. Ownership follows one consistent rule:
 
-- Every `*Value` returned to you is yours: `Free` it when done.
-- Passing a value to a method never takes it over: you still free it.
-- Values you do not own have a no-op `Free`: `Runtime.Global()`, and the
-  arguments and `this` of a `Function`, which are only valid until it returns.
-  `Clone` them to keep them longer.
-- A value returned from a `Function` is handed to JavaScript.
-- `Close` frees everything that is left, and makes further use of the runtime
-  and its values fail with `ErrRuntimeClosed`. Using a freed value fails with
-  `ErrFreed`.
+- **Every `*Value` returned to you is yours** — call `Free()` when done.
+- **Passing a value to a method never transfers ownership** — you still call `Free()`.
+- **Borrowed values have a no-op `Free()`**: `Runtime.Global()`, plus the arguments and `this` of a `Function` (valid only until the callback returns; call `Clone()` to keep them longer).
+- **Values returned from a `Function`** are handed to JavaScript.
+- **`rt.Close()`** frees all remaining values and causes subsequent runtime or value operations to fail with `ErrRuntimeClosed`. Using a freed value fails with `ErrFreed`.
 
 ```go
 user := rt.NewObject()
@@ -144,13 +128,11 @@ keys, err := user.Keys()       // [name tags age]
 out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
 ```
 
-#### Finding leaks
+Use `Value.Type()` to get a type name (`"String"`, `"Array"`, `"Map"`, `"Object"`, ...) and the `Is*` methods to inspect values. Coercing getters like `String()`, `Int32()`, and `Float64()` convert like JavaScript; use `Value.As[T]()` for strict conversions that return errors.
 
-A value that is never freed stays in the QuickJS heap until the runtime is
-closed. Turn on leak checking to find them: the runtime records where each
-value is created, `UnfreedValues` lists the ones not freed yet, and `Close`
-returns a `*LeakError` (matching `ErrLeakedValues`) naming where they came
-from.
+#### Finding Leaks
+
+Values that are never freed remain in the QuickJS heap until the runtime is closed. Enable leak checking to pinpoint where unfreed values were allocated: `UnfreedValues()` lists live values, and `Close()` returns a `*LeakError` (matching `ErrLeakedValues`).
 
 ```go
 rt, _ := qngg.New(qngg.Config{LeakCheck: true})
@@ -161,18 +143,66 @@ err := rt.Close()
 //	1 × String created at main.run (/src/app/main.go:42)
 ```
 
-Setting `QNGG_LEAKCHECK=1` turns it on for every runtime without changing
-code, such as for a test run: `QNGG_LEAKCHECK=1 go test ./...`. Recording
-stacks makes creating values slower, so keep it off in production.
+You can also enable leak checking globally without code changes via `QNGG_LEAKCHECK=1`:
 
-`Value.Type()` names a value's type (`"String"`, `"Array"`, `"Map"`,
-`"Object"`, ...), and the `Is*` methods test for one. `String()`, `Int32()`,
-`Float64()` and friends convert like JavaScript does; use `As` for strict
-conversions that report errors.
+```bash
+QNGG_LEAKCHECK=1 go test ./...
+```
+
+> [!NOTE]
+> Capturing stack traces adds overhead to value allocation, so keep leak checking disabled in production.
+
+### Errors
+
+Thrown JavaScript exceptions are returned as `*qngg.Error` with `Name`, `Message`, and `Stack`. Evaluating to an `Error` object without throwing it is not a Go error.
+
+```go
+_, err := rt.Eval(ctx, "main.js", `JSON.parse("{")`)
+
+var jsErr *qngg.Error
+if errors.As(err, &jsErr) {
+	fmt.Println(jsErr.Name)    // SyntaxError
+	fmt.Println(jsErr.Message) // Expected property name or '}' in JSON at position 1 ...
+	fmt.Println(jsErr.Stack)   // JS stack trace ending "at <eval> (main.js:1:5)"
+}
+```
+
+Sentinel errors can be tested with `errors.Is`:
+
+| Sentinel | Meaning |
+| --- | --- |
+| `ErrInterrupted` | The call's `context.Context` was canceled or its deadline passed. |
+| `ErrRuntimeClosed` | A runtime or one of its values was used after `Close()`. |
+| `ErrFreed` | A `*Value` was used after `Free()`. |
+| `ErrLeakedValues` | `Close()` found unfreed values when `LeakCheck` is enabled. |
+
+Methods without an error return (such as `Int32()`) panic with these sentinels instead, except `String()`, which returns `<invalid qngg.Value>`.
+
+### Timeouts and Cancellation
+
+Every call that runs JavaScript takes a `context.Context`. When canceled or expired, execution stops wherever it is — including tight loops, timers, and pending async Go calls — and returns an error matching `ErrInterrupted`.
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+defer cancel()
+
+_, err := rt.Eval(ctx, "untrusted.js", `for (;;) {}`)
+fmt.Println(errors.Is(err, qngg.ErrInterrupted))      // true
+fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
+```
+
+> [!WARNING]
+> After interruption, the runtime's state is undefined. All subsequent calls on it fail and it must be closed (`Pool` discards interrupted runtimes automatically).
+
+Interruption checks add ~30% overhead to compute-heavy JavaScript. For trusted code where maximum compute speed matters, set `Config.DisableInterruption: true`; contexts are then checked only before a call starts.
+
+---
+
+## Go-JS Interoperability
 
 ### Go Functions
 
-`Set` converts Go values, functions included, and assigns them to globals.
+`rt.Set` converts Go values — including functions — and assigns them to globals:
 
 ```go
 if err := rt.Set("add", func(a, b int) int { return a + b }); err != nil {
@@ -197,20 +227,12 @@ defer result.Free()
 // result.String() == "user:42"
 ```
 
-How calls are converted:
+Call conversion rules:
+- **Parameters**: arguments are converted using the same rules as `Value.As`. Missing arguments become zero values, extra arguments are ignored, and variadic parameters collect the rest. Incompatible arguments (such as `"x"` for an `int`) throw an error in JavaScript.
+- **Context**: a leading `context.Context` parameter receives the context of the active call.
+- **Returns**: a trailing non-nil `error` is thrown in JavaScript. A single non-error result is returned directly; multiple results are returned as an array.
 
-- Arguments are converted to the parameter types with the same rules as
-  `As`. Missing arguments are zero values, extra ones are ignored, and
-  variadic functions take the rest. An argument that does not convert, such
-  as `"x"` for an `int`, throws an error into JavaScript.
-- A leading `context.Context` parameter receives the context of the call
-  that is running the script.
-- A last `error` result is thrown into JavaScript when it is not nil. One
-  other result is returned as is, and several are returned as an array.
-
-For direct access to JavaScript values, register a `Function` instead. Its
-arguments belong to the caller; return an `*Error` to throw a specific error
-type.
+For direct access to `*qngg.Value` arguments or throwing specific JS error types, register a `qngg.Function` with `SetFunc`:
 
 ```go
 err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error) {
@@ -222,118 +244,9 @@ err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error)
 // describe([1, 2]) === "Array"; describe() throws a TypeError
 ```
 
-### Errors
-
-A JavaScript exception is returned as an `*Error` with its name, message and
-stack. Evaluating to an `Error` object without throwing it is not an error.
-
-```go
-_, err := rt.Eval(ctx, "main.js", `JSON.parse("{")`)
-
-var jsErr *qngg.Error
-if errors.As(err, &jsErr) {
-	fmt.Println(jsErr.Name)    // SyntaxError
-	fmt.Println(jsErr.Message) // Expected property name or '}' in JSON at position 1 ...
-	fmt.Println(jsErr.Stack)   // the JavaScript stack trace, ending "at <eval> (main.js:1:5)"
-}
-```
-
-Other errors are sentinels to test with `errors.Is`: `ErrInterrupted` when a
-call's context was done, `ErrRuntimeClosed` and `ErrFreed` when a runtime or
-value is used after `Close` or `Free`. Methods without an error result, such
-as `Int32()`, panic with these instead, except `String()`, which returns
-`<invalid qngg.Value>`.
-
-### Timeouts and Cancellation
-
-Every call that runs JavaScript takes a context. When it is canceled or its
-deadline passes, the script is interrupted wherever it is, and the call fails
-with `ErrInterrupted`; this includes waiting for timers and async Go calls.
-The runtime's state is then undefined, so every later call fails too and the
-runtime must be closed; a `Pool` discards it for you.
-
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-defer cancel()
-
-_, err := rt.Eval(ctx, "untrusted.js", `for (;;) {}`)
-fmt.Println(errors.Is(err, qngg.ErrInterrupted))   // true
-fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
-```
-
-Interruption checks make compute-heavy JavaScript about 30% slower. Set
-`Config.DisableInterruption` if you trust the code and need the speed;
-contexts are then only checked before a call starts.
-
-### Async Operations
-
-`Eval` awaits the promise a script returns and runs the event loop: pending
-jobs, timers, and async Go calls. Wrap a Go function with `Async` to let
-JavaScript call it without waiting: each call returns a promise and runs the
-function on its own goroutine, so several calls, timers and other JavaScript
-run concurrently with it. The promise resolves to the function's results, or
-rejects with its error or panic.
-
-```go
-rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
-	return db.LoadUser(ctx, id) // runs on its own goroutine
-}))
-
-result, err := rt.Eval(ctx, "main.js", `
-	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // in parallel
-	a.name + " & " + b.name;
-`, qngg.TopLevelAwait())
-```
-
-Arguments are converted before the goroutine starts and results after it
-returns, on the runtime's goroutine; the function itself must not use the
-runtime or its values. A leading `context.Context` receives the context of
-the call, which is canceled with it.
-
-For more control, `NewPromise` returns a promise and a `Resolver` that
-settles it from any goroutine:
-
-```go
-rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
-	url := call.Arg(0).String() // read arguments on the runtime's goroutine
-	promise, res := call.Runtime().NewPromise()
-
-	go func() {
-		body, err := fetch(url)
-		if err != nil {
-			res.Reject(err)
-			return
-		}
-		res.Resolve(body) // converted with ToValue on the runtime's goroutine
-	}()
-
-	return promise, nil
-})
-```
-
-`Eval` and `Await` wait for every pending call and promise from `NewPromise`
-until their context is done, so settle every promise you create; a
-`Resolver` that is garbage collected first rejects its promise. Awaiting a
-promise that nothing left could settle fails right away instead of hanging.
-
-`SetAsyncFunc` registers a `Function` that JavaScript sees as an async
-function, but which runs synchronously on the runtime's goroutine: it
-returns a promise already settled with the Go result or error.
-
-`Value.Await` waits for a promise you got from a call:
-
-```go
-fn, _ := rt.Eval(ctx, "main.js", `async (x) => x * 2`)
-defer fn.Free()
-
-promise, _ := fn.Call(ctx, nil, 21)
-defer promise.Free()
-
-doubled, err := promise.Await(ctx)
-// doubled.Int32() == 42
-```
-
 ### Calling JavaScript from Go
+
+Invoke methods directly with `Invoke` (or `Call` for standalone functions), or wrap a JS function as a typed Go function with `As`:
 
 ```go
 calc, err := rt.Eval(ctx, "calc.js", `({
@@ -345,7 +258,7 @@ if err != nil {
 }
 defer calc.Free()
 
-sum, err := calc.Invoke(ctx, "add", 1, 2) // arguments are converted
+sum, err := calc.Invoke(ctx, "add", 1, 2) // Go arguments are converted automatically
 if err != nil {
 	return err
 }
@@ -358,158 +271,34 @@ if errors.As(err, &jsErr) {
 	fmt.Println(jsErr.Name, jsErr.Message) // RangeError out of range
 }
 
-// Or convert a JS function into a typed Go function.
+// Convert a JS function into a typed Go function.
 addFn, _ := calc.Get("add")
 defer addFn.Free()
 add, err := addFn.As[func(int, int) (int, error)]()
 n, err := add(40, 2) // 42
 ```
 
-### ES Modules
+### Type Conversions
 
-```go
-err := rt.LoadModule(ctx, "math.js", `
-	export const PI = 3.14159;
-	export default function square(x) { return x * x; }
-`)
-if err != nil {
-	return err
-}
-
-result, err := rt.Eval(ctx, "main.js", `
-	import square, { PI } from "math.js";
-	export default square(2) * PI;
-`, qngg.AsModule())
-// result.Float64() == 12.56636
-```
-
-`EvalFile` and `LoadModuleFile` read files from `Config.CWD` or `Config.FS`.
-Relative imports resolve against the importing module's path.
-
-### TypeScript
-
-The `typescript` package runs TypeScript. Set its `Transform` as
-`Config.Transform`, and the runtime compiles `.ts` and `.mts` code to
-JavaScript as it loads it: code passed to `Eval` under a `.ts` name, files
-from `EvalFile` and `LoadModuleFile`, and imported modules. Imports follow
-TypeScript's rules, so `"./util"` and `"./util.js"` both find `./util.ts`.
-
-```go
-import "github.com/ironpark/qngg/typescript"
-
-rt, err := qngg.New(qngg.Config{CWD: "./scripts", Transform: typescript.Transform})
-if err != nil {
-	return err
-}
-defer rt.Close()
-
-// main.ts: import { area, type Shape } from "./shapes.js"; ...
-result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
-```
-
-The compiler is the Go port of TypeScript 7, used through
-[exits](https://github.com/ironpark/exits). Like `tsc --isolatedModules`, it
-compiles each file on its own and strips types without checking them: a type
-error does not stop the code, a syntax error is thrown as a `SyntaxError`.
-Run `tsc --noEmit` to check types. Decorators and other syntax QuickJS-NG lacks
-are lowered to ES2023. Small files compile in well under a millisecond, and
-`Transform` keeps the output of the last 256 files, so runtimes loading the
-same code, such as those of a `Pool`, compile it once.
-Error locations refer to the compiled JavaScript, whose lines can differ from
-the TypeScript source. The compiler adds about 19 MB to binaries that import
-the package; others are not affected.
-
-`Config.Transform` itself takes any `func(name, src string) (string, error)`,
-so other languages or source rewriting can plug in the same way.
-
-### Virtual Filesystems
-
-Set `Config.FS` to a `qngg.FS` to back both module loading and the
-`qjs:std`/`qjs:os` file APIs with your own filesystem. To use an
-[afero](https://github.com/spf13/afero) backend (QNGG itself does not depend on
-afero), wrap it with `qngg.AdaptFS`:
-
-```go
-fsys := afero.NewMemMapFs()
-if err := afero.WriteFile(fsys, "/input.txt", []byte("hello"), 0o644); err != nil {
-    return err
-}
-rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
-if err != nil {
-    return err
-}
-defer rt.Close()
-
-result, err := rt.Eval(ctx, "main.js", `
-    const file = std.open("/output.txt", "w");
-    file.puts(std.loadFile("/input.txt").toUpperCase());
-    file.close();
-    std.loadFile("/output.txt");
-`)
-if err != nil {
-    return err
-}
-defer result.Free()
-// result.String() == "HELLO"; /output.txt is also visible to Go through fsys.
-```
-
-`AdaptFS` accepts any `qngg.FSBackend[F]`; backends whose files are already
-`qngg.File` can implement `qngg.FS` directly.
-
-- `FS` is mounted at `/` and is read-only unless `WritableFS` is true. Backend
-  permissions such as `afero.NewReadOnlyFs` still apply. `FS` and `CWD` are
-  mutually exclusive; use `afero.NewBasePathFs` to expose a subtree.
-- Symbolic links are unsupported and rejected when the backend can detect them.
-  OS-backed filesystems must not have path components concurrently replaced
-  with symbolic links; use `CWD` when OS-enforced confinement is required.
-- Regular files are always ready for file readiness handlers. Only modification
-  time is stored, so it is reported for all three WASI timestamps.
-- Closing a runtime closes its open file handles but leaves the filesystem and
-  output writers to the caller. A filesystem shared by a `Pool` must support
-  concurrent access, as `MemMapFs` does.
-
-### Bytecode Compilation
-
-Compile once, then run the bytecode in any runtime, skipping parsing:
-
-```go
-bytecode, err := rt.Compile("fib.js", `
-	function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-	fib(20);
-`)
-if err != nil {
-	return err
-}
-
-result, err := other.EvalBytecode(ctx, bytecode)
-// result.Int32() == 6765
-```
-
-Pass `AsModule()` to both `Compile` and `EvalBytecode` for modules, or load
-module bytecode with `LoadModuleBytecode`.
-
-### Go-JS Conversion
-
-`ToValue` (and `Set`) converts Go values to JavaScript, and `Value.As[T]()`
-converts back to the Go type you ask for:
+`Runtime.ToValue` (and `Set`) converts Go values to JavaScript, and `Value.As[T]()` converts JavaScript values to the requested Go type:
 
 | Go | JavaScript |
 | --- | --- |
 | `bool`, numbers, `string` | boolean, number, string |
-| `nil`, nil pointers, maps and slices | `null` |
-| `time.Time` | Date |
-| `*big.Int` | BigInt (`As` also converts BigInts to integer types that fit) |
-| `[]byte` | ArrayBuffer (`As` also reads typed arrays and DataViews) |
-| slices and arrays | Array (`As` also reads Sets) |
-| maps | object (`As` also reads Maps) |
-| structs | object with the exported fields, named by their `json` tags, and methods |
-| functions | function, see [Go Functions](#go-functions) |
-| `error` | Error |
+| `nil`, nil pointers, maps, slices, channels | `null` |
+| `time.Time` | `Date` |
+| `*big.Int` | `BigInt` (`As` also converts `BigInt` to integer types that fit) |
+| `[]byte` | `ArrayBuffer` (`As` also reads typed arrays and `DataView`) |
+| slices and arrays | `Array` (`As` also reads `Set`) |
+| maps | object (`As` also reads `Map`) |
+| structs | object with exported fields (named by `json` tags) and methods |
+| functions | function (see [Go Functions](#go-functions) and [Calling JavaScript from Go](#calling-javascript-from-go)) |
+| channels (Go → JS) | object with non-blocking `send`, `receive`, `close`, `length`, and `capacity` methods |
+| `error` | `Error` |
 | `*Value` | the value itself (cloned) |
-| any value wrapped by `NewProxyValue` | an opaque object, see [ProxyValue](#proxyvalue) |
+| value wrapped by `NewProxyValue` | opaque object (see [ProxyValue](#proxyvalue)) |
 
-`As[any]` picks Go types for you: objects become `map[string]any`, arrays
-`[]any`, numbers `int` or `float64`, and BigInts `*big.Int`.
+`As[any]()` chooses Go types automatically: objects become `map[string]any`, arrays `[]any`, numbers `int` or `float64`, and BigInts `*big.Int`.
 
 ```go
 type User struct {
@@ -543,16 +332,9 @@ post, err := result.As[Post]()
 // post.Author.Name == "Alice", post.Created.Year() == 2026
 ```
 
-JavaScript functions convert to Go functions with `As`, as shown in
-[Calling JavaScript from Go](#calling-javascript-from-go).
-
 ### ProxyValue
 
-`ToValue` copies: a Go function that receives a converted struct gets a new
-copy, not the original. A ProxyValue instead passes a Go value through
-JavaScript by reference. JavaScript sees an opaque object it cannot read or
-forge, and Go functions and `As` get the original value back. Use it for
-`context.Context`, connections, or large structs that should not be copied.
+`ToValue` converts by copying: a Go function receiving a converted struct gets a fresh copy. To pass a Go value through JavaScript **by reference** — such as a `context.Context`, database handle, or large struct — wrap it with `NewProxyValue`. JavaScript sees an opaque object it cannot inspect or forge, and Go functions or `As` retrieve the original Go value.
 
 ```go
 type Counter struct{ hits int }
@@ -576,15 +358,83 @@ defer result.Free()
 // result.Int32() == 2, counter.hits == 2
 ```
 
-### Pool
+---
 
-A `Runtime` must not be used by several goroutines at once. A `Pool` gives
-each call its own runtime and reuses idle ones. Runtimes that were
-interrupted, or whose function panicked, are discarded instead of reused.
+## Async and Concurrency
+
+### Async Operations
+
+`Eval` automatically runs the event loop (microtasks, timers, and async Go calls) and awaits any promise returned by the script.
+
+#### Concurrent Go Functions (`qngg.Async`)
+
+Wrap a Go function with `qngg.Async` so each call from JavaScript returns a `Promise` and runs on its own goroutine. Multiple calls, timers, and JavaScript code run concurrently; the promise resolves to the return value(s) or rejects on error or panic.
+
+```go
+rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
+	return db.LoadUser(ctx, id) // runs on its own goroutine
+}))
+
+result, err := rt.Eval(ctx, "main.js", `
+	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // runs in parallel
+	a.name + " & " + b.name;
+`, qngg.TopLevelAwait())
+```
+
+Arguments are converted on the runtime's goroutine before spawning, and results are converted back on the runtime's goroutine after completion. The wrapped Go function must not access the runtime or its `*Value`s directly. A leading `context.Context` parameter receives the call's context and is canceled with it.
+
+#### Manual Promises (`NewPromise` / `Resolver`)
+
+For custom goroutine or callback workflows, `NewPromise` returns a JS promise and a thread-safe `Resolver`:
+
+```go
+rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
+	url := call.Arg(0).String() // read arguments on the runtime's goroutine
+	promise, res := call.Runtime().NewPromise()
+
+	go func() {
+		body, err := fetch(url)
+		if err != nil {
+			res.Reject(err)
+			return
+		}
+		res.Resolve(body) // converted with ToValue on the runtime's goroutine
+	}()
+
+	return promise, nil
+})
+```
+
+- `Eval` and `Await` wait for all pending `Async` calls and `NewPromise` promises until their context is done. Always settle promises you create; an unsettled `Resolver` that is garbage-collected automatically rejects its promise.
+- Awaiting a promise with no remaining pending work fails immediately rather than hanging.
+- `SetAsyncFunc` registers a `Function` exposed as `async` to JavaScript, but executed synchronously on the runtime's goroutine, returning an immediately settled promise.
+
+#### Awaiting Promises from Go
+
+Use `Value.Await` when calling an async JavaScript function from Go:
+
+```go
+fn, _ := rt.Eval(ctx, "main.js", `async (x) => x * 2`)
+defer fn.Free()
+
+promise, _ := fn.Call(ctx, nil, 21)
+defer promise.Free()
+
+doubled, err := promise.Await(ctx)
+if err != nil {
+	return err
+}
+defer doubled.Free()
+// doubled.Int32() == 42
+```
+
+### Runtime Pool
+
+A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that are interrupted or panic during `Do` are automatically discarded rather than returned to the pool.
 
 ```go
 pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
-	// Runs once for each new runtime.
+	// Runs once for each newly created runtime.
 	v, err := rt.Eval(context.Background(), "setup.js",
 		`globalThis.greet = (name) => "Hello, " + name + "!"`)
 	if err != nil {
@@ -624,72 +474,168 @@ http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 })
 ```
 
-Values created inside `Do` must not be used after it returns.
+> [!IMPORTANT]
+> Values created inside `pool.Do` must be freed before the callback returns and must not be used afterward.
 
-## Architecture
+---
 
+## Modules, TypeScript, and Filesystems
+
+### ES Modules
+
+Register in-memory modules with `LoadModule` and evaluate module code with `qngg.AsModule()`:
+
+```go
+err := rt.LoadModule(ctx, "math.js", `
+	export const PI = 3.14159;
+	export default function square(x) { return x * x; }
+`)
+if err != nil {
+	return err
+}
+
+result, err := rt.Eval(ctx, "main.js", `
+	import square, { PI } from "math.js";
+	export default square(2) * PI;
+`, qngg.AsModule())
+// result.Float64() == 12.56636
 ```
-Go application
-  │  qngg API: Runtime, Value, Pool
-  ▼
-Wasmtime C API, loaded at runtime through purego (no cgo)
-  │  one store and instance per Runtime
-  ▼
-qjs.wasm: QuickJS-NG compiled with wasi-sdk
-  │  WASI: CWD mount, stdout/stderr, clocks
-  └─ calls back into Go for Go functions and to release Go references
+
+`EvalFile` and `LoadModuleFile` load files from `Config.CWD` or `Config.FS`. Relative imports resolve against the importing module's path.
+
+### TypeScript
+
+Import the optional `github.com/ironpark/qngg/typescript` package and set `Config.Transform: typescript.Transform` to compile `.ts` and `.mts` sources automatically — whether passed to `Eval`, loaded via `EvalFile`/`LoadModuleFile`, or imported from other modules. Imports follow TypeScript's resolution rules, so both `"./util"` and `"./util.js"` resolve `./util.ts`.
+
+```go
+import "github.com/ironpark/qngg/typescript"
+
+rt, err := qngg.New(qngg.Config{
+	CWD:       "./scripts",
+	Transform: typescript.Transform,
+})
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+// main.ts: import { area, type Shape } from "./shapes.js"; ...
+result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
 ```
 
-Each `Runtime` is a separate WebAssembly instance with its own linear memory,
-so runtimes share nothing and a crash in one cannot affect another. The
-compiled `qjs.wasm` is shared between runtimes, and optionally cached on disk
-with `Config.CacheDir`.
+Details to keep in mind:
+- **Type stripping only**: powered by the Go port of TypeScript 7 via [exits](https://github.com/ironpark/exits). Like `tsc --isolatedModules`, each file is compiled independently without type checking (run `tsc --noEmit` to check types). Syntax errors throw a `SyntaxError`.
+- **ES2023 lowering**: syntax not natively supported by QuickJS-NG (such as decorators) is lowered to ES2023.
+- **Built-in caching**: small files compile in well under a millisecond, and `Transform` caches the last 256 compiled files so runtimes in a `Pool` compile shared code once.
+- **Line numbers & binary size**: error stack traces refer to compiled JavaScript line numbers, which may differ from the TypeScript source. Importing `qngg/typescript` adds ~19 MB to the binary; projects that do not import it are unaffected.
+
+Because `Config.Transform` accepts any `func(name, src string) (string, error)`, you can plug in custom preprocessors or other transpilers the same way.
+
+### Virtual Filesystems
+
+Set `Config.FS` to a `qngg.FS` to back module loading and the `qjs:std`/`qjs:os` file APIs with a custom filesystem. To use an [afero](https://github.com/spf13/afero) backend (without adding an afero dependency to QNGG), wrap it with `qngg.AdaptFS`:
+
+```go
+fsys := afero.NewMemMapFs()
+if err := afero.WriteFile(fsys, "/input.txt", []byte("hello"), 0o644); err != nil {
+	return err
+}
+rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+result, err := rt.Eval(ctx, "main.js", `
+	const file = std.open("/output.txt", "w");
+	file.puts(std.loadFile("/input.txt").toUpperCase());
+	file.close();
+	std.loadFile("/output.txt");
+`)
+if err != nil {
+	return err
+}
+defer result.Free()
+// result.String() == "HELLO"; /output.txt is also visible to Go through fsys.
+```
+
+`AdaptFS` accepts any `qngg.FSBackend[F]`; backends whose files already implement `qngg.File` can implement `qngg.FS` directly.
+
+Constraints and behavior:
+- **Mount & permissions**: `FS` is mounted at `/` and is read-only unless `WritableFS` is true. Backend restrictions (such as `afero.NewReadOnlyFs`) still apply. `FS` and `CWD` are mutually exclusive; use `afero.NewBasePathFs` to expose a subtree.
+- **Symbolic links**: symlinks are unsupported and rejected when detectable. OS-backed filesystems must not have path components concurrently swapped for symlinks; use `CWD` when OS-enforced confinement is required.
+- **Metadata & polling**: regular files are always reported ready for readiness handlers, and modification time is reported for all three WASI timestamps.
+- **Ownership & concurrency**: `rt.Close()` closes open file handles created by that runtime but leaves the filesystem and output writers open for the caller. A filesystem shared across a `Pool` must be safe for concurrent access (as `afero.MemMapFs` is).
+
+### Bytecode Compilation
+
+Compile scripts once and execute the bytecode in any runtime, skipping parsing:
+
+```go
+bytecode, err := rt.Compile("fib.js", `
+	function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+	fib(20);
+`)
+if err != nil {
+	return err
+}
+
+result, err := other.EvalBytecode(ctx, bytecode)
+// result.Int32() == 6765
+```
+
+Pass `qngg.AsModule()` to both `Compile` and `EvalBytecode` for ES modules, or register module bytecode with `LoadModuleBytecode`.
+
+---
 
 ## API Reference
 
-See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for the full documentation.
+See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete generated documentation.
 
 ### Core Types
 
 | Type | Description |
-|------|-------------|
-| `Runtime` | A QuickJS runtime and its global context. Not safe for concurrent use. |
-| `Value` | A JavaScript value. Free the ones you get. |
-| `Function` / `FunctionCall` | A Go function callable from JavaScript, and its call. |
-| `Error` | A JavaScript exception, returned by calls and throwable from Go. |
-| `Pool` | Runtimes for concurrent use. |
-| `Config` | Runtime configuration. |
+| --- | --- |
+| `Runtime` | QuickJS runtime and global context in its own Wasm instance. Not safe for concurrent use. |
+| `Value` | JavaScript value handle. Free every owned value with `Free()`. |
+| `Function` / `FunctionCall` | Go callback callable from JavaScript and its invocation context. |
+| `Error` | JavaScript exception returned by calls or thrown from Go callbacks. |
+| `Pool` | Concurrency-safe pool of runtimes. |
+| `Config` | Configuration options passed to `qngg.New` and `qngg.NewPool`. |
 
 ### Key Methods
 
 ```go
 // Runtime
 rt, err := qngg.New(qngg.Config{})             // Create a runtime
-rt.Close()                                     // Free it and all its values
+rt.Close()                                     // Free runtime and all remaining values
 rt.Eval(ctx, name, src, opts...)               // Run a script (or module with AsModule)
 rt.EvalFile(ctx, path, opts...)                // Run a file from Config.FS or Config.CWD
-rt.Compile(name, src, opts...)                 // Compile to bytecode
-rt.CompileFile(path, opts...)                  // Compile a file from Config.FS or Config.CWD
-rt.EvalBytecode(ctx, bytecode, opts...)        // Run bytecode
+rt.Compile(name, src, opts...)                 // Compile source to bytecode
+rt.CompileFile(path, opts...)                  // Compile a file to bytecode
+rt.EvalBytecode(ctx, bytecode, opts...)        // Execute compiled bytecode
 rt.LoadModule(ctx, name, src)                  // Register a module for imports
+rt.LoadModuleFile(ctx, path)                   // Register a module from Config.FS or Config.CWD
+rt.LoadModuleBytecode(ctx, bytecode)           // Register a module from bytecode
 rt.Set(name, goValue)                          // Convert and assign a global
 rt.Get(name)                                   // Read a global
 rt.SetFunc(name, fn), rt.SetAsyncFunc(name, fn)
-rt.Set(name, qngg.Async(goFunc))               // A Go function running on its own goroutine
-rt.NewPromise()                                // A promise and a Resolver usable from any goroutine
-rt.ToValue(goValue)                            // Convert Go to JS
+rt.Set(name, qngg.Async(goFunc))               // Go function running on its own goroutine
+rt.NewPromise()                                // Promise + thread-safe Resolver
+rt.ToValue(goValue)                            // Convert Go value to JS *Value
 rt.NewString(s), rt.NewObject(), rt.NewProxyValue(v), ...
-rt.Global()                                    // The global object (owned by the runtime)
+rt.Global()                                    // Global object (owned by the runtime)
+rt.UnfreedValues()                             // Live unfreed values (when LeakCheck is on)
 
 // Value
 v.Get(name), v.Set(name, val), v.Index(i), v.SetIndex(i, val) // val: *Value or Go value
 v.Has(name), v.Delete(name), v.Keys(), v.Len()
 v.Call(ctx, this, args...), v.Invoke(ctx, method, args...), v.New(ctx, args...)
 v.Await(ctx)                                   // Wait for a promise
-v.As[T]()                                      // Convert JS to Go
+v.As[T]()                                      // Convert JS value to Go type T
 v.String(), v.Int32(), v.Float64(), v.Bool(), v.Time(), v.Bytes(), json.Marshal(v)
 v.IsObject(), v.IsArray(), v.IsFunction(), v.Type(), ...
-v.Clone()                                      // A new reference to the same value
+v.Clone()                                      // New owned reference to the same value
 v.Free()                                       // Release the value
 
 // Pool
@@ -698,78 +644,33 @@ pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
 pool.Close()
 ```
 
-### Configuration Options
+### Configuration
 
 ```go
 type Config struct {
-    CWD                 string    // Host directory mounted as "/" (default: no filesystem)
-    WritableCWD         bool      // Allow JavaScript to write under CWD (default: read-only)
-    FS                  qngg.FS   // Filesystem mounted as "/"; mutually exclusive with CWD
-    WritableFS          bool      // Allow JavaScript to write to FS (default: read-only)
-    Transform           func(name, src string) (string, error) // Rewrites code before it is compiled, e.g. typescript.Transform
-    Stdout, Stderr      io.Writer // Output of console.log and friends (default: discarded)
-    MemoryLimit         int       // QuickJS heap limit in bytes
-    MaxStackSize        int       // QuickJS stack limit in bytes
-    GCThreshold         int       // GC trigger threshold in bytes
-    DisableInterruption bool      // ~30% faster compute, but contexts can no longer stop running code
-    CacheDir            string    // On-disk cache of the compiled QuickJS WebAssembly module
-    DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
+	CWD                 string    // Host directory mounted as "/" (default: no filesystem)
+	WritableCWD         bool      // Allow JS writes under CWD (default: read-only)
+	FS                  qngg.FS   // Virtual filesystem mounted as "/"; mutually exclusive with CWD
+	WritableFS          bool      // Allow JS writes to FS (default: read-only)
+	Transform           func(name, src string) (string, error) // Rewrites code before compile (e.g. typescript.Transform)
+	Stdout, Stderr      io.Writer // Output for console.log and friends (default: discarded)
+	MemoryLimit         int       // QuickJS heap limit in bytes
+	MaxStackSize        int       // QuickJS stack limit in bytes
+	GCThreshold         int       // GC trigger threshold in bytes
+	DisableInterruption bool      // ~30% faster compute, but contexts can no longer interrupt running code
+	CacheDir            string    // On-disk cache directory for the compiled QuickJS Wasm module
+	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
+	LeakCheck           bool      // Record value allocation sites and report leaks on Close
 }
 ```
 
-### Wasmtime native library
+---
 
-QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/), through
-[wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go). The Wasmtime
-C API shared library for the target platform (macOS, Linux and Windows on
-amd64/arm64) is embedded in the binary, zstd-compressed, and extracted on first
-use into the user cache directory (`os.UserCacheDir()/wasmtime-pure-go`,
-falling back to the system temp directory).
-
-- Set `WASMTIME_PURE_GO_LIB` to the path of a Wasmtime C API shared library to
-  load it instead of the embedded one. Its version must match the bindings
-  (currently Wasmtime v51.0.0).
-- Build with `-tags wasmtime_noembed` to leave the embedded library out of the
-  binary (about 6-7 MB per platform) and rely on `WASMTIME_PURE_GO_LIB`.
-- Linux builds require glibc; musl-based systems such as Alpine need a musl
-  build of Wasmtime provided through `WASMTIME_PURE_GO_LIB`.
-
-### Verifying the binaries
-
-QNGG ships two binaries it does not build when you `go build`: `qjs.wasm`,
-QuickJS-NG compiled to WebAssembly, and the Wasmtime shared libraries. Both can
-be checked, and CI checks both on every push:
-
-- **`qjs.wasm` is reproducible.** Rebuilding it from the sources with the pinned
-  toolchain on Linux, amd64 or arm64, gives the committed file byte for byte:
-
-  ```bash
-  git submodule update --init
-  scripts/install-wasm-toolchain.sh /tmp/toolchain # wasi-sdk 34, binaryen 133, SHA-256 checked
-  make verify-wasm WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt
-  ```
-
-  The macOS packages of wasi-sdk ship differently built libraries, so builds on
-  macOS differ in their bytes; `make build-linux` builds in a Linux container
-  instead.
-
-- **The Wasmtime libraries are the official ones.** They come from the
-  wasmtime-pure-go module, whose content `go.sum` and the Go checksum database
-  pin. `scripts/verify-wasmtime.sh` (needs the `gh` CLI and `zstd`) downloads the
-  Wasmtime release archives for the version go.mod requires, checks them against
-  the SHA-256 digests GitHub publishes, and compares the libraries inside with
-  the embedded ones, byte for byte.
-
-To trust neither, build with `-tags wasmtime_noembed` and point
-`WASMTIME_PURE_GO_LIB` at a Wasmtime library you built or vetted yourself.
-
-## Performance & Security
+## Performance
 
 ### Compared with goja and v8go
 
-The [benchmarks](benchmarks) module runs the same workloads on QNGG,
-[goja](https://github.com/dop251/goja) and [v8go](https://github.com/tommie/v8go)
-(the maintained fork). Medians of 8 runs on an Apple M5 Ultra, macOS:
+The [benchmarks](benchmarks) module runs the same workloads across QNGG, [goja](https://github.com/dop251/goja), and [v8go](https://github.com/tommie/v8go) (the maintained fork). Medians of 8 runs on an Apple M5 Ultra (macOS):
 
 | Workload | QNGG | goja | v8go |
 | --- | --- | --- | --- |
@@ -778,91 +679,160 @@ The [benchmarks](benchmarks) module runs the same workloads on QNGG,
 | 10,000 calls from JavaScript into a Go function | 4.2 ms typed, 2.8 ms as a `Function` | **2.7 ms** | 12.9 ms |
 | Go struct → JavaScript function → Go map | 5.7 µs | **4.1 µs** | 5.1 µs (through JSON) |
 
-- **v8go** is a JIT: by far the fastest at running JavaScript, but it needs cgo
-  and a prebuilt V8 for each platform, and crossing between Go and V8 is costly.
-- **goja** is pure Go, so creating a runtime and moving values between Go and
-  JavaScript cost little, but it interprets JavaScript about 2× slower than
-  QNGG, and its heap is the Go heap: scripts cannot be given a memory limit.
-- **QNGG** runs JavaScript twice as fast as goja, without cgo, and runs each
-  script in a WebAssembly sandbox with its own memory limit, filesystem and
-  interruption. Each step across the sandbox boundary costs about 75 ns, so
-  QNGG converts each object or array in one step, with all its properties
-  and strings, rather than one step per property.
+Trade-offs:
+- **v8go**: JIT-compiled and by far the fastest for heavy JavaScript compute, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~2× slower than QNGG and allocates on the Go heap (no per-script memory limit).
+- **QNGG**: runs JavaScript ~2× faster than goja without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. Crossing the Wasm boundary costs ~75 ns, so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
 
-The first runtime of a process compiles the QuickJS module to native code,
-which takes about 1.1 s on the machine above; later runtimes reuse it. Set
-`Config.CacheDir` to store the compilation on disk: the first runtime of the
-next processes then loads it in about 0.6 ms.
+**Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~1.1 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms.
 
-Reproduce with `cd benchmarks && go test -bench . -count 8`, adding
-`CGO_CXXFLAGS=-nostdinc++` on macOS. v8go needs cgo and clang 21 or later; the
-bytes allocated it reports leave out V8's own heap, as QNGG's leave out the
-WebAssembly memory.
+To reproduce:
 
-**Optimization Tips:**
-1. Use a `Pool` for concurrent applications.
-2. Compile frequently-used scripts to bytecode.
-3. Use ProxyValue for large objects or shared state to avoid conversion.
-4. Set `CacheDir` so the compiled QuickJS WebAssembly module is reused across processes.
-5. Set `DisableInterruption` for trusted, compute-heavy code.
+```bash
+cd benchmarks && go test -bench . -count 8
+# On macOS, add: CGO_CXXFLAGS=-nostdinc++
+```
 
-**Security**
+*`v8go` requires cgo and clang 21+. Go benchmark allocation numbers exclude V8's C++ heap and QNGG's WebAssembly linear memory.*
 
-- **Sandboxed execution**: QuickJS runs inside WebAssembly linear memory, so JavaScript cannot touch Go memory.
-- **Filesystem**: none by default. With `CWD` set, only that directory is visible, as `/`, and it is read-only unless `WritableCWD` is set. WASI enforces this boundary. Alternatively, `FS` exposes a custom backend, read-only unless `WritableFS` is set; see the virtual filesystem section for its path and symbolic-link constraints.
-- **Environment and output**: no environment variables are passed, and output is discarded unless `Stdout`/`Stderr` are set.
+### Optimization Tips
+
+1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
+2. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
+3. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
+4. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
+5. **Set `DisableInterruption`** only for trusted, compute-heavy scripts where ~30% extra throughput matters.
+
+---
+
+## Architecture and Security
+
+### Architecture
+
+```text
+Go application
+  │  qngg API: Runtime, Value, Pool
+  ▼
+Wasmtime C API, loaded at runtime via purego (no cgo)
+  │  one Store and Instance per Runtime
+  ▼
+qjs.wasm: QuickJS-NG compiled with wasi-sdk
+  │  WASI: optional CWD/FS mount, stdout/stderr, clocks
+  └─ callbacks into Go for Go functions and reference release
+```
+
+Each `Runtime` runs in an isolated WebAssembly instance with its own linear memory, so runtimes share no state and a fault in one cannot affect another. The compiled `qjs.wasm` module is shared across runtimes and can be cached on disk via `Config.CacheDir`.
+
+### Security
+
+- **Memory isolation**: QuickJS executes inside WebAssembly linear memory and cannot access Go memory.
+- **Filesystem confinement**: none by default. `CWD` exposes only that host directory as `/` (read-only unless `WritableCWD` is set) using WASI confinement. `FS` mounts a custom backend (read-only unless `WritableFS` is set; see [Virtual Filesystems](#virtual-filesystems) for symlink and path constraints).
+- **Environment & output**: no environment variables are exposed; output is discarded unless `Stdout`/`Stderr` are provided.
 - **No network access**: no sockets are exposed to JavaScript.
-- **Go references**: ProxyValues and Go functions are native objects that JavaScript cannot forge, and the Go values behind them are released when JavaScript garbage collects them.
-- **Interruptible**: calls stop when their context is done, even in the middle of an infinite loop.
-- **Isolation between users**: runtimes in a `Pool` keep their global state between calls. Use separate runtimes, or reset the globals you set, when running code for different tenants.
-- **No CGO**: the Wasmtime native library is loaded at runtime through purego.
+- **Unforgeable Go references**: `ProxyValue`s and Go functions are backed by native objects that JavaScript cannot forge, and underlying Go references are released when JavaScript garbage-collects them.
+- **Interruptible execution**: contexts stop running scripts even inside infinite loops.
+- **Tenant isolation**: runtimes reused by a `Pool` retain their global state between calls. Use separate runtimes (or reset globals) when isolating different tenants.
+- **No cgo**: Wasmtime is loaded dynamically through `purego`.
+
+### Wasmtime Native Library
+
+QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go). The zstd-compressed Wasmtime C API shared library for the target platform (macOS, Linux, and Windows on `amd64`/`arm64`) is embedded in the binary and extracted on first use to `os.UserCacheDir()/wasmtime-pure-go` (falling back to the system temp directory).
+
+- **Custom library path**: set `WASMTIME_PURE_GO_LIB` to load an external Wasmtime C API shared library matching the binding version (currently **Wasmtime v51.0.0**).
+- **Smaller binaries**: build with `-tags wasmtime_noembed` to omit the embedded library (~6–7 MB per platform) and supply `WASMTIME_PURE_GO_LIB` at runtime.
+- **Linux libc**: the embedded Linux library requires glibc. On musl systems (such as Alpine), provide a musl build of Wasmtime via `WASMTIME_PURE_GO_LIB`.
+
+### Verifying the Binaries
+
+QNGG ships two prebuilt binaries that `go build` does not compile: `qjs.wasm` (QuickJS-NG compiled to WebAssembly) and the Wasmtime shared libraries. CI verifies both on every push, and you can verify them locally:
+
+- **Reproducible `qjs.wasm`**: rebuilding from source with the pinned toolchain on Linux (`amd64` or `arm64`) reproduces the committed `qjs.wasm` byte for byte:
+
+  ```bash
+  git submodule update --init
+  scripts/install-wasm-toolchain.sh /tmp/toolchain # wasi-sdk 34, binaryen 133 (SHA-256 verified)
+  make verify-wasm WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt
+  ```
+
+  *macOS packages of wasi-sdk ship differently built libraries, so native macOS builds differ in bytes; use `make build-linux` (Docker) to build the exact Linux artifact.*
+
+- **Official Wasmtime libraries**: the embedded libraries come from `wasmtime-pure-go` (pinned by `go.sum` and the Go checksum database). Run `scripts/verify-wasmtime.sh` (requires `gh` and `zstd`) to download the official Wasmtime release archives for the version in `go.mod`, verify their GitHub-published SHA-256 digests, and compare the libraries byte for byte against the embedded ones.
+
+If you prefer to trust neither prebuilt artifact, build with `-tags wasmtime_noembed` and point `WASMTIME_PURE_GO_LIB` at a Wasmtime library you built or audited yourself.
+
+---
+
+## About This Fork
+
+QNGG is a maintained fork of [fastschema/qjs](https://github.com/fastschema/qjs), which is no longer maintained. Key differences compared to upstream:
+
+- **Wasmtime instead of Wazero**: calls Wasmtime's C API through [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) (a purego port of `wasmtime-go`), preserving cgo-free builds.
+- **Latest QuickJS-NG**: tracks QuickJS-NG v0.18.0, built with wasi-sdk 34.
+- **Modern Go**: requires Go 1.27 and uses `encoding/json/v2`.
+- **Sandboxed by default**: no filesystem, no output, and interruptible execution unless configured otherwise.
+- **Redesigned API**: one value ownership rule, `context.Context` on every call that executes JS, explicit errors instead of silent failures or panics, and `Value.As[T]()` for type conversions.
+- **Memory safety fixes**: fixes upstream leaks (strings, property names, eval buffers, Go functions, and ProxyValues that were never released), a use-after-free in `JSONStringify`, a double free in `Await`, and heap corruption during object conversion.
+- **Lower Wasm boundary overhead**: Go functions are native QuickJS closures, type checks and property lookups take a single call, temporary buffers use a per-runtime scratch area instead of `malloc`, and struct layouts are cached per type.
+
+| `go test -bench .` (Apple M1 Ultra) | fastschema/qjs (Wazero) | QNGG |
+| --- | --- | --- |
+| `RuntimeNew` | 17 ms | **0.40 ms** |
+| `EvalFactorial` | 97 ms | **52 ms** (39 ms with `DisableInterruption`) |
+| `GoFunctionCall` | 168 ms | **4.8 ms** |
+| `ValueProperties` | 503 µs | **88 µs** |
+
+See the [migration guide](docs/migration.md) for a step-by-step mapping from `fastschema/qjs`.
+
+---
 
 ## Building from Source
 
 ### Prerequisites
 
 - Go 1.27+
-- wasi-sdk 34 and binaryen 133 (`scripts/install-wasm-toolchain.sh` installs them)
+- wasi-sdk 34 and binaryen 133 (installed via `scripts/install-wasm-toolchain.sh`)
 - CMake 3.16+
 - Make
 
-### Quick Build
+### Build and Test
 
 ```bash
 # Clone with submodules
 git clone --recursive https://github.com/ironpark/qngg.git
 cd qngg
 
-# Install wasi-sdk 34 and binaryen 133, checked against pinned SHA-256 digests
+# Install wasi-sdk 34 and binaryen 133 (verified against pinned SHA-256 digests)
 scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
 
-# Build the WebAssembly module (QuickJS-NG v0.18.0); verify-wasm instead also
-# checks that the result is the committed qjs.wasm. On macOS, commit modules
-# built with `make build-linux` (Docker), which CI reproduces.
-make build WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" WASM_OPT="$HOME/.local/qngg-toolchain/binaryen/bin/wasm-opt"
+# Build qjs.wasm (QuickJS-NG v0.18.0). Use verify-wasm to confirm byte-for-byte
+# match with the committed module. On macOS, use `make build-linux` (Docker)
+# before committing C changes so the build matches CI.
+make build \
+  WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" \
+  WASM_OPT="$HOME/.local/qngg-toolchain/binaryen/bin/wasm-opt"
 
 # Run tests
 go test ./...
 go -C tests/afero test -race ./... # Optional afero backend integration tests
 ```
 
+---
+
 ## License
 
-MIT License - see [LICENSE](LICENSE) file.
+MIT License — see [LICENSE](LICENSE).
 
-QNGG includes third-party code under its own licenses:
-
-- [QuickJS-NG](https://github.com/quickjs-ng/quickjs), compiled into `qjs.wasm` - MIT ([LICENSE](https://github.com/quickjs-ng/quickjs/blob/master/LICENSE)).
-- [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go), via the purego port [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) - Apache-2.0.
-- [Wasmtime](https://github.com/bytecodealliance/wasmtime) shared libraries, embedded by wasmtime-pure-go - Apache-2.0 WITH LLVM-exception.
+Third-party components retain their own licenses:
+- [QuickJS-NG](https://github.com/quickjs-ng/quickjs), compiled into `qjs.wasm` — MIT ([LICENSE](https://github.com/quickjs-ng/quickjs/blob/master/LICENSE))
+- [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go), via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) — Apache-2.0
+- [Wasmtime](https://github.com/bytecodealliance/wasmtime) shared libraries, embedded by `wasmtime-pure-go` — Apache-2.0 WITH LLVM-exception
 
 ## Acknowledgments
 
 Built on the shoulders of giants:
-
-- **[fastschema/qjs](https://github.com/fastschema/qjs)** - The project QNGG is forked from.
-- **[QuickJS](https://bellard.org/quickjs/)** by Fabrice Bellard - The elegant JavaScript engine.
-- **[Wasmtime](https://wasmtime.dev/)** - Fast and secure WebAssembly runtime.
-- **[wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)** - Go bindings for Wasmtime, vendored and ported to purego.
-- **[purego](https://github.com/ebitengine/purego)** - Calling C from Go without cgo.
-- **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** - Maintained QuickJS fork.
+- **[fastschema/qjs](https://github.com/fastschema/qjs)** — the project QNGG is forked from.
+- **[QuickJS](https://bellard.org/quickjs/)** by Fabrice Bellard — the JavaScript engine.
+- **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** — the maintained QuickJS fork.
+- **[Wasmtime](https://wasmtime.dev/)** — fast, secure WebAssembly runtime.
+- **[wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)** — Go bindings for Wasmtime, ported to purego in [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go).
+- **[purego](https://github.com/ebitengine/purego)** — calling C from Go without cgo.
