@@ -1,0 +1,475 @@
+// Package benchmarks compares QNGG with other JavaScript engines for Go on
+// the same workloads. It is a module of its own so that QNGG does not
+// depend on them: v8go in particular needs cgo and clang 21 or later.
+//
+//	go test -bench . -count 8 | tee new.txt && benchstat new.txt
+//
+// On macOS, v8go's own libc++ headers clash with the SDK's unless the
+// compiler is told not to add the latter:
+//
+//	CGO_CXXFLAGS=-nostdinc++ go test -bench . -count 8
+package benchmarks
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/dop251/goja"
+	"github.com/ironpark/qngg"
+	v8 "github.com/tommie/v8go"
+)
+
+// Workloads, written once for every engine.
+const (
+	// computeJS defines run, a CPU-bound function: 100,000 calls of a
+	// recursive factorial.
+	computeJS = `function f(n) { return n <= 1 ? 1 : n * f(n - 1) }
+function run() { let s = 0; for (let i = 0; i < 100000; i++) s += f(10); return s }`
+
+	// goCallJS defines run, which calls the Go function add 10,000 times.
+	goCallJS = `function run() { let s = 0; for (let i = 0; i < 10000; i++) s = add(s, 1); return s }`
+
+	// convertJS defines run, which takes an order object from Go and
+	// returns a new object derived from it to Go.
+	convertJS = `function run(o) {
+	return { id: o.id, customer: o.customer.toUpperCase(), total: o.items.reduce((s, i) => s + i.price * i.qty, 0),
+		skus: o.items.map(i => i.sku), paid: !o.pending }
+}`
+)
+
+type item struct {
+	SKU   string  `json:"sku"`
+	Price float64 `json:"price"`
+	Qty   int     `json:"qty"`
+}
+
+type order struct {
+	ID       int    `json:"id"`
+	Customer string `json:"customer"`
+	Pending  bool   `json:"pending"`
+	Items    []item `json:"items"`
+}
+
+var sampleOrder = order{
+	ID: 42, Customer: "alice", Pending: true,
+	Items: []item{{"A-1", 9.5, 2}, {"B-2", 20, 1}, {"C-3", 1.25, 8}, {"D-4", 3, 3}},
+}
+
+const (
+	computeResult = 362880000000
+	goCallResult  = 10000
+)
+
+func check(b *testing.B, got, want int64) {
+	b.Helper()
+
+	if got != want {
+		b.Fatalf("got %d, want %d", got, want)
+	}
+}
+
+// checkOrder checks the converted result of convertJS, whose total is a
+// whole number that engines may convert to an integer or a float64.
+func checkOrder(b *testing.B, out map[string]any) {
+	b.Helper()
+
+	switch total := out["total"].(type) {
+	case int64:
+		if total == 58 {
+			return
+		}
+	case float64:
+		if total == 58 {
+			return
+		}
+	}
+
+	b.Fatalf("got total %v (%T), want 58", out["total"], out["total"])
+}
+
+// New runtime: create a runtime, run a trivial script and close it, the
+// cost of a fresh sandbox per request.
+
+func BenchmarkNewRuntime(b *testing.B) {
+	ctx := context.Background()
+
+	b.Run("qngg", func(b *testing.B) {
+		// The first runtime of a process compiles the QuickJS module, which
+		// BenchmarkQNGGFirstRuntime measures; later ones reuse it.
+		warm, err := qngg.New(qngg.Config{})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		warm.Close()
+
+		for b.Loop() {
+			rt, err := qngg.New(qngg.Config{})
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v, err := rt.Eval(ctx, "new.js", `1 + 1`)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+			rt.Close()
+		}
+	})
+
+	b.Run("goja", func(b *testing.B) {
+		for b.Loop() {
+			vm := goja.New()
+			if _, err := vm.RunString(`1 + 1`); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("v8go", func(b *testing.B) {
+		for b.Loop() {
+			iso := v8.NewIsolate()
+			v8ctx := v8.NewContext(iso)
+
+			v, err := v8ctx.RunScript(`1 + 1`, "new.js")
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Release()
+			v8ctx.Close()
+			iso.Dispose()
+		}
+	})
+}
+
+// BenchmarkQNGGFirstRuntime measures the first runtime of a process, which
+// compiles the QuickJS module to native code, or loads the compilation an
+// earlier process stored in Config.CacheDir.
+func BenchmarkQNGGFirstRuntime(b *testing.B) {
+	first := func(b *testing.B, config qngg.Config) {
+		config.DisableBuildCache = true // as in a new process
+
+		for b.Loop() {
+			rt, err := qngg.New(config)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			rt.Close()
+		}
+	}
+
+	b.Run("compile", func(b *testing.B) { first(b, qngg.Config{}) })
+
+	b.Run("cachedir", func(b *testing.B) {
+		dir := b.TempDir()
+
+		rt, err := qngg.New(qngg.Config{CacheDir: dir, DisableBuildCache: true})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		rt.Close()
+		first(b, qngg.Config{CacheDir: dir})
+	})
+}
+
+// Compute: CPU-bound JavaScript, with the runtime already set up.
+
+func BenchmarkCompute(b *testing.B) {
+	b.Run("qngg", func(b *testing.B) { benchQNGGCompute(b, qngg.Config{}) })
+	b.Run("qngg-nointerrupt", func(b *testing.B) {
+		benchQNGGCompute(b, qngg.Config{DisableInterruption: true})
+	})
+
+	b.Run("goja", func(b *testing.B) {
+		vm := goja.New()
+		run := gojaFunc(b, vm, computeJS)
+
+		for b.Loop() {
+			v, err := run(goja.Undefined())
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.ToInteger(), computeResult)
+		}
+	})
+
+	b.Run("v8go", func(b *testing.B) {
+		v8ctx, run := v8Func(b, nil, computeJS)
+
+		for b.Loop() {
+			v, err := run.Call(v8ctx.Global())
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.Integer(), computeResult)
+			v.Release()
+		}
+	})
+}
+
+func benchQNGGCompute(b *testing.B, config qngg.Config) {
+	rt, run := qnggFunc(b, config, nil, computeJS)
+	ctx := context.Background()
+
+	for b.Loop() {
+		v, err := run.Call(ctx, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		check(b, v.Int64(), computeResult)
+		v.Free()
+	}
+
+	_ = rt
+}
+
+// Go calls: JavaScript calling a Go function in a loop, the cost of
+// crossing from JavaScript into Go and converting arguments and results.
+
+func BenchmarkGoCall(b *testing.B) {
+	ctx := context.Background()
+
+	b.Run("qngg", func(b *testing.B) {
+		_, run := qnggFunc(b, qngg.Config{}, func(rt *qngg.Runtime) error {
+			return rt.Set("add", func(a, b int) int { return a + b })
+		}, goCallJS)
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.Int64(), goCallResult)
+			v.Free()
+		}
+	})
+
+	// A Function reads its arguments directly, like the v8go callback,
+	// instead of converting them by reflection.
+	b.Run("qngg-function", func(b *testing.B) {
+		_, run := qnggFunc(b, qngg.Config{}, func(rt *qngg.Runtime) error {
+			return rt.SetFunc("add", func(call *qngg.FunctionCall) (*qngg.Value, error) {
+				return call.Runtime().NewInt32(call.Arg(0).Int32() + call.Arg(1).Int32()), nil
+			})
+		}, goCallJS)
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.Int64(), goCallResult)
+			v.Free()
+		}
+	})
+
+	b.Run("goja", func(b *testing.B) {
+		vm := goja.New()
+		if err := vm.Set("add", func(a, b int) int { return a + b }); err != nil {
+			b.Fatal(err)
+		}
+
+		run := gojaFunc(b, vm, goCallJS)
+
+		for b.Loop() {
+			v, err := run(goja.Undefined())
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.ToInteger(), goCallResult)
+		}
+	})
+
+	b.Run("v8go", func(b *testing.B) {
+		v8ctx, run := v8Func(b, func(iso *v8.Isolate, global *v8.ObjectTemplate) error {
+			add := v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
+				args := info.Args()
+				v, _ := v8.NewValue(iso, int32(args[0].Int32()+args[1].Int32()))
+
+				return v
+			})
+
+			return global.Set("add", add)
+		}, goCallJS)
+
+		for b.Loop() {
+			v, err := run.Call(v8ctx.Global())
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			check(b, v.Integer(), goCallResult)
+			v.Release()
+		}
+	})
+}
+
+// Convert: pass a Go struct to JavaScript and get the object it returns
+// back as a Go map, each engine its idiomatic way. v8go has no conversion
+// of Go values, so they go through JSON, as v8go users do.
+
+func BenchmarkConvert(b *testing.B) {
+	ctx := context.Background()
+
+	b.Run("qngg", func(b *testing.B) {
+		_, run := qnggFunc(b, qngg.Config{}, nil, convertJS)
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil, sampleOrder)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			out, err := v.As[map[string]any]()
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+			checkOrder(b, out)
+		}
+	})
+
+	b.Run("goja", func(b *testing.B) {
+		vm := goja.New()
+		vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+		run := gojaFunc(b, vm, convertJS)
+
+		for b.Loop() {
+			v, err := run(goja.Undefined(), vm.ToValue(sampleOrder))
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			out, _ := v.Export().(map[string]any)
+			checkOrder(b, out)
+		}
+	})
+
+	b.Run("v8go", func(b *testing.B) {
+		v8ctx, run := v8Func(b, nil, convertJS)
+
+		for b.Loop() {
+			in, err := json.Marshal(sampleOrder)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			arg, err := v8.JSONParse(v8ctx, string(in))
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v, err := run.Call(v8ctx.Global(), arg)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			s, err := v8.JSONStringify(v8ctx, v)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			var out map[string]any
+			if err := json.Unmarshal([]byte(s), &out); err != nil {
+				b.Fatal(err)
+			}
+
+			arg.Release()
+			v.Release()
+			checkOrder(b, out)
+		}
+	})
+}
+
+// qnggFunc returns the function run that src defines in a new runtime,
+// after calling setup on it.
+func qnggFunc(b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error, src string) (*qngg.Runtime, *qngg.Value) {
+	b.Helper()
+
+	rt, err := qngg.New(config)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Cleanup(func() { rt.Close() })
+
+	if setup != nil {
+		if err := setup(rt); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	run, err := rt.Eval(context.Background(), "bench.js", src+"\nrun")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Cleanup(run.Free)
+
+	return rt, run
+}
+
+// gojaFunc returns the function run that src defines in vm.
+func gojaFunc(b *testing.B, vm *goja.Runtime, src string) goja.Callable {
+	b.Helper()
+
+	v, err := vm.RunString(src + "\nrun")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	run, ok := goja.AssertFunction(v)
+	if !ok {
+		b.Fatal("run is not a function")
+	}
+
+	return run
+}
+
+// v8Func returns a new context, set up with setup, and the function run
+// that src defines in it.
+func v8Func(
+	b *testing.B, setup func(*v8.Isolate, *v8.ObjectTemplate) error, src string,
+) (*v8.Context, *v8.Function) {
+	b.Helper()
+
+	iso := v8.NewIsolate()
+	global := v8.NewObjectTemplate(iso)
+
+	if setup != nil {
+		if err := setup(iso, global); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	v8ctx := v8.NewContext(iso, global)
+	b.Cleanup(func() {
+		v8ctx.Close()
+		iso.Dispose()
+	})
+
+	v, err := v8ctx.RunScript(src+"\nrun", "bench.js")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	run, err := v.AsFunction()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	return v8ctx, run
+}

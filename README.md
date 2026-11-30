@@ -697,6 +697,39 @@ system temp directory).
 
 ## Performance & Security
 
+### Compared with goja and v8go
+
+The [benchmarks](benchmarks) module runs the same workloads on QNGG,
+[goja](https://github.com/dop251/goja) and [v8go](https://github.com/tommie/v8go)
+(the maintained fork). Medians of 8 runs on an Apple M5 Ultra, macOS:
+
+| Workload | QNGG | goja | v8go |
+| --- | --- | --- | --- |
+| New runtime, run `1 + 1`, close | 0.19 ms | **0.002 ms** | 0.49 ms |
+| Compute: 100,000 × recursive `factorial(10)` | 30 ms (25 ms with `DisableInterruption`) | 65 ms | **1.7 ms** |
+| 10,000 calls from JavaScript into a Go function | 4.2 ms typed, 2.8 ms as a `Function` | **2.7 ms** | 12.9 ms |
+| Go struct → JavaScript function → Go map | 10.6 µs | **4.2 µs** | 5.0 µs (through JSON) |
+
+- **v8go** is a JIT: by far the fastest at running JavaScript, but it needs cgo
+  and a prebuilt V8 for each platform, and crossing between Go and V8 is costly.
+- **goja** is pure Go, so creating a runtime and moving values between Go and
+  JavaScript cost little, but it interprets JavaScript about 2× slower than
+  QNGG, and its heap is the Go heap: scripts cannot be given a memory limit.
+- **QNGG** runs JavaScript twice as fast as goja, without cgo, and runs each
+  script in a WebAssembly sandbox with its own memory limit, filesystem and
+  interruption. Each step across the sandbox boundary costs about 75 ns, which
+  is why converting objects property by property is its weak spot.
+
+The first runtime of a process compiles the QuickJS module to native code,
+which takes about 1.1 s on the machine above; later runtimes reuse it. Set
+`Config.CacheDir` to store the compilation on disk: the first runtime of the
+next processes then loads it in about 0.6 ms.
+
+Reproduce with `cd benchmarks && go test -bench . -count 8`, adding
+`CGO_CXXFLAGS=-nostdinc++` on macOS. v8go needs cgo and clang 21 or later; the
+bytes allocated it reports leave out V8's own heap, as QNGG's leave out the
+WebAssembly memory.
+
 **Optimization Tips:**
 1. Use a `Pool` for concurrent applications.
 2. Compile frequently-used scripts to bytecode.
