@@ -161,10 +161,17 @@ func (r *Runtime) settle(resolvers uint32, result uint64, callErr error) (err er
 
 	data := r.view(resolvers, 16)
 
-	fn, arg := binary.LittleEndian.Uint64(data), r.newValue(result)
 	if callErr != nil {
-		fn, arg = binary.LittleEndian.Uint64(data[8:]), r.NewError(callErr)
+		return r.settleWith(binary.LittleEndian.Uint64(data[8:]), r.NewError(callErr))
 	}
+
+	return r.settleWith(binary.LittleEndian.Uint64(data), r.newValue(result))
+}
+
+// settleWith calls fn, a resolving function of a promise, with arg, which
+// it frees. An error is only returned when the runtime was interrupted.
+func (r *Runtime) settleWith(fn uint64, arg *Value) (err error) {
+	defer recoverInterrupt(r, &err)
 	defer arg.Free()
 
 	argv := r.pushValues(arg.ref)

@@ -409,6 +409,8 @@ func (tracker *convTracker) toJsValue(rt *Runtime, v any) (*Value, error) {
 	}
 
 	switch n := v.(type) {
+	case AsyncFunc:
+		return asyncFuncToJS(rt, n.fn)
 	case *big.Int:
 		if n == nil {
 			return rt.NewNull(), nil

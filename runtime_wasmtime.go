@@ -222,6 +222,8 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	JSValue jsFunctionProxy(JSContext *ctx, JSValueConst this, int argc, JSValueConst *argv,
 //	                        uint32_t id, JSValue *resolvers);
 //	void jsReleaseProxy(uint32_t id);
+//	int jsHostWait(int timeout_ms);
+//	int jsHostPending(void);
 func (r *Runtime) defineProxy() error {
 	i32 := wasmtime.NewValType(wasmtime.KindI32)
 	i64 := wasmtime.NewValType(wasmtime.KindI64)
@@ -265,6 +267,42 @@ func (r *Runtime) defineProxy() error {
 	releaseType := wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil)
 	if err := r.linker.FuncNewUnchecked("env", "jsReleaseProxy", releaseType, release); err != nil {
 		return fmt.Errorf("failed to define jsReleaseProxy: %w", err)
+	}
+
+	wait := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := weakRuntime.Value()
+		if rt == nil {
+			return wasmtime.NewTrap("qjs runtime has been released")
+		}
+
+		n, err := rt.hostWait(vals[0].I32())
+		if err != nil {
+			return wasmtime.NewTrap(err.Error())
+		}
+
+		vals[0] = wasmtime.ValRawI32(n)
+
+		return nil
+	}
+
+	waitType := wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32})
+	if err := r.linker.FuncNewUnchecked("env", "jsHostWait", waitType, wait); err != nil {
+		return fmt.Errorf("failed to define jsHostWait: %w", err)
+	}
+
+	pending := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		if rt := weakRuntime.Value(); rt != nil {
+			vals[0] = wasmtime.ValRawI32(rt.hostPending())
+		} else {
+			vals[0] = wasmtime.ValRawI32(0)
+		}
+
+		return nil
+	}
+
+	pendingType := wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32})
+	if err := r.linker.FuncNewUnchecked("env", "jsHostPending", pendingType, pending); err != nil {
+		return fmt.Errorf("failed to define jsHostPending: %w", err)
 	}
 
 	return nil

@@ -6,7 +6,7 @@ WASM_OPT ?= wasm-opt
 BUILD_DIR := qjswasm/quickjs/build
 
 CMAKE_FLAGS := \
-		-DQJS_BUILD_LIBC=ON \
+		-DQJS_BUILD_LIBC=OFF \
 		-DQJS_BUILD_CLI_WITH_MIMALLOC=OFF \
 		-DWASI_SDK_PREFIX=$(WASI_SDK) \
 		-DCMAKE_TOOLCHAIN_FILE=$(WASI_SDK)/share/cmake/wasi-sdk-p1.cmake \

@@ -646,8 +646,9 @@ func (v *Value) New(ctx context.Context, args ...any) (_ *Value, err error) {
 	})
 }
 
-// Await waits for a promise to settle, running pending jobs and timers, and
-// returns its result. A rejection is returned as an error.
+// Await waits for a promise to settle, running pending jobs, timers and
+// async Go calls, and returns its result. A rejection is returned as an
+// error, and so is a promise that nothing left could settle.
 func (v *Value) Await(ctx context.Context) (_ *Value, err error) {
 	if err := v.check(); err != nil {
 		return nil, err

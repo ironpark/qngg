@@ -29,7 +29,9 @@ func (r *Runtime) SetFunc(name string, fn Function) error {
 }
 
 // SetAsyncFunc assigns a Go function that JavaScript sees as an async
-// function to the global variable `name`.
+// function to the global variable `name`. fn still runs synchronously on
+// the runtime's goroutine; to run Go code concurrently with JavaScript, use
+// Async or NewPromise.
 func (r *Runtime) SetAsyncFunc(name string, fn Function) error {
 	return setTake(r.global, name, r.newFunction(name, fn, true))
 }
@@ -239,6 +241,8 @@ func (r *Runtime) NewFunction(fn Function) *Value {
 
 // NewAsyncFunction returns a JavaScript async function that calls fn: it
 // returns a promise that resolves to fn's result, or rejects with its error.
+// fn runs synchronously, before the function returns; see Async and
+// NewPromise for Go code that runs concurrently with JavaScript.
 func (r *Runtime) NewAsyncFunction(fn Function) *Value {
 	return r.newFunction("", fn, true)
 }

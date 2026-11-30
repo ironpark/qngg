@@ -75,6 +75,7 @@ const (
 	xNewGlobal
 
 	xNewGoFunction
+	xNewPromiseCapability
 	xNewProxyValue
 	xGetProxyID
 	xGetKind
@@ -85,7 +86,7 @@ const (
 var exportNames = [numExports]string{
 	xMalloc:   "malloc",
 	xFree:     "free",
-	xStdAwait: "js_std_await",
+	xStdAwait: "qjs_std_await",
 
 	xNewQJS:     "New_QJS",
 	xQJSFree:    "QJS_Free",
@@ -146,10 +147,11 @@ var exportNames = [numExports]string{
 	xCallConstructor: "JS_CallConstructor",
 	xNewGlobal:       "QJS_NewGlobal",
 
-	xNewGoFunction: "QJS_NewGoFunction",
-	xNewProxyValue: "QJS_NewProxyValue",
-	xGetProxyID:    "QJS_GetProxyID",
-	xGetKind:       "QJS_GetKind",
+	xNewGoFunction:        "QJS_NewGoFunction",
+	xNewPromiseCapability: "JS_NewPromiseCapability",
+	xNewProxyValue:        "QJS_NewProxyValue",
+	xGetProxyID:           "QJS_GetProxyID",
+	xGetKind:              "QJS_GetKind",
 }
 
 func (x export) String() string { return exportNames[x] }

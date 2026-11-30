@@ -47,15 +47,7 @@ func funcToJS(rt *Runtime, v any) (_ *Value, err error) {
 
 	// A leading context.Context parameter receives the call's context, and
 	// JavaScript arguments fill the parameters after it.
-	argsType, takesContext := fnType, false
-	if fnType.NumIn() > 0 && fnType.In(0) == contextType {
-		in := make([]reflect.Type, fnType.NumIn()-1)
-		for i := range in {
-			in[i] = fnType.In(i + 1)
-		}
-
-		argsType, takesContext = reflect.FuncOf(in, nil, fnType.IsVariadic()), true
-	}
+	argsType, takesContext := jsArgsType(fnType)
 
 	return rt.NewFunction(func(call *FunctionCall) (*Value, error) {
 		goArgs, err := jsFuncArgsToGo(call.Args(), argsType)

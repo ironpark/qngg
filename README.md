@@ -226,8 +226,9 @@ as `Int32()`, panic with these instead, except `String()`, which returns
 
 Every call that runs JavaScript takes a context. When it is canceled or its
 deadline passes, the script is interrupted wherever it is, and the call fails
-with `ErrInterrupted`. The runtime's state is then undefined, so every later
-call fails too and the runtime must be closed; a `Pool` discards it for you.
+with `ErrInterrupted`; this includes waiting for timers and async Go calls.
+The runtime's state is then undefined, so every later call fails too and the
+runtime must be closed; a `Pool` discards it for you.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -244,22 +245,58 @@ contexts are then only checked before a call starts.
 
 ### Async Operations
 
-`Eval` awaits the promise a script returns and runs pending jobs and timers.
-Go functions registered with `SetAsyncFunc` look like async functions to
-JavaScript: they return a promise that settles with the Go result or error.
+`Eval` awaits the promise a script returns and runs the event loop: pending
+jobs, timers, and async Go calls. Wrap a Go function with `Async` to let
+JavaScript call it without waiting: each call returns a promise and runs the
+function on its own goroutine, so several calls, timers and other JavaScript
+run concurrently with it. The promise resolves to the function's results, or
+rejects with its error or panic.
 
 ```go
-rt.SetAsyncFunc("fetchUser", func(call *qngg.FunctionCall) (*qngg.Value, error) {
-	return call.Runtime().ToValue(map[string]any{"id": call.Arg(0).Int32(), "name": "Alice"})
-})
+rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
+	return db.LoadUser(ctx, id) // runs on its own goroutine
+}))
 
 result, err := rt.Eval(ctx, "main.js", `
-	const user = await fetchUser(1);
-	await new Promise(resolve => setTimeout(resolve, 10));
-	user.name;
+	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // in parallel
+	a.name + " & " + b.name;
 `, qngg.TopLevelAwait())
-// result.String() == "Alice"
 ```
+
+Arguments are converted before the goroutine starts and results after it
+returns, on the runtime's goroutine; the function itself must not use the
+runtime or its values. A leading `context.Context` receives the context of
+the call, which is canceled with it.
+
+For more control, `NewPromise` returns a promise and a `Resolver` that
+settles it from any goroutine:
+
+```go
+rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
+	url := call.Arg(0).String() // read arguments on the runtime's goroutine
+	promise, res := call.Runtime().NewPromise()
+
+	go func() {
+		body, err := fetch(url)
+		if err != nil {
+			res.Reject(err)
+			return
+		}
+		res.Resolve(body) // converted with ToValue on the runtime's goroutine
+	}()
+
+	return promise, nil
+})
+```
+
+`Eval` and `Await` wait for every pending call and promise from `NewPromise`
+until their context is done, so settle every promise you create; a
+`Resolver` that is garbage collected first rejects its promise. Awaiting a
+promise that nothing left could settle fails right away instead of hanging.
+
+`SetAsyncFunc` registers a `Function` that JavaScript sees as an async
+function, but which runs synchronously on the runtime's goroutine: it
+returns a promise already settled with the Go result or error.
 
 `Value.Await` waits for a promise you got from a call:
 
@@ -580,6 +617,8 @@ rt.LoadModule(ctx, name, src)                  // Register a module for imports
 rt.Set(name, goValue)                          // Convert and assign a global
 rt.Get(name)                                   // Read a global
 rt.SetFunc(name, fn), rt.SetAsyncFunc(name, fn)
+rt.Set(name, qngg.Async(goFunc))               // A Go function running on its own goroutine
+rt.NewPromise()                                // A promise and a Resolver usable from any goroutine
 rt.ToValue(goValue)                            // Convert Go to JS
 rt.NewString(s), rt.NewObject(), rt.NewProxyValue(v), ...
 rt.Global()                                    // The global object (owned by the runtime)

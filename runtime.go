@@ -90,6 +90,7 @@ type Runtime struct {
 	global    *Value
 	registry  *proxyRegistry
 	released  *releaseQueue
+	async     *asyncQueue
 	draining  bool // freeing the released queue
 	closed    bool
 }
@@ -134,6 +135,7 @@ func New(config Config) (runtime *Runtime, err error) {
 		interrupt: &interrupter{},
 		registry:  newProxyRegistry(),
 		released:  &releaseQueue{},
+		async:     newAsyncQueue(),
 	}
 
 	if err := runtime.instantiate(module); err != nil {
@@ -168,6 +170,7 @@ func (r *Runtime) Close() (err error) {
 
 	r.closed = true
 	r.interrupt.unwatch()
+	r.async.close()
 	r.release()
 	r.registry.Clear()
 	r.mem = nil

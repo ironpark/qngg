@@ -55,8 +55,9 @@ type evalInput struct {
 
 // Eval runs src, a script (or module with AsModule) named `name` for stack
 // traces and relative imports, and returns its completion value. Promises
-// are awaited, and pending jobs and timers run before Eval returns. A
-// JavaScript exception is returned as an *Error.
+// are awaited, and pending jobs, timers and async Go calls (see Async and
+// NewPromise) run before Eval returns. A JavaScript exception is returned
+// as an *Error.
 //
 // Cancelling ctx, or reaching its deadline, interrupts the code, after which
 // the runtime fails every call with ErrInterrupted and must be closed.

@@ -1,8 +1,3 @@
-macro(add_qjs_libc_if_needed target)
-    if(NOT QJS_BUILD_LIBC)
-        target_sources(${target} PRIVATE quickjs-libc.c)
-    endif()
-endmacro()
 macro(add_static_if_needed target)
     if(QJS_BUILD_CLI_STATIC OR MINGW)
         target_link_options(${target} PRIVATE -static)
@@ -38,11 +33,18 @@ add_executable(qjswasm
     # gen/standalone.c
     ../eval.c
     ../helpers.c
+    ../loop.c
     ../proxy.c
     ../qjs.c
 )
 
-add_qjs_libc_if_needed(qjswasm)
+# loop.c compiles quickjs-libc.c into the module, which must therefore be
+# built with QJS_BUILD_LIBC off, and with the definitions libqjs uses.
+if(QJS_BUILD_LIBC)
+    message(FATAL_ERROR "qjswasm builds quickjs-libc itself: configure with -DQJS_BUILD_LIBC=OFF")
+endif()
+set_source_files_properties(../loop.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+
 add_static_if_needed(qjswasm)
 
 set_target_properties(qjswasm PROPERTIES
@@ -52,7 +54,8 @@ set_target_properties(qjswasm PROPERTIES
 target_link_options(qjswasm PRIVATE
     "LINKER:--export=malloc"
     "LINKER:--export=free"
-    "LINKER:--export=js_std_await"
+    "LINKER:--export=qjs_std_await"
+    "LINKER:--export=JS_NewPromiseCapability"
     "LINKER:--export=New_QJS"
     "LINKER:--export=QJS_Free"
     "LINKER:--export=QJS_GetContext"
