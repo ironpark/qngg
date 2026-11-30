@@ -143,6 +143,27 @@ keys, err := user.Keys()       // [name tags age]
 out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
 ```
 
+#### Finding leaks
+
+A value that is never freed stays in the QuickJS heap until the runtime is
+closed. Turn on leak checking to find them: the runtime records where each
+value is created, `UnfreedValues` lists the ones not freed yet, and `Close`
+returns a `*LeakError` (matching `ErrLeakedValues`) naming where they came
+from.
+
+```go
+rt, _ := qngg.New(qngg.Config{LeakCheck: true})
+name := rt.NewString("Alice") // never freed
+
+err := rt.Close()
+// 1 value was not freed
+//	1 × String created at main.run (/src/app/main.go:42)
+```
+
+Setting `QNGG_LEAKCHECK=1` turns it on for every runtime without changing
+code, such as for a test run: `QNGG_LEAKCHECK=1 go test ./...`. Recording
+stacks makes creating values slower, so keep it off in production.
+
 `Value.Type()` names a value's type (`"String"`, `"Array"`, `"Map"`,
 `"Object"`, ...), and the `Is*` methods test for one. `String()`, `Int32()`,
 `Float64()` and friends convert like JavaScript does; use `As` for strict

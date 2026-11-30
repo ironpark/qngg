@@ -64,6 +64,13 @@ type Config struct {
 	// in-memory compilation of earlier runtimes.
 	DisableBuildCache bool
 
+	// LeakCheck records where each value is created, so that values that
+	// are never freed can be found: UnfreedValues lists them, and Close
+	// reports them with a *LeakError. It slows down creating values, so it
+	// is meant for tests and debugging; setting the QNGG_LEAKCHECK
+	// environment variable turns it on for every runtime.
+	LeakCheck bool
+
 	// quickJSWasm replaces the embedded QuickJS build, for tests.
 	quickJSWasm []byte
 }
@@ -91,7 +98,8 @@ type Runtime struct {
 	registry  *proxyRegistry
 	released  *releaseQueue
 	async     *asyncQueue
-	draining  bool // freeing the released queue
+	leaks     *leakTracker // nil unless leak checking is on
+	draining  bool         // freeing the released queue
 	closed    bool
 }
 
@@ -136,6 +144,7 @@ func New(config Config) (runtime *Runtime, err error) {
 		registry:  newProxyRegistry(),
 		released:  &releaseQueue{},
 		async:     newAsyncQueue(),
+		leaks:     newLeakTracker(config),
 	}
 
 	if err := runtime.instantiate(module); err != nil {
@@ -156,11 +165,15 @@ func (r *Runtime) String() string {
 
 // Close frees the runtime and everything it owns, including values that were
 // not freed. Calling Close more than once is a no-op; using the runtime or
-// its values afterwards fails with ErrRuntimeClosed.
+// its values afterwards fails with ErrRuntimeClosed. With leak checking on
+// (see Config.LeakCheck), values that were not freed are reported with a
+// *LeakError, which matches ErrLeakedValues, after closing the runtime.
 func (r *Runtime) Close() (err error) {
 	if r == nil || r.closed {
 		return nil
 	}
+
+	leakErr := r.leakError()
 
 	// An interrupted runtime cannot run wasm anymore and its QuickJS state
 	// may be inconsistent; releasing the store frees its memory as a whole.
@@ -175,7 +188,7 @@ func (r *Runtime) Close() (err error) {
 	r.registry.Clear()
 	r.mem = nil
 
-	return err
+	return errors.Join(err, leakErr)
 }
 
 // freeQJS frees the QuickJS runtime.
@@ -452,7 +465,12 @@ func (r *Runtime) freeReleased() {
 
 // newValue wraps a JS value the caller owns.
 func (r *Runtime) newValue(raw uint64) *Value {
-	return &Value{rt: r, ref: raw}
+	v := &Value{rt: r, ref: raw}
+	if r.leaks != nil {
+		r.leaks.track(v)
+	}
+
+	return v
 }
 
 // borrowValue wraps a JS value owned by someone else, such as the arguments

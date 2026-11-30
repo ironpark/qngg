@@ -150,6 +150,7 @@ func (v *Value) Free() {
 	}
 
 	v.freed = true
+	v.untrack()
 	v.rt.freeValue(v.ref)
 }
 
@@ -959,6 +960,7 @@ func (v *Value) check() error {
 // otherwise, once v is garbage collected. It is for values the library
 // keeps internally, with no owner to call Free.
 func (v *Value) freeWhenCollected() {
+	v.untrack()
 	runtime.AddCleanup(v, v.rt.released.add, v.raw())
 }
 
@@ -972,8 +974,17 @@ func (v *Value) take() uint64 {
 	}
 
 	v.freed = true
+	v.untrack()
 
 	return raw
+}
+
+// untrack stops leak checking from reporting v, which is freed or handed
+// over.
+func (v *Value) untrack() {
+	if v.rt.leaks != nil {
+		v.rt.leaks.untrack(v)
+	}
 }
 
 // convert runs a QJS_ToX conversion helper. The helpers return 0 when the
