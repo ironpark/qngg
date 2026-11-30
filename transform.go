@@ -1,0 +1,49 @@
+package qngg
+
+import (
+	"fmt"
+	"runtime/debug"
+)
+
+// hostTransform implements the jsHostTransform import: it passes the source
+// code at src, of the file or eval named at name, to Config.Transform, and
+// returns undefined to keep the code, the string of the code to compile
+// instead, or an exception.
+//
+// An error is only returned when the runtime was interrupted.
+func (r *Runtime) hostTransform(name, nameLen, src, srcLen uint32) (uint64, error) {
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	// The runtime's own setup code, run by New_QJS before the context is
+	// known, is not transformed.
+	transform := r.config.Transform
+	if transform == nil || r.jsCtx == 0 {
+		return jsUndefined, nil
+	}
+
+	in := string(r.view(src, srcLen))
+
+	out, err := runTransform(transform, string(r.view(name, nameLen)), in)
+	if err != nil {
+		return r.throw(err), nil
+	}
+
+	if out == in {
+		return jsUndefined, nil
+	}
+
+	return r.NewString(out).take(), nil
+}
+
+// runTransform calls transform, turning a panic into an error.
+func runTransform(transform func(name, src string) (string, error), name, src string) (out string, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic in Config.Transform: %v\n%s", rec, debug.Stack())
+		}
+	}()
+
+	return transform(name, src)
+}

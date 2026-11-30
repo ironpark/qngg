@@ -43,6 +43,7 @@ Coming from fastschema/qjs? See the [migration guide](docs/migration.md).
 ## Features
 
 - **JavaScript ES2023** via QuickJS-NG, including modules, async/await and top-level await.
+- **TypeScript**: the optional `typescript` package compiles `.ts` files and imports with the Go port of the TypeScript 7 compiler.
 - **Sandboxed**: QuickJS runs in its own WebAssembly instance and only gets the capabilities you grant.
 - **Interruptible**: cancel a call's context or give it a deadline to stop runaway scripts, even `for (;;) {}`.
 - **Go-JS interoperability**: convert structs, maps, slices, functions and channels both ways, or share Go values by reference with ProxyValues.
@@ -385,6 +386,40 @@ result, err := rt.Eval(ctx, "main.js", `
 `EvalFile` and `LoadModuleFile` read files from `Config.CWD` or `Config.FS`.
 Relative imports resolve against the importing module's path.
 
+### TypeScript
+
+The `typescript` package runs TypeScript. Set its `Transform` as
+`Config.Transform`, and the runtime compiles `.ts` and `.mts` code to
+JavaScript as it loads it: code passed to `Eval` under a `.ts` name, files
+from `EvalFile` and `LoadModuleFile`, and imported modules. Imports follow
+TypeScript's rules, so `"./util"` and `"./util.js"` both find `./util.ts`.
+
+```go
+import "github.com/ironpark/qngg/typescript"
+
+rt, err := qngg.New(qngg.Config{CWD: "./scripts", Transform: typescript.Transform})
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+// main.ts: import { area, type Shape } from "./shapes.js"; ...
+result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
+```
+
+The compiler is the Go port of TypeScript 7, used through
+[exits](https://github.com/ironpark/exits). Like `tsc --isolatedModules`, it
+compiles each file on its own and strips types without checking them: a type
+error does not stop the code, a syntax error is thrown as a `SyntaxError`.
+Run `tsc --noEmit` to check types. Decorators and other syntax QuickJS-NG lacks
+are lowered to ES2023. Small files compile in well under a millisecond.
+Error locations refer to the compiled JavaScript, whose lines can differ from
+the TypeScript source. The compiler adds about 19 MB to binaries that import
+the package; others are not affected.
+
+`Config.Transform` itself takes any `func(name, src string) (string, error)`,
+so other languages or source rewriting can plug in the same way.
+
 ### Virtual Filesystems
 
 Set `Config.FS` to a `qngg.FS` to back both module loading and the
@@ -669,6 +704,7 @@ type Config struct {
     WritableCWD         bool      // Allow JavaScript to write under CWD (default: read-only)
     FS                  qngg.FS   // Filesystem mounted as "/"; mutually exclusive with CWD
     WritableFS          bool      // Allow JavaScript to write to FS (default: read-only)
+    Transform           func(name, src string) (string, error) // Rewrites code before it is compiled, e.g. typescript.Transform
     Stdout, Stderr      io.Writer // Output of console.log and friends (default: discarded)
     MemoryLimit         int       // QuickJS heap limit in bytes
     MaxStackSize        int       // QuickJS stack limit in bytes

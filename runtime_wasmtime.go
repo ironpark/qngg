@@ -224,6 +224,8 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	void jsReleaseProxy(uint32_t id);
 //	int jsHostWait(int timeout_ms);
 //	int jsHostPending(void);
+//	JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len,
+//	                        const char *src, size_t src_len);
 func (r *Runtime) defineProxy() error {
 	i32 := wasmtime.NewValType(wasmtime.KindI32)
 	i64 := wasmtime.NewValType(wasmtime.KindI64)
@@ -303,6 +305,28 @@ func (r *Runtime) defineProxy() error {
 	pendingType := wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32})
 	if err := r.linker.FuncNewUnchecked("env", "jsHostPending", pendingType, pending); err != nil {
 		return fmt.Errorf("failed to define jsHostPending: %w", err)
+	}
+
+	transform := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := weakRuntime.Value()
+		if rt == nil {
+			return wasmtime.NewTrap("qjs runtime has been released")
+		}
+
+		code, err := rt.hostTransform(uint32(vals[1].I32()), uint32(vals[2].I32()),
+			uint32(vals[3].I32()), uint32(vals[4].I32()))
+		if err != nil {
+			return wasmtime.NewTrap(err.Error())
+		}
+
+		vals[0] = wasmtime.ValRawI64(int64(code))
+
+		return nil
+	}
+
+	transformType := wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64})
+	if err := r.linker.FuncNewUnchecked("env", "jsHostTransform", transformType, transform); err != nil {
+		return fmt.Errorf("failed to define jsHostTransform: %w", err)
 	}
 
 	return nil

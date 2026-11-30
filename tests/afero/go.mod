@@ -13,7 +13,7 @@ require (
 	github.com/ironpark/wasmtime-pure-go v0.51.0 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/text v0.28.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
 
 replace github.com/ironpark/qngg => ../..

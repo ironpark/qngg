@@ -5,6 +5,41 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
+#ifdef __wasm__
+/* Passes the source code of the file or eval `name` to Config.Transform.
+ * Returns undefined to keep the source, the string of the code to compile
+ * instead, or an exception. */
+__attribute__((import_module("env"), import_name("jsHostTransform"))) extern JSValue jsHostTransform(
+    JSContext *ctx, const char *name, size_t name_len, const char *src, size_t src_len);
+#else
+static JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len, const char *src,
+                               size_t src_len)
+{
+    return JS_UNDEFINED;
+}
+#endif
+
+/* Transforms the source code at *src of the file or eval `name` with
+ * Config.Transform. Returns 0 if the code is kept, and 1 if *src and *len
+ * now point to the code to compile instead, which the caller frees with
+ * JS_FreeCString. Returns -1 with an exception pending on failure. */
+static int transform_source(JSContext *ctx, const char *name, const char **src, size_t *len)
+{
+    JSValue code = jsHostTransform(ctx, name, strlen(name), *src, *len);
+    if (JS_IsException(code))
+        return -1;
+    if (JS_IsUndefined(code))
+        return 0;
+
+    const char *str = JS_ToCStringLen(ctx, len, code);
+    JS_FreeValue(ctx, code);
+    if (!str)
+        return -1;
+
+    *src = str;
+    return 1;
+}
+
 /* Detect and load source code from a file or memory.
  * For file input, returns an allocated buffer (caller must free).
  * For in-memory input, returns the provided buffer.
@@ -106,7 +141,16 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eva
 
     else
     {
-        module_val = JS_Eval(ctx, (const char *)buf, buf_len, opts.filename, flags);
+        const char *src = (const char *)buf;
+        size_t src_len = buf_len;
+        int transformed = transform_source(ctx, opts.filename, &src, &src_len);
+        if (transformed < 0)
+            module_val = JS_EXCEPTION;
+        else
+            module_val = JS_Eval(ctx, src, src_len, opts.filename, flags);
+        if (transformed > 0)
+            JS_FreeCString(ctx, src);
+
         if (JS_IsException(module_val))
         {
             if (is_file)
@@ -201,7 +245,57 @@ static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_nam
     return m;
 }
 
-/* Module loader with support for appending common suffixes and JSON modules */
+/* Whether an import with these attributes imports code, rather than JSON,
+ * text or bytes. */
+static bool imports_code(JSContext *ctx, JSValueConst attributes)
+{
+    if (!JS_IsObject(attributes))
+        return true;
+
+    JSValue type = JS_GetPropertyStr(ctx, attributes, "type");
+    bool code = JS_IsUndefined(type);
+    JS_FreeValue(ctx, type);
+    return code;
+}
+
+/* Loads the JavaScript module module_name, transformed by Config.Transform */
+static JSModuleDef *js_module_loader_code(JSContext *ctx, const char *module_name)
+{
+    size_t buf_len;
+    uint8_t *buf = js_load_file(ctx, &buf_len, module_name);
+    if (!buf)
+    {
+        JS_ThrowReferenceError(ctx, "could not load module filename '%s'", module_name);
+        return NULL;
+    }
+
+    const char *src = (const char *)buf;
+    size_t src_len = buf_len;
+    int transformed = transform_source(ctx, module_name, &src, &src_len);
+    JSValue val = JS_EXCEPTION;
+    if (transformed >= 0)
+        val = JS_Eval(ctx, src, src_len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (transformed > 0)
+        JS_FreeCString(ctx, src);
+    js_free(ctx, buf);
+
+    if (JS_IsException(val))
+        return NULL;
+
+    if (js_module_set_import_meta(ctx, val, true, false) < 0)
+    {
+        JS_FreeValue(ctx, val);
+        return NULL;
+    }
+
+    // The module is referenced by the context, so this reference is freed.
+    JSModuleDef *m = JS_VALUE_GET_PTR(val);
+    JS_FreeValue(ctx, val);
+    return m;
+}
+
+/* Module loader with support for appending common suffixes, JSON modules
+ * and Config.Transform */
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes)
 {
@@ -215,8 +309,10 @@ JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opa
         return js_module_loader_json(ctx, module_name);
     }
 
-    JSModuleDef *mod = js_module_loader(ctx, module_name, opaque, attributes);
-    return mod;
+    if (imports_code(ctx, attributes))
+        return js_module_loader_code(ctx, module_name);
+
+    return js_module_loader(ctx, module_name, opaque, attributes);
 }
 
 /* Loads a module, compiles it (with import.meta support), and resolves it */

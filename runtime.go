@@ -39,6 +39,21 @@ type Config struct {
 	// and the backend's own permissions still apply.
 	WritableFS bool
 
+	// Transform, if set, rewrites source code before it is compiled: the
+	// code passed to Eval, Compile and LoadModule, the files EvalFile,
+	// CompileFile and LoadModuleFile load, and the modules JavaScript
+	// imports, except JSON modules and imports with a type attribute. It
+	// gets the name of the code, the module name for imports, and returns
+	// the JavaScript to compile instead, or src to keep it. A returned
+	// error is thrown, as one from a Go function is; return an *Error named
+	// "SyntaxError" to throw a SyntaxError. Transform runs on the runtime's
+	// goroutine and must not use the runtime.
+	//
+	// Imports also find modules by TypeScript's rules: "./a" and "./a.js"
+	// find ./a.ts when there is no JavaScript file. The typescript package
+	// provides a Transform that compiles TypeScript.
+	Transform func(name, src string) (string, error)
+
 	// Stdout and Stderr receive console.log/console.error and std.out/std.err
 	// output. Nil discards it.
 	Stdout io.Writer

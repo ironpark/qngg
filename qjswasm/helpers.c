@@ -178,7 +178,29 @@ char *detect_entry_point(char *module_name)
     if (file_exists(module_path))
         return module_path;
 
-    const char *suffixes[] = {".js", ".mjs", "/index.js", "/index.mjs"};
+    // TypeScript code imports a module by the name of its compiled file:
+    // "./a.js" for "./a.ts".
+    const char *compiled[][2] = {{".js", ".ts"}, {".mjs", ".mts"}};
+    for (size_t i = 0; i < sizeof(compiled) / sizeof(compiled[0]); i++)
+    {
+        if (!js__has_suffix(module_path, compiled[i][0]))
+            continue;
+
+        size_t base_len = strlen(module_path) - strlen(compiled[i][0]);
+        char *candidate = malloc(base_len + strlen(compiled[i][1]) + 1);
+        if (!candidate)
+            break;
+        memcpy(candidate, module_path, base_len);
+        strcpy(candidate + base_len, compiled[i][1]);
+        if (file_exists(candidate))
+        {
+            free(module_path);
+            return candidate;
+        }
+        free(candidate);
+    }
+
+    const char *suffixes[] = {".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts", "/index.mts"};
     size_t num_suffixes = sizeof(suffixes) / sizeof(suffixes[0]);
 
     for (size_t i = 0; i < num_suffixes; i++)
@@ -191,6 +213,7 @@ char *detect_entry_point(char *module_name)
             free(module_path);
             return candidate;
         }
+        free(candidate);
     }
     free(module_path);
 

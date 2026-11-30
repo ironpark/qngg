@@ -24,5 +24,5 @@ require (
 	github.com/tommie/v8go/deps/linux_amd64 v0.0.0-20261112083347-f9d7c8453194 // indirect
 	github.com/tommie/v8go/deps/linux_arm64 v0.0.0-20261112083347-f9d7c8453194 // indirect
 	github.com/tommie/v8go/deps/windows_amd64 v0.0.0-20261112083347-f9d7c8453194 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
