@@ -128,7 +128,7 @@ keys, err := user.Keys()       // [name tags age]
 out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
 ```
 
-Use `Value.Type()` to get a type name (`"String"`, `"Array"`, `"Map"`, `"Object"`, ...) and the `Is*` methods to inspect values. Coercing getters like `String()`, `Int32()`, and `Float64()` convert like JavaScript; use `Value.As[T]()` for strict conversions that return errors.
+Use `Value.Type()` to get a type name (`"String"`, `"Array"`, `"Map"`, `"Object"`, ...) and the `Is*` methods to inspect values. Coercing getters like `String()`, `Int32()`, and `Float64()` convert like JavaScript; use `Value.As[T]()` for strict conversions that return errors. For one-shot conversions without managing the intermediate `*Value`, use `rt.EvalAs[T]`, `v.CallAs[T]`, or `v.InvokeAs[T]`. Call `rt.GC()` to run QuickJS garbage collection and `rt.MemoryUsage()` to inspect QuickJS heap statistics.
 
 #### Finding Leaks
 
@@ -173,6 +173,7 @@ Sentinel errors can be tested with `errors.Is`:
 | --- | --- |
 | `ErrInterrupted` | The call's `context.Context` was canceled or its deadline passed. |
 | `ErrRuntimeClosed` | A runtime or one of its values was used after `Close()`. |
+| `ErrPoolClosed` | A `Pool` was used after `Close()`. |
 | `ErrFreed` | A `*Value` was used after `Free()`. |
 | `ErrLeakedValues` | `Close()` found unfreed values when `LeakCheck` is enabled. |
 
@@ -271,12 +272,15 @@ if errors.As(err, &jsErr) {
 	fmt.Println(jsErr.Name, jsErr.Message) // RangeError out of range
 }
 
-// Convert a JS function into a typed Go function.
+// Convert a JS function into a typed Go function (an optional leading
+// context.Context propagates cancellation and timeouts).
 addFn, _ := calc.Get("add")
 defer addFn.Free()
-add, err := addFn.As[func(int, int) (int, error)]()
-n, err := add(40, 2) // 42
+add, err := addFn.As[func(context.Context, int, int) (int, error)]()
+n, err := add(ctx, 40, 2) // 42
 ```
+
+For one-shot typed results without manually freeing the intermediate `*Value`, use `rt.EvalAs[T]`, `v.CallAs[T]`, or `v.InvokeAs[T]`.
 
 ### Type Conversions
 
@@ -430,7 +434,7 @@ defer doubled.Free()
 
 ### Runtime Pool
 
-A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that are interrupted or panic during `Do` are automatically discarded rather than returned to the pool.
+A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that are interrupted or panic during `Do` are automatically discarded rather than returned to the pool. Pass `qngg.WithMaxActive(n)` to bound concurrent runtimes and make excess callers wait until a slot opens or their context is done.
 
 ```go
 pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
@@ -442,7 +446,7 @@ pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
 	}
 	v.Free()
 	return nil
-})
+}, qngg.WithMaxActive(8))
 if err != nil {
 	log.Fatal(err)
 }
@@ -452,30 +456,25 @@ http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
 
-	err := pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error {
+	msg, err := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (string, error) {
 		greet, err := rt.Get("greet")
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer greet.Free()
 
-		msg, err := greet.Call(ctx, nil, r.URL.Query().Get("name"))
-		if err != nil {
-			return err
-		}
-		defer msg.Free()
-
-		_, err = io.WriteString(w, msg.String())
-		return err
+		return greet.CallAs[string](ctx, nil, r.URL.Query().Get("name"))
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	_, _ = io.WriteString(w, msg)
 })
 ```
 
 > [!IMPORTANT]
-> Values created inside `pool.Do` must be freed before the callback returns and must not be used afterward.
+> Values created inside `pool.Do` / `pool.DoAs` must be freed before the callback returns and must not be used afterward.
 
 ---
 
@@ -502,6 +501,19 @@ result, err := rt.Eval(ctx, "main.js", `
 ```
 
 `EvalFile` and `LoadModuleFile` load files from `Config.CWD` or `Config.FS`. Relative imports resolve against the importing module's path.
+
+For dynamic or in-memory module resolution without a virtual filesystem, set `Config.ModuleLoader` (returning `fs.ErrNotExist` falls back to `Config.FS`/`Config.CWD`; loaded source is still passed through `Config.Transform`):
+
+```go
+rt, err := qngg.New(qngg.Config{
+	ModuleLoader: func(ctx context.Context, name string) (string, error) {
+		if name == "virtual:config" {
+			return `export const env = "prod";`, nil
+		}
+		return "", fs.ErrNotExist
+	},
+})
+```
 
 ### TypeScript
 
@@ -610,6 +622,7 @@ See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete gener
 rt, err := qngg.New(qngg.Config{})             // Create a runtime
 rt.Close()                                     // Free runtime and all remaining values
 rt.Eval(ctx, name, src, opts...)               // Run a script (or module with AsModule)
+rt.EvalAs[T](ctx, name, src, opts...)          // Eval, convert to T, and free the *Value
 rt.EvalFile(ctx, path, opts...)                // Run a file from Config.FS or Config.CWD
 rt.Compile(name, src, opts...)                 // Compile source to bytecode
 rt.CompileFile(path, opts...)                  // Compile a file to bytecode
@@ -625,12 +638,14 @@ rt.NewPromise()                                // Promise + thread-safe Resolver
 rt.ToValue(goValue)                            // Convert Go value to JS *Value
 rt.NewString(s), rt.NewObject(), rt.NewProxyValue(v), ...
 rt.Global()                                    // Global object (owned by the runtime)
+rt.GC(), rt.MemoryUsage()                      // Trigger QuickJS GC / inspect heap usage
 rt.UnfreedValues()                             // Live unfreed values (when LeakCheck is on)
 
 // Value
 v.Get(name), v.Set(name, val), v.Index(i), v.SetIndex(i, val) // val: *Value or Go value
 v.Has(name), v.Delete(name), v.Keys(), v.Len()
 v.Call(ctx, this, args...), v.Invoke(ctx, method, args...), v.New(ctx, args...)
+v.CallAs[T](ctx, this, args...), v.InvokeAs[T](ctx, method, args...)
 v.Await(ctx)                                   // Wait for a promise
 v.As[T]()                                      // Convert JS value to Go type T
 v.String(), v.Int32(), v.Float64(), v.Bool(), v.Time(), v.Bytes(), json.Marshal(v)
@@ -639,8 +654,9 @@ v.Clone()                                      // New owned reference to the sam
 v.Free()                                       // Release the value
 
 // Pool
-pool, err := qngg.NewPool(size, config, setup)
+pool, err := qngg.NewPool(size, config, setup, qngg.WithMaxActive(limit))
 pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
+out, err := pool.DoAs[T](ctx, func(ctx context.Context, rt *qngg.Runtime) (T, error) { ... })
 pool.Close()
 ```
 
@@ -653,6 +669,7 @@ type Config struct {
 	FS                  qngg.FS   // Virtual filesystem mounted as "/"; mutually exclusive with CWD
 	WritableFS          bool      // Allow JS writes to FS (default: read-only)
 	Transform           func(name, src string) (string, error) // Rewrites code before compile (e.g. typescript.Transform)
+	ModuleLoader        func(ctx context.Context, name string) (string, error) // Custom module resolver (before FS/CWD)
 	Stdout, Stderr      io.Writer // Output for console.log and friends (default: discarded)
 	MemoryLimit         int       // QuickJS heap limit in bytes
 	MaxStackSize        int       // QuickJS stack limit in bytes
@@ -674,10 +691,10 @@ The [benchmarks](benchmarks) module runs the same workloads across QNGG, [goja](
 
 | Workload | QNGG | goja | v8go |
 | --- | --- | --- | --- |
-| New runtime, run `1 + 1`, close | 0.19 ms | **0.002 ms** | 0.49 ms |
-| Compute: 100,000 × recursive `factorial(10)` | 30 ms (25 ms with `DisableInterruption`) | 65 ms | **1.7 ms** |
-| 10,000 calls from JavaScript into a Go function | 4.2 ms typed, 2.8 ms as a `Function` | **2.7 ms** | 12.9 ms |
-| Go struct → JavaScript function → Go map | 5.7 µs | **4.1 µs** | 5.1 µs (through JSON) |
+| New runtime, run `1 + 1`, close | 0.18 ms | **0.002 ms** | 0.49 ms |
+| Compute: 100,000 × recursive `factorial(10)` | 30 ms (24 ms with `DisableInterruption`) | 65 ms | **1.7 ms** |
+| 10,000 calls from JavaScript into a Go function | **2.6 ms** typed, 2.7 ms as a `Function` | 2.7 ms | 12.9 ms |
+| Go struct → JavaScript function → Go map | 5.6 µs | **4.1 µs** | 5.1 µs (through JSON) |
 
 Trade-offs:
 - **v8go**: JIT-compiled and by far the fastest for heavy JavaScript compute, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.

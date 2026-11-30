@@ -40,13 +40,18 @@ const (
 	xAtomToStringBuf
 	xJSONStringifyBuf
 	xGetArrayBuffer
+	xGetTypedArrayBytes
 	xGetOwnPropertyAtoms
 	xFreeAtoms
+	xGetOwnKeysBuf
+	xGetErrorInfoBuf
 	xGetOwnEntries
 	xGetArrayItems
 	xFreeValues
 	xNewObjectFrom
 	xJSFree
+	xRunGC
+	xMemoryUsage
 
 	xGetPropertyLen
 	xSetPropertyLen
@@ -76,6 +81,7 @@ const (
 
 	xCall
 	xCallConstructor
+	xInvokeLen
 	xNewGlobal
 
 	xNewGoFunction
@@ -117,13 +123,18 @@ var exportNames = [numExports]string{
 	xAtomToStringBuf:     "QJS_AtomToStringBuf",
 	xJSONStringifyBuf:    "QJS_JSONStringifyBuf",
 	xGetArrayBuffer:      "QJS_GetArrayBuffer",
+	xGetTypedArrayBytes:  "QJS_GetTypedArrayBytes",
 	xGetOwnPropertyAtoms: "QJS_GetOwnPropertyAtoms",
 	xFreeAtoms:           "QJS_FreeAtoms",
+	xGetOwnKeysBuf:       "QJS_GetOwnKeysBuf",
+	xGetErrorInfoBuf:     "QJS_GetErrorInfoBuf",
 	xGetOwnEntries:       "QJS_GetOwnEntries",
 	xGetArrayItems:       "QJS_GetArrayItems",
 	xFreeValues:          "QJS_FreeValues",
 	xNewObjectFrom:       "QJS_NewObjectFrom",
 	xJSFree:              "js_free",
+	xRunGC:               "QJS_RunGC",
+	xMemoryUsage:         "QJS_MemoryUsage",
 
 	xGetPropertyLen:    "QJS_GetPropertyLen",
 	xSetPropertyLen:    "QJS_SetPropertyLen",
@@ -153,6 +164,7 @@ var exportNames = [numExports]string{
 
 	xCall:            "JS_Call",
 	xCallConstructor: "JS_CallConstructor",
+	xInvokeLen:       "QJS_InvokeLen",
 	xNewGlobal:       "QJS_NewGlobal",
 
 	xNewGoFunction:        "QJS_NewGoFunction",

@@ -7,12 +7,28 @@ import (
 	"sync"
 )
 
+// PoolOption configures a Pool.
+type PoolOption func(*poolConfig)
+
+type poolConfig struct {
+	maxActive int
+}
+
+// WithMaxActive limits how many runtimes a Pool may run concurrently. When
+// the limit is reached, Do waits until a runtime is returned, its context is
+// done, or the pool is closed. Zero or negative disables the limit.
+func WithMaxActive(n int) PoolOption {
+	return func(c *poolConfig) { c.maxActive = n }
+}
+
 // Pool runs JavaScript from several goroutines by handing each one a
 // runtime of its own. Runtimes are created on demand and reused; up to size
 // idle runtimes are kept.
 type Pool struct {
 	config Config
 	setup  func(*Runtime) error
+	sem    chan struct{} // nil unless WithMaxActive was set
+	done   chan struct{} // closed on Close
 
 	mu     sync.Mutex
 	idle   []*Runtime
@@ -23,12 +39,30 @@ type Pool struct {
 // NewPool returns a pool keeping up to size idle runtimes created with
 // config. setup, if not nil, prepares each new runtime, for example by
 // defining globals.
-func NewPool(size int, config Config, setup func(*Runtime) error) (*Pool, error) {
+func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOption) (*Pool, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("pool size must be positive, got %d", size)
 	}
 
-	return &Pool{config: config, setup: setup, size: size}, nil
+	var cfg poolConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	var sem chan struct{}
+	if cfg.maxActive > 0 {
+		sem = make(chan struct{}, cfg.maxActive)
+	}
+
+	return &Pool{
+		config: config,
+		setup:  setup,
+		sem:    sem,
+		done:   make(chan struct{}),
+		size:   size,
+	}, nil
 }
 
 // Do runs fn with ctx and a runtime that no other goroutine uses until fn
@@ -40,6 +74,13 @@ func NewPool(size int, config Config, setup func(*Runtime) error) (*Pool, error)
 func (p *Pool) Do(ctx context.Context, fn func(ctx context.Context, rt *Runtime) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("context done before the call: %w", context.Cause(ctx))
+	}
+
+	if p.sem != nil {
+		if err := p.acquire(ctx); err != nil {
+			return err
+		}
+		defer func() { <-p.sem }()
 	}
 
 	rt, err := p.get()
@@ -56,12 +97,50 @@ func (p *Pool) Do(ctx context.Context, fn func(ctx context.Context, rt *Runtime)
 	return err
 }
 
+// DoAs is like Do, returning a value of type T produced by fn.
+func (p *Pool) DoAs[T any](ctx context.Context, fn func(ctx context.Context, rt *Runtime) (T, error)) (T, error) {
+	var out T
+
+	err := p.Do(ctx, func(ctx context.Context, rt *Runtime) error {
+		var fnErr error
+		out, fnErr = fn(ctx, rt)
+
+		return fnErr
+	})
+
+	return out, err
+}
+
+func (p *Pool) acquire(ctx context.Context) error {
+	// Fast check: don't block if already closed.
+	select {
+	case <-p.done:
+		return ErrPoolClosed
+	default:
+	}
+
+	select {
+	case p.sem <- struct{}{}:
+		return nil
+	case <-p.done:
+		return ErrPoolClosed
+	case <-ctx.Done():
+		return fmt.Errorf("context done waiting for pool: %w", context.Cause(ctx))
+	}
+}
+
 // Close closes the idle runtimes. Runtimes in use are closed when their Do
 // returns.
 func (p *Pool) Close() error {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+
+		return nil
+	}
 	idle := p.idle
 	p.idle, p.closed = nil, true
+	close(p.done)
 	p.mu.Unlock()
 
 	errs := make([]error, 0, len(idle))
@@ -77,7 +156,7 @@ func (p *Pool) get() (*Runtime, error) {
 	if p.closed {
 		p.mu.Unlock()
 
-		return nil, errors.New("pool is closed")
+		return nil, ErrPoolClosed
 	}
 
 	if n := len(p.idle); n > 0 {

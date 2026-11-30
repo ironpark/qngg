@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"reflect"
+	"slices"
 )
 
 // Values in bulk. Converting an object or array between Go and JavaScript
@@ -16,44 +17,59 @@ import (
 const notString = math.MaxUint32
 
 // bulk holds values fetched in bulk, with the contents of their strings in
-// Runtime.bulkStrs from index strs on. Bulks are freed in the reverse order
-// of their creation, as they come from nested conversions.
+// Runtime.bulkStrs from index strs on and their Values in Runtime.bulkVals
+// from valStart on. Bulks are freed in the reverse order of their creation,
+// as they come from nested conversions.
 type bulk struct {
-	vals []Value
-	strs int
+	vals     []Value
+	valStart int
+	strs     int
 }
 
 // bulkValues calls a helper returning value records (see QJS_GetOwnEntries
 // in helpers.c), perCount records per unit of the count they start with,
 // and returns their values. The values are borrowed: the caller frees them
 // with freeBulk. Strings come with their contents, so that String does not
-// call into wasm.
+// call into wasm, and objects come with their objectKind pre-populated.
 func (r *Runtime) bulkValues(perCount int, x export, args ...uint64) (bulk, error) {
-	b := bulk{strs: len(r.bulkStrs)}
+	b := bulk{valStart: len(r.bulkVals), strs: len(r.bulkStrs)}
 
 	ok := r.callOut(x, r.freePtr, func(data []byte) {
-		b.vals = make([]Value, perCount*int(binary.LittleEndian.Uint32(data)))
+		count := int(binary.LittleEndian.Uint32(data[0:4]))
+		strOffset := int(binary.LittleEndian.Uint32(data[4:8]))
+		total := perCount * count
 
-		// The strings share one copy of the data.
+		r.bulkVals = slices.Grow(r.bulkVals, total)
+		r.bulkVals = r.bulkVals[:b.valStart+total]
+		b.vals = r.bulkVals[b.valStart : b.valStart+total]
+
+		// Copy only the contiguous UTF-8 string pool (no binary headers).
 		var all string
+		if strOffset < len(data) {
+			all = string(data[strOffset:])
+		}
 
-		pos := 4
+		recPos := 8
+		strPos := 0
+
 		for i := range b.vals {
-			ref, size := binary.LittleEndian.Uint64(data[pos:]), binary.LittleEndian.Uint32(data[pos+8:])
-			pos += 12
-			b.vals[i] = Value{rt: r, ref: ref, borrowed: true}
+			ref := binary.LittleEndian.Uint64(data[recPos:])
+			size := binary.LittleEndian.Uint32(data[recPos+8:])
+			kind := binary.LittleEndian.Uint32(data[recPos+12:])
+			recPos += 16
 
-			if size == notString {
-				continue
+			v := Value{rt: r, ref: ref, borrowed: true}
+			if kind != 0 {
+				v.kindPlus1 = uint8(kind) + 1
 			}
 
-			if all == "" {
-				all = string(data)
+			if size != notString {
+				r.bulkStrs = append(r.bulkStrs, all[strPos:strPos+int(size)])
+				v.bulkStr = uint32(len(r.bulkStrs))
+				strPos += int(size)
 			}
 
-			r.bulkStrs = append(r.bulkStrs, all[pos:pos+int(size)])
-			b.vals[i].bulkStr = uint32(len(r.bulkStrs))
-			pos += int(size)
+			b.vals[i] = v
 		}
 	}, args...)
 	if !ok {
@@ -65,10 +81,13 @@ func (r *Runtime) bulkValues(perCount int, x export, args ...uint64) (bulk, erro
 
 // freeBulk frees the values from bulkValues.
 func (r *Runtime) freeBulk(b bulk) {
+	r.freeRefs(len(b.vals), func(i int) uint64 { return b.vals[i].ref })
+
 	clear(r.bulkStrs[b.strs:])
 	r.bulkStrs = r.bulkStrs[:b.strs]
 
-	r.freeRefs(len(b.vals), func(i int) uint64 { return b.vals[i].ref })
+	clear(r.bulkVals[b.valStart:])
+	r.bulkVals = r.bulkVals[:b.valStart]
 }
 
 // freeRefs frees the n JSValues ref returns in one call into wasm. Like

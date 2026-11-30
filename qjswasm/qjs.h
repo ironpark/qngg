@@ -69,11 +69,17 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts);
 uint64_t QJS_Compile(JSContext *ctx, QJSEvalOptions opts);
 
 uint64_t QJS_GetArrayBuffer(JSContext *ctx, JSValueConst obj);
+uint64_t QJS_GetTypedArrayBytes(JSContext *ctx, JSValueConst obj);
 void QJS_FreeAtoms(JSContext *ctx, const uint32_t *atoms, uint32_t len);
 uint64_t QJS_ToStringBuf(JSContext *ctx, JSValueConst val, char *buf, uint32_t cap);
 uint64_t QJS_AtomToStringBuf(JSContext *ctx, JSAtom atom, char *buf, uint32_t cap);
 uint64_t QJS_JSONStringifyBuf(JSContext *ctx, JSValueConst val, char *buf, uint32_t cap);
 uint64_t QJS_GetOwnPropertyAtoms(JSContext *ctx, JSValueConst obj, int flags, uint32_t *buf, uint32_t cap);
+uint64_t QJS_GetOwnKeysBuf(JSContext *ctx, JSValueConst obj, int flags, void *buf, uint32_t cap);
+uint64_t QJS_GetErrorInfoBuf(JSContext *ctx, JSValueConst err, void *buf, uint32_t cap);
+JSValue QJS_InvokeLen(JSContext *ctx, JSValueConst obj, const char *name, size_t len, int argc, JSValueConst *argv);
+void QJS_RunGC(JSContext *ctx);
+void QJS_MemoryUsage(JSContext *ctx, int64_t *out);
 JSValue QJS_GetPropertyLen(JSContext *ctx, JSValueConst obj, const char *name, size_t len);
 int QJS_SetPropertyLen(JSContext *ctx, JSValueConst obj, const char *name, size_t len, JSValue val, int dup);
 int QJS_HasPropertyLen(JSContext *ctx, JSValueConst obj, const char *name, size_t len);

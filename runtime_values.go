@@ -196,11 +196,14 @@ const errorName = "Error"
 // keeps its name, so it becomes a TypeError, RangeError and so on. An
 // InternalError cannot be caught by JavaScript: thrown, it ends the call.
 func (r *Runtime) NewError(err error) *Value {
-	name, message := errorName, err.Error()
+	name, message := errorName, ""
+	if err != nil {
+		message = err.Error()
 
-	var jsErr *Error
-	if errors.As(err, &jsErr) && jsErr.Name != "" {
-		name, message = jsErr.Name, jsErr.Message
+		var jsErr *Error
+		if errors.As(err, &jsErr) && jsErr.Name != "" {
+			name, message = jsErr.Name, jsErr.Message
+		}
 	}
 
 	if name != errorName {
@@ -253,10 +256,19 @@ func (r *Runtime) NewAsyncFunction(fn Function) *Value {
 // newFunction returns a JavaScript function named `name` that calls fn. Its
 // registry entry is released when the function is garbage collected.
 func (r *Runtime) newFunction(name string, fn Function, async bool) *Value {
+	return r.registerFunction(name, fn, async)
+}
+
+// newRawFunction returns a JavaScript function backed by a rawFunction.
+func (r *Runtime) newRawFunction(name string, fn rawFunction) *Value {
+	return r.registerFunction(name, fn, false)
+}
+
+func (r *Runtime) registerFunction(name string, entry any, async bool) *Value {
 	cname := r.pushCString(name)
 	defer r.drop(cname)
 
-	id := r.registry.Register(fn)
+	id := r.registry.Register(entry)
 
 	raw := r.call(xNewGoFunction, r.jsCtx, uint64(id), uint64(cname.ptr), boolArg(async))
 	if tagOf(raw) == tagException {

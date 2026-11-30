@@ -1,6 +1,7 @@
 package qngg
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,7 +119,7 @@ func jsNumberToGo(input *Value, target reflect.Type) (result any, err error) {
 	}
 
 	if isNumericType(target) {
-		return newJsNumericToGoConverter(target).Convert(floatVal)
+		return convertFloatToGo(floatVal, target)
 	}
 
 	return nil, newInvalidGoTypeErr("numeric type", zeroOf(target))
@@ -201,6 +202,20 @@ func jsArrayBufferToGo(input *Value) ([]byte, error) {
 // jsTypedArrayToGo returns a copy of the bytes viewed by a TypedArray or
 // DataView.
 func jsTypedArrayToGo(input *Value) ([]byte, error) {
+	if input.kind().isTypedArray() {
+		res := input.rt.call(xGetTypedArrayBytes, input.rt.jsCtx, input.ref)
+		if res == outFailed {
+			return nil, input.rt.takeException()
+		}
+
+		size := uint32(res)
+		if size == 0 {
+			return nil, nil
+		}
+
+		return bytes.Clone(input.rt.view(uint32(res>>32), size)), nil
+	}
+
 	buffer, err := input.Get("buffer")
 	if err != nil {
 		return nil, err
@@ -484,7 +499,18 @@ func createJsFunctionHandler(
 		results[i] = reflect.Zero(fnType.Out(i))
 	}
 
-	jsResult, err := input.Call(context.Background(), input.rt.global, flattenArgs(fnType, args)...)
+	ctx := context.Background()
+	argStart := 0
+
+	if fnType.NumIn() > 0 && fnType.In(0) == contextType {
+		if c, ok := args[0].Interface().(context.Context); ok && c != nil {
+			ctx = c
+		}
+
+		argStart = 1
+	}
+
+	jsResult, err := input.Call(ctx, input.rt.global, flattenArgs(fnType, args, argStart)...)
 	if err != nil {
 		results[len(results)-1] = reflect.ValueOf(
 			fmt.Errorf("JS function execution failed: %w", err),
@@ -499,11 +525,12 @@ func createJsFunctionHandler(
 }
 
 // flattenArgs returns the arguments of a call of a Go function of type
-// fnType, with the variadic slice spread out.
-func flattenArgs(fnType reflect.Type, args []reflect.Value) []any {
-	flat := make([]any, 0, len(args))
+// fnType starting at argStart, with the variadic slice spread out.
+func flattenArgs(fnType reflect.Type, args []reflect.Value, argStart int) []any {
+	flat := make([]any, 0, len(args)-argStart)
 
-	for i, arg := range args {
+	for i := argStart; i < len(args); i++ {
+		arg := args[i]
 		if fnType.IsVariadic() && i == fnType.NumIn()-1 {
 			for j := range arg.Len() {
 				flat = append(flat, arg.Index(j).Interface())
@@ -526,9 +553,14 @@ func handleJsFunctionResult(
 	results []reflect.Value,
 ) []reflect.Value {
 	numOut := fnType.NumOut()
+	if numOut == 0 || (numOut == 1 && isImplementError(fnType.Out(0))) {
+		return results
+	}
+
+	targetType := fnType.Out(0)
 
 	if jsResult.IsUndefined() || jsResult.IsNull() {
-		results[0] = reflect.Zero(fnType.Out(0))
+		results[0] = reflect.Zero(targetType)
 		if numOut == 2 {
 			results[1] = reflect.Zero(fnType.Out(1))
 		}
@@ -536,7 +568,7 @@ func handleJsFunctionResult(
 		return results
 	}
 
-	goResult, err := toGoValue(tracker, jsResult, nil)
+	goResult, err := toGoValue(tracker, jsResult, targetType)
 	if err != nil {
 		results[len(results)-1] = reflect.ValueOf(
 			fmt.Errorf("failed to convert JS function result '%s' to Go: %w", jsResult.Type(), err),
@@ -545,11 +577,20 @@ func handleJsFunctionResult(
 		return results
 	}
 
-	// Validate that the conversion is possible before attempting it
+	if goResult == nil {
+		results[0] = reflect.Zero(targetType)
+
+		return results
+	}
+
 	goResultValue := reflect.ValueOf(goResult)
 
-	targetType := fnType.Out(0)
-	if !goResultValue.CanConvert(targetType) {
+	switch {
+	case goResultValue.Type().AssignableTo(targetType):
+		results[0] = goResultValue
+	case goResultValue.CanConvert(targetType):
+		results[0] = goResultValue.Convert(targetType)
+	default:
 		results[len(results)-1] = reflect.ValueOf(
 			fmt.Errorf("failed to convert JS function return value from %T (%v) to %s", goResult, goResult, targetType),
 		)
@@ -557,7 +598,6 @@ func handleJsFunctionResult(
 		return results
 	}
 
-	results[0] = goResultValue.Convert(targetType)
 	if numOut == 2 {
 		results[1] = reflect.Zero(fnType.Out(1))
 	}

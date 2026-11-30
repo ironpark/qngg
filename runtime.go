@@ -3,6 +3,7 @@ package qngg
 import (
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,17 @@ type Config struct {
 	// find ./a.ts when there is no JavaScript file. The typescript package
 	// provides a Transform that compiles TypeScript.
 	Transform func(name, src string) (string, error)
+
+	// ModuleLoader, if set, resolves JavaScript module imports before falling
+	// back to Config.FS or Config.CWD. It receives the active call's context
+	// and the imported module specifier, and returns the module's source code
+	// (which is still passed through Transform if configured).
+	//
+	// Returning an error matching fs.ErrNotExist falls back to the filesystem
+	// loader when Config.CWD or Config.FS is configured; any other error is
+	// thrown into JavaScript. ModuleLoader runs on the runtime's goroutine and
+	// must not use the runtime.
+	ModuleLoader func(ctx context.Context, name string) (string, error)
 
 	// Stdout and Stderr receive console.log/console.error and std.out/std.err
 	// output. Nil discards it.
@@ -115,8 +127,9 @@ type Runtime struct {
 	registry *proxyRegistry
 	released *releaseQueue
 	async    *asyncQueue
-	// contents of strings fetched in bulk, for Value.String
+	// contents of strings and values fetched in bulk, reused as stacks
 	bulkStrs []string
+	bulkVals []Value
 	builders []*objectBuilder // released, for reuse
 	leaks    *leakTracker     // nil unless leak checking is on
 	draining bool             // freeing the released queue
@@ -181,6 +194,64 @@ func New(config Config) (runtime *Runtime, err error) {
 // String returns a string representation of the runtime.
 func (r *Runtime) String() string {
 	return fmt.Sprintf("qngg.Runtime(%p)", r)
+}
+
+// MemoryUsage reports QuickJS heap statistics from JS_ComputeMemoryUsage.
+type MemoryUsage struct {
+	MallocSize       int64
+	MallocLimit      int64
+	MemoryUsedSize   int64
+	MallocCount      int64
+	MemoryUsedCount  int64
+	AtomCount        int64
+	StringCount      int64
+	ObjectCount      int64
+	PropertyCount    int64
+	ArrayCount       int64
+	BinaryObjectSize int64
+}
+
+// GC runs the QuickJS garbage collector. It is a no-op if the runtime is
+// closed or was interrupted.
+func (r *Runtime) GC() {
+	if r == nil || r.interruptErr() != nil {
+		return
+	}
+
+	r.call(xRunGC, r.jsCtx)
+}
+
+// MemoryUsage returns QuickJS memory usage statistics, or a zero MemoryUsage
+// if the runtime is closed or was interrupted.
+func (r *Runtime) MemoryUsage() MemoryUsage {
+	if r == nil || r.interruptErr() != nil {
+		return MemoryUsage{}
+	}
+
+	const numFields = 11
+	buf := r.alloc(numFields * 8)
+	defer r.drop(buf)
+
+	r.call(xMemoryUsage, r.jsCtx, uint64(buf.ptr))
+	view := r.view(buf.ptr, numFields*8)
+
+	field := func(i int) int64 {
+		return int64(binary.LittleEndian.Uint64(view[8*i:]))
+	}
+
+	return MemoryUsage{
+		MallocSize:       field(0),
+		MallocLimit:      field(1),
+		MemoryUsedSize:   field(2),
+		MallocCount:      field(3),
+		MemoryUsedCount:  field(4),
+		AtomCount:        field(5),
+		StringCount:      field(6),
+		ObjectCount:      field(7),
+		PropertyCount:    field(8),
+		ArrayCount:       field(9),
+		BinaryObjectSize: field(10),
+	}
 }
 
 // Close frees the runtime and everything it owns, including values that were

@@ -7,8 +7,11 @@ import (
 )
 
 // convTracker tracks the objects being converted, Go pointers or JS
-// values, to detect circular references.
+// values, to detect circular references. Small nesting depths stay in an
+// inline array without allocating a map.
 type convTracker struct {
+	small      [8]uint64
+	n          int
 	processing map[uint64]bool
 }
 
@@ -19,13 +22,32 @@ func newConvTracker() *convTracker {
 // track registers an object for circular reference detection.
 // Returns true if the object is already being processed (circular reference detected).
 func (tracker *convTracker) track(key uint64) bool {
-	if tracker.processing[key] {
-		return true
+	if tracker.processing != nil {
+		if tracker.processing[key] {
+			return true
+		}
+
+		tracker.processing[key] = true
+
+		return false
 	}
 
-	// Most conversions never track anything, so the map is created lazily.
-	if tracker.processing == nil {
-		tracker.processing = make(map[uint64]bool)
+	for i := range tracker.n {
+		if tracker.small[i] == key {
+			return true
+		}
+	}
+
+	if tracker.n < len(tracker.small) {
+		tracker.small[tracker.n] = key
+		tracker.n++
+
+		return false
+	}
+
+	tracker.processing = make(map[uint64]bool, len(tracker.small)+4)
+	for i := range tracker.n {
+		tracker.processing[tracker.small[i]] = true
 	}
 
 	tracker.processing[key] = true
@@ -35,7 +57,20 @@ func (tracker *convTracker) track(key uint64) bool {
 
 // untrack removes an object from circular reference tracking.
 func (tracker *convTracker) untrack(key uint64) {
-	delete(tracker.processing, key)
+	if tracker.processing != nil {
+		delete(tracker.processing, key)
+
+		return
+	}
+
+	for i := tracker.n - 1; i >= 0; i-- {
+		if tracker.small[i] == key {
+			tracker.n--
+			tracker.small[i] = tracker.small[tracker.n]
+
+			return
+		}
+	}
 }
 
 // targetOf returns the type a JS value converts to for T: the dynamic type

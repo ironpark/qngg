@@ -459,16 +459,16 @@ func (v *Value) Set(name string, val any) error {
 		return err
 	}
 
-	jsVal, owned, err := v.rt.argValue(val)
+	raw, owned, err := v.rt.argRaw(val)
 	if err != nil {
 		return err
 	}
 
 	if owned {
-		return v.setProp(name, jsVal.take(), false)
+		return v.setProp(name, raw, false)
 	}
 
-	return v.setProp(name, jsVal.ref, true)
+	return v.setProp(name, raw, hasRefCount(raw))
 }
 
 // SetKey sets the property whose key is the given value to val, converted
@@ -478,18 +478,18 @@ func (v *Value) SetKey(key *Value, val any) (err error) {
 		return err
 	}
 
-	jsVal, owned, err := v.rt.argValue(val)
+	raw, owned, err := v.rt.argRaw(val)
 	if err != nil {
 		return err
 	}
 
 	if owned {
-		defer jsVal.Free()
+		defer v.rt.freeValue(raw)
 	}
 
 	defer recoverInterrupt(v.rt, &err)
 
-	_, err = v.rt.status(v.rt.call(xSetPropertyValue, v.rt.jsCtx, v.ref, key.ref, jsVal.ref))
+	_, err = v.rt.status(v.rt.call(xSetPropertyValue, v.rt.jsCtx, v.ref, key.ref, raw))
 
 	return err
 }
@@ -500,16 +500,16 @@ func (v *Value) SetIndex(i uint32, val any) error {
 		return err
 	}
 
-	jsVal, owned, err := v.rt.argValue(val)
+	raw, owned, err := v.rt.argRaw(val)
 	if err != nil {
 		return err
 	}
 
 	if owned {
-		return v.setIndex(i, jsVal.take(), false)
+		return v.setIndex(i, raw, false)
 	}
 
-	return v.setIndex(i, jsVal.ref, true)
+	return v.setIndex(i, raw, hasRefCount(raw))
 }
 
 // Has reports whether the value has the property `name`, own or inherited.
@@ -542,24 +542,27 @@ func (v *Value) Delete(name string) (_ bool, err error) {
 }
 
 // Keys returns the value's own enumerable string keys, like Object.keys.
-func (v *Value) Keys() (_ []string, err error) {
+func (v *Value) Keys() (keys []string, err error) {
 	if err := v.check(); err != nil {
 		return nil, err
 	}
 
 	defer recoverInterrupt(v.rt, &err)
 
-	atoms, err := v.ownAtoms(gpnString | gpnEnumOnly)
-	if err != nil {
-		return nil, err
-	}
-	defer v.rt.freeAtoms(atoms)
+	ok := v.rt.callOut(xGetOwnKeysBuf, v.rt.freePtr, func(data []byte) {
+		count := int(binary.LittleEndian.Uint32(data[0:4]))
+		keys = make([]string, count)
 
-	keys := make([]string, len(atoms))
-	for i, atom := range atoms {
-		if keys[i], err = v.rt.atomString(atom); err != nil {
-			return nil, err
+		pos := 4
+		for i := range count {
+			n := int(binary.LittleEndian.Uint32(data[pos:]))
+			pos += 4
+			keys[i] = string(data[pos : pos+n])
+			pos += n
 		}
+	}, v.ref, gpnString|gpnEnumOnly)
+	if !ok {
+		return nil, v.rt.takeException()
 	}
 
 	return keys, nil
@@ -610,8 +613,22 @@ func (v *Value) Call(ctx context.Context, this *Value, args ...any) (_ *Value, e
 	})
 }
 
+// CallAs calls the function like Call, converts the result to T, and frees
+// the intermediate JavaScript value.
+func (v *Value) CallAs[T any](ctx context.Context, this *Value, args ...any) (T, error) {
+	res, err := v.Call(ctx, this, args...)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer res.Free()
+
+	return res.As[T]()
+}
+
 // Invoke calls the method `name` of the value, like value[name](...args).
-func (v *Value) Invoke(ctx context.Context, name string, args ...any) (*Value, error) {
+func (v *Value) Invoke(ctx context.Context, name string, args ...any) (_ *Value, err error) {
 	if err := v.check(); err != nil {
 		return nil, err
 	}
@@ -620,17 +637,32 @@ func (v *Value) Invoke(ctx context.Context, name string, args ...any) (*Value, e
 		return nil, errCallFuncOnNonObject
 	}
 
-	fn, err := v.Get(name)
-	if err != nil {
+	if err := v.rt.enter(ctx); err != nil {
 		return nil, err
 	}
-	defer fn.Free()
+	defer v.rt.exit()
+	defer recoverInterrupt(v.rt, &err)
 
-	if !fn.IsFunction() {
-		return nil, fmt.Errorf("JS property '%s' is not a function", name)
+	cname := v.rt.push(name)
+	defer v.rt.drop(cname)
+
+	return v.rt.callWith(args, func(argc, argv uint64) uint64 {
+		return v.rt.call(xInvokeLen, v.rt.jsCtx, v.ref, uint64(cname.ptr), uint64(len(name)), argc, argv)
+	})
+}
+
+// InvokeAs invokes the method like Invoke, converts the result to T, and
+// frees the intermediate JavaScript value.
+func (v *Value) InvokeAs[T any](ctx context.Context, name string, args ...any) (T, error) {
+	res, err := v.Invoke(ctx, name, args...)
+	if err != nil {
+		var zero T
+
+		return zero, err
 	}
+	defer res.Free()
 
-	return fn.Call(ctx, v, args...)
+	return res.As[T]()
 }
 
 // New calls the value as a constructor, like `new value(...args)`.
@@ -734,16 +766,64 @@ func (v *Value) objectType() string {
 	return "Object"
 }
 
-// argValue returns arg as a JS value: arg itself if it is a *Value, or else
-// arg converted with ToValue, which the caller owns and must free or take.
-func (r *Runtime) argValue(arg any) (_ *Value, owned bool, err error) {
-	if v, ok := arg.(*Value); ok {
-		return v, false, v.check()
+// argRaw converts arg into a raw JSValue without allocating a *Value for
+// primitive Go values. When owned is true, the caller owns the reference
+// and must free or hand it over to QuickJS.
+func (r *Runtime) argRaw(arg any) (raw uint64, owned bool, err error) {
+	switch val := arg.(type) {
+	case nil:
+		return uint64(tagNull) << 32, false, nil
+	case *Value:
+		if val == nil {
+			return uint64(tagNull) << 32, false, nil
+		}
+
+		return val.ref, false, val.check()
+	case bool:
+		raw = uint64(tagBool) << 32
+		if val {
+			raw |= 1
+		}
+
+		return raw, false, nil
+	case int:
+		return int64Raw(int64(val)), false, nil
+	case int8:
+		return int64Raw(int64(val)), false, nil
+	case int16:
+		return int64Raw(int64(val)), false, nil
+	case int32:
+		return int64Raw(int64(val)), false, nil
+	case int64:
+		return int64Raw(val), false, nil
+	case uint8:
+		return int64Raw(int64(val)), false, nil
+	case uint16:
+		return int64Raw(int64(val)), false, nil
+	case uint32:
+		return int64Raw(int64(val)), false, nil
+	case uint:
+		if uint64(val) <= math.MaxInt64 {
+			return int64Raw(int64(val)), false, nil
+		}
+	case uint64:
+		if val&(uint64(1)<<uint64SignBitPosition) == 0 {
+			return int64Raw(int64(val)), false, nil
+		}
+
+		return float64Raw(float64(val)), false, nil
+	case float32:
+		return float64Raw(float64(val)), false, nil
+	case float64:
+		return float64Raw(val), false, nil
 	}
 
 	v, err := r.ToValue(arg)
+	if err != nil {
+		return 0, false, err
+	}
 
-	return v, err == nil, err
+	return v.take(), true, nil
 }
 
 // callWith converts args, copies them into a temporary array and returns
@@ -751,27 +831,29 @@ func (r *Runtime) argValue(arg any) (_ *Value, owned bool, err error) {
 func (r *Runtime) callWith(args []any, fn func(argc, argv uint64) uint64) (*Value, error) {
 	var rawBuf [8]uint64
 
-	var ownedBuf [8]*Value
+	var ownedBuf [8]uint64
 
 	raws, owned := rawBuf[:0], ownedBuf[:0]
 
 	defer func() {
-		for _, v := range owned {
-			v.Free()
+		if len(owned) == 1 {
+			r.freeValue(owned[0])
+		} else if len(owned) > 1 {
+			r.freeRefs(len(owned), func(i int) uint64 { return owned[i] })
 		}
 	}()
 
 	for i, arg := range args {
-		jsArg, isOwned, err := r.argValue(arg)
+		raw, isOwned, err := r.argRaw(arg)
 		if err != nil {
 			return nil, fmt.Errorf("argument %d: %w", i, err)
 		}
 
-		if isOwned {
-			owned = append(owned, jsArg)
+		if isOwned && hasRefCount(raw) {
+			owned = append(owned, raw)
 		}
 
-		raws = append(raws, jsArg.ref)
+		raws = append(raws, raw)
 	}
 
 	argv := r.pushValues(raws...)
@@ -780,27 +862,35 @@ func (r *Runtime) callWith(args []any, fn func(argc, argv uint64) uint64) (*Valu
 	return r.result(fn(uint64(len(raws)), uint64(argv.ptr)))
 }
 
-// toError converts a thrown value into an *Error.
+// toError converts a thrown value into an *Error in a single wasm call.
 func (v *Value) toError() error {
 	e := &Error{}
 
-	if !v.IsError() {
-		e.Message = v.String()
-
-		return e
-	}
-
-	for _, field := range [...]struct {
-		name string
-		dst  *string
-	}{{"name", &e.Name}, {"message", &e.Message}, {"stack", &e.Stack}} {
-		if prop, err := v.Get(field.name); err == nil {
-			if !prop.IsUndefined() {
-				*field.dst = prop.String()
-			}
-
-			prop.Free()
+	ok := v.rt.callOut(xGetErrorInfoBuf, v.rt.freePtr, func(data []byte) {
+		if len(data) == 0 {
+			return
 		}
+
+		if data[0] == 0 {
+			n := int(binary.LittleEndian.Uint32(data[1:5]))
+			e.Message = string(data[5 : 5+n])
+
+			return
+		}
+
+		pos := 1
+		for _, dst := range [...]*string{&e.Name, &e.Message, &e.Stack} {
+			n := binary.LittleEndian.Uint32(data[pos:])
+			pos += 4
+
+			if n != notString {
+				*dst = string(data[pos : pos+int(n)])
+				pos += int(n)
+			}
+		}
+	}, v.ref)
+	if !ok {
+		v.rt.clearException()
 	}
 
 	e.Stack = strings.TrimRight(e.Stack, "\n")
@@ -842,50 +932,6 @@ func (v *Value) isProxyValue() bool { return v.kind() == kindProxyValue }
 // or 0 if the value is not one.
 func (v *Value) proxyID() uint32 {
 	return uint32(v.rt.call(xGetProxyID, v.raw()))
-}
-
-// ownAtoms returns the atoms of the value's own properties selected by the
-// gpn* flags. The caller frees them with freeAtoms.
-func (v *Value) ownAtoms(flags uint64) (atoms []uint32, err error) {
-	ok := v.rt.callOut(xGetOwnPropertyAtoms, v.rt.freePtr, func(data []byte) {
-		atoms = make([]uint32, len(data)/4)
-		for i := range atoms {
-			atoms[i] = binary.LittleEndian.Uint32(data[4*i:])
-		}
-	}, v.ref, flags)
-	if !ok {
-		return nil, v.rt.takeException()
-	}
-
-	return atoms, nil
-}
-
-// freeAtoms frees atoms. Like free, it is a no-op once the runtime is
-// closed or interrupted.
-func (r *Runtime) freeAtoms(atoms []uint32) {
-	if len(atoms) == 0 || r.interruptErr() != nil {
-		return
-	}
-
-	buf := r.alloc(uint32(4 * len(atoms)))
-	defer r.drop(buf)
-
-	view := r.view(buf.ptr, uint32(4*len(atoms)))
-	for i, atom := range atoms {
-		binary.LittleEndian.PutUint32(view[4*i:], atom)
-	}
-
-	r.call(xFreeAtoms, r.jsCtx, uint64(buf.ptr), uint64(len(atoms)))
-}
-
-// atomString returns the name of an atom.
-func (r *Runtime) atomString(atom uint32) (string, error) {
-	s, ok := r.callString(xAtomToStringBuf, uint64(atom))
-	if !ok {
-		return "", r.takeException()
-	}
-
-	return s, nil
 }
 
 // forEach calls fn with every own property key and value, including

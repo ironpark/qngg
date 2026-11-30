@@ -10,6 +10,8 @@ var (
 	// ErrRuntimeClosed is returned when a closed runtime, or a value that
 	// belongs to one, is used.
 	ErrRuntimeClosed = errors.New("runtime is closed")
+	// ErrPoolClosed is returned when a closed Pool is used.
+	ErrPoolClosed = errors.New("pool is closed")
 	// ErrInterrupted is returned when the context of a call is done while
 	// JavaScript is running. The runtime is left in an undefined state:
 	// every later call fails with this error, and it must be closed.

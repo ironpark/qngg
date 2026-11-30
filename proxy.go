@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime/debug"
 )
 
@@ -14,13 +15,18 @@ import (
 // to JavaScript: do not use or free it afterwards.
 type Function func(call *FunctionCall) (*Value, error)
 
+// rawFunction is an internal Function returning a raw JSValue directly,
+// avoiding a *Value heap allocation for primitive results of typed Go functions.
+type rawFunction func(call *FunctionCall) (uint64, error)
+
 // FunctionCall describes a call of a Function from JavaScript. Its values
 // belong to the caller and are only valid until the Function returns; Clone
 // them to keep them longer.
 type FunctionCall struct {
-	rt   *Runtime
-	this *Value
-	args []*Value
+	rt    *Runtime
+	this  *Value
+	args  []*Value
+	frame *callFrame
 }
 
 // Runtime returns the runtime the function was called in.
@@ -57,10 +63,11 @@ func (c *FunctionCall) Arg(i int) *Value {
 // reuses it, since a FunctionCall and its values are only valid until the
 // Function returns.
 type callFrame struct {
-	call FunctionCall
-	this Value
-	vals [4]Value
-	ptrs [4]*Value
+	call   FunctionCall
+	this   Value
+	vals   [4]Value
+	ptrs   [4]*Value
+	goArgs [8]reflect.Value
 }
 
 // callGoFunction implements the jsFunctionProxy import: it calls the Go
@@ -76,7 +83,6 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 	}
 
 	entry, _ := r.registry.Get(id)
-	fn, _ := entry.(Function)
 
 	// Like a sloppy-mode function, a Go function called without a this
 	// value gets the global object.
@@ -86,7 +92,7 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 
 	frame := r.callFrame()
 	frame.this = Value{rt: r, ref: thisRef, borrowed: true}
-	frame.call = FunctionCall{rt: r, this: &frame.this}
+	frame.call = FunctionCall{rt: r, this: &frame.this, frame: frame}
 
 	vals, ptrs := frame.vals[:0], frame.ptrs[:0]
 	if int(argc) > len(frame.vals) {
@@ -104,7 +110,20 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 
 	frame.call.args = ptrs
 
-	result, err := r.runGoFunction(fn, &frame.call)
+	var (
+		result uint64
+		err    error
+	)
+
+	switch fn := entry.(type) {
+	case rawFunction:
+		result, err = r.runRawGoFunction(fn, &frame.call)
+	case Function:
+		result, err = r.runGoFunction(fn, &frame.call)
+	default:
+		err = errors.New("jsFunctionProxy: function not found")
+	}
+
 	if ierr := r.interruptErr(); ierr != nil {
 		return 0, ierr
 	}
@@ -118,6 +137,23 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 	}
 
 	return result, nil
+}
+
+// runRawGoFunction runs a rawFunction, turning a panic into an error.
+func (r *Runtime) runRawGoFunction(fn rawFunction, call *FunctionCall) (raw uint64, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if ierr := r.interruptErr(); ierr != nil {
+				err = ierr
+
+				return
+			}
+
+			err = newProxyErr(rec)
+		}
+	}()
+
+	return fn(call)
 }
 
 // callFrame returns the frame for a Go function called at the current level

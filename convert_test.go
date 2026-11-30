@@ -74,8 +74,7 @@ func TestJsNumericToGoConverterErrorHandling(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			converter := newJsNumericToGoConverter(tc.targetType)
-			result, err := converter.Convert(tc.floatVal)
+			result, err := convertFloatToGo(tc.floatVal, tc.targetType)
 
 			if tc.expectErr {
 				assert.Error(t, err)

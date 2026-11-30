@@ -32,8 +32,8 @@ type numberType interface {
 }
 
 var (
-	// Overflow bounds for numeric types.
-	numericBounds = map[reflect.Kind][2]float64{
+	// Overflow bounds for numeric types, indexed by reflect.Kind.
+	numericBounds = [27][2]float64{
 		reflect.Int8:    {math.MinInt8, math.MaxInt8},
 		reflect.Int16:   {math.MinInt16, math.MaxInt16},
 		reflect.Int32:   {math.MinInt32, math.MaxInt32},
@@ -45,28 +45,30 @@ var (
 		reflect.Float32: {-math.MaxFloat32, math.MaxFloat32},
 		reflect.Float64: {-math.MaxFloat64, math.MaxFloat64},
 	}
+
+	hasNumericBounds = [27]bool{
+		reflect.Int8:    true,
+		reflect.Int16:   true,
+		reflect.Int32:   true,
+		reflect.Int64:   true,
+		reflect.Uint8:   true,
+		reflect.Uint16:  true,
+		reflect.Uint32:  true,
+		reflect.Uint64:  true,
+		reflect.Float32: true,
+		reflect.Float64: true,
+	}
 )
 
-// jsNumericToGoConverter handles conversion from float64 to various numeric types.
-type jsNumericToGoConverter struct {
-	targetType reflect.Type
-	isPointer  bool
-}
-
-func newJsNumericToGoConverter(targetType reflect.Type) *jsNumericToGoConverter {
+// convertFloatToGo converts a float64 to targetType (or a pointer to it)
+// without allocating an intermediate converter object.
+func convertFloatToGo(floatVal float64, targetType reflect.Type) (any, error) {
 	isPointer := targetType.Kind() == reflect.Pointer
 	if isPointer {
 		targetType = targetType.Elem()
 	}
 
-	return &jsNumericToGoConverter{
-		targetType: targetType,
-		isPointer:  isPointer,
-	}
-}
-
-func (nc *jsNumericToGoConverter) Convert(floatVal float64) (any, error) {
-	targetKind := nc.targetType.Kind()
+	targetKind := targetType.Kind()
 	if err := numericBoundsCheck(floatVal, targetKind); err != nil {
 		return nil, err
 	}
@@ -76,8 +78,8 @@ func (nc *jsNumericToGoConverter) Convert(floatVal float64) (any, error) {
 		return nil, err
 	}
 
-	if nc.isPointer {
-		ptr := reflect.New(nc.targetType)
+	if isPointer {
+		ptr := reflect.New(targetType)
 		ptr.Elem().Set(reflect.ValueOf(result))
 		result = ptr.Interface()
 	}
@@ -142,7 +144,8 @@ func isValid32BitFloat(floatVal float64, targetKind reflect.Kind) error {
 }
 
 func numericBoundsCheck(floatVal float64, targetKind reflect.Kind) error {
-	if bounds, ok := numericBounds[targetKind]; ok {
+	if int(targetKind) < len(hasNumericBounds) && hasNumericBounds[targetKind] {
+		bounds := numericBounds[targetKind]
 		if floatVal < bounds[0] || floatVal > bounds[1] {
 			return newOverflowErr(floatVal, targetKind.String())
 		}

@@ -11,9 +11,18 @@
  * instead, or an exception. */
 __attribute__((import_module("env"), import_name("jsHostTransform"))) extern JSValue jsHostTransform(
     JSContext *ctx, const char *name, size_t name_len, const char *src, size_t src_len);
+/* Passes the module name to Config.ModuleLoader.
+ * Returns undefined to fall back to the filesystem loader, a string of the
+ * module source to compile, or an exception. */
+__attribute__((import_module("env"), import_name("jsHostLoadModule"))) extern JSValue jsHostLoadModule(
+    JSContext *ctx, const char *name, size_t name_len);
 #else
 static JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len, const char *src,
                                size_t src_len)
+{
+    return JS_UNDEFINED;
+}
+static JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len)
 {
     return JS_UNDEFINED;
 }
@@ -258,31 +267,21 @@ static bool imports_code(JSContext *ctx, JSValueConst attributes)
     return code;
 }
 
-/* Loads the JavaScript module module_name, transformed by Config.Transform */
-static JSModuleDef *js_module_loader_code(JSContext *ctx, const char *module_name)
+/* Compiles module source code (after Config.Transform) into a JSModuleDef. */
+static JSModuleDef *compile_module_code(JSContext *ctx, const char *module_name,
+                                        const char *src, size_t src_len, bool is_file)
 {
-    size_t buf_len;
-    uint8_t *buf = js_load_file(ctx, &buf_len, module_name);
-    if (!buf)
-    {
-        JS_ThrowReferenceError(ctx, "could not load module filename '%s'", module_name);
-        return NULL;
-    }
-
-    const char *src = (const char *)buf;
-    size_t src_len = buf_len;
     int transformed = transform_source(ctx, module_name, &src, &src_len);
     JSValue val = JS_EXCEPTION;
     if (transformed >= 0)
         val = JS_Eval(ctx, src, src_len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (transformed > 0)
         JS_FreeCString(ctx, src);
-    js_free(ctx, buf);
 
     if (JS_IsException(val))
         return NULL;
 
-    if (js_module_set_import_meta(ctx, val, true, false) < 0)
+    if (js_module_set_import_meta(ctx, val, is_file, false) < 0)
     {
         JS_FreeValue(ctx, val);
         return NULL;
@@ -294,11 +293,45 @@ static JSModuleDef *js_module_loader_code(JSContext *ctx, const char *module_nam
     return m;
 }
 
-/* Module loader with support for appending common suffixes, JSON modules
- * and Config.Transform */
+/* Loads the JavaScript module module_name, transformed by Config.Transform */
+static JSModuleDef *js_module_loader_code(JSContext *ctx, const char *module_name)
+{
+    size_t buf_len;
+    uint8_t *buf = js_load_file(ctx, &buf_len, module_name);
+    if (!buf)
+    {
+        JS_ThrowReferenceError(ctx, "could not load module filename '%s'", module_name);
+        return NULL;
+    }
+
+    JSModuleDef *m = compile_module_code(ctx, module_name, (const char *)buf, buf_len, true);
+    js_free(ctx, buf);
+    return m;
+}
+
+/* Module loader with support for Config.ModuleLoader, appending common suffixes,
+ * JSON modules and Config.Transform */
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes)
 {
+    if (imports_code(ctx, attributes))
+    {
+        JSValue host_src = jsHostLoadModule(ctx, module_name, strlen(module_name));
+        if (JS_IsException(host_src))
+            return NULL;
+        if (!JS_IsUndefined(host_src))
+        {
+            size_t src_len = 0;
+            const char *src = JS_ToCStringLen(ctx, &src_len, host_src);
+            JS_FreeValue(ctx, host_src);
+            if (!src)
+                return NULL;
+            JSModuleDef *m = compile_module_code(ctx, module_name, src, src_len, false);
+            JS_FreeCString(ctx, src);
+            return m;
+        }
+    }
+
     module_name = detect_entry_point((char *)module_name);
     if (!module_name)
         return NULL;

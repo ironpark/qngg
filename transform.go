@@ -1,7 +1,10 @@
 package qngg
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"runtime/debug"
 )
 
@@ -46,4 +49,49 @@ func runTransform(transform func(name, src string) (string, error), name, src st
 	}()
 
 	return transform(name, src)
+}
+
+// hostLoadModule implements the jsHostLoadModule import: it passes the
+// imported module name to Config.ModuleLoader and returns undefined to fall
+// back to the filesystem loader, a JS string with the source code, or an
+// exception.
+func (r *Runtime) hostLoadModule(name, nameLen uint32) (uint64, error) {
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	loader := r.config.ModuleLoader
+	if loader == nil || r.jsCtx == 0 {
+		return jsUndefined, nil
+	}
+
+	ctx := r.interrupt.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	src, err := runModuleLoader(loader, ctx, string(r.view(name, nameLen)))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && (r.config.CWD != "" || r.config.FS != nil) {
+			return jsUndefined, nil
+		}
+
+		return r.throw(err), nil
+	}
+
+	return r.NewString(src).take(), nil
+}
+
+func runModuleLoader(
+	loader func(ctx context.Context, name string) (string, error),
+	ctx context.Context,
+	name string,
+) (src string, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic in Config.ModuleLoader: %v\n%s", rec, debug.Stack())
+		}
+	}()
+
+	return loader(ctx, name)
 }

@@ -3,6 +3,7 @@ package qngg
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 )
@@ -20,6 +21,14 @@ func funcToJS(rt *Runtime, v any) (_ *Value, err error) {
 			err = fmt.Errorf("[FuncToJS] %w", err)
 		}
 	}()
+
+	if rawFn, ok := fastFuncToJS(rt, v); ok {
+		if rawFn == nil {
+			return rt.NewNull(), nil
+		}
+
+		return rt.newRawFunction("", rawFn), nil
+	}
 
 	rval := reflect.ValueOf(v)
 	rtype := reflect.TypeOf(v)
@@ -49,27 +58,398 @@ func funcToJS(rt *Runtime, v any) (_ *Value, err error) {
 	// A leading context.Context parameter receives the call's context, and
 	// JavaScript arguments fill the parameters after it.
 	argsType, takesContext := jsArgsType(fnType)
+	isVariadic := fnType.IsVariadic()
+	numOut := fnType.NumOut()
+	hasErrReturn := numOut > 0 && isImplementError(fnType.Out(numOut-1))
 
-	return rt.NewFunction(func(call *FunctionCall) (*Value, error) {
+	return rt.newRawFunction("", func(call *FunctionCall) (uint64, error) {
 		var goArgs []reflect.Value
+		if call.frame != nil {
+			goArgs = call.frame.goArgs[:0]
+		}
+
 		if takesContext {
 			goArgs = append(goArgs, reflect.ValueOf(call.Context()))
 		}
 
 		goArgs, err := jsFuncArgsToGo(goArgs, call.Args(), argsType)
 		if err != nil {
-			return nil, err
+			clear(goArgs)
+
+			return 0, err
 		}
 
 		var results []reflect.Value
-		if fnType.IsVariadic() {
+		if isVariadic {
 			results = rval.CallSlice(goArgs)
 		} else {
 			results = rval.Call(goArgs)
 		}
 
-		return goFuncResultToJs(rt, results)
+		clear(goArgs)
+
+		return goFuncResultToRaw(rt, results, hasErrReturn)
 	}), nil
+}
+
+// fastFuncToJS bypasses reflection for common concrete Go function signatures.
+// It returns (nil, true) for a typed nil function, or (nil, false) when v
+// should use the generic reflection path.
+func fastFuncToJS(rt *Runtime, v any) (rawFunction, bool) {
+	if fn, ok := fastZeroArgFunc(rt, v); ok {
+		return fn, true
+	}
+
+	if fn, ok := fastNumericFunc(v); ok {
+		return fn, true
+	}
+
+	return fastStringFunc(rt, v)
+}
+
+func fastZeroArgFunc(rt *Runtime, v any) (rawFunction, bool) {
+	switch fn := v.(type) {
+	case func():
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			fn()
+
+			return jsUndefined, nil
+		}, true
+
+	case func() error:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			if err := fn(); err != nil {
+				return 0, err
+			}
+
+			return jsUndefined, nil
+		}, true
+
+	case func() int:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			return int64Raw(int64(fn())), nil
+		}, true
+
+	case func() string:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			return rt.NewString(fn()).take(), nil
+		}, true
+
+	case func() bool:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			return boolRaw(fn()), nil
+		}, true
+
+	case func() float64:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(*FunctionCall) (uint64, error) {
+			return float64Raw(fn()), nil
+		}, true
+	}
+
+	return nil, false
+}
+
+func fastNumericFunc(v any) (rawFunction, bool) {
+	switch fn := v.(type) {
+	case func(int) int:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgInt(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			return int64Raw(int64(fn(a))), nil
+		}, true
+
+	case func(int, int) int:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgInt(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			b, err := jsArgInt(call.args, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			return int64Raw(int64(fn(a, b))), nil
+		}, true
+
+	case func(int, int) (int, error):
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgInt(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			b, err := jsArgInt(call.args, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			res, err := fn(a, b)
+			if err != nil {
+				return 0, err
+			}
+
+			return int64Raw(int64(res)), nil
+		}, true
+
+	case func(int64, int64) int64:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgInt64(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			b, err := jsArgInt64(call.args, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			return int64Raw(fn(a, b)), nil
+		}, true
+
+	case func(float64, float64) float64:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgFloat64(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			b, err := jsArgFloat64(call.args, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			return float64Raw(fn(a, b)), nil
+		}, true
+	}
+
+	return nil, false
+}
+
+func fastStringFunc(rt *Runtime, v any) (rawFunction, bool) {
+	switch fn := v.(type) {
+	case func(string) string:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgString(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			return rt.NewString(fn(a)).take(), nil
+		}, true
+
+	case func(string) (string, error):
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgString(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			res, err := fn(a)
+			if err != nil {
+				return 0, err
+			}
+
+			return rt.NewString(res).take(), nil
+		}, true
+
+	case func(string, string) string:
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgString(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			b, err := jsArgString(call.args, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			return rt.NewString(fn(a, b)).take(), nil
+		}, true
+
+	case func(context.Context, string) (string, error):
+		if fn == nil {
+			return nil, true
+		}
+
+		return func(call *FunctionCall) (uint64, error) {
+			a, err := jsArgString(call.args, 0)
+			if err != nil {
+				return 0, err
+			}
+
+			res, err := fn(call.Context(), a)
+			if err != nil {
+				return 0, err
+			}
+
+			return rt.NewString(res).take(), nil
+		}, true
+	}
+
+	return nil, false
+}
+
+func boolRaw(b bool) uint64 {
+	raw := uint64(tagBool) << 32
+	if b {
+		raw |= 1
+	}
+
+	return raw
+}
+
+func jsArgInt(args []*Value, idx int) (int, error) {
+	if idx >= len(args) {
+		return 0, nil
+	}
+
+	arg := args[idx]
+	if tagOf(arg.ref) == tagInt {
+		return int(int32(arg.ref)), nil
+	}
+
+	if isFloat64Tag(tagOf(arg.ref)) {
+		f := float64Of(arg.ref)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= math.MinInt && f <= math.MaxInt {
+			return int(f), nil
+		}
+	}
+
+	rv, err := jsArgToGo(arg, intType)
+	if err != nil {
+		return 0, newArgConversionErr(idx, err)
+	}
+
+	return int(rv.Int()), nil
+}
+
+func jsArgInt64(args []*Value, idx int) (int64, error) {
+	if idx >= len(args) {
+		return 0, nil
+	}
+
+	arg := args[idx]
+	if tagOf(arg.ref) == tagInt {
+		return int64(int32(arg.ref)), nil
+	}
+
+	if isFloat64Tag(tagOf(arg.ref)) {
+		f := float64Of(arg.ref)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= math.MinInt64 && f <= math.MaxInt64 {
+			return int64(f), nil
+		}
+	}
+
+	rv, err := jsArgToGo(arg, int64Type)
+	if err != nil {
+		return 0, newArgConversionErr(idx, err)
+	}
+
+	return rv.Int(), nil
+}
+
+func jsArgFloat64(args []*Value, idx int) (float64, error) {
+	if idx >= len(args) {
+		return 0, nil
+	}
+
+	arg := args[idx]
+	switch tag := tagOf(arg.ref); {
+	case tag == tagInt:
+		return float64(int32(arg.ref)), nil
+	case isFloat64Tag(tag):
+		f := float64Of(arg.ref)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, nil
+		}
+	}
+
+	rv, err := jsArgToGo(arg, float64Type)
+	if err != nil {
+		return 0, newArgConversionErr(idx, err)
+	}
+
+	return rv.Float(), nil
+}
+
+func jsArgString(args []*Value, idx int) (string, error) {
+	if idx >= len(args) {
+		return "", nil
+	}
+
+	arg := args[idx]
+	if isStringTag(tagOf(arg.ref)) {
+		return arg.String(), nil
+	}
+
+	rv, err := jsArgToGo(arg, stringType)
+	if err != nil {
+		return "", newArgConversionErr(idx, err)
+	}
+
+	return rv.String(), nil
 }
 
 // jsFuncArgsToGo converts JS arguments to Go arguments in both variadic and non-variadic functions,
@@ -193,6 +573,53 @@ func createVariadicSlice(jsArgs []*Value, sliceType reflect.Type, fixedArgsCount
 	return variadicSlice, nil
 }
 
+// goFuncResultToRaw converts Go function results directly into a raw JSValue,
+// avoiding *Value heap allocation for primitive returns.
+func goFuncResultToRaw(rt *Runtime, results []reflect.Value, hasErrReturn bool) (uint64, error) {
+	if len(results) == 0 {
+		return jsUndefined, nil
+	}
+
+	if hasErrReturn {
+		lastIdx := len(results) - 1
+		if lastResult := results[lastIdx]; !lastResult.IsNil() {
+			resultErr, _ := reflect.TypeAssert[error](lastResult)
+
+			return 0, resultErr
+		}
+
+		results = results[:lastIdx]
+		if len(results) == 0 {
+			return jsUndefined, nil
+		}
+	}
+
+	if len(results) == 1 {
+		if raw, ok := basicResultToRaw(rt, results[0]); ok {
+			return raw, nil
+		}
+
+		v, err := rt.ToValue(results[0].Interface())
+		if err != nil {
+			return 0, err
+		}
+
+		return v.take(), nil
+	}
+
+	jsValues := make([]any, len(results))
+	for i, result := range results {
+		jsValues[i] = result.Interface()
+	}
+
+	v, err := rt.ToValue(jsValues)
+	if err != nil {
+		return 0, err
+	}
+
+	return v.take(), nil
+}
+
 // goFuncResultToJs processes Go function call results and converts them to JS values.
 // If last return value is a non-nil error, it's thrown in JS context.
 // The remaining return values are converted to JS value or JS array if there are multiple.
@@ -268,7 +695,6 @@ func jsBasicToGo(jsArg *Value, argType reflect.Type) (reflect.Value, bool) {
 	case kind == reflect.Bool && jsArg.IsBool():
 		return convertTo(reflect.ValueOf(jsArg.Bool()), argType), true
 	case kind >= reflect.Int && kind <= reflect.Float64 && canConvertToGoNumber(jsArg) == nil:
-		// What jsNumericToGoConverter.Convert does, without allocating it.
 		f := jsArg.Float64()
 		if numericBoundsCheck(f, kind) != nil {
 			return reflect.Value{}, false
@@ -293,6 +719,24 @@ func convertTo(v reflect.Value, t reflect.Type) reflect.Value {
 	}
 
 	return v.Convert(t)
+}
+
+// basicResultToRaw converts a predeclared basic result directly to a raw JSValue.
+func basicResultToRaw(rt *Runtime, v reflect.Value) (uint64, bool) {
+	switch v.Type() {
+	case intType, int64Type:
+		return int64Raw(v.Int()), true
+	case int32Type:
+		return int64Raw(int64(int32(v.Int()))), true
+	case float64Type:
+		return float64Raw(v.Float()), true
+	case boolType:
+		return boolRaw(v.Bool()), true
+	case stringType:
+		return rt.NewString(v.String()).take(), true
+	}
+
+	return 0, false
 }
 
 // basicResultToJs converts a result of a predeclared basic type as ToValue

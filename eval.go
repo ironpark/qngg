@@ -65,6 +65,20 @@ func (r *Runtime) Eval(ctx context.Context, name, src string, opts ...EvalOption
 	return r.eval(ctx, evalInput{name: name, source: &src}, newEvalConfig(opts))
 }
 
+// EvalAs evaluates src like Eval, converts the result to T, and frees the
+// intermediate JavaScript value.
+func (r *Runtime) EvalAs[T any](ctx context.Context, name, src string, opts ...EvalOption) (T, error) {
+	v, err := r.Eval(ctx, name, src, opts...)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer v.Free()
+
+	return v.As[T]()
+}
+
 // EvalFile is like Eval for the file at path, in Config.FS or relative to
 // Config.CWD. Path separators are converted to "/", the separator module names use.
 func (r *Runtime) EvalFile(ctx context.Context, path string, opts ...EvalOption) (*Value, error) {

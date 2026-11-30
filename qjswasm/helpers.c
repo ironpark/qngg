@@ -97,7 +97,7 @@ void js_set_global_objs(JSContext *ctx)
     js_std_add_helpers(ctx, 0, 0);
 
     /* make 'std' and 'os' visible to non module code */
-    const char *str =
+    static const char str[] =
         "import * as bjson from 'qjs:bjson';\n"
         "import * as std from 'qjs:std';\n"
         "import * as os from 'qjs:os';\n"
@@ -109,18 +109,17 @@ void js_set_global_objs(JSContext *ctx)
         "globalThis.clearTimeout = os.clearTimeout;\n"
         "globalThis.clearInterval = os.clearInterval;\n";
 
-    QJSEvalOptions opts = {
-        .buf = str,
-        .filename = "<init_global>",
-        .eval_flags = JS_EVAL_TYPE_MODULE};
-
-    JSValue val = QJS_Eval(ctx, opts);
+    JSValue val = JS_Eval(ctx, str, sizeof(str) - 1, "<init_global>", JS_EVAL_TYPE_MODULE);
     if (JS_IsException(val))
     {
         js_std_dump_error(ctx);
         exit(1);
     }
     JS_FreeValue(ctx, val);
+    JSContext *ctx1;
+    while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1) > 0)
+    {
+    }
 }
 
 bool file_exists(const char *path)
@@ -288,9 +287,86 @@ uint64_t QJS_GetArrayBuffer(JSContext *ctx, JSValueConst obj)
     size_t len = 0;
     uint8_t *data = JS_GetArrayBuffer(ctx, &len, obj);
     if (!data)
+    {
+        if (len == 0 && !JS_HasException(ctx))
+            return 0;
         return UINT64_MAX;
+    }
 
     return ((uint64_t)(uintptr_t)data << 32) | (uint32_t)len;
+}
+
+// Returns the byte range viewed by a TypedArray or DataView as (ptr << 32 | len),
+// valid until JavaScript runs again, or UINT64_MAX with the exception left pending.
+uint64_t QJS_GetTypedArrayBytes(JSContext *ctx, JSValueConst obj)
+{
+    size_t offset = 0, length = 0;
+    JSValue ab = JS_UNDEFINED;
+
+    if (JS_GetTypedArrayType(obj) >= 0)
+    {
+        ab = JS_GetTypedArrayBuffer(ctx, obj, &offset, &length, NULL);
+        if (JS_IsException(ab))
+            return UINT64_MAX;
+    }
+    else if (JS_IsDataView(obj))
+    {
+        ab = JS_GetPropertyStr(ctx, obj, "buffer");
+        if (JS_IsException(ab))
+            return UINT64_MAX;
+        JSValue off_v = JS_GetPropertyStr(ctx, obj, "byteOffset");
+        if (JS_IsException(off_v))
+        {
+            JS_FreeValue(ctx, ab);
+            return UINT64_MAX;
+        }
+        JSValue len_v = JS_GetPropertyStr(ctx, obj, "byteLength");
+        if (JS_IsException(len_v))
+        {
+            JS_FreeValue(ctx, off_v);
+            JS_FreeValue(ctx, ab);
+            return UINT64_MAX;
+        }
+        int64_t off64 = 0, len64 = 0;
+        int err = JS_ToInt64(ctx, &off64, off_v) || JS_ToInt64(ctx, &len64, len_v);
+        JS_FreeValue(ctx, off_v);
+        JS_FreeValue(ctx, len_v);
+        if (err || off64 < 0 || len64 < 0)
+        {
+            JS_FreeValue(ctx, ab);
+            if (!JS_HasException(ctx))
+                JS_ThrowRangeError(ctx, "invalid DataView bounds");
+            return UINT64_MAX;
+        }
+        offset = (size_t)off64;
+        length = (size_t)len64;
+    }
+    else
+    {
+        JS_ThrowTypeError(ctx, "not a TypedArray or DataView");
+        return UINT64_MAX;
+    }
+
+    size_t ab_len = 0;
+    uint8_t *data = JS_GetArrayBuffer(ctx, &ab_len, ab);
+    JS_FreeValue(ctx, ab);
+    if (!data)
+    {
+        if (length == 0 && offset == 0 && !JS_HasException(ctx))
+            return 0;
+        if (!JS_HasException(ctx))
+            JS_ThrowTypeError(ctx, "invalid TypedArray buffer");
+        return UINT64_MAX;
+    }
+    if (offset > ab_len || length > ab_len - offset)
+    {
+        JS_ThrowRangeError(ctx, "TypedArray view out of bounds");
+        return UINT64_MAX;
+    }
+    if (length == 0)
+        return 0;
+
+    return ((uint64_t)(uintptr_t)(data + offset) << 32) | (uint32_t)length;
 }
 
 // QJS_GPN_SKIP_LENGTH makes QJS_GetOwnPropertyAtoms leave out `length`.
@@ -352,78 +428,156 @@ void QJS_FreeAtoms(JSContext *ctx, const uint32_t *atoms, uint32_t len)
         JS_FreeAtom(ctx, atoms[i]);
 }
 
-// Values in bulk. QJS_GetOwnEntries and QJS_GetArrayItems return a count as
-// 4 bytes followed by that many value records: the JSValue as 8 bytes, which
-// the caller frees, then the length of its UTF-8 as 4 bytes and the UTF-8 if
-// it is a string, or else 4 bytes of 0xFF. Converting an object to Go then
-// takes one call into wasm instead of several for every property. An array
-// returned by pointer is released with free.
+// Returns the own property names of obj as [count:u32]([len:u32][utf8])*.
+// An array returned by pointer is released with free.
+uint64_t QJS_GetOwnKeysBuf(JSContext *ctx, JSValueConst obj, int flags, void *buf, uint32_t cap)
+{
+    JSPropertyEnum *tab;
+    uint32_t len;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, flags & ~QJS_GPN_SKIP_LENGTH) < 0)
+        return UINT64_MAX;
+
+    DynBuf b;
+    dbuf_init(&b);
+    if (dbuf_put(&b, &len, 4))
+    {
+        JS_FreePropertyEnum(ctx, tab, len);
+        JS_ThrowOutOfMemory(ctx);
+        dbuf_free(&b);
+        return UINT64_MAX;
+    }
+
+    for (uint32_t i = 0; i < len; i++)
+    {
+        size_t slen = 0;
+        const char *str = JS_AtomToCStringLen(ctx, &slen, tab[i].atom);
+        if (!str)
+        {
+            JS_FreePropertyEnum(ctx, tab, len);
+            dbuf_free(&b);
+            return UINT64_MAX;
+        }
+        uint32_t slen32 = (uint32_t)slen;
+        int oom = dbuf_claim(&b, 4 + slen);
+        if (!oom)
+        {
+            dbuf_put(&b, &slen32, 4);
+            dbuf_put(&b, str, slen);
+        }
+        JS_FreeCString(ctx, str);
+        if (oom)
+        {
+            JS_FreePropertyEnum(ctx, tab, len);
+            JS_ThrowOutOfMemory(ctx);
+            dbuf_free(&b);
+            return UINT64_MAX;
+        }
+    }
+
+    JS_FreePropertyEnum(ctx, tab, len);
+    if (b.size <= cap)
+    {
+        size_t size = b.size;
+        memcpy(buf, b.buf, size);
+        dbuf_free(&b);
+        return size;
+    }
+    return ((uint64_t)(uintptr_t)b.buf << 32) | (uint32_t)b.size;
+}
+
+// Values in bulk. QJS_GetOwnEntries and QJS_GetArrayItems return a header:
+//   [count:u32][str_offset:u32]
+// followed by fixed 16-byte value records:
+//   [val:JSValue(8)][str_len:u32][kind:u32]
+// and then at str_offset the concatenated UTF-8 bytes of all string values.
+// str_len is QJS_NOT_STRING for non-strings. kind is QJS_GetKind(ctx, val)
+// for objects, 0 otherwise. An array returned by pointer is released with free.
 
 #define QJS_NOT_STRING UINT32_MAX
 
-// Appends the record of val, which it takes over.
-static int put_value(JSContext *ctx, DynBuf *b, JSValue val)
+// Appends the record of val (which it takes over) to recs and any UTF-8 bytes to strs.
+static int put_value(JSContext *ctx, DynBuf *recs, DynBuf *strs, JSValue val)
 {
-    const char *str = NULL;
-    size_t len = 0;
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING)
+    uint32_t len32 = QJS_NOT_STRING;
+    uint32_t kind = 0;
+
+    if (JS_IsString(val))
     {
-        str = JS_ToCStringLen(ctx, &len, val);
+        size_t len = 0;
+        const char *str = JS_ToCStringLen(ctx, &len, val);
         if (!str || len >= QJS_NOT_STRING)
-            goto fail;
+        {
+            if (str)
+                JS_FreeCString(ctx, str);
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+        int oom = dbuf_put(strs, str, len);
+        JS_FreeCString(ctx, str);
+        if (oom)
+        {
+            JS_ThrowOutOfMemory(ctx);
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+        len32 = (uint32_t)len;
+    }
+    else if (JS_IsObject(val))
+    {
+        kind = (uint32_t)QJS_GetKind(ctx, val);
     }
 
-    if (dbuf_claim(b, sizeof(val) + 4 + len))
+    if (dbuf_claim(recs, 16))
     {
         JS_ThrowOutOfMemory(ctx);
-        goto fail;
+        JS_FreeValue(ctx, val);
+        return -1;
     }
 
-    uint32_t len32 = str ? (uint32_t)len : QJS_NOT_STRING;
-    dbuf_put(b, &val, sizeof(val));
-    dbuf_put(b, &len32, 4);
-    if (str)
-    {
-        dbuf_put(b, str, len);
-        JS_FreeCString(ctx, str);
-    }
+    dbuf_put(recs, &val, sizeof(val));
+    dbuf_put(recs, &len32, 4);
+    dbuf_put(recs, &kind, 4);
     return 0;
-
-fail:
-    if (str)
-        JS_FreeCString(ctx, str);
-    JS_FreeValue(ctx, val);
-    return -1;
 }
 
-// Frees the values of the records in b, after a failure.
-static uint64_t fail_records(JSContext *ctx, DynBuf *b)
+// Frees the values of the records in recs (up to rec_end), after a failure.
+static uint64_t fail_records(JSContext *ctx, DynBuf *recs, DynBuf *strs, size_t rec_end)
 {
-    for (size_t pos = 4; pos + sizeof(JSValue) + 4 <= b->size;)
+    for (size_t pos = 8; pos + 16 <= rec_end; pos += 16)
     {
         JSValue val;
-        uint32_t len;
-        memcpy(&val, b->buf + pos, sizeof(val));
-        memcpy(&len, b->buf + pos + sizeof(val), 4);
+        memcpy(&val, recs->buf + pos, sizeof(val));
         JS_FreeValue(ctx, val);
-        pos += sizeof(val) + 4 + (len == QJS_NOT_STRING ? 0 : len);
     }
-    dbuf_free(b);
+    dbuf_free(recs);
+    dbuf_free(strs);
     return UINT64_MAX;
 }
 
-static uint64_t out_records(DynBuf *b, uint32_t n, void *buf, uint32_t cap)
+static uint64_t out_records(JSContext *ctx, DynBuf *recs, DynBuf *strs, uint32_t n, void *buf, uint32_t cap)
 {
-    memcpy(b->buf, &n, 4);
-    if (b->size <= cap)
+    uint32_t str_offset = (uint32_t)recs->size;
+    memcpy(recs->buf, &n, 4);
+    memcpy(recs->buf + 4, &str_offset, 4);
+
+    size_t total = recs->size + strs->size;
+    if (total <= cap)
     {
-        size_t size = b->size;
-        memcpy(buf, b->buf, size);
-        dbuf_free(b);
-        return size;
+        memcpy(buf, recs->buf, recs->size);
+        if (strs->size > 0)
+            memcpy((uint8_t *)buf + recs->size, strs->buf, strs->size);
+        dbuf_free(recs);
+        dbuf_free(strs);
+        return total;
     }
 
-    return ((uint64_t)(uintptr_t)b->buf << 32) | (uint32_t)b->size;
+    if (strs->size > 0 && dbuf_put(recs, strs->buf, strs->size))
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return fail_records(ctx, recs, strs, str_offset);
+    }
+    dbuf_free(strs);
+    return ((uint64_t)(uintptr_t)recs->buf << 32) | (uint32_t)recs->size;
 }
 
 // Returns the own properties of obj selected like QJS_GetOwnPropertyAtoms,
@@ -440,10 +594,12 @@ uint64_t QJS_GetOwnEntries(JSContext *ctx, JSValueConst obj, int flags, void *bu
     if (flags & QJS_GPN_SKIP_LENGTH)
         skip = JS_NewAtom(ctx, "length");
 
-    DynBuf b;
-    dbuf_init(&b);
+    DynBuf recs, strs;
+    dbuf_init(&recs);
+    dbuf_init(&strs);
+    uint32_t hdr[2] = {0, 0};
     uint32_t n = 0;
-    int ret = dbuf_put(&b, &n, 4);
+    int ret = dbuf_put(&recs, hdr, sizeof(hdr));
     if (ret)
         JS_ThrowOutOfMemory(ctx);
 
@@ -465,12 +621,12 @@ uint64_t QJS_GetOwnEntries(JSContext *ctx, JSValueConst obj, int flags, void *bu
             JS_FreeValue(ctx, val);
             ret = -1;
         }
-        else if (put_value(ctx, &b, key) < 0)
+        else if (put_value(ctx, &recs, &strs, key) < 0)
         {
             JS_FreeValue(ctx, val);
             ret = -1;
         }
-        else if (put_value(ctx, &b, val) < 0)
+        else if (put_value(ctx, &recs, &strs, val) < 0)
             ret = -1; // fail_records frees the key
         else
             n++;
@@ -481,9 +637,9 @@ uint64_t QJS_GetOwnEntries(JSContext *ctx, JSValueConst obj, int flags, void *bu
     JS_FreePropertyEnum(ctx, tab, len);
 
     if (ret)
-        return fail_records(ctx, &b);
+        return fail_records(ctx, &recs, &strs, recs.size);
 
-    return out_records(&b, n, buf, cap);
+    return out_records(ctx, &recs, &strs, n, buf, cap);
 }
 
 // Returns the elements of the array-like arr, from 0 to its length, as
@@ -499,23 +655,25 @@ uint64_t QJS_GetArrayItems(JSContext *ctx, JSValueConst arr, void *buf, uint32_t
         return UINT64_MAX;
     }
 
-    DynBuf b;
-    dbuf_init(&b);
+    DynBuf recs, strs;
+    dbuf_init(&recs);
+    dbuf_init(&strs);
     uint32_t n = (uint32_t)len;
-    if (dbuf_put(&b, &n, 4))
+    uint32_t hdr[2] = {n, 0};
+    if (dbuf_put(&recs, hdr, sizeof(hdr)))
     {
         JS_ThrowOutOfMemory(ctx);
-        return fail_records(ctx, &b);
+        return fail_records(ctx, &recs, &strs, recs.size);
     }
 
     for (uint32_t i = 0; i < n; i++)
     {
         JSValue val = JS_GetPropertyInt64(ctx, arr, i);
-        if (JS_IsException(val) || put_value(ctx, &b, val) < 0)
-            return fail_records(ctx, &b);
+        if (JS_IsException(val) || put_value(ctx, &recs, &strs, val) < 0)
+            return fail_records(ctx, &recs, &strs, recs.size);
     }
 
-    return out_records(&b, n, buf, cap);
+    return out_records(ctx, &recs, &strs, n, buf, cap);
 }
 
 // Frees n values.
@@ -781,4 +939,153 @@ JSValue QJS_NewGlobal(JSContext *ctx, const char *name, int argc, JSValueConst *
 
     JS_FreeValue(ctx, ctor);
     return obj;
+}
+
+// Invokes obj[name](...argv) in a single wasm call.
+JSValue QJS_InvokeLen(JSContext *ctx, JSValueConst obj, const char *name, size_t len, int argc, JSValueConst *argv)
+{
+    JSAtom atom = JS_NewAtomLen(ctx, name, len);
+    if (atom == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+
+    JSValue fn = JS_GetProperty(ctx, obj, atom);
+    JS_FreeAtom(ctx, atom);
+    if (JS_IsException(fn))
+        return fn;
+
+    if (!JS_IsFunction(ctx, fn))
+    {
+        JS_FreeValue(ctx, fn);
+        return JS_ThrowTypeError(ctx, "JS property '%.*s' is not a function", (int)len, name);
+    }
+
+    JSValue res = JS_Call(ctx, fn, obj, argc, argv);
+    JS_FreeValue(ctx, fn);
+    return res;
+}
+
+static int put_opt_cstring(JSContext *ctx, DynBuf *b, JSValueConst val)
+{
+    if (JS_IsUndefined(val))
+    {
+        uint32_t missing = QJS_NOT_STRING;
+        return dbuf_put(b, &missing, 4);
+    }
+    size_t len = 0;
+    const char *str = JS_ToCStringLen(ctx, &len, val);
+    if (!str)
+    {
+        if (JS_HasException(ctx))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        uint32_t zero = 0;
+        return dbuf_put(b, &zero, 4);
+    }
+    uint32_t len32 = (uint32_t)len;
+    int err = dbuf_claim(b, 4 + len);
+    if (!err)
+    {
+        dbuf_put(b, &len32, 4);
+        dbuf_put(b, str, len);
+    }
+    JS_FreeCString(ctx, str);
+    return err;
+}
+
+// Extracts Error fields (name, message, stack) or ToString(val) in one call.
+// Format:
+//   [is_error:u8]
+//   if is_error == 0: [msg_len:u32][msg_utf8]
+//   if is_error == 1: 3 x ([len:u32][utf8]) for name, message, stack (len == UINT32_MAX if undefined)
+uint64_t QJS_GetErrorInfoBuf(JSContext *ctx, JSValueConst err, void *buf, uint32_t cap)
+{
+    DynBuf b;
+    dbuf_init(&b);
+
+    uint8_t is_err = JS_IsError(err) ? 1 : 0;
+    if (dbuf_put(&b, &is_err, 1))
+        goto oom;
+
+    if (!is_err)
+    {
+        size_t len = 0;
+        const char *str = JS_ToCStringLen(ctx, &len, err);
+        if (!str)
+        {
+            if (JS_HasException(ctx))
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            uint32_t zero = 0;
+            if (dbuf_put(&b, &zero, 4))
+                goto oom;
+        }
+        else
+        {
+            uint32_t len32 = (uint32_t)len;
+            int oom_err = dbuf_claim(&b, 4 + len);
+            if (!oom_err)
+            {
+                dbuf_put(&b, &len32, 4);
+                dbuf_put(&b, str, len);
+            }
+            JS_FreeCString(ctx, str);
+            if (oom_err)
+                goto oom;
+        }
+    }
+    else
+    {
+        static const char *const fields[3] = {"name", "message", "stack"};
+        for (int i = 0; i < 3; i++)
+        {
+            JSValue prop = JS_GetPropertyStr(ctx, err, fields[i]);
+            if (JS_IsException(prop))
+            {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                uint32_t missing = QJS_NOT_STRING;
+                if (dbuf_put(&b, &missing, 4))
+                    goto oom;
+                continue;
+            }
+            int oom_err = put_opt_cstring(ctx, &b, prop);
+            JS_FreeValue(ctx, prop);
+            if (oom_err)
+                goto oom;
+        }
+    }
+
+    if (b.size <= cap)
+    {
+        size_t size = b.size;
+        memcpy(buf, b.buf, size);
+        dbuf_free(&b);
+        return size;
+    }
+    return ((uint64_t)(uintptr_t)b.buf << 32) | (uint32_t)b.size;
+
+oom:
+    dbuf_free(&b);
+    JS_ThrowOutOfMemory(ctx);
+    return UINT64_MAX;
+}
+
+void QJS_RunGC(JSContext *ctx)
+{
+    JS_RunGC(JS_GetRuntime(ctx));
+}
+
+// Writes 11 int64_t memory statistics into out.
+void QJS_MemoryUsage(JSContext *ctx, int64_t *out)
+{
+    JSMemoryUsage s;
+    JS_ComputeMemoryUsage(JS_GetRuntime(ctx), &s);
+    out[0] = s.malloc_size;
+    out[1] = s.malloc_limit;
+    out[2] = s.memory_used_size;
+    out[3] = s.malloc_count;
+    out[4] = s.memory_used_count;
+    out[5] = s.atom_count;
+    out[6] = s.str_count;
+    out[7] = s.obj_count;
+    out[8] = s.prop_count;
+    out[9] = s.array_count;
+    out[10] = s.binary_object_size;
 }

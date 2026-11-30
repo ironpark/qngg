@@ -23,22 +23,37 @@ type moduleKey struct {
 	interruptible bool
 }
 
+type proxyFuncTypes struct {
+	call       *wasmtime.FuncType
+	release    *wasmtime.FuncType
+	wait       *wasmtime.FuncType
+	pending    *wasmtime.FuncType
+	transform  *wasmtime.FuncType
+	loadModule *wasmtime.FuncType
+}
+
 var (
 	compilationMutex sync.Mutex
 	compiledModules  = map[moduleKey]*wasmtime.Module{}
 	engines          [2]*wasmtime.Engine
+	proxyTypes       [2]*proxyFuncTypes
 	embeddedHash     = sync.OnceValue(func() uint64 { return hashBytes(wasmBytes) })
 )
+
+func engineIndex(interruptible bool) int {
+	if interruptible {
+		return 1
+	}
+
+	return 0
+}
 
 // getEngine returns the shared engine, creating it on first use. Engines that
 // support interrupting wasm when a context is canceled are kept separate,
 // since epoch interruption adds checks to the generated code.
+// Caller must hold compilationMutex.
 func getEngine(interruptible bool) *wasmtime.Engine {
-	idx := 0
-	if interruptible {
-		idx = 1
-	}
-
+	idx := engineIndex(interruptible)
 	if engines[idx] == nil {
 		config := wasmtime.NewConfig()
 		config.SetEpochInterruption(interruptible)
@@ -48,6 +63,31 @@ func getEngine(interruptible bool) *wasmtime.Engine {
 	}
 
 	return engines[idx]
+}
+
+// getProxyTypes returns the cached FuncTypes for the given engine.
+// Wasmtime binds FuncTypes to the engine they are first registered with,
+// so each engine keeps its own set.
+func getProxyTypes(interruptible bool) *proxyFuncTypes {
+	compilationMutex.Lock()
+	defer compilationMutex.Unlock()
+
+	idx := engineIndex(interruptible)
+	if proxyTypes[idx] == nil {
+		i32 := wasmtime.NewValType(wasmtime.KindI32)
+		i64 := wasmtime.NewValType(wasmtime.KindI64)
+
+		proxyTypes[idx] = &proxyFuncTypes{
+			call:       wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			release:    wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil),
+			wait:       wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32}),
+			pending:    wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
+			transform:  wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			loadModule: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i64}),
+		}
+	}
+
+	return proxyTypes[idx]
 }
 
 // getCompiledModule returns the compiled QuickJS module for the given wasm
@@ -226,9 +266,9 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	int jsHostPending(void);
 //	JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len,
 //	                        const char *src, size_t src_len);
+//	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len);
 func (r *Runtime) defineProxy() error {
-	i32 := wasmtime.NewValType(wasmtime.KindI32)
-	i64 := wasmtime.NewValType(wasmtime.KindI64)
+	tys := getProxyTypes(!r.config.DisableInterruption)
 
 	// The handlers live in a process-wide registry until the linker is
 	// freed, so they must not keep the runtime alive: a runtime that is
@@ -253,8 +293,7 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	callType := wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64})
-	if err := r.linker.FuncNewUnchecked("env", "jsFunctionProxy", callType, call); err != nil {
+	if err := r.linker.FuncNewUnchecked("env", "jsFunctionProxy", tys.call, call); err != nil {
 		return fmt.Errorf("failed to define jsFunctionProxy: %w", err)
 	}
 
@@ -266,8 +305,7 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	releaseType := wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil)
-	if err := r.linker.FuncNewUnchecked("env", "jsReleaseProxy", releaseType, release); err != nil {
+	if err := r.linker.FuncNewUnchecked("env", "jsReleaseProxy", tys.release, release); err != nil {
 		return fmt.Errorf("failed to define jsReleaseProxy: %w", err)
 	}
 
@@ -287,8 +325,7 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	waitType := wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32})
-	if err := r.linker.FuncNewUnchecked("env", "jsHostWait", waitType, wait); err != nil {
+	if err := r.linker.FuncNewUnchecked("env", "jsHostWait", tys.wait, wait); err != nil {
 		return fmt.Errorf("failed to define jsHostWait: %w", err)
 	}
 
@@ -302,8 +339,7 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	pendingType := wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32})
-	if err := r.linker.FuncNewUnchecked("env", "jsHostPending", pendingType, pending); err != nil {
+	if err := r.linker.FuncNewUnchecked("env", "jsHostPending", tys.pending, pending); err != nil {
 		return fmt.Errorf("failed to define jsHostPending: %w", err)
 	}
 
@@ -324,9 +360,28 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	transformType := wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64})
-	if err := r.linker.FuncNewUnchecked("env", "jsHostTransform", transformType, transform); err != nil {
+	if err := r.linker.FuncNewUnchecked("env", "jsHostTransform", tys.transform, transform); err != nil {
 		return fmt.Errorf("failed to define jsHostTransform: %w", err)
+	}
+
+	loadModule := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := weakRuntime.Value()
+		if rt == nil {
+			return wasmtime.NewTrap("qjs runtime has been released")
+		}
+
+		code, err := rt.hostLoadModule(uint32(vals[1].I32()), uint32(vals[2].I32()))
+		if err != nil {
+			return wasmtime.NewTrap(err.Error())
+		}
+
+		vals[0] = wasmtime.ValRawI64(int64(code))
+
+		return nil
+	}
+
+	if err := r.linker.FuncNewUnchecked("env", "jsHostLoadModule", tys.loadModule, loadModule); err != nil {
+		return fmt.Errorf("failed to define jsHostLoadModule: %w", err)
 	}
 
 	return nil

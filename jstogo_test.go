@@ -2210,7 +2210,7 @@ func TestJsFuncToGo(t *testing.T) {
 
 			result, err := goFunc()
 			assert.Error(t, err)
-			assert.Contains(t, err.Error(), "failed to convert JS function return value")
+			assert.Contains(t, err.Error(), "failed to convert JS function result")
 			assert.Empty(t, result)
 		})
 
