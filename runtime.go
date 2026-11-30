@@ -92,15 +92,17 @@ type Runtime struct {
 	// argument buffers for invoke, one per level of nested wasm calls
 	callBufs  [][]wasmtime.ValRaw
 	callDepth int
-	qjs       uint64 // QJSRuntime*
-	jsCtx     uint64 // JSContext*
-	global    *Value
-	registry  *proxyRegistry
-	released  *releaseQueue
-	async     *asyncQueue
-	leaks     *leakTracker // nil unless leak checking is on
-	draining  bool         // freeing the released queue
-	closed    bool
+	// frames of Go functions called from wasm, one per level of nested calls
+	frames   []*callFrame
+	qjs      uint64 // QJSRuntime*
+	jsCtx    uint64 // JSContext*
+	global   *Value
+	registry *proxyRegistry
+	released *releaseQueue
+	async    *asyncQueue
+	leaks    *leakTracker // nil unless leak checking is on
+	draining bool         // freeing the released queue
+	closed   bool
 }
 
 // New creates a runtime.

@@ -52,8 +52,10 @@ func (c *FunctionCall) Arg(i int) *Value {
 	return c.args[i]
 }
 
-// callFrame holds a FunctionCall and its values, in a single allocation
-// for calls with up to len(vals) arguments.
+// callFrame holds a FunctionCall and its values, for calls with up to
+// len(vals) arguments. The runtime keeps one per level of nested calls and
+// reuses it, since a FunctionCall and its values are only valid until the
+// Function returns.
 type callFrame struct {
 	call FunctionCall
 	this Value
@@ -82,7 +84,8 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 		thisRef = r.global.ref
 	}
 
-	frame := &callFrame{this: Value{rt: r, ref: thisRef, borrowed: true}}
+	frame := r.callFrame()
+	frame.this = Value{rt: r, ref: thisRef, borrowed: true}
 	frame.call = FunctionCall{rt: r, this: &frame.this}
 
 	vals, ptrs := frame.vals[:0], frame.ptrs[:0]
@@ -115,6 +118,16 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 	}
 
 	return result, nil
+}
+
+// callFrame returns the frame for a Go function called at the current level
+// of nested calls into wasm.
+func (r *Runtime) callFrame() *callFrame {
+	for len(r.frames) <= r.callDepth {
+		r.frames = append(r.frames, new(callFrame))
+	}
+
+	return r.frames[r.callDepth]
 }
 
 // runGoFunction runs fn, turning a panic into an error, and hands its result

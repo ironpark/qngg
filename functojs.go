@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 var contextType = reflect.TypeFor[context.Context]()
@@ -50,13 +51,14 @@ func funcToJS(rt *Runtime, v any) (_ *Value, err error) {
 	argsType, takesContext := jsArgsType(fnType)
 
 	return rt.NewFunction(func(call *FunctionCall) (*Value, error) {
-		goArgs, err := jsFuncArgsToGo(call.Args(), argsType)
-		if err != nil {
-			return nil, err
+		var goArgs []reflect.Value
+		if takesContext {
+			goArgs = append(goArgs, reflect.ValueOf(call.Context()))
 		}
 
-		if takesContext {
-			goArgs = append([]reflect.Value{reflect.ValueOf(call.Context())}, goArgs...)
+		goArgs, err := jsFuncArgsToGo(goArgs, call.Args(), argsType)
+		if err != nil {
+			return nil, err
 		}
 
 		var results []reflect.Value
@@ -71,10 +73,10 @@ func funcToJS(rt *Runtime, v any) (_ *Value, err error) {
 }
 
 // jsFuncArgsToGo converts JS arguments to Go arguments in both variadic and non-variadic functions,
-// filling missing arguments with zero values.
-func jsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, error) {
+// filling missing arguments with zero values. It appends them to goArgs.
+func jsFuncArgsToGo(goArgs []reflect.Value, jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, error) {
 	numGoArgs := fnType.NumIn()
-	goArgs := make([]reflect.Value, 0, numGoArgs)
+	goArgs = slices.Grow(goArgs, numGoArgs)
 	numJSArgs := len(jsArgs)
 
 	if fnType.IsVariadic() {
@@ -221,6 +223,10 @@ func goFuncResultToJs(rt *Runtime, results []reflect.Value) (*Value, error) {
 
 		// Single remaining value -> return that value
 		if len(remaining) == 1 {
+			if v, ok := basicResultToJs(rt, remaining[0]); ok {
+				return v, nil
+			}
+
 			return rt.ToValue(remaining[0].Interface())
 		}
 
@@ -235,6 +241,10 @@ func goFuncResultToJs(rt *Runtime, results []reflect.Value) (*Value, error) {
 
 	// Single return value -> return that value
 	if len(results) == 1 {
+		if v, ok := basicResultToJs(rt, results[0]); ok {
+			return v, nil
+		}
+
 		return rt.ToValue(results[0].Interface())
 	}
 
@@ -254,9 +264,9 @@ func goFuncResultToJs(rt *Runtime, results []reflect.Value) (*Value, error) {
 func jsBasicToGo(jsArg *Value, argType reflect.Type) (reflect.Value, bool) {
 	switch kind := argType.Kind(); {
 	case kind == reflect.String && jsArg.IsString():
-		return reflect.ValueOf(jsArg.String()).Convert(argType), true
+		return convertTo(reflect.ValueOf(jsArg.String()), argType), true
 	case kind == reflect.Bool && jsArg.IsBool():
-		return reflect.ValueOf(jsArg.Bool()).Convert(argType), true
+		return convertTo(reflect.ValueOf(jsArg.Bool()), argType), true
 	case kind >= reflect.Int && kind <= reflect.Float64 && canConvertToGoNumber(jsArg) == nil:
 		// What jsNumericToGoConverter.Convert does, without allocating it.
 		f := jsArg.Float64()
@@ -269,8 +279,49 @@ func jsBasicToGo(jsArg *Value, argType reflect.Type) (reflect.Value, bool) {
 			return reflect.Value{}, false
 		}
 
-		return reflect.ValueOf(n).Convert(argType), true
+		return convertTo(reflect.ValueOf(n), argType), true
 	}
 
 	return reflect.Value{}, false
 }
+
+// convertTo converts v to t, which it already is for parameters of
+// predeclared types such as int and string.
+func convertTo(v reflect.Value, t reflect.Type) reflect.Value {
+	if v.Type() == t {
+		return v
+	}
+
+	return v.Convert(t)
+}
+
+// basicResultToJs converts a result of a predeclared basic type as ToValue
+// would, without boxing it in an interface first. It reports false for
+// other types, named ones included.
+func basicResultToJs(rt *Runtime, v reflect.Value) (*Value, bool) {
+	switch v.Type() {
+	case intType:
+		return rt.NewInt64(v.Int()), true
+	case int32Type:
+		return rt.NewInt32(int32(v.Int())), true
+	case int64Type:
+		return rt.NewInt64(v.Int()), true
+	case float64Type:
+		return rt.NewFloat64(v.Float()), true
+	case boolType:
+		return rt.NewBool(v.Bool()), true
+	case stringType:
+		return rt.NewString(v.String()), true
+	}
+
+	return nil, false
+}
+
+var (
+	intType     = reflect.TypeFor[int]()
+	int32Type   = reflect.TypeFor[int32]()
+	int64Type   = reflect.TypeFor[int64]()
+	float64Type = reflect.TypeFor[float64]()
+	boolType    = reflect.TypeFor[bool]()
+	stringType  = reflect.TypeFor[string]()
+)

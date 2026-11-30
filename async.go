@@ -331,15 +331,16 @@ func asyncFuncToJS(rt *Runtime, fn any) (_ *Value, err error) {
 	return rt.NewFunction(func(call *FunctionCall) (*Value, error) {
 		promise, res := rt.NewPromise()
 
-		goArgs, err := jsFuncArgsToGo(call.Args(), argsType)
+		var goArgs []reflect.Value
+		if takesContext {
+			goArgs = append(goArgs, reflect.ValueOf(call.Context()))
+		}
+
+		goArgs, err := jsFuncArgsToGo(goArgs, call.Args(), argsType)
 		if err != nil {
 			res.Reject(err)
 
 			return promise, nil
-		}
-
-		if takesContext {
-			goArgs = append([]reflect.Value{reflect.ValueOf(call.Context())}, goArgs...)
 		}
 
 		go runAsync(res, rval, goArgs)

@@ -855,3 +855,32 @@ func TestMultipleFunctions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "global test value", val.String())
 }
+
+// Frames of Go function calls are reused per level of nesting: a nested
+// call must not clobber the arguments and this of the call around it.
+func TestNestedGoCallsKeepTheirFrames(t *testing.T) {
+	rt, _ := setupRuntime(t)
+
+	noErr(rt.SetFunc("inner", func(call *FunctionCall) (*Value, error) {
+		return call.Runtime().NewString("inner:" + call.Arg(0).String()), nil
+	}))
+	noErr(rt.SetFunc("outer", func(call *FunctionCall) (*Value, error) {
+		before := call.Arg(0).String() + "," + call.Arg(1).String() + "," + must(call.This().Get("tag")).String()
+
+		nested := must(call.Arg(2).Call(context.Background(), nil, "x"))
+		defer nested.Free()
+
+		after := call.Arg(0).String() + "," + call.Arg(1).String() + "," + must(call.This().Get("tag")).String()
+		if before != after {
+			return nil, fmt.Errorf("frame clobbered: %q became %q", before, after)
+		}
+
+		return call.Runtime().NewString(after + "|" + nested.String()), nil
+	}))
+
+	v := eval(t, rt, `
+		const obj = { tag: 'outer-this', outer };
+		obj.outer('a', 'b', (x) => ({ tag: 'inner-this', inner }).inner(x + 'y'));
+	`)
+	assert.Equal(t, "a,b,outer-this|inner:xy", v.String())
+}
