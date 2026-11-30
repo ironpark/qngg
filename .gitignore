@@ -1,3 +1,8 @@
 coverage
 .tool-versions
 releases
+
+# Metadata Docker Desktop leaves in directories bind-mounted into containers,
+# such as by make build-linux
+.gvx_meta
+.gvx_meta.lock

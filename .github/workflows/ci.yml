@@ -24,6 +24,32 @@ jobs:
         with:
           args: --verbose
 
+  # The committed qjs.wasm must be exactly what its sources build to.
+  verify-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install wasi-sdk and binaryen
+        run: scripts/install-wasm-toolchain.sh "$RUNNER_TEMP/toolchain"
+      - name: Rebuild qjs.wasm and compare it with the committed one
+        run: make verify-wasm WASI_SDK="$RUNNER_TEMP/toolchain/wasi-sdk" WASM_OPT="$RUNNER_TEMP/toolchain/binaryen/bin/wasm-opt"
+
+  # The Wasmtime libraries embedded by wasmtime-pure-go must be those of the
+  # official Wasmtime release.
+  verify-wasmtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - name: Compare the embedded Wasmtime libraries with the release
+        run: go mod download github.com/ironpark/wasmtime-pure-go && scripts/verify-wasmtime.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   test:
     runs-on: ${{ matrix.platform }}
     strategy:

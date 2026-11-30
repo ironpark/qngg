@@ -1,4 +1,4 @@
-.PHONY: build build-debug clean test lint
+.PHONY: build build-debug build-linux verify-wasm clean test lint
 
 # Toolchain used to build qjs.wasm: wasi-sdk 34 and binaryen 133.
 WASI_SDK ?= /opt/wasi-sdk
@@ -25,6 +25,25 @@ build:
 
 build-debug:
 	$(call build_wasm,-DQJS_DEBUG_RUNTIME_ADDRESS=ON)
+
+# Rebuilds qjs.wasm from source and fails if it differs from the committed
+# file: the build is reproducible, so the committed module must be exactly
+# what the sources and toolchain produce. The committed module is built with
+# the Linux toolchain packages, which give the same bytes on amd64 and arm64;
+# the macOS packages of wasi-sdk ship differently built libraries, so on
+# macOS use build-linux.
+verify-wasm: build
+	git diff --exit-code --stat -- qjs.wasm
+
+# Builds qjs.wasm in a Linux container, with the toolchain installed by
+# scripts/install-wasm-toolchain.sh, like CI does. Run it on macOS before
+# committing a change to the C sources.
+build-linux:
+	docker run --rm -v "$(CURDIR)":/src -w /src golang:1.27 sh -c '\
+		apt-get update -qq && apt-get install -y -qq cmake >/dev/null && \
+		git config --global --add safe.directory "*" && \
+		scripts/install-wasm-toolchain.sh /tmp/toolchain && \
+		make build WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt'
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -681,19 +681,49 @@ type Config struct {
 
 ### Wasmtime native library
 
-QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/). The Wasmtime C API shared
-library for the target platform (macOS, Linux and Windows on amd64/arm64) is
-embedded in the binary, zstd-compressed, and extracted on first use into the
-user cache directory (`os.UserCacheDir()/qngg/wasmtime`, falling back to the
-system temp directory).
+QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/), through
+[wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go). The Wasmtime
+C API shared library for the target platform (macOS, Linux and Windows on
+amd64/arm64) is embedded in the binary, zstd-compressed, and extracted on first
+use into the user cache directory (`os.UserCacheDir()/wasmtime-pure-go`,
+falling back to the system temp directory).
 
-- Set `QNGG_WASMTIME_LIB` to the path of a Wasmtime C API shared library to load
-  it instead of the embedded one. Its version must match the bindings (currently
-  Wasmtime v50.0.0).
+- Set `WASMTIME_PURE_GO_LIB` to the path of a Wasmtime C API shared library to
+  load it instead of the embedded one. Its version must match the bindings
+  (currently Wasmtime v51.0.0).
 - Build with `-tags wasmtime_noembed` to leave the embedded library out of the
-  binary (about 6-7 MB per platform) and rely on `QNGG_WASMTIME_LIB`.
+  binary (about 6-7 MB per platform) and rely on `WASMTIME_PURE_GO_LIB`.
 - Linux builds require glibc; musl-based systems such as Alpine need a musl
-  build of Wasmtime provided through `QNGG_WASMTIME_LIB`.
+  build of Wasmtime provided through `WASMTIME_PURE_GO_LIB`.
+
+### Verifying the binaries
+
+QNGG ships two binaries it does not build when you `go build`: `qjs.wasm`,
+QuickJS-NG compiled to WebAssembly, and the Wasmtime shared libraries. Both can
+be checked, and CI checks both on every push:
+
+- **`qjs.wasm` is reproducible.** Rebuilding it from the sources with the pinned
+  toolchain on Linux, amd64 or arm64, gives the committed file byte for byte:
+
+  ```bash
+  git submodule update --init
+  scripts/install-wasm-toolchain.sh /tmp/toolchain # wasi-sdk 34, binaryen 133, SHA-256 checked
+  make verify-wasm WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt
+  ```
+
+  The macOS packages of wasi-sdk ship differently built libraries, so builds on
+  macOS differ in their bytes; `make build-linux` builds in a Linux container
+  instead.
+
+- **The Wasmtime libraries are the official ones.** They come from the
+  wasmtime-pure-go module, whose content `go.sum` and the Go checksum database
+  pin. `scripts/verify-wasmtime.sh` (needs the `gh` CLI and `zstd`) downloads the
+  Wasmtime release archives for the version go.mod requires, checks them against
+  the SHA-256 digests GitHub publishes, and compares the libraries inside with
+  the embedded ones, byte for byte.
+
+To trust neither, build with `-tags wasmtime_noembed` and point
+`WASMTIME_PURE_GO_LIB` at a Wasmtime library you built or vetted yourself.
 
 ## Performance & Security
 
@@ -753,7 +783,7 @@ WebAssembly memory.
 ### Prerequisites
 
 - Go 1.27+
-- WASI SDK (for WebAssembly compilation)
+- wasi-sdk 34 and binaryen 133 (`scripts/install-wasm-toolchain.sh` installs them)
 - CMake 3.16+
 - Make
 
@@ -764,13 +794,13 @@ WebAssembly memory.
 git clone --recursive https://github.com/ironpark/qngg.git
 cd qngg
 
-# Install WASI SDK 34 and binaryen (pick the archives for your platform)
-curl -L https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz | tar xz
-sudo mv wasi-sdk-34.0-x86_64-linux /opt/wasi-sdk
-curl -L https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar xz
+# Install wasi-sdk 34 and binaryen 133, checked against pinned SHA-256 digests
+scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
 
-# Build WebAssembly module (QuickJS-NG v0.17.0)
-make build WASM_OPT=$PWD/binaryen-version_133/bin/wasm-opt
+# Build the WebAssembly module (QuickJS-NG v0.17.0); verify-wasm instead also
+# checks that the result is the committed qjs.wasm. On macOS, commit modules
+# built with `make build-linux` (Docker), which CI reproduces.
+make build WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" WASM_OPT="$HOME/.local/qngg-toolchain/binaryen/bin/wasm-opt"
 
 # Run tests
 go test ./...
