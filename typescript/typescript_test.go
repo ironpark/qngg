@@ -151,3 +151,25 @@ func TestTransform(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, "number")
 }
+
+func TestTransformCache(t *testing.T) {
+	src := "export const n: number = 1"
+
+	first, err := typescript.Transform("cached.ts", src)
+	require.NoError(t, err)
+
+	again, err := typescript.Transform("cached.ts", src)
+	require.NoError(t, err)
+	assert.Equal(t, first, again)
+
+	// Errors are not cached, and the same source under another name is
+	// compiled for that name.
+	for range 2 {
+		_, err = typescript.Transform("broken.ts", "let x: = 1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "broken.ts:1:")
+	}
+
+	_, err = typescript.Transform("other.ts", "let x: = 1")
+	assert.Contains(t, err.Error(), "other.ts:1:")
+}

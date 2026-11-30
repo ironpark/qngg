@@ -28,35 +28,17 @@ func (v *Value) entries(fn func(key, value *Value) error) error {
 	}
 	defer pairs.Free()
 
-	for i := range uint32(pairs.Len()) {
-		if err := mapEntry(pairs, i, fn); err != nil {
-			return err
-		}
-	}
+	return pairs.items(func(_ int, pair *Value) error {
+		var key *Value
 
-	return nil
-}
+		return pair.items(func(i int, item *Value) error {
+			if i == 0 {
+				key = item
 
-// mapEntry calls fn with the key and value of the [key, value] pair at
-// index i of pairs.
-func mapEntry(pairs *Value, i uint32, fn func(key, value *Value) error) error {
-	pair, err := pairs.Index(i)
-	if err != nil {
-		return err
-	}
-	defer pair.Free()
+				return nil
+			}
 
-	key, err := pair.Index(0)
-	if err != nil {
-		return err
-	}
-	defer key.Free()
-
-	value, err := pair.Index(1)
-	if err != nil {
-		return err
-	}
-	defer value.Free()
-
-	return fn(key, value)
+			return fn(key, item)
+		})
+	})
 }

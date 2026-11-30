@@ -31,7 +31,10 @@ type Value struct {
 	borrowed bool
 	freed    bool
 	// kind+1 once known: the class of an object never changes
-	kindPlus1 objectKind
+	kindPlus1 uint8
+	// 1 + the index in Runtime.bulkStrs of the contents of a string
+	// fetched in bulk, or 0
+	bulkStr uint32
 }
 
 // JSValue tags from quickjs.h. On wasm32, QuickJS uses NaN boxing: the tag
@@ -267,6 +270,10 @@ func (v *Value) Type() string {
 func (v *Value) String() string {
 	if v.check() != nil {
 		return "<invalid qngg.Value>"
+	}
+
+	if v.bulkStr != 0 {
+		return v.rt.bulkStrs[v.bulkStr-1]
 	}
 
 	s, ok := v.rt.callString(xToStringBuf, v.ref)
@@ -673,7 +680,8 @@ func (v *Value) Await(ctx context.Context) (_ *Value, err error) {
 // structs (matching fields by their json tag or name) and slices; functions
 // convert to Go functions that call them; BigInts convert to *big.Int or to
 // integer types they fit in; ProxyValues convert back to the Go value they
-// wrap.
+// wrap. Properties and elements converted to *Value are clones that the
+// caller frees.
 func (v *Value) As[T any]() (T, error) {
 	if err := v.check(); err != nil {
 		var zero T
@@ -821,10 +829,10 @@ func (v *Value) kind() objectKind {
 	}
 
 	if v.kindPlus1 == 0 {
-		v.kindPlus1 = objectKind(v.rt.call(xGetKind, v.rt.jsCtx, raw)) + 1
+		v.kindPlus1 = uint8(v.rt.call(xGetKind, v.rt.jsCtx, raw)) + 1
 	}
 
-	return v.kindPlus1 - 1
+	return objectKind(v.kindPlus1) - 1
 }
 
 // isProxyValue reports whether the value wraps a Go value.
@@ -889,16 +897,17 @@ func (v *Value) forEach(fn func(key, value *Value) error) error {
 		return nil
 	}
 
-	atoms, err := v.ownAtoms(gpnString | gpnSymbol | gpnPrivate | gpnNoLength)
+	entries, err := v.rt.bulkValues(2, xGetOwnEntries, v.ref, gpnString|gpnSymbol|gpnPrivate|gpnNoLength)
 	if err != nil {
 		// Objects whose keys cannot be listed, such as revoked proxies,
 		// have no entries.
 		return nil
 	}
-	defer v.rt.freeAtoms(atoms)
+	defer v.rt.freeBulk(entries)
 
-	for _, atom := range atoms {
-		if err := v.forEachProperty(atom, fn); err != nil {
+	vals := entries.vals
+	for i := 0; i < len(vals); i += 2 {
+		if err := fn(&vals[i], &vals[i+1]); err != nil {
 			return err
 		}
 	}
@@ -906,20 +915,35 @@ func (v *Value) forEach(fn func(key, value *Value) error) error {
 	return nil
 }
 
-// forEachProperty calls fn with the property `atom` of v, unless its
-// getter throws.
-func (v *Value) forEachProperty(atom uint32, fn func(key, value *Value) error) error {
-	key := v.rt.newValue(v.rt.call(xAtomToValue, v.rt.jsCtx, uint64(atom)))
-	defer key.Free()
-
-	value, err := v.rt.result(v.rt.call(xGetProperty, v.rt.jsCtx, v.ref, uint64(atom)))
+// items calls fn with each element of the array-like v, from 0 to its
+// length, until fn returns an error. The elements are only valid during the
+// call. Getters that throw fail the whole call.
+func (v *Value) items(fn func(i int, item *Value) error) error {
+	items, err := v.arrayItems()
 	if err != nil {
-		// Throwing getters are skipped.
-		return nil
+		return err
 	}
-	defer value.Free()
+	defer v.rt.freeBulk(items)
 
-	return fn(key, value)
+	for i := range items.vals {
+		if err := fn(i, &items.vals[i]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// arrayItems returns the elements of the array-like v, from 0 to its
+// length, which the caller frees with freeBulk.
+func (v *Value) arrayItems() (_ bulk, err error) {
+	if err := v.check(); err != nil {
+		return bulk{}, err
+	}
+
+	defer recoverInterrupt(v.rt, &err)
+
+	return v.rt.bulkValues(1, xGetArrayItems, v.ref)
 }
 
 // ref returns the JSValue, panicking if it cannot be used.

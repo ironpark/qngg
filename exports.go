@@ -42,6 +42,10 @@ const (
 	xGetArrayBuffer
 	xGetOwnPropertyAtoms
 	xFreeAtoms
+	xGetOwnEntries
+	xGetArrayItems
+	xFreeValues
+	xNewObjectFrom
 	xJSFree
 
 	xGetPropertyLen
@@ -115,6 +119,10 @@ var exportNames = [numExports]string{
 	xGetArrayBuffer:      "QJS_GetArrayBuffer",
 	xGetOwnPropertyAtoms: "QJS_GetOwnPropertyAtoms",
 	xFreeAtoms:           "QJS_FreeAtoms",
+	xGetOwnEntries:       "QJS_GetOwnEntries",
+	xGetArrayItems:       "QJS_GetArrayItems",
+	xFreeValues:          "QJS_FreeValues",
+	xNewObjectFrom:       "QJS_NewObjectFrom",
 	xJSFree:              "js_free",
 
 	xGetPropertyLen:    "QJS_GetPropertyLen",

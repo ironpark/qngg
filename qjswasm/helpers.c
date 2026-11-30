@@ -352,6 +352,263 @@ void QJS_FreeAtoms(JSContext *ctx, const uint32_t *atoms, uint32_t len)
         JS_FreeAtom(ctx, atoms[i]);
 }
 
+// Values in bulk. QJS_GetOwnEntries and QJS_GetArrayItems return a count as
+// 4 bytes followed by that many value records: the JSValue as 8 bytes, which
+// the caller frees, then the length of its UTF-8 as 4 bytes and the UTF-8 if
+// it is a string, or else 4 bytes of 0xFF. Converting an object to Go then
+// takes one call into wasm instead of several for every property. An array
+// returned by pointer is released with free.
+
+#define QJS_NOT_STRING UINT32_MAX
+
+// Appends the record of val, which it takes over.
+static int put_value(JSContext *ctx, DynBuf *b, JSValue val)
+{
+    const char *str = NULL;
+    size_t len = 0;
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING)
+    {
+        str = JS_ToCStringLen(ctx, &len, val);
+        if (!str || len >= QJS_NOT_STRING)
+            goto fail;
+    }
+
+    if (dbuf_claim(b, sizeof(val) + 4 + len))
+    {
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+
+    uint32_t len32 = str ? (uint32_t)len : QJS_NOT_STRING;
+    dbuf_put(b, &val, sizeof(val));
+    dbuf_put(b, &len32, 4);
+    if (str)
+    {
+        dbuf_put(b, str, len);
+        JS_FreeCString(ctx, str);
+    }
+    return 0;
+
+fail:
+    if (str)
+        JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, val);
+    return -1;
+}
+
+// Frees the values of the records in b, after a failure.
+static uint64_t fail_records(JSContext *ctx, DynBuf *b)
+{
+    for (size_t pos = 4; pos + sizeof(JSValue) + 4 <= b->size;)
+    {
+        JSValue val;
+        uint32_t len;
+        memcpy(&val, b->buf + pos, sizeof(val));
+        memcpy(&len, b->buf + pos + sizeof(val), 4);
+        JS_FreeValue(ctx, val);
+        pos += sizeof(val) + 4 + (len == QJS_NOT_STRING ? 0 : len);
+    }
+    dbuf_free(b);
+    return UINT64_MAX;
+}
+
+static uint64_t out_records(DynBuf *b, uint32_t n, void *buf, uint32_t cap)
+{
+    memcpy(b->buf, &n, 4);
+    if (b->size <= cap)
+    {
+        size_t size = b->size;
+        memcpy(buf, b->buf, size);
+        dbuf_free(b);
+        return size;
+    }
+
+    return ((uint64_t)(uintptr_t)b->buf << 32) | (uint32_t)b->size;
+}
+
+// Returns the own properties of obj selected like QJS_GetOwnPropertyAtoms,
+// as pairs of key and value records. Properties whose getter throws are
+// left out.
+uint64_t QJS_GetOwnEntries(JSContext *ctx, JSValueConst obj, int flags, void *buf, uint32_t cap)
+{
+    JSPropertyEnum *tab;
+    uint32_t len;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, flags & ~QJS_GPN_SKIP_LENGTH) < 0)
+        return UINT64_MAX;
+
+    JSAtom skip = JS_ATOM_NULL;
+    if (flags & QJS_GPN_SKIP_LENGTH)
+        skip = JS_NewAtom(ctx, "length");
+
+    DynBuf b;
+    dbuf_init(&b);
+    uint32_t n = 0;
+    int ret = dbuf_put(&b, &n, 4);
+    if (ret)
+        JS_ThrowOutOfMemory(ctx);
+
+    for (uint32_t i = 0; i < len && !ret; i++)
+    {
+        if (tab[i].atom == skip)
+            continue;
+
+        JSValue val = JS_GetProperty(ctx, obj, tab[i].atom);
+        if (JS_IsException(val))
+        {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            continue;
+        }
+
+        JSValue key = JS_AtomToValue(ctx, tab[i].atom);
+        if (JS_IsException(key))
+        {
+            JS_FreeValue(ctx, val);
+            ret = -1;
+        }
+        else if (put_value(ctx, &b, key) < 0)
+        {
+            JS_FreeValue(ctx, val);
+            ret = -1;
+        }
+        else if (put_value(ctx, &b, val) < 0)
+            ret = -1; // fail_records frees the key
+        else
+            n++;
+    }
+
+    if (skip != JS_ATOM_NULL)
+        JS_FreeAtom(ctx, skip);
+    JS_FreePropertyEnum(ctx, tab, len);
+
+    if (ret)
+        return fail_records(ctx, &b);
+
+    return out_records(&b, n, buf, cap);
+}
+
+// Returns the elements of the array-like arr, from 0 to its length, as
+// value records.
+uint64_t QJS_GetArrayItems(JSContext *ctx, JSValueConst arr, void *buf, uint32_t cap)
+{
+    int64_t len;
+    if (JS_GetLength(ctx, arr, &len) < 0)
+        return UINT64_MAX;
+    if (len > UINT32_MAX)
+    {
+        JS_ThrowRangeError(ctx, "array too long");
+        return UINT64_MAX;
+    }
+
+    DynBuf b;
+    dbuf_init(&b);
+    uint32_t n = (uint32_t)len;
+    if (dbuf_put(&b, &n, 4))
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return fail_records(ctx, &b);
+    }
+
+    for (uint32_t i = 0; i < n; i++)
+    {
+        JSValue val = JS_GetPropertyInt64(ctx, arr, i);
+        if (JS_IsException(val) || put_value(ctx, &b, val) < 0)
+            return fail_records(ctx, &b);
+    }
+
+    return out_records(&b, n, buf, cap);
+}
+
+// Frees n values.
+void QJS_FreeValues(JSContext *ctx, const JSValue *vals, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        JS_FreeValue(ctx, vals[i]);
+}
+
+// Kinds of value in the records of QJS_NewObjectFrom
+#define QJS_RECORD_VALUE 0  // 8 bytes of a JSValue, taken over
+#define QJS_RECORD_STRING 1 // the length of a string as 4 bytes, and its UTF-8
+
+// Returns a new object, or array if is_array is set, with n properties
+// defined from the records at p: for objects, the length of the property name as 4
+// bytes and its UTF-8, then a kind byte and the value. Takes over the
+// values, which it frees on failure.
+JSValue QJS_NewObjectFrom(JSContext *ctx, int is_array, const uint8_t *p, uint32_t n)
+{
+    JSValue obj = is_array ? JS_NewArray(ctx) : JS_NewObject(ctx);
+    bool failed = JS_IsException(obj);
+
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const char *name = NULL;
+        uint32_t name_len = 0;
+        if (!is_array)
+        {
+            memcpy(&name_len, p, 4);
+            name = (const char *)p + 4;
+            p += 4 + name_len;
+        }
+
+        JSValue val = JS_UNDEFINED;
+        if (*p++ == QJS_RECORD_VALUE)
+        {
+            memcpy(&val, p, sizeof(val));
+            p += sizeof(val);
+        }
+        else
+        {
+            uint32_t len;
+            memcpy(&len, p, 4);
+            if (!failed)
+                val = JS_NewStringLen(ctx, (const char *)p + 4, len);
+            p += 4 + len;
+        }
+
+        if (failed)
+        {
+            JS_FreeValue(ctx, val);
+            continue;
+        }
+
+        if (JS_IsException(val))
+        {
+            failed = true;
+            continue;
+        }
+
+        // Properties are defined, as by JSON.parse, so that a "__proto__"
+        // key or a setter on Object.prototype cannot change the object.
+        int ret;
+        if (is_array)
+            ret = JS_DefinePropertyValueUint32(ctx, obj, i, val, JS_PROP_C_W_E);
+        else
+        {
+            JSAtom atom = JS_NewAtomLen(ctx, name, name_len);
+            if (atom == JS_ATOM_NULL)
+            {
+                JS_FreeValue(ctx, val);
+                ret = -1;
+            }
+            else
+            {
+                ret = JS_DefinePropertyValue(ctx, obj, atom, val, JS_PROP_C_W_E);
+                JS_FreeAtom(ctx, atom);
+            }
+        }
+
+        if (ret < 0)
+            failed = true;
+    }
+
+    if (failed)
+    {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+
+    return obj;
+}
+
 // Property access by name. Names are UTF-8 of the given length and need no
 // NUL terminator. Setters take over val, after duplicating it if dup is set.
 

@@ -2770,3 +2770,36 @@ func TestBigIntConversion(t *testing.T) {
 		require.ErrorContains(t, err, "out of range")
 	})
 }
+
+// Values converted into *Value or Value inside structs, maps and slices are
+// clones the caller owns, valid after the conversion.
+func TestNestedValueTargets(t *testing.T) {
+	rt := must(New(Config{LeakCheck: true}))
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	v := must(rt.Eval(context.Background(), "nested.js", `({a: {x: 1}, b: [{y: 2}, "s"]})`))
+	defer v.Free()
+
+	type nested struct {
+		A *Value   `json:"a"`
+		B []*Value `json:"b"`
+	}
+
+	s := must(v.As[nested]())
+	assert.JSONEq(t, `{"x":1}`, string(must(s.A.MarshalJSON())))
+	require.Len(t, s.B, 2)
+	assert.JSONEq(t, `{"y":2}`, string(must(s.B[0].MarshalJSON())))
+	assert.Equal(t, "s", s.B[1].String())
+
+	s.A.Free()
+	for _, b := range s.B {
+		b.Free()
+	}
+
+	m := must(v.As[map[string]*Value]())
+	assert.True(t, m["b"].IsArray())
+
+	for _, val := range m {
+		val.Free()
+	}
+}

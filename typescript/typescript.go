@@ -17,9 +17,11 @@
 package typescript
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ironpark/exits"
 	"github.com/ironpark/exits/ts/core"
@@ -30,12 +32,77 @@ import (
 
 // Transform compiles code whose name ends in .ts or .mts with Transpile,
 // and returns other code unchanged. It is meant for Config.Transform.
+//
+// It keeps the JavaScript of the last 256 files it compiled, so that
+// runtimes loading the same code, such as those of a Pool, compile it once.
 func Transform(name, src string) (string, error) {
 	if !IsTypeScript(name) {
 		return src, nil
 	}
 
-	return Transpile(name, src)
+	key := name + "\x00" + src
+	if js, ok := cache.get(key); ok {
+		return js, nil
+	}
+
+	js, err := Transpile(name, src)
+	if err == nil {
+		cache.add(key, js)
+	}
+
+	return js, err
+}
+
+// cache holds the output of recent compilations by Transform.
+var cache = newLRU(256)
+
+// lru is a least recently used cache of strings, safe for concurrent use.
+type lru struct {
+	mu      sync.Mutex
+	size    int
+	entries map[string]*list.Element
+	order   *list.List // of *lruEntry, most recent first
+}
+
+type lruEntry struct {
+	key, value string
+}
+
+func newLRU(size int) *lru {
+	return &lru{size: size, entries: make(map[string]*list.Element), order: list.New()}
+}
+
+func (c *lru) get(key string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	e, ok := c.entries[key]
+	if !ok {
+		return "", false
+	}
+
+	c.order.MoveToFront(e)
+
+	return e.Value.(*lruEntry).value, true
+}
+
+func (c *lru) add(key, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if e, ok := c.entries[key]; ok {
+		c.order.MoveToFront(e)
+
+		return
+	}
+
+	c.entries[key] = c.order.PushFront(&lruEntry{key: key, value: value})
+
+	if c.order.Len() > c.size {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*lruEntry).key)
+	}
 }
 
 // IsTypeScript reports whether name is the name of TypeScript code that

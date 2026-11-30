@@ -15,31 +15,28 @@ func (tracker *convTracker) goStructToJs(
 	rtype reflect.Type,
 	rval reflect.Value,
 ) (*Value, error) {
-	return withJSObject(rt, func(obj *Value) error {
-		// Determine the struct type and value for field processing:
-		// - pointer to struct: dereference for field processing.
-		// - direct struct: use as-is.
-		var (
-			structType reflect.Type
-			structVal  reflect.Value
-		)
+	b := rt.newObjectBuilder()
 
-		if rtype.Kind() == reflect.Pointer {
-			structType = rtype.Elem()
-			structVal = rval.Elem()
-		} else {
-			structType = rtype
-			structVal = rval
-		}
+	// Fields come from the struct, methods from the original type and
+	// value, which keep the methods of pointer receivers.
+	structType, structVal := rtype, rval
+	if rtype.Kind() == reflect.Pointer {
+		structType, structVal = rtype.Elem(), rval.Elem()
+	}
 
-		err := tracker.addStructFieldsToObject(rt, obj, structType, structVal)
-		if err != nil {
-			return err
-		}
+	if err := tracker.addStructFields(b, structType, structVal); err != nil {
+		b.release()
 
-		// For methods, use the original type and value to preserve pointer receiver methods
-		return tracker.addStructMethodsToObject(rt, obj, rtype, rval)
-	})
+		return nil, err
+	}
+
+	if err := tracker.addStructMethods(b, rtype, rval); err != nil {
+		b.release()
+
+		return nil, err
+	}
+
+	return b.build(false)
 }
 
 // goSliceToJs converts a Go slice to a JavaScript array.
@@ -58,29 +55,28 @@ func (tracker *convTracker) goMapToJs(
 	rt *Runtime,
 	rval reflect.Value,
 ) (*Value, error) {
-	return withJSObject(rt, func(obj *Value) error {
-		for _, key := range rval.MapKeys() {
-			value := rval.MapIndex(key)
+	b := rt.newObjectBuilder()
 
-			var keyStr string
-			if key.Kind() == reflect.String {
-				keyStr = key.String()
-			} else {
-				keyStr = fmt.Sprintf("%v", key.Interface())
-			}
+	for iter := rval.MapRange(); iter.Next(); {
+		key := iter.Key()
 
-			jsValue, err := tracker.toJsValue(rt, value.Interface())
-			if err != nil {
-				return newGoToJsErr("map key: "+keyStr, err)
-			}
-
-			if err := setTake(obj, keyStr, jsValue); err != nil {
-				return err
-			}
+		var keyStr string
+		if key.Kind() == reflect.String {
+			keyStr = key.String()
+		} else {
+			keyStr = fmt.Sprintf("%v", key.Interface())
 		}
 
-		return nil
-	})
+		b.key(keyStr)
+
+		if err := b.value(tracker, iter.Value()); err != nil {
+			b.release()
+
+			return nil, newGoToJsErr("map key: "+keyStr, err)
+		}
+	}
+
+	return b.build(false)
 }
 
 // goNumberToJs converts Go numeric types to appropriate JS number types.
@@ -275,7 +271,7 @@ func (tracker *convTracker) convertReflectValue(rt *Runtime, v any) (*Value, err
 	return nil, newGoToJsErr(rtype.Name(), nil)
 }
 
-// withJSObject creates a JS object and ensures it's freed on error.
+// withJSObject returns a new object that fn fills.
 func withJSObject(rt *Runtime, fn func(*Value) error) (*Value, error) {
 	obj := rt.NewObject()
 	if err := fn(obj); err != nil {
@@ -287,26 +283,18 @@ func withJSObject(rt *Runtime, fn func(*Value) error) (*Value, error) {
 	return obj, nil
 }
 
-// addStructFieldsToObject sets properties of obj from the fields of the
-// struct rval. Fields promoted through a nil embedded pointer are skipped.
-func (tracker *convTracker) addStructFieldsToObject(
-	rt *Runtime,
-	obj *Value,
-	rtype reflect.Type,
-	rval reflect.Value,
-) error {
+// addStructFields adds the fields of the struct rval to b. Fields
+// promoted through a nil embedded pointer are skipped.
+func (tracker *convTracker) addStructFields(b *objectBuilder, rtype reflect.Type, rval reflect.Value) error {
 	for _, field := range structFieldsOf(rtype).list {
 		fieldValue, ok := fieldByIndex(rval, field.index)
 		if !ok {
 			continue
 		}
 
-		prop, err := tracker.toJsValue(rt, fieldValue.Interface())
-		if err != nil {
-			return err
-		}
+		b.key(field.name)
 
-		if err := setTake(obj, field.name, prop); err != nil {
+		if err := b.value(tracker, fieldValue); err != nil {
 			return err
 		}
 	}
@@ -334,18 +322,12 @@ func fieldByIndex(structValue reflect.Value, index []int) (reflect.Value, bool) 
 	return fieldValue, true
 }
 
-// addStructMethodsToObject adds exported struct methods as JS functions.
-func (tracker *convTracker) addStructMethodsToObject(
-	rt *Runtime,
-	obj *Value,
-	rtype reflect.Type,
-	rval reflect.Value,
-) error {
+// addStructMethods adds the methods of rval, of type rtype, to b.
+func (tracker *convTracker) addStructMethods(b *objectBuilder, rtype reflect.Type, rval reflect.Value) error {
 	for i := range rtype.NumMethod() {
 		method := rtype.Method(i)
-		methodValue := rval.Method(i)
 
-		jsMethod, err := funcToJS(rt, methodValue.Interface())
+		jsMethod, err := funcToJS(b.rt, rval.Method(i).Interface())
 		if err != nil {
 			return newGoToJsErr(
 				goTypeName(rtype)+"."+method.Name,
@@ -354,9 +336,8 @@ func (tracker *convTracker) addStructMethodsToObject(
 			)
 		}
 
-		if err := setTake(obj, method.Name, jsMethod); err != nil {
-			return err
-		}
+		b.key(method.Name)
+		b.addValue(jsMethod)
 	}
 
 	return nil
@@ -368,26 +349,17 @@ func (tracker *convTracker) arrayLikeToJS(
 	rval reflect.Value,
 	typeName string,
 ) (*Value, error) {
-	arr := rt.NewArray()
+	b := rt.newObjectBuilder()
 
 	for i := range rval.Len() {
-		elem := rval.Index(i)
-
-		jsElem, err := tracker.toJsValue(rt, elem.Interface())
-		if err != nil {
-			arr.Free()
+		if err := b.value(tracker, rval.Index(i)); err != nil {
+			b.release()
 
 			return nil, newGoToJsErr(typeName+": "+goTypeName(rval.Type()), err)
 		}
-
-		if err := setIndexTake(arr, uint32(i), jsElem); err != nil {
-			arr.Free()
-
-			return nil, err
-		}
 	}
 
-	return arr, nil
+	return b.build(true)
 }
 
 // toJsValue converts any Go value to a QuickJS Value using the conversion context.

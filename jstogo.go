@@ -74,6 +74,24 @@ func toGoValue(tracker *convTracker, input *Value, target reflect.Type) (result 
 	return result, err
 }
 
+// elemToGo is toGoValue for a property or element of the value being
+// converted, which is only valid during the conversion: *Value and Value
+// targets get a clone that the caller owns.
+func elemToGo(tracker *convTracker, input *Value, target reflect.Type) (any, error) {
+	switch target {
+	case valuePtrType:
+		return input.Clone(), nil
+	case valueType:
+		clone := input.Clone()
+		// The caller frees a copy, which the leak check cannot follow.
+		clone.untrack()
+
+		return *clone, nil
+	}
+
+	return toGoValue(tracker, input, target)
+}
+
 // jsNumberToGo converts JavaScript numbers to Go numeric types.
 func jsNumberToGo(input *Value, target reflect.Type) (result any, err error) {
 	defer func() {
@@ -234,13 +252,13 @@ func mapEntryToGo(
 	jsKey, jsValue *Value,
 	goKeyType, goValueType reflect.Type,
 ) (k, v reflect.Value, err error) {
-	goKeyFromJs, keyErr := toGoValue(tracker, jsKey, goKeyType)
+	goKeyFromJs, keyErr := elemToGo(tracker, jsKey, goKeyType)
 	if keyErr != nil {
 		return k, v, newJsToGoErr(jsKey, keyErr, "map key")
 	}
 
 	k = reflect.ValueOf(goKeyFromJs).Convert(goKeyType)
-	goValFromJs, valErr := toGoValue(tracker, jsValue, goValueType)
+	goValFromJs, valErr := elemToGo(tracker, jsValue, goValueType)
 
 	switch {
 	case valErr != nil:
@@ -385,7 +403,7 @@ func setFieldValue(tracker *convTracker, fieldValue reflect.Value, jsValue *Valu
 		return nil
 	}
 
-	converted, err := toGoValue(tracker, jsValue, field.Type)
+	converted, err := elemToGo(tracker, jsValue, field.Type)
 	if err != nil {
 		return newJsToGoErr(
 			jsValue, err,

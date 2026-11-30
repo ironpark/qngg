@@ -39,7 +39,9 @@ func (r *Runtime) SetAsyncFunc(name string, fn Function) error {
 // ToValue converts a Go value to a JavaScript value: numbers, strings,
 // booleans, nil, time.Time, []byte (as an ArrayBuffer), *big.Int (as a
 // BigInt), errors, slices, arrays, maps, structs (exported fields, using
-// json tags, and methods), functions and channels. A *Value is cloned.
+// json tags, and methods), functions and channels. A *Value is cloned. Map
+// keys and struct fields become own properties, as with JSON.parse: a
+// "__proto__" key does not change the object's prototype.
 func (r *Runtime) ToValue(v any) (*Value, error) {
 	jsVal, err := newConvTracker().toJsValue(r, v)
 	if err != nil {

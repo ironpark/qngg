@@ -115,8 +115,11 @@ type Runtime struct {
 	registry *proxyRegistry
 	released *releaseQueue
 	async    *asyncQueue
-	leaks    *leakTracker // nil unless leak checking is on
-	draining bool         // freeing the released queue
+	// contents of strings fetched in bulk, for Value.String
+	bulkStrs []string
+	builders []*objectBuilder // released, for reuse
+	leaks    *leakTracker     // nil unless leak checking is on
+	draining bool             // freeing the released queue
 	closed   bool
 }
 

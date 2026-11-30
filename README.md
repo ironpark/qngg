@@ -412,7 +412,9 @@ The compiler is the Go port of TypeScript 7, used through
 compiles each file on its own and strips types without checking them: a type
 error does not stop the code, a syntax error is thrown as a `SyntaxError`.
 Run `tsc --noEmit` to check types. Decorators and other syntax QuickJS-NG lacks
-are lowered to ES2023. Small files compile in well under a millisecond.
+are lowered to ES2023. Small files compile in well under a millisecond, and
+`Transform` keeps the output of the last 256 files, so runtimes loading the
+same code, such as those of a `Pool`, compile it once.
 Error locations refer to the compiled JavaScript, whose lines can differ from
 the TypeScript source. The compiler adds about 19 MB to binaries that import
 the package; others are not affected.
@@ -774,7 +776,7 @@ The [benchmarks](benchmarks) module runs the same workloads on QNGG,
 | New runtime, run `1 + 1`, close | 0.19 ms | **0.002 ms** | 0.49 ms |
 | Compute: 100,000 × recursive `factorial(10)` | 30 ms (25 ms with `DisableInterruption`) | 65 ms | **1.7 ms** |
 | 10,000 calls from JavaScript into a Go function | 4.2 ms typed, 2.8 ms as a `Function` | **2.7 ms** | 12.9 ms |
-| Go struct → JavaScript function → Go map | 10.6 µs | **4.2 µs** | 5.0 µs (through JSON) |
+| Go struct → JavaScript function → Go map | 5.7 µs | **4.1 µs** | 5.1 µs (through JSON) |
 
 - **v8go** is a JIT: by far the fastest at running JavaScript, but it needs cgo
   and a prebuilt V8 for each platform, and crossing between Go and V8 is costly.
@@ -783,8 +785,9 @@ The [benchmarks](benchmarks) module runs the same workloads on QNGG,
   QNGG, and its heap is the Go heap: scripts cannot be given a memory limit.
 - **QNGG** runs JavaScript twice as fast as goja, without cgo, and runs each
   script in a WebAssembly sandbox with its own memory limit, filesystem and
-  interruption. Each step across the sandbox boundary costs about 75 ns, which
-  is why converting objects property by property is its weak spot.
+  interruption. Each step across the sandbox boundary costs about 75 ns, so
+  QNGG converts each object or array in one step, with all its properties
+  and strings, rather than one step per property.
 
 The first runtime of a process compiles the QuickJS module to native code,
 which takes about 1.1 s on the machine above; later runtimes reuse it. Set
