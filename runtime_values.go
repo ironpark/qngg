@@ -191,7 +191,8 @@ func (r *Runtime) NewArrayBuffer(data []byte) *Value {
 const errorName = "Error"
 
 // NewError returns an Error whose message is err's message. An *Error
-// keeps its name, so it becomes a TypeError, RangeError and so on.
+// keeps its name, so it becomes a TypeError, RangeError and so on. An
+// InternalError cannot be caught by JavaScript: thrown, it ends the call.
 func (r *Runtime) NewError(err error) *Value {
 	name, message := errorName, err.Error()
 

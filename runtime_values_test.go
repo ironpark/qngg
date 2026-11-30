@@ -208,7 +208,6 @@ func TestContextErrorHandling(t *testing.T) {
 			{"type_error", &Error{Name: "TypeError", Message: "type error"}, "TypeError", "TypeError: type error"},
 			{"reference_error", &Error{Name: "ReferenceError", Message: "reference error"}, "ReferenceError", "ReferenceError: reference error"},
 			{"range_error", &Error{Name: "RangeError", Message: "range error"}, "RangeError", "RangeError: range error"},
-			{"internal_error", &Error{Name: "InternalError", Message: "internal error"}, "InternalError", "InternalError: internal error"},
 			{"custom_name", &Error{Name: "MyError", Message: "mine"}, "Error", "MyError: mine"},
 		}
 
@@ -227,6 +226,18 @@ func TestContextErrorHandling(t *testing.T) {
 				assert.True(t, caught.Bool(), "thrown error should be a %s", tc.wantType)
 			})
 		}
+
+		// QuickJS-NG does not let JavaScript catch an InternalError, which
+		// signals a broken engine state.
+		t.Run("internal_error", func(t *testing.T) {
+			noErr(ctx.SetFunc("fail", func(*FunctionCall) (*Value, error) {
+				return nil, &Error{Name: "InternalError", Message: "internal error"}
+			}))
+
+			_, err := ctx.Eval(context.Background(), "catch.js", "try { fail() } catch (e) { 'caught' }")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "InternalError: internal error")
+		})
 	})
 }
 

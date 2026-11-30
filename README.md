@@ -24,7 +24,7 @@ QNGG allows you to run JavaScript code safely and efficiently, with full support
 QNGG is a maintained fork of [fastschema/qjs](https://github.com/fastschema/qjs), which is no longer maintained. Compared to upstream it:
 
 - Runs QuickJS on **Wasmtime** instead of Wazero. Wasmtime's C API is called through [purego](https://github.com/ebitengine/purego) (a vendored port of [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)), so builds still need no cgo.
-- Tracks the latest **QuickJS-NG** release (currently v0.17.0), built with wasi-sdk 34.
+- Tracks the latest **QuickJS-NG** release (currently v0.18.0), built with wasi-sdk 34.
 - Requires **Go 1.27** and decodes JSON with `encoding/json/v2`.
 - Is **sandboxed by default**: no filesystem, no output and interruptible calls unless configured otherwise.
 - Has a smaller, redesigned API: one ownership rule for values, `context.Context` on every call that runs JavaScript, errors instead of silent failures and panics, and `Value.As[T]()` for conversions.
@@ -797,7 +797,7 @@ cd qngg
 # Install wasi-sdk 34 and binaryen 133, checked against pinned SHA-256 digests
 scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
 
-# Build the WebAssembly module (QuickJS-NG v0.17.0); verify-wasm instead also
+# Build the WebAssembly module (QuickJS-NG v0.18.0); verify-wasm instead also
 # checks that the result is the committed qjs.wasm. On macOS, commit modules
 # built with `make build-linux` (Docker), which CI reproduces.
 make build WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" WASM_OPT="$HOME/.local/qngg-toolchain/binaryen/bin/wasm-opt"
