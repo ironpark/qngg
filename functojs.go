@@ -100,7 +100,11 @@ func fastFuncToJS(rt *Runtime, v any) (rawFunction, bool) {
 		return fn, true
 	}
 
-	if fn, ok := fastNumericFunc(v); ok {
+	if fn, ok := fastIntFunc(v); ok {
+		return fn, true
+	}
+
+	if fn, ok := fastWideNumericFunc(v); ok {
 		return fn, true
 	}
 
@@ -173,7 +177,7 @@ func fastZeroArgFunc(rt *Runtime, v any) (rawFunction, bool) {
 	return nil, false
 }
 
-func fastNumericFunc(v any) (rawFunction, bool) {
+func fastIntFunc(v any) (rawFunction, bool) {
 	switch fn := v.(type) {
 	case func(int) int:
 		if fn == nil {
@@ -231,7 +235,13 @@ func fastNumericFunc(v any) (rawFunction, bool) {
 
 			return int64Raw(int64(res)), nil
 		}, true
+	}
 
+	return nil, false
+}
+
+func fastWideNumericFunc(v any) (rawFunction, bool) {
+	switch fn := v.(type) {
 	case func(int64, int64) int64:
 		if fn == nil {
 			return nil, true

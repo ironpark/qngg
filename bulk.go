@@ -98,6 +98,7 @@ func (r *Runtime) freeRefs(n int, ref func(i int) uint64) {
 	}
 
 	count := 0
+
 	for i := range n {
 		if hasRefCount(ref(i)) {
 			count++
@@ -182,6 +183,7 @@ func (b *objectBuilder) value(tracker *convTracker, rv reflect.Value) error {
 		}
 
 		s := rv.String()
+
 		b.data = append(b.data, recordString)
 		b.data = binary.LittleEndian.AppendUint32(b.data, uint32(len(s)))
 		b.data = append(b.data, s...)

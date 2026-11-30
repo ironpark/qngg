@@ -84,9 +84,13 @@ func TestAsync(t *testing.T) {
 
 		v := evalAsync(t, rt, `
 			let ticks = 0;
-			const id = setInterval(() => { if (++ticks === 3) release(); }, 1);
+			const id = setInterval(() => {
+				if (++ticks === 3) {
+					clearInterval(id);
+					release();
+				}
+			}, 1);
 			const result = await wait();
-			clearInterval(id);
 			result + ' after ' + ticks;
 		`)
 		assert.Equal(t, "released after 3", v.String())

@@ -70,7 +70,7 @@ func (r *Runtime) hostLoadModule(name, nameLen uint32) (uint64, error) {
 		ctx = context.Background()
 	}
 
-	src, err := runModuleLoader(loader, ctx, string(r.view(name, nameLen)))
+	src, err := runModuleLoader(ctx, loader, string(r.view(name, nameLen)))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && (r.config.CWD != "" || r.config.FS != nil) {
 			return jsUndefined, nil
@@ -83,8 +83,8 @@ func (r *Runtime) hostLoadModule(name, nameLen uint32) (uint64, error) {
 }
 
 func runModuleLoader(
-	loader func(ctx context.Context, name string) (string, error),
 	ctx context.Context,
+	loader func(ctx context.Context, name string) (string, error),
 	name string,
 ) (src string, err error) {
 	defer func() {

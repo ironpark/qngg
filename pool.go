@@ -45,6 +45,7 @@ func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOp
 	}
 
 	var cfg poolConfig
+
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -103,12 +104,36 @@ func (p *Pool) DoAs[T any](ctx context.Context, fn func(ctx context.Context, rt 
 
 	err := p.Do(ctx, func(ctx context.Context, rt *Runtime) error {
 		var fnErr error
+
 		out, fnErr = fn(ctx, rt)
 
 		return fnErr
 	})
 
 	return out, err
+}
+
+// Close closes the idle runtimes. Runtimes in use are closed when their Do
+// returns.
+func (p *Pool) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+
+		return nil
+	}
+
+	idle := p.idle
+	p.idle, p.closed = nil, true
+	close(p.done)
+	p.mu.Unlock()
+
+	errs := make([]error, 0, len(idle))
+	for _, rt := range idle {
+		errs = append(errs, rt.Close())
+	}
+
+	return errors.Join(errs...)
 }
 
 func (p *Pool) acquire(ctx context.Context) error {
@@ -127,28 +152,6 @@ func (p *Pool) acquire(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("context done waiting for pool: %w", context.Cause(ctx))
 	}
-}
-
-// Close closes the idle runtimes. Runtimes in use are closed when their Do
-// returns.
-func (p *Pool) Close() error {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-
-		return nil
-	}
-	idle := p.idle
-	p.idle, p.closed = nil, true
-	close(p.done)
-	p.mu.Unlock()
-
-	errs := make([]error, 0, len(idle))
-	for _, rt := range idle {
-		errs = append(errs, rt.Close())
-	}
-
-	return errors.Join(errs...)
 }
 
 func (p *Pool) get() (*Runtime, error) {

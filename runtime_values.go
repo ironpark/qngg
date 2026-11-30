@@ -304,14 +304,3 @@ func setTake(obj *Value, name string, val *Value) error {
 
 	return obj.setProp(name, val.take(), false)
 }
-
-// setIndexTake is setTake for array elements.
-func setIndexTake(obj *Value, i uint32, val *Value) error {
-	if err := checkAll(obj, val); err != nil {
-		val.Free()
-
-		return err
-	}
-
-	return obj.setIndex(i, val.take(), false)
-}

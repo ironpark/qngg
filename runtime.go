@@ -229,6 +229,7 @@ func (r *Runtime) MemoryUsage() MemoryUsage {
 	}
 
 	const numFields = 11
+
 	buf := r.alloc(numFields * 8)
 	defer r.drop(buf)
 

@@ -83,7 +83,9 @@ func (c *lru) get(key string) (string, bool) {
 
 	c.order.MoveToFront(e)
 
-	return e.Value.(*lruEntry).value, true
+	entry, _ := e.Value.(*lruEntry)
+
+	return entry.value, true
 }
 
 func (c *lru) add(key, value string) {
@@ -101,7 +103,10 @@ func (c *lru) add(key, value string) {
 	if c.order.Len() > c.size {
 		oldest := c.order.Back()
 		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(*lruEntry).key)
+
+		if entry, ok := oldest.Value.(*lruEntry); ok {
+			delete(c.entries, entry.key)
+		}
 	}
 }
 

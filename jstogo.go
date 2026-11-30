@@ -503,7 +503,7 @@ func createJsFunctionHandler(
 	argStart := 0
 
 	if fnType.NumIn() > 0 && fnType.In(0) == contextType {
-		if c, ok := args[0].Interface().(context.Context); ok && c != nil {
+		if c, ok := reflect.TypeAssert[context.Context](args[0]); ok && c != nil {
 			ctx = c
 		}
 
