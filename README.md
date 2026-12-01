@@ -15,6 +15,10 @@
   </a>
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.ko.md">한국어</a>
+</p>
+
 QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (v0.18.0) and [Wasmtime](https://wasmtime.dev/). It runs modern ES2023 JavaScript (and optional TypeScript) inside isolated WebAssembly instances with sub-millisecond startup, context-based interruption, and rich Go–JS interoperability.
 
 > Coming from `fastschema/qjs`? See [About This Fork](#about-this-fork) and the [migration guide](docs/migration.md).
