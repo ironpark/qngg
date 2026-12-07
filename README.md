@@ -32,6 +32,7 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
 - **Fast startup & snapshots**: a new runtime starts in well under a millisecond, `Snapshot.New` clones preloaded JavaScript heaps into isolated runtimes in ~0.22 ms, and `Runtime.Restore` resets an existing runtime in place in **~32 µs** (~31,000 isolated resets/sec).
+- **Pure-Go AOT compilation (`aot` package)**: translates numeric and TypedArray JavaScript functions from QuickJS-NG bytecode directly into Core WebAssembly compiled by Wasmtime Cranelift (**12×–64× faster compute**, zero external toolchains, automatic fallback to QuickJS for unsupported functions).
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
@@ -79,7 +80,7 @@ func main() {
 - [Core Concepts](#core-concepts) — [Values and Memory](#values-and-memory), [Errors](#errors), [Timeouts and Cancellation](#timeouts-and-cancellation)
 - [Go-JS Interoperability](#go-js-interoperability) — [Go Functions](#go-functions), [Calling JavaScript from Go](#calling-javascript-from-go), [Type Conversions](#type-conversions), [ProxyValue](#proxyvalue)
 - [Async and Concurrency](#async-and-concurrency) — [Async Operations](#async-operations), [Runtime Pool](#runtime-pool)
-- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation), [Runtime Snapshots](#runtime-snapshots)
+- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation), [Runtime Snapshots](#runtime-snapshots), [AOT Compilation](#aot-compilation)
 - [API Reference](#api-reference) — [Core Types](#core-types), [Key Methods](#key-methods), [Configuration](#configuration)
 - [Performance](#performance) — [Compared with goja and v8go](#compared-with-goja-and-v8go), [Optimization Tips](#optimization-tips)
 - [Architecture and Security](#architecture-and-security) — [Architecture](#architecture), [Security](#security), [Wasmtime Native Library](#wasmtime-native-library), [Verifying the Binaries](#verifying-the-binaries)
@@ -665,6 +666,70 @@ Behavior and constraints:
 - **Pure JS state only**: `Snapshot()` runs QuickJS GC, flushes buffered stdio, and resets WASI preopen state before capturing memory. It returns an error if JavaScript is currently executing, if async promises are pending, or if Go functions or `ProxyValue`s remain reachable in JavaScript — register Go bindings on each restored runtime instead.
 - **Performance**: for a 125 KB bundle defining 2,000 functions (Apple M5 Ultra), fresh `New` + `Eval` takes ~3.8 ms and `EvalBytecode` takes ~0.95 ms, whereas `snap.New` takes **~0.22 ms** (~17× faster) and in-place `rt.Restore(snap)` / `Pool` with `WithSnapshotReset()` takes **~32 µs** (~119× faster than fresh `Eval`, ~30× faster than bytecode).
 
+### AOT Compilation
+
+For CPU-bound JavaScript functions (math kernels, pricing formulas, scoring rules, signal/array processing), the `github.com/ironpark/qngg/aot` package compiles supported functions directly from QuickJS-NG bytecode into Core WebAssembly in pure Go and executes them at native speed via Wasmtime's Cranelift compiler — with zero external toolchains (`CGO_ENABLED=0` compatible). Unsupported functions automatically stay on QuickJS.
+
+```go
+import (
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
+)
+
+const src = `
+function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
+function dot(a, b) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+	return s;
+}
+function greet(name) { return "hello " + name; } // automatically stays on QuickJS
+`
+
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{
+	CacheDir: cacheDir, // optional on-disk Wasmtime cache
+})
+if err != nil {
+	return err
+}
+
+inst, err := mod.Instantiate()
+if err != nil {
+	return err
+}
+defer inst.Close()
+
+// Call directly from Go (0 allocations for numeric calls):
+f, err := inst.Call(ctx, "factorial", 10)                       // 3628800
+d, err := inst.CallWith(ctx, "dot", []float64{1, 2}, []float64{3, 4}) // 11
+
+// Or attach to a Runtime so JS calls run AOT where supported and fall back otherwise:
+if v, err := rt.Eval(ctx, "kernels.js", src); err != nil {
+	return err
+} else {
+	v.Free()
+}
+if err := inst.Attach(rt); err != nil {
+	return err
+}
+```
+
+Supported subset and behavior:
+- **Expressions & control flow**: IEEE 754 `number` arithmetic, bitwise ops, comparisons, `**`, `Infinity`/`NaN`, `if`/`else`, `for`/`while`, recursion and mutual recursion, top-level numeric `const` globals, and ES modules (`aot.Config{AsModule: true}`).
+- **`Math.*`**: native Wasm ops (`sqrt`, `floor`, `ceil`, `trunc`, `abs`, `min`, `max`, `imul`, `clz32`), host-imported ops (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `pow`, `hypot`, `cbrt`, `round`, `sign`), and `Math` constants (`PI`, `E`, `LN2`, `LN10`, `SQRT2`, `SQRT1_2`, `LOG2E`, `LOG10E`).
+- **TypedArrays & slices**: function-local `Uint8Array`, `Int32Array`, `Float64Array` (bump-allocated and reclaimed on return), plus external `[]float64` / `Float64Array` parameters via `CallWith` and `Attach` (in-place mutations are written back to the caller).
+- **Interruption & caching**: respects `context.Context` cancellation via Wasmtime epoch interruption (returning `qngg.ErrInterrupted`; disable with `DisableInterruption: true` for peak throughput), and caches compiled native modules on disk with `Config.CacheDir`.
+- **Automatic fallback**: inspect `mod.CompiledFunctions()` and `mod.SkippedFunctions()`; unsupported functions (strings, objects, closures over mutable outer state, exceptions, `async`) are skipped cleanly and keep running on QuickJS.
+
+AOT vs. QuickJS interpreter (`go test -bench BenchmarkAOTVsInterpreter ./aot`, Apple M5 Ultra):
+
+| Workload | QNGG (QuickJS) | `aot` (interruptible) | `aot` (`DisableInterruption`) | Speedup |
+| --- | --- | --- | --- | --- |
+| `Factorial` (1,000 × 1,000 recursive) | 25.5 ms | 1.49 ms | **1.08 ms** | **17× – 24×** |
+| `Sieve100k` (`Uint8Array` prime sieve) | 6.56 ms | 0.56 ms | **0.36 ms** | **12× – 18×** |
+| `Fib30` (recursive Fibonacci) | 86.9 ms | 4.19 ms | **4.19 ms** | **21×** |
+| `FloatMath100k` (`Math.sqrt`/`floor`/`trunc`) | 8.01 ms | 0.32 ms | **0.125 ms** | **25× – 64×** |
+
 ---
 
 ## API Reference
@@ -796,6 +861,7 @@ cd benchmarks && go test -bench . -count 8
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
 5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
 6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless you specifically need Wasmtime epoch interruption (`StrictInterruption: true`) for long-running C built-ins.
+7. **AOT-compile numeric/TypedArray hotspots** with the [`aot` package](#aot-compilation) to reach 12×–64× faster native Wasmtime execution while leaving dynamic JS functions on QuickJS.
 
 ---
 

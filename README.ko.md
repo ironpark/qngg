@@ -32,6 +32,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0)와 [Wasmtim
 - **Go–JS 상호운용**: 구조체, 맵, 슬라이스, 함수, 채널을 양방향으로 변환하거나, `ProxyValue`로 Go 값을 복사 없이 참조 전달할 수 있습니다.
 - **No cgo**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)와 [purego](https://github.com/ebitengine/purego)를 통해 런타임에 Wasmtime을 로드하므로 `CGO_ENABLED=0` 빌드와 C 툴체인 없는 크로스 컴파일을 지원합니다.
 - **빠른 기동 속도 및 스냅샷**: 새 런타임 생성이 1ms 미만이며, `Snapshot.New`로 사전 로드된 JS 힙을 ~0.22ms 만에 격리 복원하거나 `Runtime.Restore`로 기존 런타임을 **~32µs** 만에 제자리 리셋(초당 ~31,000회)할 수 있습니다.
+- **순수 Go AOT 컴파일(`aot` 패키지)**: 수치·TypedArray 연산 JavaScript 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 직접 변환해 Wasmtime Cranelift로 네이티브 속도로 실행합니다(**연산 12배~64배 가속**, 외부 툴체인 불필요, 미지원 함수는 QuickJS로 자동 폴백).
 
 플러그인 시스템, 사용자 정의 규칙·수식 엔진, 템플릿 처리, 신뢰할 수 없는 코드 실행 등에 적합합니다.
 
@@ -79,7 +80,7 @@ func main() {
 - [핵심 개념](#핵심-개념) — [값과 메모리](#값과-메모리), [에러 처리](#에러-처리), [타임아웃과 취소](#타임아웃과-취소)
 - [Go-JS 상호운용](#go-js-상호운용) — [Go 함수 등록](#go-함수-등록), [Go에서 JavaScript 호출](#go에서-javascript-호출), [타입 변환](#타입-변환), [ProxyValue](#proxyvalue)
 - [비동기와 동시성](#비동기와-동시성) — [비동기 작업](#비동기-작업), [런타임 풀](#런타임-풀)
-- [모듈, TypeScript, 파일시스템](#모듈-typescript-파일시스템) — [ES 모듈](#es-모듈), [TypeScript](#typescript), [가상 파일시스템](#가상-파일시스템), [바이트코드 컴파일](#바이트코드-컴파일), [런타임 스냅샷](#런타임-스냅샷)
+- [모듈, TypeScript, 파일시스템](#모듈-typescript-파일시스템) — [ES 모듈](#es-모듈), [TypeScript](#typescript), [가상 파일시스템](#가상-파일시스템), [바이트코드 컴파일](#바이트코드-컴파일), [런타임 스냅샷](#런타임-스냅샷), [AOT 컴파일](#aot-컴파일)
 - [API 레퍼런스](#api-레퍼런스) — [핵심 타입](#핵심-타입), [주요 메서드](#주요-메서드), [설정 옵션](#설정-옵션)
 - [성능](#성능) — [goja 및 v8go와의 비교](#goja-및-v8go와의-비교), [최적화 팁](#최적화-팁)
 - [아키텍처와 보안](#아키텍처와-보안) — [아키텍처](#아키텍처), [보안](#보안), [Wasmtime 네이티브 라이브러리](#wasmtime-네이티브-라이브러리), [바이너리 검증](#바이너리-검증)
@@ -664,6 +665,70 @@ pool, err := qngg.NewPool(
 - **순수 JS 상태만 캡처**: `Snapshot()`은 메모리 캡처 전 QuickJS GC 실행, 버퍼링된 stdio 플러시, WASI preopen 상태 리셋을 수행합니다. JavaScript 실행 중이거나, 대기 중인 비동기 프로미스가 있거나, GC 후에도 도달 가능한 Go 함수/`ProxyValue`가 남아 있으면 에러를 반환합니다. Go 바인딩은 복원된 각 런타임에 등록하세요.
 - **성능**: 함수 2,000개를 정의하는 125 KB 번들 기준(Apple M5 Ultra), 매번 `New` + `Eval` 시 약 3.8 ms, `EvalBytecode` 시 약 0.95 ms가 걸리는 반면 `snap.New`는 **약 0.22 ms**(약 17배 빠름), 제자리 `rt.Restore(snap)` 및 `WithSnapshotReset()` 풀은 **약 32 µs**(`Eval` 대비 약 119배, 바이트코드 대비 약 30배 빠름)가 소요됩니다.
 
+### AOT 컴파일
+
+CPU 집약적인 JavaScript 함수(수학 커널, 가격·수식 엔진, 스코어링 규칙, 배열·신호 처리 등)는 `github.com/ironpark/qngg/aot` 패키지를 통해 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 직접 컴파일하고 Wasmtime Cranelift로 네이티브 속도로 실행할 수 있습니다. 외부 툴체인이 전혀 필요 없고(`CGO_ENABLED=0` 호환), 지원되지 않는 함수는 자동으로 QuickJS 인터프리터에서 계속 실행됩니다.
+
+```go
+import (
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
+)
+
+const src = `
+function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
+function dot(a, b) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+	return s;
+}
+function greet(name) { return "hello " + name; } // 자동으로 QuickJS에서 실행
+`
+
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{
+	CacheDir: cacheDir, // 선택적 Wasmtime 디스크 캐시
+})
+if err != nil {
+	return err
+}
+
+inst, err := mod.Instantiate()
+if err != nil {
+	return err
+}
+defer inst.Close()
+
+// Go에서 직접 호출 (수치 호출은 0 alloc):
+f, err := inst.Call(ctx, "factorial", 10)                             // 3628800
+d, err := inst.CallWith(ctx, "dot", []float64{1, 2}, []float64{3, 4}) // 11
+
+// 또는 Runtime에 연결해 지원 함수는 AOT로, 나머지는 QuickJS로 하이브리드 실행:
+if v, err := rt.Eval(ctx, "kernels.js", src); err != nil {
+	return err
+} else {
+	v.Free()
+}
+if err := inst.Attach(rt); err != nil {
+	return err
+}
+```
+
+지원 범위 및 동작:
+- **표현식 및 제어 흐름**: IEEE 754 `number` 산술·비트·비교 연산, `**`, `Infinity`/`NaN`, `if`/`else`, `for`/`while`, 재귀 및 상호 재귀, 최상위 숫자 `const` 전역 변수, ES 모듈(`aot.Config{AsModule: true}`).
+- **`Math.*`**: 네이티브 Wasm 연산(`sqrt`, `floor`, `ceil`, `trunc`, `abs`, `min`, `max`, `imul`, `clz32`), 호스트 임포트 연산(`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `pow`, `hypot`, `cbrt`, `round`, `sign`), `Math` 상수(`PI`, `E`, `LN2`, `LN10`, `SQRT2`, `SQRT1_2`, `LOG2E`, `LOG10E`).
+- **TypedArray 및 슬라이스**: 함수 내부 `Uint8Array`, `Int32Array`, `Float64Array`(bump 할당 후 반환 시 회수), 그리고 `CallWith`·`Attach`를 통한 외부 `[]float64` / `Float64Array` 인자 전달(제자리 수정 내용은 호출자 배열에 자동 반영).
+- **실행 중단 및 캐싱**: Wasmtime epoch 인터럽션으로 `context.Context` 취소를 지원(`qngg.ErrInterrupted` 반환, 최고 성능이 필요하면 `DisableInterruption: true`), `Config.CacheDir`로 컴파일된 네이티브 모듈을 디스크에 캐싱.
+- **자동 폴백**: `mod.CompiledFunctions()`와 `mod.SkippedFunctions()`로 결과를 확인할 수 있으며, 문자열·객체·가변 클로저·예외·`async` 등 미지원 함수는 안전하게 건너뛰어 QuickJS에서 실행됩니다.
+
+AOT vs. QuickJS 인터프리터(`go test -bench BenchmarkAOTVsInterpreter ./aot`, Apple M5 Ultra):
+
+| 워크로드 | QNGG (QuickJS) | `aot` (중단 가능) | `aot` (`DisableInterruption`) | 속도 향상 |
+| --- | --- | --- | --- | --- |
+| `Factorial` (재귀 1,000 × 1,000회) | 25.5 ms | 1.49 ms | **1.08 ms** | **17배 – 24배** |
+| `Sieve100k` (`Uint8Array` 소수 체) | 6.56 ms | 0.56 ms | **0.36 ms** | **12배 – 18배** |
+| `Fib30` (재귀 피보나치) | 86.9 ms | 4.19 ms | **4.19 ms** | **21배** |
+| `FloatMath100k` (`Math.sqrt`/`floor`/`trunc`) | 8.01 ms | 0.32 ms | **0.125 ms** | **25배 – 64배** |
+
 ---
 
 ## API 레퍼런스
@@ -795,6 +860,7 @@ cd benchmarks && go test -bench . -count 8
 4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
 5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
 6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하고, 초대형 C 내장 루프까지 중단해야 할 때만 `StrictInterruption: true`를 사용하세요.
+7. **수치·TypedArray 연산 핫스팟은 [`aot` 패키지](#aot-컴파일)로 AOT 컴파일**하면 동적 JS 함수는 QuickJS에 유지하면서 12배~64배 빠른 Wasmtime 네이티브 속도를 얻을 수 있습니다.
 
 ---
 
