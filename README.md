@@ -31,7 +31,7 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **Interruptible execution**: cancel a `context.Context` or set a deadline to stop runaway scripts — even infinite loops like `for (;;) {}`.
 - **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
-- **Fast startup**: a new runtime starts in well under a millisecond, making per-request or per-tenant isolation practical.
+- **Fast startup & snapshots**: a new runtime starts in well under a millisecond, and `Runtime.Snapshot` clones preloaded JavaScript heaps into isolated runtimes in ~0.3 ms without re-parsing or re-running initialization code.
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
@@ -79,7 +79,7 @@ func main() {
 - [Core Concepts](#core-concepts) — [Values and Memory](#values-and-memory), [Errors](#errors), [Timeouts and Cancellation](#timeouts-and-cancellation)
 - [Go-JS Interoperability](#go-js-interoperability) — [Go Functions](#go-functions), [Calling JavaScript from Go](#calling-javascript-from-go), [Type Conversions](#type-conversions), [ProxyValue](#proxyvalue)
 - [Async and Concurrency](#async-and-concurrency) — [Async Operations](#async-operations), [Runtime Pool](#runtime-pool)
-- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation)
+- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation), [Runtime Snapshots](#runtime-snapshots)
 - [API Reference](#api-reference) — [Core Types](#core-types), [Key Methods](#key-methods), [Configuration](#configuration)
 - [Performance](#performance) — [Compared with goja and v8go](#compared-with-goja-and-v8go), [Optimization Tips](#optimization-tips)
 - [Architecture and Security](#architecture-and-security) — [Architecture](#architecture), [Security](#security), [Wasmtime Native Library](#wasmtime-native-library), [Verifying the Binaries](#verifying-the-binaries)
@@ -602,6 +602,64 @@ result, err := other.EvalBytecode(ctx, bytecode)
 
 Pass `qngg.AsModule()` to both `Compile` and `EvalBytecode` for ES modules, or register module bytecode with `LoadModuleBytecode`.
 
+### Runtime Snapshots
+
+When each request needs a fresh, isolated runtime with a preloaded JavaScript library or module graph, capture an in-memory `Snapshot` once and restore it into new runtimes without re-parsing or re-running initialization code:
+
+```go
+// Initialize your JS bundle once and take an immutable snapshot.
+base, err := qngg.New(qngg.Config{})
+if err != nil {
+	return err
+}
+
+v, err := base.Eval(ctx, "bundle.js", `
+	globalThis.count = 0;
+	globalThis.greet = (name) => {
+		globalThis.count++;
+		return prefix() + " " + name + " (#" + globalThis.count + ")";
+	};
+`)
+if err != nil {
+	return err
+}
+v.Free()
+
+snap, err := base.Snapshot()
+if err != nil {
+	return err
+}
+base.Close()
+
+// Restore an isolated runtime per request and attach request-specific Go bindings.
+rt, err := snap.New(qngg.Config{MemoryLimit: 16 << 20})
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+if err := rt.Set("prefix", func() string { return "[TenantA]" }); err != nil {
+	return err
+}
+
+msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
+// msg == "[TenantA] Alice (#1)"
+```
+
+`Snapshot` also plugs directly into `Config.Snapshot` for `qngg.New` and `qngg.NewPool`, so pool workers restore from the snapshot automatically (including when replacing an interrupted runtime):
+
+```go
+pool, err := qngg.NewPool(8, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	return rt.Set("prefix", func() string { return "[Worker]" })
+})
+```
+
+Behavior and constraints:
+- **Concurrency & isolation**: a `Snapshot` is immutable and safe to restore concurrently from multiple goroutines. Each restored runtime gets its own linear memory copy; mutations never leak across runtimes, and the original runtime remains usable after `Snapshot()`.
+- **Per-runtime configuration**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `LeakCheck`, and any non-zero `MemoryLimit`, `MaxStackSize`, or `GCThreshold` apply independently to each restored runtime.
+- **Pure JS state only**: `Snapshot()` runs QuickJS GC, flushes buffered stdio, and resets WASI preopen state before capturing memory. It returns an error if JavaScript is currently executing, if async promises are pending, or if Go functions or `ProxyValue`s remain reachable in JavaScript — register Go bindings on each restored runtime instead.
+- **Performance**: for a 125 KB bundle defining 2,000 functions (Apple M5 Ultra), fresh `New` + `Eval` takes ~4.5 ms and `EvalBytecode` takes ~1.16 ms, whereas `snap.New` restores the full initialized heap, runs a call, and closes in **~0.30 ms** (~15× faster than fresh `Eval`, ~3.8× faster than bytecode).
+
 ---
 
 ## API Reference
@@ -617,7 +675,8 @@ See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete gener
 | `Function` / `FunctionCall` | Go callback callable from JavaScript and its invocation context. |
 | `Error` | JavaScript exception returned by calls or thrown from Go callbacks. |
 | `Pool` | Concurrency-safe pool of runtimes. |
-| `Config` | Configuration options passed to `qngg.New` and `qngg.NewPool`. |
+| `Snapshot` | Immutable, concurrency-safe capture of a runtime's initialized JS state for fast isolated restores. |
+| `Config` | Configuration options passed to `qngg.New`, `qngg.NewPool`, and `Snapshot.New`. |
 
 ### Key Methods
 
@@ -643,6 +702,7 @@ rt.ToValue(goValue)                            // Convert Go value to JS *Value
 rt.NewString(s), rt.NewObject(), rt.NewProxyValue(v), ...
 rt.Global()                                    // Global object (owned by the runtime)
 rt.GC(), rt.MemoryUsage()                      // Trigger QuickJS GC / inspect heap usage
+rt.Snapshot()                                  // Capture initialized JS state as an immutable Snapshot
 rt.UnfreedValues()                             // Live unfreed values (when LeakCheck is on)
 
 // Value
@@ -657,11 +717,15 @@ v.IsObject(), v.IsArray(), v.IsFunction(), v.Type(), ...
 v.Clone()                                      // New owned reference to the same value
 v.Free()                                       // Release the value
 
-// Pool
+// Pool & Snapshot
 pool, err := qngg.NewPool(size, config, setup, qngg.WithMaxActive(limit))
 pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
 out, err := pool.DoAs[T](ctx, func(ctx context.Context, rt *qngg.Runtime) (T, error) { ... })
 pool.Close()
+
+snap, err := rt.Snapshot()                     // Capture initialized JS state
+restored, err := snap.New(qngg.Config{})       // Restore into a fresh isolated Runtime
+snap.Size()                                    // Captured linear memory size in bytes
 ```
 
 ### Configuration
@@ -682,6 +746,7 @@ type Config struct {
 	CacheDir            string    // On-disk cache directory for the compiled QuickJS Wasm module
 	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
 	LeakCheck           bool      // Record value allocation sites and report leaks on Close
+	Snapshot            *Snapshot // Restore initialized JS state from a Runtime.Snapshot
 }
 ```
 
@@ -719,10 +784,11 @@ cd benchmarks && go test -bench . -count 8
 ### Optimization Tips
 
 1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
-2. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
-3. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
-4. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
-5. **Set `DisableInterruption`** only for trusted, compute-heavy scripts where ~30% extra throughput matters.
+2. **Use `Runtime.Snapshot`** when you need strict per-request isolation with preloaded JS libraries (~15× faster than re-evaluating a bundle per runtime).
+3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
+4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
+5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
+6. **Set `DisableInterruption`** only for trusted, compute-heavy scripts where ~30% extra throughput matters.
 
 ---
 

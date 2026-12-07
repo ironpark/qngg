@@ -98,6 +98,14 @@ type Config struct {
 	// environment variable turns it on for every runtime.
 	LeakCheck bool
 
+	// Snapshot, if set, restores the new runtime from a previously captured
+	// Runtime.Snapshot instead of initializing a fresh JavaScript context.
+	// CWD, FS, Stdout, Stderr, Transform, ModuleLoader, DisableInterruption,
+	// LeakCheck, and any non-zero MemoryLimit, MaxStackSize, or GCThreshold
+	// apply to the restored runtime independently of the runtime the snapshot
+	// was taken from.
+	Snapshot *Snapshot
+
 	// quickJSWasm replaces the embedded QuickJS build, for tests.
 	quickJSWasm []byte
 }
@@ -154,9 +162,9 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to load wasmtime: %w", err)
 	}
 
-	qjsBytes, hash := wasmBytes, embeddedHash()
-	if len(config.quickJSWasm) > 0 {
-		qjsBytes, hash = config.quickJSWasm, hashBytes(config.quickJSWasm)
+	qjsBytes, hash, err := resolveWasmBytes(config)
+	if err != nil {
+		return nil, err
 	}
 
 	engine, module, err := getCompiledModule(
@@ -186,7 +194,15 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, err
 	}
 
-	runtime.initializeRuntime()
+	if config.Snapshot != nil {
+		if err := runtime.restoreSnapshot(config.Snapshot); err != nil {
+			runtime.release()
+
+			return nil, err
+		}
+	} else {
+		runtime.initializeRuntime()
+	}
 
 	return runtime, nil
 }

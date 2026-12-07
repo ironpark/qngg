@@ -31,7 +31,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0)와 [Wasmtim
 - **중단 가능한 실행**: `context.Context` 취소나 데드라인으로 `for (;;) {}` 같은 무한 루프를 포함해 폭주하는 스크립트를 즉시 중단할 수 있습니다.
 - **Go–JS 상호운용**: 구조체, 맵, 슬라이스, 함수, 채널을 양방향으로 변환하거나, `ProxyValue`로 Go 값을 복사 없이 참조 전달할 수 있습니다.
 - **No cgo**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)와 [purego](https://github.com/ebitengine/purego)를 통해 런타임에 Wasmtime을 로드하므로 `CGO_ENABLED=0` 빌드와 C 툴체인 없는 크로스 컴파일을 지원합니다.
-- **빠른 기동 속도**: 새 런타임 생성이 1ms 미만으로, 요청별·테넌트별 격리 인스턴스 생성이 실용적입니다.
+- **빠른 기동 속도 및 스냅샷**: 새 런타임 생성이 1ms 미만이며, `Runtime.Snapshot`을 사용하면 사전 로드된 JavaScript 힙 상태를 파싱·초기화 없이 ~0.3ms 만에 격리된 새 런타임으로 복제할 수 있습니다.
 
 플러그인 시스템, 사용자 정의 규칙·수식 엔진, 템플릿 처리, 신뢰할 수 없는 코드 실행 등에 적합합니다.
 
@@ -79,7 +79,7 @@ func main() {
 - [핵심 개념](#핵심-개념) — [값과 메모리](#값과-메모리), [에러 처리](#에러-처리), [타임아웃과 취소](#타임아웃과-취소)
 - [Go-JS 상호운용](#go-js-상호운용) — [Go 함수 등록](#go-함수-등록), [Go에서 JavaScript 호출](#go에서-javascript-호출), [타입 변환](#타입-변환), [ProxyValue](#proxyvalue)
 - [비동기와 동시성](#비동기와-동시성) — [비동기 작업](#비동기-작업), [런타임 풀](#런타임-풀)
-- [모듈, TypeScript, 파일시스템](#모듈-typescript-파일시스템) — [ES 모듈](#es-모듈), [TypeScript](#typescript), [가상 파일시스템](#가상-파일시스템), [바이트코드 컴파일](#바이트코드-컴파일)
+- [모듈, TypeScript, 파일시스템](#모듈-typescript-파일시스템) — [ES 모듈](#es-모듈), [TypeScript](#typescript), [가상 파일시스템](#가상-파일시스템), [바이트코드 컴파일](#바이트코드-컴파일), [런타임 스냅샷](#런타임-스냅샷)
 - [API 레퍼런스](#api-레퍼런스) — [핵심 타입](#핵심-타입), [주요 메서드](#주요-메서드), [설정 옵션](#설정-옵션)
 - [성능](#성능) — [goja 및 v8go와의 비교](#goja-및-v8go와의-비교), [최적화 팁](#최적화-팁)
 - [아키텍처와 보안](#아키텍처와-보안) — [아키텍처](#아키텍처), [보안](#보안), [Wasmtime 네이티브 라이브러리](#wasmtime-네이티브-라이브러리), [바이너리 검증](#바이너리-검증)
@@ -601,6 +601,64 @@ result, err := other.EvalBytecode(ctx, bytecode)
 
 ES 모듈은 `Compile`과 `EvalBytecode` 양쪽에 `qngg.AsModule()`을 전달하거나, `LoadModuleBytecode`로 모듈 바이트코드를 등록하세요.
 
+### 런타임 스냅샷
+
+요청마다 큰 JavaScript 라이브러리나 모듈 그래프가 미리 로드된 **완전 격리 런타임**이 필요할 때, 초기화된 상태를 인메모리 `Snapshot`으로 한 번 캡처해 두고 파싱·초기화 없이 새 런타임으로 즉시 복원할 수 있습니다:
+
+```go
+// JS 번들을 한 번 초기화하고 불변 스냅샷을 캡처합니다.
+base, err := qngg.New(qngg.Config{})
+if err != nil {
+	return err
+}
+
+v, err := base.Eval(ctx, "bundle.js", `
+	globalThis.count = 0;
+	globalThis.greet = (name) => {
+		globalThis.count++;
+		return prefix() + " " + name + " (#" + globalThis.count + ")";
+	};
+`)
+if err != nil {
+	return err
+}
+v.Free()
+
+snap, err := base.Snapshot()
+if err != nil {
+	return err
+}
+base.Close()
+
+// 요청마다 격리된 런타임을 복원하고 요청별 Go 바인딩을 등록합니다.
+rt, err := snap.New(qngg.Config{MemoryLimit: 16 << 20})
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+if err := rt.Set("prefix", func() string { return "[TenantA]" }); err != nil {
+	return err
+}
+
+msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
+// msg == "[TenantA] Alice (#1)"
+```
+
+`Snapshot`은 `qngg.New`와 `qngg.NewPool`의 `Config.Snapshot`에 그대로 전달할 수 있어, 풀 워커를 새로 생성하거나 중단된 런타임을 교체할 때도 자동으로 스냅샷에서 복원됩니다:
+
+```go
+pool, err := qngg.NewPool(8, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	return rt.Set("prefix", func() string { return "[Worker]" })
+})
+```
+
+동작 및 제약 사항:
+- **동시성 및 격리**: `Snapshot`은 불변이며 여러 고루틴에서 동시에 복원해도 안전합니다. 복원된 각 런타임은 독립된 선형 메모리 복사본을 가지므로 상태 변경이 서로 격리되며, 원본 런타임도 `Snapshot()` 이후 계속 사용할 수 있습니다.
+- **런타임별 독립 설정**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `LeakCheck`와 0이 아닌 `MemoryLimit`, `MaxStackSize`, `GCThreshold`는 복원된 각 런타임에 독립적으로 적용됩니다.
+- **순수 JS 상태만 캡처**: `Snapshot()`은 메모리 캡처 전 QuickJS GC 실행, 버퍼링된 stdio 플러시, WASI preopen 상태 리셋을 수행합니다. JavaScript 실행 중이거나, 대기 중인 비동기 프로미스가 있거나, GC 후에도 도달 가능한 Go 함수/`ProxyValue`가 남아 있으면 에러를 반환합니다. Go 바인딩은 복원된 각 런타임에 등록하세요.
+- **성능**: 함수 2,000개를 정의하는 125 KB 번들 기준(Apple M5 Ultra), 매번 `New` + `Eval` 시 약 4.5 ms, `EvalBytecode` 시 약 1.16 ms가 걸리는 반면 `snap.New`는 초기화된 힙 복원·함수 호출·종료까지 **약 0.30 ms**가 소요됩니다(`Eval` 대비 약 15배, 바이트코드 대비 약 3.8배 빠름).
+
 ---
 
 ## API 레퍼런스
@@ -616,7 +674,8 @@ ES 모듈은 `Compile`과 `EvalBytecode` 양쪽에 `qngg.AsModule()`을 전달�
 | `Function` / `FunctionCall` | JavaScript에서 호출 가능한 Go 콜백과 호출 컨텍스트. |
 | `Error` | JavaScript 예외. 호출 결과로 반환되거나 Go 콜백에서 throw할 수 있음. |
 | `Pool` | 동시 사용이 안전한 런타임 풀. |
-| `Config` | `qngg.New`와 `qngg.NewPool`에 전달하는 설정 구조체. |
+| `Snapshot` | 초기화된 JS 상태를 불변으로 캡처해 빠른 격리 복원을 지원하는 동시성 안전 스냅샷. |
+| `Config` | `qngg.New`, `qngg.NewPool`, `Snapshot.New`에 전달하는 설정 구조체. |
 
 ### 주요 메서드
 
@@ -642,6 +701,7 @@ rt.ToValue(goValue)                            // Go 값을 JS *Value로 변환
 rt.NewString(s), rt.NewObject(), rt.NewProxyValue(v), ...
 rt.Global()                                    // 전역 객체 (런타임 소유)
 rt.GC(), rt.MemoryUsage()                      // QuickJS GC 수동 실행 / 힙 통계 조회
+rt.Snapshot()                                  // 초기화된 JS 상태를 불변 Snapshot으로 캡처
 rt.UnfreedValues()                             // 미해제 값 목록 (LeakCheck 활성화 시)
 
 // Value
@@ -656,11 +716,15 @@ v.IsObject(), v.IsArray(), v.IsFunction(), v.Type(), ...
 v.Clone()                                      // 같은 값에 대한 새 소유 참조 생성
 v.Free()                                       // 값 해제
 
-// Pool
+// Pool & Snapshot
 pool, err := qngg.NewPool(size, config, setup, qngg.WithMaxActive(limit))
 pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
 out, err := pool.DoAs[T](ctx, func(ctx context.Context, rt *qngg.Runtime) (T, error) { ... })
 pool.Close()
+
+snap, err := rt.Snapshot()                     // 초기화된 JS 상태 캡처
+restored, err := snap.New(qngg.Config{})       // 격리된 새 Runtime으로 복원
+snap.Size()                                    // 캡처된 선형 메모리 크기 (바이트)
 ```
 
 ### 설정 옵션
@@ -681,6 +745,7 @@ type Config struct {
 	CacheDir            string    // 컴파일된 QuickJS Wasm 모듈의 디스크 캐시 디렉터리
 	DisableBuildCache   bool      // 런타임마다 QuickJS 모듈을 새로 컴파일
 	LeakCheck           bool      // 값 생성 위치를 기록해 Close 시 누수 보고
+	Snapshot            *Snapshot // Runtime.Snapshot에서 초기화된 JS 상태 복원
 }
 ```
 
@@ -718,10 +783,11 @@ cd benchmarks && go test -bench . -count 8
 ### 최적화 팁
 
 1. **동시 워크로드에는 `Pool`을 사용**해 준비된 런타임을 재사용하세요.
-2. **자주 실행하는 스크립트는 바이트코드로 사전 컴파일**(`Compile` / `EvalBytecode`)하세요.
-3. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
-4. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
-5. **신뢰할 수 있는 연산 집약 코드에만 `DisableInterruption`을 설정**해 약 30%의 추가 처리량을 얻으세요.
+2. **사전 로드된 JS 라이브러리와 요청별 완전 격리가 함께 필요하면 `Runtime.Snapshot`을 사용**하세요(매번 번들을 재평가하는 것보다 약 15배 빠름).
+3. **자주 실행하는 스크립트는 바이트코드로 사전 컴파일**(`Compile` / `EvalBytecode`)하세요.
+4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
+5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
+6. **신뢰할 수 있는 연산 집약 코드에만 `DisableInterruption`을 설정**해 약 30%의 추가 처리량을 얻으세요.
 
 ---
 

@@ -1,4 +1,8 @@
 #include "qjs.h"
+#include <stdio.h>
+#ifdef __wasi__
+#include <wasi/libc.h>
+#endif
 
 JSContext *New_QJSContext(JSRuntime *rt)
 {
@@ -96,4 +100,27 @@ JSValue QJS_CloneValue(JSContext *ctx, JSValue val)
 JSContext *QJS_GetContext(QJSRuntime *qjs)
 {
   return qjs->context;
+}
+
+void QJS_Configure(
+    QJSRuntime *qjs,
+    size_t memory_limit,
+    size_t max_stack_size,
+    size_t gc_threshold)
+{
+  if (memory_limit > 0)
+    JS_SetMemoryLimit(qjs->runtime, memory_limit);
+  if (gc_threshold > 0)
+    JS_SetGCThreshold(qjs->runtime, gc_threshold);
+  if (max_stack_size > 0)
+    JS_SetMaxStackSize(qjs->runtime, max_stack_size);
+}
+
+void QJS_PrepareSnapshot(QJSRuntime *qjs)
+{
+  JS_RunGC(qjs->runtime);
+  fflush(NULL);
+#ifdef __wasi__
+  __wasilibc_reset_preopens();
+#endif
 }
