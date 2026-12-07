@@ -369,6 +369,83 @@ uint64_t QJS_GetTypedArrayBytes(JSContext *ctx, JSValueConst obj)
     return ((uint64_t)(uintptr_t)(data + offset) << 32) | (uint32_t)length;
 }
 
+// Describes the bytes a TypedArray views, from its internal slots only: no
+// JavaScript getter or prototype lookup runs. Writes out[0] = the
+// JSTypedArrayEnum kind (0..11), out[1] = the address of the first viewed
+// byte in linear memory (0 when the view is empty), out[2] = the byte length
+// and out[3] = 1 when the underlying ArrayBuffer is immutable, else 0.
+// Returns -1, with no exception left pending, when obj is not a TypedArray
+// or its view is detached or out of bounds; 0 on success.
+int QJS_GetTypedArrayInfo(JSContext *ctx, JSValueConst obj, uint32_t *out)
+{
+    int kind = JS_GetTypedArrayType(obj);
+    if (kind < 0)
+        return -1;
+
+    size_t byte_offset = 0, byte_len = 0, elem = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, obj, &byte_offset, &byte_len, &elem);
+    if (JS_IsException(ab))
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return -1;
+    }
+
+    size_t ab_len = 0;
+    uint8_t *data = JS_GetArrayBuffer(ctx, &ab_len, ab);
+    int immutable = JS_IsImmutableArrayBuffer(ab) > 0 ? 1 : 0;
+    JS_FreeValue(ctx, ab);
+    if (!data && JS_HasException(ctx))
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return -1;
+    }
+    if (elem == 0 || byte_offset > ab_len)
+        return -1;
+
+    // JS_GetTypedArrayBuffer reports the length a view had when it was
+    // created. That is exact for fixed-length views, but a view tracking a
+    // resizable buffer follows the buffer: its true length is the rest of
+    // the buffer, in whole elements. The two readings differ only when the
+    // view is length-tracking and the buffer was resized, or the view is
+    // fixed-length and ends before the buffer does. A fixed-length view
+    // longer than the rest of the buffer is out of bounds and was rejected
+    // above, so a longer recorded length means a tracking view that shrank.
+    // A shorter one is resolved by asking whether the element just past it
+    // exists, which reads the object's element count without running any
+    // JavaScript (obj is a TypedArray, not a Proxy).
+    size_t tracked = (ab_len - byte_offset) / elem * elem;
+    if (byte_len > tracked)
+    {
+        byte_len = tracked;
+    }
+    else if (byte_len < tracked)
+    {
+        JSAtom next = JS_NewAtomUInt32(ctx, (uint32_t)(byte_len / elem));
+        if (next == JS_ATOM_NULL)
+        {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return -1;
+        }
+        int has = JS_GetOwnProperty(ctx, NULL, obj, next);
+        JS_FreeAtom(ctx, next);
+        if (has < 0)
+        {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return -1;
+        }
+        if (has > 0)
+            byte_len = tracked;
+    }
+    if (!data && byte_len != 0)
+        return -1;
+
+    out[0] = (uint32_t)kind;
+    out[1] = (data && byte_len != 0) ? (uint32_t)(uintptr_t)(data + byte_offset) : 0;
+    out[2] = (uint32_t)byte_len;
+    out[3] = (uint32_t)immutable;
+    return 0;
+}
+
 // QJS_GPN_SKIP_LENGTH makes QJS_GetOwnPropertyAtoms leave out `length`.
 #define QJS_GPN_SKIP_LENGTH (1 << 8)
 

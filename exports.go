@@ -45,6 +45,7 @@ const (
 	xJSONStringifyBuf
 	xGetArrayBuffer
 	xGetTypedArrayBytes
+	xGetTypedArrayInfo
 	xGetOwnPropertyAtoms
 	xFreeAtoms
 	xGetOwnKeysBuf
@@ -132,6 +133,7 @@ var exportNames = [numExports]string{
 	xJSONStringifyBuf:    "QJS_JSONStringifyBuf",
 	xGetArrayBuffer:      "QJS_GetArrayBuffer",
 	xGetTypedArrayBytes:  "QJS_GetTypedArrayBytes",
+	xGetTypedArrayInfo:   "QJS_GetTypedArrayInfo",
 	xGetOwnPropertyAtoms: "QJS_GetOwnPropertyAtoms",
 	xFreeAtoms:           "QJS_FreeAtoms",
 	xGetOwnKeysBuf:       "QJS_GetOwnKeysBuf",

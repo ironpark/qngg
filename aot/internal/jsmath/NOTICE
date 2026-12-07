@@ -1,0 +1,121 @@
+The Go code in this directory is a port of parts of the math library of
+wasi-libc, as shipped in wasi-sdk 34 (https://github.com/WebAssembly/wasi-libc,
+tag wasi-sdk-34, commit 2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13), directory
+libc-top-half/musl/src/math: sin.c, cos.c, tan.c, __sin.c, __cos.c, __tan.c,
+__rem_pio2.c, __rem_pio2_large.c, asin.c, acos.c, atan.c, atan2.c, exp.c,
+exp_data.c, log.c, log_data.c, log2.c, log2_data.c, log10.c, cbrt.c, pow.c,
+pow_data.c, hypot.c, fmod.c and scalbn.c.
+
+wasi-libc's libc-top-half/musl is musl, licensed under the MIT license in its
+COPYRIGHT file, reproduced below with the part on the math library.
+wasi-libc's own changes to those files are multi-licensed under the Apache
+License v2.0 with LLVM Exceptions, the Apache License v2.0 and the MIT
+License; the MIT License is reproduced below.
+
+The individual source files carry the notices of their upstreams, which are
+reproduced in the corresponding Go files and below.
+
+----------------------------------------------------------------------
+musl (libc-top-half/musl/COPYRIGHT, excerpt)
+----------------------------------------------------------------------
+
+musl as a whole is licensed under the following standard MIT license:
+
+----------------------------------------------------------------------
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+----------------------------------------------------------------------
+
+Portions of this software are derived from third-party works licensed
+under terms compatible with the above MIT license:
+
+Much of the math library code (src/math/* and src/complex/*) is
+Copyright © 1993,2004 Sun Microsystems or
+Copyright © 2003-2011 David Schultz or
+Copyright © 2003-2009 Steven G. Kargl or
+Copyright © 2003-2009 Bruce D. Evans or
+Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited
+and labelled as such in comments in the individual source files. All
+have been licensed under extremely permissive terms.
+
+----------------------------------------------------------------------
+FreeBSD msun (sin, cos, tan and their kernels, __rem_pio2,
+__rem_pio2_large, asin, acos, atan, atan2, log10, cbrt)
+----------------------------------------------------------------------
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+(SunSoft in e_rem_pio2.c, k_rem_pio2.c, k_sin.c, k_cos.c, e_asin.c,
+e_acos.c, e_atan2.c and e_log10.c; __rem_pio2 and cbrt optimized by
+Bruce D. Evans.)
+
+====================================================
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+(k_tan.c)
+
+----------------------------------------------------------------------
+ARM optimized-routines (exp, log, log2, pow and their data tables)
+----------------------------------------------------------------------
+
+Copyright (c) 2018, Arm Limited.
+SPDX-License-Identifier: MIT
+
+----------------------------------------------------------------------
+MIT License (wasi-libc LICENSE-MIT)
+----------------------------------------------------------------------
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

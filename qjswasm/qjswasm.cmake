@@ -82,6 +82,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_JSONStringifyBuf"
     "LINKER:--export=QJS_GetArrayBuffer"
     "LINKER:--export=QJS_GetTypedArrayBytes"
+    "LINKER:--export=QJS_GetTypedArrayInfo"
     "LINKER:--export=QJS_GetOwnPropertyAtoms"
     "LINKER:--export=QJS_GetOwnKeysBuf"
     "LINKER:--export=QJS_GetErrorInfoBuf"

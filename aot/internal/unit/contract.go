@@ -1,0 +1,138 @@
+// Package unit is the compiler middle end: it resolves the top-level bindings
+// of a decoded bytecode file, builds and verifies typed SSA for every
+// candidate function, infers parameter kinds, return kinds, array-mutation
+// effects and dynamic dependencies across the call graph, and reports every
+// function it cannot compile with a precise SkipCode.
+//
+// CONTRACT FILE: the exported declarations in this file are consumed by the
+// aot package and are frozen. The implementation lives in other files.
+package unit
+
+import (
+	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+)
+
+// Options configures Compile.
+type Options struct {
+	// StrictTranscendentals skips every function that (transitively) uses a
+	// MathFn with Transcendental set, or OpPow with an exponent other than a
+	// constant 0, 1 or 2.
+	StrictTranscendentals bool
+}
+
+// SkipCode says why a function was not compiled. The values equal the
+// public aot.SkipCode values one to one.
+type SkipCode uint8
+
+const (
+	SkipUnsupportedOpcode    SkipCode = iota + 1
+	SkipNotNormalFunc                 // async, generator, async generator, derived class constructor
+	SkipNonSimpleParams               // destructuring, rest or default parameters
+	SkipClosureCapture                // captures variables of an enclosing function
+	SkipDynamicBinding                // depends on a reassignable global, or the file uses eval/with
+	SkipTypeConflict                  // a slot or merge would need two types; uninitialized var merges
+	SkipMixedReturn                   // returns values of different kinds on different paths
+	SkipCalleeSkipped                 // calls a function that is not compiled
+	SkipIrreducibleCFG                // irreducible control flow
+	SkipTranscendentalStrict          // uses a transcendental under Options.StrictTranscendentals
+	SkipTooLarge                      // exceeds a per-function engine limit (Wasm parameters or locals)
+)
+
+// Skip records one function that was not compiled.
+type Skip struct {
+	Name   string // public binding name, or a diagnostic name for internal functions
+	Code   SkipCode
+	PC     int // bytecode PC of the offending instruction, -1 for whole-function reasons
+	Detail string
+}
+
+// ParamKind is the inferred kind of a parameter (equals aot.ParamKind).
+type ParamKind uint8
+
+const (
+	ParamNumber       ParamKind = iota // ir.Number
+	ParamFloat64Array                  // ir.ArrayOf(ir.ElemFloat64)
+	ParamIgnored                       // ir.Ignored
+)
+
+// ParamInfo is the inferred contract of one parameter.
+type ParamInfo struct {
+	Kind ParamKind
+	// Mutated reports that the function, directly or through any callee or
+	// local alias, may store into the elements of this array parameter.
+	Mutated bool
+}
+
+// BindingKind says how a compiled function is reachable from JavaScript.
+type BindingKind uint8
+
+const (
+	// BindInternal: compiled only as a callee of other compiled functions
+	// (for example a non-exported module-level function). Not public.
+	BindInternal BindingKind = iota
+	// BindGlobalFunc: a script-level function declaration, i.e. a
+	// configurable, writable data property of globalThis.
+	BindGlobalFunc
+	// BindGlobalLexical: a script-level `const name = function/arrow`. A
+	// global lexical binding: callable directly, but Bind cannot replace it.
+	BindGlobalLexical
+	// BindModuleExport: an ES module export (Name is the export name).
+	BindModuleExport
+)
+
+// ConstDep is a global constant a function was compiled against.
+type ConstDep struct {
+	Name  string
+	Value float64
+}
+
+// Deps lists, transitively over the call graph, the mutable JavaScript
+// bindings a compiled function's correctness depends on. The Bind guard
+// checks them on entry unless bindings are declared trusted.
+type Deps struct {
+	// Funcs are the public names of BindGlobalFunc functions that this
+	// function calls directly or transitively (itself included when
+	// recursive), in sorted order.
+	Funcs []string
+	// Globals are the other global names read: any of "Math", "Number" and
+	// TypedArray constructor names such as "Float64Array", sorted.
+	Globals []string
+	// MathProps / NumberProps are the properties read from Math / Number
+	// (functions and constants such as "sqrt" or "PI"), sorted.
+	MathProps   []string
+	NumberProps []string
+	// Consts are the global const bindings folded into the code, sorted by name.
+	Consts []ConstDep
+}
+
+// FuncMeta describes one compiled function.
+type FuncMeta struct {
+	Name            string // public name ("" for BindInternal)
+	DebugName       string // name for diagnostics, never empty
+	Index           int    // ir.Func.Index
+	Binding         BindingKind
+	DefinedArgCount int // Function.prototype.length of the JS function
+	Params          []ParamInfo
+	Result          ir.Kind // ir.KindNumber, ir.KindBool or ir.KindUndef
+	// UsesMemory reports that the function or a callee touches linear
+	// memory (array parameters or allocations).
+	UsesMemory bool
+	Deps       Deps
+}
+
+// Result is the output of Compile.
+type Result struct {
+	Module *ir.Module // every Func passes ir.Verify
+	Funcs  []FuncMeta // Funcs[i] describes Module.Funcs[i]
+	// Skipped lists every top-level candidate that was not compiled, in
+	// source order. Functions that are not candidates at all (nested
+	// closures, class bodies, ...) are not listed.
+	Skipped []Skip
+}
+
+// Compile runs the middle end on a decoded file. Unsupported functions are
+// reported in Result.Skipped; a non-nil error means a compiler invariant was
+// broken (an IR verification failure or an internal inconsistency) and is
+// always a bug. Compile never panics.
+func Compile(f *qjsbc.File, opts Options) (*Result, error) { return compile(f, opts) }

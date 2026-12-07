@@ -32,7 +32,7 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
 - **Fast startup & snapshots**: a new runtime starts in well under a millisecond, `Snapshot.New` clones preloaded JavaScript heaps into isolated runtimes in ~0.22 ms, and `Runtime.Restore` resets an existing runtime in place in **~32 µs** (~31,000 isolated resets/sec).
-- **Pure-Go AOT compilation (`aot` package)**: translates numeric and TypedArray JavaScript functions from QuickJS-NG bytecode directly into Core WebAssembly compiled by Wasmtime Cranelift (**12×–64× faster compute**, zero external toolchains, automatic fallback to QuickJS for unsupported functions).
+- **Pure-Go AOT compilation (`aot` package)**: compiles numeric and `Float64Array` JavaScript functions from QuickJS-NG bytecode into Core WebAssembly, which Wasmtime Cranelift runs as native code with results bit-identical to QuickJS (**14×–72× faster** on the bundled compute benchmarks, no external toolchain). Call compiled functions from Go or bind them into a runtime transparently; unsupported functions stay on QuickJS.
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
@@ -668,67 +668,232 @@ Behavior and constraints:
 
 ### AOT Compilation
 
-For CPU-bound JavaScript functions (math kernels, pricing formulas, scoring rules, signal/array processing), the `github.com/ironpark/qngg/aot` package compiles supported functions directly from QuickJS-NG bytecode into Core WebAssembly in pure Go and executes them at native speed via Wasmtime's Cranelift compiler — with zero external toolchains (`CGO_ENABLED=0` compatible). Unsupported functions automatically stay on QuickJS.
+For CPU-bound JavaScript functions such as math kernels, pricing formulas, scoring rules, and signal or array processing, the `github.com/ironpark/qngg/aot` package compiles the supported subset of functions from QuickJS-NG bytecode into Core WebAssembly in pure Go. Wasmtime's Cranelift compiler then turns that into native code, with no external toolchain (`CGO_ENABLED=0` compatible). Every function outside the subset is reported and stays on QuickJS. You can call compiled functions directly from Go, or bind them into a `Runtime` so that JavaScript calls them transparently.
+
+The examples below use this script:
 
 ```go
-import (
-	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot"
-)
-
 const src = `
 function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
-function dot(a, b) {
-	let s = 0;
-	for (let i = 0; i < a.length; i++) s += a[i] * b[i];
-	return s;
+function normalize(a) {
+	let sum = 0;
+	for (let i = 0; i < a.length; i++) sum += a[i];
+	for (let i = 0; i < a.length; i++) a[i] /= sum;
+	return sum;
 }
-function greet(name) { return "hello " + name; } // automatically stays on QuickJS
+function label(n) { return "n = " + n; } // strings are not compiled: stays on QuickJS
 `
+```
 
-mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{
-	CacheDir: cacheDir, // optional on-disk Wasmtime cache
-})
+#### Calling Compiled Functions from Go
+
+```go
+// rt only compiles src to bytecode here; nothing is evaluated.
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{})
 if err != nil {
 	return err
 }
+defer mod.Close()
 
-inst, err := mod.Instantiate()
+inst, err := mod.Instantiate() // cheap: create one per goroutine
 if err != nil {
 	return err
 }
 defer inst.Close()
 
-// Call directly from Go (0 allocations for numeric calls):
-f, err := inst.Call(ctx, "factorial", 10)                       // 3628800
-d, err := inst.CallWith(ctx, "dot", []float64{1, 2}, []float64{3, 4}) // 11
-
-// Or attach to a Runtime so JS calls run AOT where supported and fall back otherwise:
-if v, err := rt.Eval(ctx, "kernels.js", src); err != nil {
+factorial, err := inst.Func("factorial") // resolve once, call many times
+if err != nil {
 	return err
-} else {
-	v.Free()
 }
-if err := inst.Attach(rt); err != nil {
+f10, err := factorial.CallFloat64(ctx, 10) // 3628800, without allocating
+
+w := []float64{1, 2, 5}
+res, err := inst.Call(ctx, "normalize", aot.Float64s(w))
+if err != nil {
 	return err
+}
+sum, _ := res.Float64() // 8; w is now [0.125 0.25 0.625]
+
+_, err = inst.Func("label") // errors.Is(err, aot.ErrNotCompiled)
+```
+
+- **Arguments and results**: `Func.Call` takes one `Arg` per formal parameter: `aot.Num(x)` for a number, `aot.Float64s(slice)` for a `Float64Array`. It returns a `Result` (`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`). A wrong count or kind fails with `ErrSignatureMismatch`. `aot.CompileBytecode` compiles bytecode from `Runtime.Compile` without a runtime.
+- **Allocation-free calls**: `CallFloat64` and `CallBool` take `float64` arguments directly. They do not allocate when `ctx` can never be canceled (as with `context.Background()`) or when the module was compiled with `aot.Config{DisableInterruption: true}`. With `InstanceConfig.TrimAboveBytes` set, a function that uses linear memory costs one small allocation per call.
+- **Slices**: slices are copied into the instance's memory. Slices that overlap alias inside the call exactly as they do in Go. Results are written back only for parameters the function may mutate, and only when the call succeeds.
+
+#### Accelerating JavaScript Transparently
+
+`aot.Load` compiles a script, evaluates it once, and binds the compiled functions into the runtime:
+
+```go
+mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
+if err != nil {
+	return err // nothing is bound, but the script may have run
+}
+defer mod.Close()
+defer binding.Close() // puts the original functions back
+
+// JavaScript keeps calling the functions by name.
+out, err := rt.EvalAs[string](ctx, "main.js", `
+	const w = new Float64Array([1, 2, 5]);
+	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
+`)
+// out == "8, 0.125 0.25 0.625, 3628800, n = 3, 4"
+
+st := binding.Stats() // {NativeCalls:2 GuardDeclines:1 DeoptBailouts:0}: the plain array went to QuickJS
+```
+
+Every compiled script-level function declaration is replaced by a guard wrapper. A call whose arguments have the compiled types (numbers and `Float64Array`s) runs native code. Anything else goes to the original function: a string, a plain array, a missing argument, `new`, or a dependency such as `Math.sqrt` that was replaced in the meantime. Resource limits aside (see Semantics below), JavaScript therefore sees what QuickJS would compute. `Binding.Stats()` counts the calls on each path (`NativeCalls`, `GuardDeclines`, `DeoptBailouts`), and `Binding.Close()` restores the original functions.
+
+Prefer `Load`: it captures `Math`, `Number`, and the TypedArray constructors *before* the script runs. If the script itself replaces a builtin that compiled functions depend on, those functions are either left to QuickJS at compile time, or `Load` binds nothing and returns a `*BindError`; either way, they keep running on QuickJS. If you evaluate the script yourself, call `Module.Bind` afterwards. `Bind` takes the builtins as it finds them at that point:
+
+```go
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{})
+if err != nil {
+	return err
+}
+defer mod.Close()
+
+v, err := rt.Eval(ctx, "kernels.js", src)
+if err != nil {
+	return err
+}
+v.Free()
+
+binding, err := mod.Bind(rt)
+if err != nil {
+	return err
+}
+defer binding.Close()
+```
+
+A runtime holds one `Binding` at a time; a second `Bind` or `Load` fails with `ErrAlreadyBound`, and `Load` checks this before running the script. One `Module` serves any number of runtimes, so a `Pool` binds it in its setup function:
+
+```go
+// base has evaluated src. Snapshot it before any Bind: a bound runtime
+// holds Go functions and cannot be snapshotted.
+snap, err := base.Snapshot()
+if err != nil {
+	return err
+}
+
+pool, err := qngg.NewPool(8, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	_, err := mod.Bind(rt) // one Binding per runtime, all sharing mod
+	return err
+}, qngg.WithSnapshotReset()) // with resets, setup (and so Bind) runs again before every Do
+if err != nil {
+	return err
+}
+defer pool.Close()
+```
+
+A `Binding` dropped without `Close`, like the ones created in this setup function, is released by the garbage collector once its runtime no longer references its wrappers.
+
+**When binding pays off**: calling a trivial bound function from JavaScript costs about 520 ns, against about 29 ns for the same function on plain QuickJS (median per call, `BenchmarkBindCallOverhead`). That floor is the QuickJS↔Go host boundary: a no-op `qngg.Function` already costs about 293 ns, while calling the compiled function directly from Go takes about 82 ns. Bind functions that do more than roughly 0.5–1 µs of work per call, such as loops and array kernels, not one-line helpers. `BindConfig{TrustedBindings: true}` skips the per-call checks that the bound functions, `Math`, `Number`, and the TypedArray builtins are still the originals (about 280 ns for `Math` plus one method). It is your promise that JavaScript never replaces them while the binding is open. The arguments are always checked.
+
+Limits of transparency:
+- **Function identity**: the installed wrapper is a different function object. `name`, `length`, the `prototype` object, `new`, `instanceof`, and `this` behave as before, but `toString()` and any other own properties differ.
+- **What is installed**: only script-level function declarations are installed. A global `const f = function/arrow` is compiled and runs natively when other compiled functions call it, but it is not installed, because a global lexical binding cannot be replaced.
+- **ES modules**: modules cannot be bound (`ErrESModuleBind`). Compile them with `aot.Config{AsModule: true}` and call their exports from Go.
+- **Interruption**: a bound call whose context is done hands control back to QuickJS's own interrupt handling.
+
+#### What Gets Compiled
+
+- **Functions**: script-level function declarations, global `const f = function/arrow` bindings, and ES module functions (`aot.Config{AsModule: true}`). Module functions are named by their export names; the others are compiled as internal callees.
+- **Types**: parameters are numbers or `Float64Array`s (`[]float64` from Go), and unused parameters accept anything. The result is a number, a boolean, or `undefined`, with one kind per function.
+- **Operations**: `number` arithmetic including `%` and `**`, bitwise and shift operators, comparisons, `let`/`const`/`var` locals, `if`/`switch`/loops, recursion and mutual recursion, tail calls (in constant stack), and calls between compiled functions.
+- **Builtins**: `Math` methods `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max` (any arity), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, and two-argument `hypot`. Also the `Math` and `Number` constants, `Number.isNaN`/`isFinite`, and global `const`s with constant numeric values.
+- **Arrays**: elements and `length` of `Float64Array` parameters, plus local typed arrays created with `new T(length)` for `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, and `Float64` arrays.
+- **Not compiled**: strings, objects and plain arrays, `this` and `arguments`, closures and nested functions, `try`/`catch` and `throw`, `async` functions and generators, default/rest/destructuring parameters, reassignable globals (`let`/`var`), and every function in a file that uses `eval` or `with`. A function that calls one of these is not compiled either.
+
+`mod.Functions()` lists the compiled functions (`FuncInfo`: name, parameter kinds and whether each array parameter is `Mutated`, return kind). `mod.Lookup(name)` returns one of them. `mod.Skipped()` lists every function left to QuickJS with a `SkipCode`, the bytecode offset, and a human-readable detail:
+
+```go
+info, ok := mod.Lookup("normalize")
+// ok, info.Params[0].Kind == aot.ParamFloat64Array, info.Params[0].Mutated, info.ReturnKind == aot.KindNumber
+
+for _, s := range mod.Skipped() {
+	fmt.Println(s.Name, s.Code, s.Detail) // label unsupported opcode ...
 }
 ```
 
-Supported subset and behavior:
-- **Expressions & control flow**: IEEE 754 `number` arithmetic, bitwise ops, comparisons, `**`, `Infinity`/`NaN`, `if`/`else`, `for`/`while`, recursion and mutual recursion, top-level numeric `const` globals, and ES modules (`aot.Config{AsModule: true}`).
-- **`Math.*`**: native Wasm ops (`sqrt`, `floor`, `ceil`, `trunc`, `abs`, `min`, `max`, `imul`, `clz32`), host-imported ops (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `pow`, `hypot`, `cbrt`, `round`, `sign`), and `Math` constants (`PI`, `E`, `LN2`, `LN10`, `SQRT2`, `SQRT1_2`, `LOG2E`, `LOG10E`).
-- **TypedArrays & slices**: function-local `Uint8Array`, `Int32Array`, `Float64Array` (bump-allocated and reclaimed on return), plus external `[]float64` / `Float64Array` parameters via `CallWith` and `Attach` (in-place mutations are written back to the caller).
-- **Interruption & caching**: respects `context.Context` cancellation via Wasmtime epoch interruption (returning `qngg.ErrInterrupted`; disable with `DisableInterruption: true` for peak throughput), and caches compiled native modules on disk with `Config.CacheDir`.
-- **Automatic fallback**: inspect `mod.CompiledFunctions()` and `mod.SkippedFunctions()`; unsupported functions (strings, objects, closures over mutable outer state, exceptions, `async`) are skipped cleanly and keep running on QuickJS.
+| `SkipCode` | The function... |
+| --- | --- |
+| `SkipUnsupportedOpcode` | uses something outside the subset (strings, objects, `this`, closures, `try`, ...); `Detail` and `PC` say what and where. |
+| `SkipNotNormalFunc` | is `async`, a generator, or a derived class constructor. |
+| `SkipNonSimpleParams` | has default, rest, or destructuring parameters. |
+| `SkipClosureCapture` | captures a variable of an enclosing scope. |
+| `SkipDynamicBinding` | reads a global that is not statically known (a `let`/`var`, a reassigned or conditionally initialized binding, or a global such as `Error`), is declared more than once, or is in a file that uses `eval`/`with`. |
+| `SkipTypeConflict` | needs two types for one variable or argument (for example, a `var` used before it is assigned a number). |
+| `SkipMixedReturn` | returns different kinds of values on different paths (for example, a number or `undefined`). |
+| `SkipCalleeSkipped` | calls a function that is not compiled. |
+| `SkipIrreducibleCFG` | has irreducible control flow. |
+| `SkipTranscendentalStrict` | uses a transcendental `Math` function under `Config.StrictTranscendentals`. |
+| `SkipTooLarge` | exceeds an engine limit on the parameters or locals of one function. |
 
-AOT vs. QuickJS interpreter (`go test -bench BenchmarkAOTVsInterpreter ./aot`, Apple M5 Ultra):
+#### Semantics
 
-| Workload | QNGG (QuickJS) | `aot` (interruptible) | `aot` (`DisableInterruption`) | Speedup |
+- **Exact results**: compiled code computes what QuickJS computes, bit for bit. This covers `NaN`, infinities, `-0`, `%`, `**`, integer conversions, `Math.round`, and typed-array stores. It also covers the transcendental functions (`Math.sin`, `exp`, `pow`, ...), which call a verified Go port of the musl-based libm that QuickJS-NG uses inside `qjs.wasm`. `Config.StrictTranscendentals` leaves every function that uses a transcendental to QuickJS (`SkipTranscendentalStrict`). Results are identical either way, so the option only removes the dependency on that port.
+- **Exceptions and `undefined`**: compiled code stops where QuickJS would throw. Examples are `new Float64Array(-1)` (`RangeError`) and reading a `let` before its declaration (`ReferenceError`). It also stops where an out-of-bounds read would produce an observable `undefined`, and on a `NaN` index. A direct call then fails with a `*TrapError` whose `Kind` is `TrapRangeError`, `TrapUninitialized`, or `TrapOutOfBounds`. A bound call is run again from the start by QuickJS (counted in `DeoptBailouts`), so JavaScript sees exactly what QuickJS does: its own exception, the `undefined`, or the property a `NaN` index creates. Out-of-bounds reads used as numbers give `NaN`, and out-of-bounds or fractional-index writes are ignored, as in JavaScript.
+- **Array write-back**: arrays are written back all-or-nothing, and only for parameters the function may mutate (`ParamInfo.Mutated`). A call that traps, fails, or is interrupted writes nothing, which is what makes the transparent re-run safe. Views that share memory (overlapping Go slices, or `Float64Array`s over one buffer) alias inside the call exactly as outside.
+- **Resource limits**: compiled code runs under its own stack (`Config.MaxWasmStackBytes`) and memory (`InstanceConfig.MaxMemoryBytes`) limits rather than QuickJS's, and it runs tail calls in constant stack. A call can therefore complete in compiled code where QuickJS would run out of stack or memory, or the reverse. Over its limits, a direct call fails with `TrapStackOverflow` or `TrapMemoryLimit`, and a bound call is run again by QuickJS under the runtime's limits.
+
+#### Resources, Interruption, and Concurrency
+
+- **Memory**: each `Instance` owns a linear memory that holds the array arguments and everything the call allocates. `InstanceConfig.MaxMemoryBytes` limits it: the default is `aot.DefaultMaxMemoryBytes` (64 MiB), the maximum `aot.MaxAllowedMemoryBytes` (2 GiB), and the minimum 64 KiB. With `InstanceConfig.TrimAboveBytes`, a call that leaves the memory larger than that recreates the instance before the next call; `Func` handles stay valid. For a binding, pass both through `aot.BindConfig{Instance: aot.InstanceConfig{...}}`.
+- **Stack**: `Config.MaxWasmStackBytes` limits the stack of compiled code. Zero keeps Wasmtime's default.
+- **Interruption**: compiled code checks the call's `context.Context` at loop headers and function entries, using Wasmtime epoch interruption. A call whose context ends while it runs fails with an error that matches `qngg.ErrInterrupted` and wraps the context's cause. A call whose context is already done does not start, and its error wraps the cause. `aot.Config{DisableInterruption: true}` compiles without these checks for peak throughput; contexts are then only checked before and after a call. An `Instance` remains usable after an interruption or a trap.
+- **Concurrency**: a `Module` is immutable and safe for concurrent use, so any number of goroutines can instantiate or bind it. An `Instance` runs one call at a time (a concurrent call fails with `ErrConcurrentUse`), so create one per goroutine; instances are cheap and share the native code. A `Binding` belongs to its runtime and must only be used from the goroutine that uses that runtime.
+- **Untrusted bytecode**: `CompileBytecode` accepts QuickJS-NG bytecode from untrusted sources. It rejects malformed, corrupted, oversized, or wrong-version input with a `*BytecodeError` instead of panicking, and that input never makes the generated code unsafe. `Config.Limits` (`CompileLimits`) bounds decoding and compilation; zero fields select safe defaults (16 MiB of bytecode, 65,535 functions, 1,000,000 instructions, and so on).
+
+| Error | Meaning |
+| --- | --- |
+| `*TrapError` | A compiled call stopped. `Kind` is one of `TrapRangeError`, `TrapUninitialized`, `TrapOutOfBounds`, `TrapMemoryLimit`, or `TrapStackOverflow`. |
+| `*BytecodeError` | Bytecode was rejected at `Offset`. It unwraps to `ErrBytecodeMalformed`, `ErrBytecodeChecksum`, `ErrBytecodeVersion`, or `ErrBytecodeLimit`. |
+| `*BindError` | `Bind` or `Load` refused, and nothing was bound. `Name` is the function, constant, or builtin that is not what the compiled code assumes. |
+| `*InternalError` | A compiler invariant was violated. This is a bug; please report it. |
+| `ErrNotCompiled`, `ErrSignatureMismatch` | There is no compiled function of that name, or the arguments or result type do not match the call. |
+| `ErrConcurrentUse`, `ErrClosed` | The `Instance` is busy with another call, or the object was closed. |
+| `ErrAlreadyBound`, `ErrESModuleBind` | The runtime already has a binding, or the module is an ES module, which cannot be bound. |
+
+#### Native-Code Cache
+
+`Config.Cache` stores the native code that Wasmtime generates, so that later processes skip Cranelift compilation:
+
+```go
+cache, err := aot.NewDirCache(filepath.Join(userCacheDir, "aot"), // created 0700 if missing
+	aot.WithHMACKey(key), // at least 32 secret random bytes; required outside Unix
+	aot.WithCacheErrorHandler(func(err error) { log.Print(err) }),
+)
+if err != nil {
+	return err
+}
+
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{Cache: cache})
+// mod.CacheHit() reports whether the native code was loaded from the cache.
+```
+
+Native code loaded from a cache runs without the code itself being verified. A cache is therefore a trust boundary, like a directory of shared libraries: never use one that less trusted parties can write to unless every artifact is authenticated. `NewDirCache` checks the following:
+- **Key and envelope**: each artifact is stored under a SHA-256 key over the Wasm binary, its ABI manifest, the Wasmtime version, the OS and architecture, and the engine settings. The file's envelope must carry that same key.
+- **Ownership and permissions (Unix)**: the directory must be a real directory (not a symbolic link), owned by the effective user, and not writable by group or others. Each file is opened without following symbolic links and must be a regular file that meets the same rules. These checks run before every read and write.
+- **HMAC**: with `WithHMACKey`, every artifact is authenticated with HMAC-SHA256, and an artifact without a valid tag is a miss. The key is required on platforms other than Unix, where ownership cannot be checked (`NewDirCache` fails without it). It is recommended wherever the directory may be shared or on network storage.
+- **ABI check**: a deserialized module is used only if its imports and exports exactly match the expected layout.
+- **Best effort**: cache problems never fail compilation. A rejected, corrupt, or unreadable artifact counts as a miss and is reported to the `WithCacheErrorHandler` function. `NewDirCache` itself fails only for invalid arguments, and an unusable directory makes every lookup miss, so check the error handler or `Module.CacheHit()`.
+
+Custom caches implement the `aot.Cache` interface (`Get`/`Put`) under the same contract.
+
+#### Benchmarks
+
+AOT vs. the QuickJS interpreter (`go test -run '^$' -bench BenchmarkAOTVsInterpreter -benchtime 200ms -count 6 ./aot`, Apple M5 Ultra; median time per call):
+
+| Workload | QuickJS | `aot` (interruptible) | `aot` (`DisableInterruption`) | Speedup |
 | --- | --- | --- | --- | --- |
-| `Factorial` (1,000 × 1,000 recursive) | 25.5 ms | 1.49 ms | **1.08 ms** | **17× – 24×** |
-| `Sieve100k` (`Uint8Array` prime sieve) | 6.56 ms | 0.56 ms | **0.36 ms** | **12× – 18×** |
-| `Fib30` (recursive Fibonacci) | 86.9 ms | 4.19 ms | **4.19 ms** | **21×** |
-| `FloatMath100k` (`Math.sqrt`/`floor`/`trunc`) | 8.01 ms | 0.32 ms | **0.125 ms** | **25× – 64×** |
+| `Factorial` (100,000 × recursive `factorial(10)`) | 24.8 ms | 1.41 ms | 0.95 ms | **18× – 26×** |
+| `Sieve100k` (`Uint8Array` prime sieve) | 6.38 ms | 0.45 ms | 0.29 ms | **14× – 22×** |
+| `Fib30` (recursive Fibonacci) | 85.4 ms | 3.84 ms | 3.82 ms | **22×** |
+| `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%` in a loop) | 7.76 ms | 0.23 ms | 0.11 ms | **34× – 72×** |
+
+The interruption checks cost most in tight loops such as `FloatMath100k` and the sieve. Passing two 100,000-element slices to `dot(a, b)` (`DotProduct100k`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
 
 ---
 
@@ -861,7 +1026,7 @@ cd benchmarks && go test -bench . -count 8
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
 5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
 6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless you specifically need Wasmtime epoch interruption (`StrictInterruption: true`) for long-running C built-ins.
-7. **AOT-compile numeric/TypedArray hotspots** with the [`aot` package](#aot-compilation) to reach 12×–64× faster native Wasmtime execution while leaving dynamic JS functions on QuickJS.
+7. **AOT-compile numeric and `Float64Array` hotspots** with the [`aot` package](#aot-compilation) for 14×–72× faster native execution in the bundled benchmarks, leaving dynamic JS functions on QuickJS. Call them from Go, or bind functions that do at least about 1 µs of work per call: a bound call has a fixed cost of about 0.5 µs.
 
 ---
 

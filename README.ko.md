@@ -32,7 +32,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0)와 [Wasmtim
 - **Go–JS 상호운용**: 구조체, 맵, 슬라이스, 함수, 채널을 양방향으로 변환하거나, `ProxyValue`로 Go 값을 복사 없이 참조 전달할 수 있습니다.
 - **No cgo**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)와 [purego](https://github.com/ebitengine/purego)를 통해 런타임에 Wasmtime을 로드하므로 `CGO_ENABLED=0` 빌드와 C 툴체인 없는 크로스 컴파일을 지원합니다.
 - **빠른 기동 속도 및 스냅샷**: 새 런타임 생성이 1ms 미만이며, `Snapshot.New`로 사전 로드된 JS 힙을 ~0.22ms 만에 격리 복원하거나 `Runtime.Restore`로 기존 런타임을 **~32µs** 만에 제자리 리셋(초당 ~31,000회)할 수 있습니다.
-- **순수 Go AOT 컴파일(`aot` 패키지)**: 수치·TypedArray 연산 JavaScript 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 직접 변환해 Wasmtime Cranelift로 네이티브 속도로 실행합니다(**연산 12배~64배 가속**, 외부 툴체인 불필요, 미지원 함수는 QuickJS로 자동 폴백).
+- **순수 Go AOT 컴파일(`aot` 패키지)**: 수치·`Float64Array` 연산 JavaScript 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 컴파일하고, Wasmtime Cranelift가 QuickJS와 비트 단위로 같은 결과를 내는 네이티브 코드로 실행합니다(내장 연산 벤치마크 기준 **14배~72배 가속**, 외부 툴체인 불필요). 컴파일된 함수는 Go에서 호출하거나 런타임에 투명하게 바인딩할 수 있으며, 미지원 함수는 QuickJS에 남습니다.
 
 플러그인 시스템, 사용자 정의 규칙·수식 엔진, 템플릿 처리, 신뢰할 수 없는 코드 실행 등에 적합합니다.
 
@@ -667,67 +667,232 @@ pool, err := qngg.NewPool(
 
 ### AOT 컴파일
 
-CPU 집약적인 JavaScript 함수(수학 커널, 가격·수식 엔진, 스코어링 규칙, 배열·신호 처리 등)는 `github.com/ironpark/qngg/aot` 패키지를 통해 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 직접 컴파일하고 Wasmtime Cranelift로 네이티브 속도로 실행할 수 있습니다. 외부 툴체인이 전혀 필요 없고(`CGO_ENABLED=0` 호환), 지원되지 않는 함수는 자동으로 QuickJS 인터프리터에서 계속 실행됩니다.
+수학 커널, 가격·수식 엔진, 스코어링 규칙, 신호·배열 처리처럼 CPU를 많이 쓰는 JavaScript 함수는 `github.com/ironpark/qngg/aot` 패키지로 컴파일할 수 있습니다. 이 패키지는 지원 범위에 속하는 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 컴파일하고, Wasmtime의 Cranelift 컴파일러가 이를 네이티브 코드로 변환합니다. 외부 툴체인은 필요 없습니다(`CGO_ENABLED=0` 호환). 지원 범위 밖의 함수는 모두 보고되며 QuickJS에서 그대로 실행됩니다. 컴파일된 함수는 Go에서 직접 호출하거나, `Runtime`에 바인딩해 JavaScript가 투명하게 호출하도록 할 수 있습니다.
+
+아래 예제는 다음 스크립트를 사용합니다:
 
 ```go
-import (
-	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot"
-)
-
 const src = `
 function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
-function dot(a, b) {
-	let s = 0;
-	for (let i = 0; i < a.length; i++) s += a[i] * b[i];
-	return s;
+function normalize(a) {
+	let sum = 0;
+	for (let i = 0; i < a.length; i++) sum += a[i];
+	for (let i = 0; i < a.length; i++) a[i] /= sum;
+	return sum;
 }
-function greet(name) { return "hello " + name; } // 자동으로 QuickJS에서 실행
+function label(n) { return "n = " + n; } // 문자열은 컴파일되지 않으므로 QuickJS에 남음
 `
+```
 
-mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{
-	CacheDir: cacheDir, // 선택적 Wasmtime 디스크 캐시
-})
+#### Go에서 컴파일된 함수 호출
+
+```go
+// 여기서 rt는 src를 바이트코드로 컴파일하는 데만 쓰이며, 아무것도 평가하지 않습니다.
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{})
 if err != nil {
 	return err
 }
+defer mod.Close()
 
-inst, err := mod.Instantiate()
+inst, err := mod.Instantiate() // 생성 비용이 작으므로 고루틴마다 하나씩 생성
 if err != nil {
 	return err
 }
 defer inst.Close()
 
-// Go에서 직접 호출 (수치 호출은 0 alloc):
-f, err := inst.Call(ctx, "factorial", 10)                             // 3628800
-d, err := inst.CallWith(ctx, "dot", []float64{1, 2}, []float64{3, 4}) // 11
-
-// 또는 Runtime에 연결해 지원 함수는 AOT로, 나머지는 QuickJS로 하이브리드 실행:
-if v, err := rt.Eval(ctx, "kernels.js", src); err != nil {
+factorial, err := inst.Func("factorial") // 한 번 조회해 두고 여러 번 호출
+if err != nil {
 	return err
-} else {
-	v.Free()
 }
-if err := inst.Attach(rt); err != nil {
+f10, err := factorial.CallFloat64(ctx, 10) // 3628800, 할당 없음
+
+w := []float64{1, 2, 5}
+res, err := inst.Call(ctx, "normalize", aot.Float64s(w))
+if err != nil {
 	return err
+}
+sum, _ := res.Float64() // 8; w는 이제 [0.125 0.25 0.625]
+
+_, err = inst.Func("label") // errors.Is(err, aot.ErrNotCompiled)
+```
+
+- **인자와 결과**: `Func.Call`은 형식 매개변수마다 `Arg`를 하나씩 받습니다. 숫자는 `aot.Num(x)`, `Float64Array`는 `aot.Float64s(slice)`입니다. 반환값은 `Result`(`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`)입니다. 인자 개수나 종류가 틀리면 `ErrSignatureMismatch`로 실패합니다. `aot.CompileBytecode`는 `Runtime.Compile`이 만든 바이트코드를 런타임 없이 컴파일합니다.
+- **할당 없는 호출**: `CallFloat64`와 `CallBool`은 `float64` 인자를 그대로 받습니다. `ctx`가 취소될 수 없는 경우(`context.Background()` 등)나 모듈을 `aot.Config{DisableInterruption: true}`로 컴파일한 경우에는 할당하지 않습니다. `InstanceConfig.TrimAboveBytes`를 설정하면 선형 메모리를 쓰는 함수는 호출마다 작은 할당이 한 번 생깁니다.
+- **슬라이스**: 슬라이스는 인스턴스 메모리로 복사됩니다. 메모리가 겹치는 슬라이스는 호출 안에서도 Go에서와 똑같이 별칭 관계를 유지합니다. 함수가 수정한 내용은 수정할 수 있는 매개변수에 대해서만, 호출이 성공했을 때만 슬라이스에 반영됩니다.
+
+#### JavaScript 투명 가속
+
+`aot.Load`는 스크립트를 컴파일하고 한 번 평가한 뒤, 컴파일된 함수를 런타임에 바인딩합니다:
+
+```go
+mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
+if err != nil {
+	return err // 바인딩된 것은 없지만 스크립트는 이미 실행됐을 수 있음
+}
+defer mod.Close()
+defer binding.Close() // 원래 함수를 되돌려 놓음
+
+// JavaScript는 함수를 계속 이름으로 호출합니다.
+out, err := rt.EvalAs[string](ctx, "main.js", `
+	const w = new Float64Array([1, 2, 5]);
+	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
+`)
+// out == "8, 0.125 0.25 0.625, 3628800, n = 3, 4"
+
+st := binding.Stats() // {NativeCalls:2 GuardDeclines:1 DeoptBailouts:0}: 일반 배열은 QuickJS로 넘어감
+```
+
+컴파일된 스크립트 최상위 함수 선언은 모두 가드 래퍼로 교체됩니다. 인자가 컴파일된 타입(숫자와 `Float64Array`)이면 네이티브 코드가 실행됩니다. 그 밖의 호출은 원래 함수로 넘어갑니다. 문자열, 일반 배열, 누락된 인자, `new` 호출, 그리고 그사이 `Math.sqrt` 같은 의존 대상이 교체된 경우가 여기에 해당합니다. 따라서 리소스 한도 문제를 제외하면(아래 시맨틱 참고) JavaScript는 QuickJS가 계산했을 결과를 봅니다. `Binding.Stats()`는 경로별 호출 수(`NativeCalls`, `GuardDeclines`, `DeoptBailouts`)를 세고, `Binding.Close()`는 원래 함수를 복원합니다.
+
+`Load` 사용을 권장합니다. `Load`는 스크립트가 실행되기 *전에* `Math`, `Number`, TypedArray 생성자를 캡처합니다. 스크립트 자신이 컴파일된 함수가 의존하는 내장 객체를 교체하면, 해당 함수는 컴파일 단계에서 QuickJS에 남겨지거나 `Load`가 아무것도 바인딩하지 않고 `*BindError`를 반환합니다. 어느 경우든 그 함수들은 계속 QuickJS에서 실행됩니다. 스크립트를 직접 평가한다면 그 뒤에 `Module.Bind`를 호출하세요. `Bind`는 그 시점의 내장 객체를 그대로 신뢰합니다:
+
+```go
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{})
+if err != nil {
+	return err
+}
+defer mod.Close()
+
+v, err := rt.Eval(ctx, "kernels.js", src)
+if err != nil {
+	return err
+}
+v.Free()
+
+binding, err := mod.Bind(rt)
+if err != nil {
+	return err
+}
+defer binding.Close()
+```
+
+런타임은 한 번에 `Binding` 하나만 가질 수 있습니다. 두 번째 `Bind`나 `Load`는 `ErrAlreadyBound`로 실패하며, `Load`는 스크립트를 실행하기 전에 이를 확인합니다. `Module` 하나는 여러 런타임이 함께 쓸 수 있으므로, `Pool`에서는 setup 함수에서 바인딩합니다:
+
+```go
+// base는 src를 평가해 둔 런타임입니다. Bind 전에 스냅샷을 찍으세요.
+// 바인딩된 런타임은 Go 함수를 갖고 있어 스냅샷을 찍을 수 없습니다.
+snap, err := base.Snapshot()
+if err != nil {
+	return err
+}
+
+pool, err := qngg.NewPool(8, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	_, err := mod.Bind(rt) // 런타임마다 Binding 하나, 모두 mod를 공유
+	return err
+}, qngg.WithSnapshotReset()) // 리셋을 쓰면 매 Do 전에 setup(즉 Bind)이 다시 실행됨
+if err != nil {
+	return err
+}
+defer pool.Close()
+```
+
+이 setup 함수에서처럼 `Close` 없이 버려진 `Binding`은 런타임이 더 이상 래퍼를 참조하지 않게 되면 가비지 컬렉터가 해제합니다.
+
+**바인딩이 이득인 경우**: 간단한 바인딩된 함수를 JavaScript에서 호출하면 약 520 ns가 들고, 같은 함수를 일반 QuickJS에서 호출하면 약 29 ns입니다(호출당 중앙값, `BenchmarkBindCallOverhead`). 이 하한은 QuickJS↔Go 호스트 경계 비용입니다. 아무 일도 하지 않는 `qngg.Function`만으로 약 293 ns가 들고, 컴파일된 함수를 Go에서 직접 호출하면 약 82 ns입니다. 그러므로 한 줄짜리 헬퍼가 아니라, 루프나 배열 커널처럼 호출당 대략 0.5~1 µs 이상 일하는 함수를 바인딩하세요. `BindConfig{TrustedBindings: true}`는 바인딩된 함수, `Math`, `Number`, TypedArray 내장 객체가 원래 것 그대로인지 확인하는 호출별 검사를 건너뜁니다(`Math`와 메서드 하나 기준 약 280 ns). 이는 바인딩이 열려 있는 동안 JavaScript가 이들을 교체하지 않는다는 호출자의 약속입니다. 인자 검사는 항상 수행됩니다.
+
+투명성의 한계:
+- **함수 정체성**: 설치된 래퍼는 다른 함수 객체입니다. `name`, `length`, `prototype` 객체, `new`, `instanceof`, `this`는 그대로 동작하지만, `toString()`과 그 밖의 자체 속성은 다릅니다.
+- **설치 대상**: 스크립트 최상위 함수 선언만 설치됩니다. 전역 `const f = function/arrow`는 컴파일되며 다른 컴파일된 함수가 호출할 때 네이티브로 실행되지만, 전역 렉시컬 바인딩은 교체할 수 없으므로 설치되지 않습니다.
+- **ES 모듈**: 모듈은 바인딩할 수 없습니다(`ErrESModuleBind`). `aot.Config{AsModule: true}`로 컴파일해 export된 함수를 Go에서 호출하세요.
+- **중단**: 컨텍스트가 끝난 상태의 바인딩된 호출은 QuickJS 자체의 인터럽트 처리에 제어를 넘깁니다.
+
+#### 컴파일 대상
+
+- **함수**: 스크립트 최상위 함수 선언, 전역 `const f = function/arrow` 바인딩, ES 모듈 함수(`aot.Config{AsModule: true}`)입니다. 모듈 함수는 export 이름으로 불리며, export되지 않은 함수는 내부 피호출 함수로 컴파일됩니다.
+- **타입**: 매개변수는 숫자 또는 `Float64Array`(Go에서는 `[]float64`)이며, 사용하지 않는 매개변수는 어떤 값이든 받습니다. 결과는 숫자, 불리언, `undefined` 중 함수마다 한 종류입니다.
+- **연산**: `%`와 `**`를 포함한 `number` 산술, 비트·시프트 연산, 비교, `let`/`const`/`var` 지역 변수, `if`/`switch`/반복문, 재귀와 상호 재귀, 꼬리 호출(상수 스택), 컴파일된 함수 간 호출을 지원합니다.
+- **내장 객체**: `Math` 메서드 `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max`(인자 수 무관), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, 인자 두 개의 `hypot`을 지원합니다. 또한 `Math`·`Number` 상수, `Number.isNaN`/`isFinite`, 상수 숫자 값을 가진 전역 `const`를 지원합니다.
+- **배열**: `Float64Array` 매개변수의 원소와 `length`, 그리고 `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, `Float64` 배열을 `new T(length)`로 만든 지역 TypedArray를 지원합니다.
+- **컴파일되지 않는 것**: 문자열, 객체와 일반 배열, `this`와 `arguments`, 클로저와 중첩 함수, `try`/`catch`와 `throw`, `async` 함수와 제너레이터, 기본값·나머지·구조 분해 매개변수, 재할당 가능한 전역(`let`/`var`), 그리고 `eval`이나 `with`를 쓰는 파일의 모든 함수. 이런 함수를 호출하는 함수도 컴파일되지 않습니다.
+
+`mod.Functions()`는 컴파일된 함수 목록(`FuncInfo`: 이름, 매개변수 종류와 각 배열 매개변수의 `Mutated` 여부, 반환 종류)을 반환합니다. `mod.Lookup(name)`은 그중 하나를 반환합니다. `mod.Skipped()`는 QuickJS에 남은 모든 함수를 `SkipCode`, 바이트코드 오프셋, 사람이 읽을 수 있는 설명과 함께 반환합니다:
+
+```go
+info, ok := mod.Lookup("normalize")
+// ok, info.Params[0].Kind == aot.ParamFloat64Array, info.Params[0].Mutated, info.ReturnKind == aot.KindNumber
+
+for _, s := range mod.Skipped() {
+	fmt.Println(s.Name, s.Code, s.Detail) // label unsupported opcode ...
 }
 ```
 
-지원 범위 및 동작:
-- **표현식 및 제어 흐름**: IEEE 754 `number` 산술·비트·비교 연산, `**`, `Infinity`/`NaN`, `if`/`else`, `for`/`while`, 재귀 및 상호 재귀, 최상위 숫자 `const` 전역 변수, ES 모듈(`aot.Config{AsModule: true}`).
-- **`Math.*`**: 네이티브 Wasm 연산(`sqrt`, `floor`, `ceil`, `trunc`, `abs`, `min`, `max`, `imul`, `clz32`), 호스트 임포트 연산(`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `pow`, `hypot`, `cbrt`, `round`, `sign`), `Math` 상수(`PI`, `E`, `LN2`, `LN10`, `SQRT2`, `SQRT1_2`, `LOG2E`, `LOG10E`).
-- **TypedArray 및 슬라이스**: 함수 내부 `Uint8Array`, `Int32Array`, `Float64Array`(bump 할당 후 반환 시 회수), 그리고 `CallWith`·`Attach`를 통한 외부 `[]float64` / `Float64Array` 인자 전달(제자리 수정 내용은 호출자 배열에 자동 반영).
-- **실행 중단 및 캐싱**: Wasmtime epoch 인터럽션으로 `context.Context` 취소를 지원(`qngg.ErrInterrupted` 반환, 최고 성능이 필요하면 `DisableInterruption: true`), `Config.CacheDir`로 컴파일된 네이티브 모듈을 디스크에 캐싱.
-- **자동 폴백**: `mod.CompiledFunctions()`와 `mod.SkippedFunctions()`로 결과를 확인할 수 있으며, 문자열·객체·가변 클로저·예외·`async` 등 미지원 함수는 안전하게 건너뛰어 QuickJS에서 실행됩니다.
+| `SkipCode` | 의미 |
+| --- | --- |
+| `SkipUnsupportedOpcode` | 지원 범위 밖의 기능(문자열, 객체, `this`, 클로저, `try` 등)을 사용합니다. `Detail`과 `PC`가 무엇이 어디에 있는지 알려 줍니다. |
+| `SkipNotNormalFunc` | `async` 함수, 제너레이터, 파생 클래스 생성자입니다. |
+| `SkipNonSimpleParams` | 기본값·나머지·구조 분해 매개변수가 있습니다. |
+| `SkipClosureCapture` | 바깥 스코프의 변수를 캡처합니다. |
+| `SkipDynamicBinding` | 정적으로 알 수 없는 전역(`let`/`var`, 재할당되거나 조건부로 초기화되는 바인딩, `Error` 같은 전역)을 읽거나, 여러 번 선언되었거나, `eval`/`with`를 쓰는 파일에 있습니다. |
+| `SkipTypeConflict` | 한 변수나 인자에 두 가지 타입이 필요합니다(예: 숫자가 대입되기 전에 사용되는 `var`). |
+| `SkipMixedReturn` | 경로마다 다른 종류의 값을 반환합니다(예: 숫자 또는 `undefined`). |
+| `SkipCalleeSkipped` | 컴파일되지 않은 함수를 호출합니다. |
+| `SkipIrreducibleCFG` | 환원 불가능한(irreducible) 제어 흐름이 있습니다. |
+| `SkipTranscendentalStrict` | `Config.StrictTranscendentals` 설정에서 초월 `Math` 함수를 사용합니다. |
+| `SkipTooLarge` | 한 함수의 매개변수나 지역 변수가 엔진 한도를 넘습니다. |
 
-AOT vs. QuickJS 인터프리터(`go test -bench BenchmarkAOTVsInterpreter ./aot`, Apple M5 Ultra):
+#### 시맨틱
 
-| 워크로드 | QNGG (QuickJS) | `aot` (중단 가능) | `aot` (`DisableInterruption`) | 속도 향상 |
+- **정확한 결과**: 컴파일된 코드는 QuickJS와 비트 단위로 같은 결과를 계산합니다. `NaN`, 무한대, `-0`, `%`, `**`, 정수 변환, `Math.round`, TypedArray 저장이 모두 해당합니다. 초월 함수(`Math.sin`, `exp`, `pow` 등)도 마찬가지인데, QuickJS-NG가 `qjs.wasm` 안에서 쓰는 musl 기반 libm을 Go로 옮기고 검증한 포트를 호출하기 때문입니다. `Config.StrictTranscendentals`를 켜면 초월 함수를 쓰는 함수는 모두 QuickJS에 남습니다(`SkipTranscendentalStrict`). 결과는 어느 쪽이든 같으므로, 이 옵션은 그 포트에 대한 의존만 없앱니다.
+- **예외와 `undefined`**: 컴파일된 코드는 QuickJS가 예외를 던질 지점에서 멈춥니다. `new Float64Array(-1)`(`RangeError`)과 선언 전에 `let`을 읽는 경우(`ReferenceError`)가 그 예입니다. 범위를 벗어난 읽기가 관찰 가능한 `undefined`를 만드는 경우와 `NaN` 인덱스에서도 멈춥니다. 직접 호출은 이때 `Kind`가 `TrapRangeError`, `TrapUninitialized`, `TrapOutOfBounds`인 `*TrapError`로 실패합니다. 바인딩된 호출은 QuickJS가 처음부터 다시 실행하므로(`DeoptBailouts`로 집계) JavaScript는 QuickJS 자신의 예외, `undefined`, `NaN` 인덱스로 생기는 속성까지 QuickJS와 똑같은 동작을 봅니다. 숫자로 쓰이는 범위 밖 읽기는 `NaN`이 되고, 범위 밖이나 소수 인덱스에 대한 쓰기는 JavaScript와 마찬가지로 무시됩니다.
+- **배열 반영**: 배열의 변경 내용은 전부 아니면 전무 방식으로, 함수가 수정할 수 있는 매개변수(`ParamInfo.Mutated`)에 대해서만 반영됩니다. 트랩, 실패, 중단된 호출은 아무것도 쓰지 않으며, 그래서 투명한 재실행이 안전합니다. 메모리를 공유하는 뷰(겹치는 Go 슬라이스, 한 버퍼 위의 `Float64Array`들)는 호출 안에서도 바깥과 똑같이 별칭 관계를 유지합니다.
+- **리소스 한도**: 컴파일된 코드는 QuickJS의 한도가 아니라 자체 스택(`Config.MaxWasmStackBytes`)과 메모리(`InstanceConfig.MaxMemoryBytes`) 한도 아래에서 실행되며, 꼬리 호출은 상수 스택으로 실행합니다. 따라서 QuickJS라면 스택이나 메모리가 부족했을 호출을 컴파일된 코드가 끝낼 수도 있고, 그 반대일 수도 있습니다. 한도를 넘으면 직접 호출은 `TrapStackOverflow` 또는 `TrapMemoryLimit`으로 실패하고, 바인딩된 호출은 런타임의 한도 아래에서 QuickJS가 다시 실행합니다.
+
+#### 리소스, 중단, 동시성
+
+- **메모리**: 각 `Instance`는 배열 인자와 호출이 할당하는 모든 것을 담는 선형 메모리를 소유합니다. `InstanceConfig.MaxMemoryBytes`가 이를 제한합니다. 기본값은 `aot.DefaultMaxMemoryBytes`(64 MiB), 최댓값은 `aot.MaxAllowedMemoryBytes`(2 GiB), 최솟값은 64 KiB입니다. `InstanceConfig.TrimAboveBytes`를 설정하면, 호출 후 메모리가 그보다 커진 인스턴스는 다음 호출 전에 다시 생성됩니다. `Func` 핸들은 계속 유효합니다. 바인딩에는 `aot.BindConfig{Instance: aot.InstanceConfig{...}}`로 두 값을 전달합니다.
+- **스택**: `Config.MaxWasmStackBytes`는 컴파일된 코드의 스택을 제한합니다. 0이면 Wasmtime 기본값을 유지합니다.
+- **중단**: 컴파일된 코드는 루프 헤더와 함수 진입점에서 Wasmtime epoch 인터럽션으로 호출의 `context.Context`를 확인합니다. 실행 중에 컨텍스트가 끝난 호출은 `qngg.ErrInterrupted`와 일치하고 컨텍스트의 원인을 감싼 에러로 실패합니다. 컨텍스트가 이미 끝난 호출은 시작되지 않으며, 그 에러는 원인을 감쌉니다. `aot.Config{DisableInterruption: true}`는 최고 처리량을 위해 이 검사 없이 컴파일하며, 이때 컨텍스트는 호출 전후에만 확인됩니다. `Instance`는 중단이나 트랩 뒤에도 계속 사용할 수 있습니다.
+- **동시성**: `Module`은 불변이며 동시에 사용해도 안전하므로, 여러 고루틴이 함께 인스턴스를 만들거나 바인딩할 수 있습니다. `Instance`는 한 번에 호출 하나만 실행하므로(동시 호출은 `ErrConcurrentUse`로 실패) 고루틴마다 하나씩 만드세요. 인스턴스는 생성 비용이 작고 네이티브 코드를 공유합니다. `Binding`은 자신의 런타임에 속하며, 그 런타임을 사용하는 고루틴에서만 사용해야 합니다.
+- **신뢰할 수 없는 바이트코드**: `CompileBytecode`는 신뢰할 수 없는 출처의 QuickJS-NG 바이트코드도 받습니다. 형식이 잘못되었거나, 손상되었거나, 너무 크거나, 버전이 다른 입력은 패닉 없이 `*BytecodeError`로 거부하며, 그런 입력이 생성 코드를 위험하게 만드는 일은 없습니다. `Config.Limits`(`CompileLimits`)는 디코딩과 컴파일에 드는 자원을 제한하며, 0인 필드는 안전한 기본값(바이트코드 16 MiB, 함수 65,535개, 명령어 1,000,000개 등)을 뜻합니다.
+
+| 에러 | 의미 |
+| --- | --- |
+| `*TrapError` | 컴파일된 호출이 멈췄습니다. `Kind`는 `TrapRangeError`, `TrapUninitialized`, `TrapOutOfBounds`, `TrapMemoryLimit`, `TrapStackOverflow` 중 하나입니다. |
+| `*BytecodeError` | 바이트코드가 `Offset` 위치에서 거부되었습니다. `ErrBytecodeMalformed`, `ErrBytecodeChecksum`, `ErrBytecodeVersion`, `ErrBytecodeLimit` 중 하나로 언랩됩니다. |
+| `*BindError` | `Bind`나 `Load`가 거부했으며 아무것도 바인딩되지 않았습니다. `Name`은 컴파일된 코드의 가정과 다른 함수, 상수, 내장 객체입니다. |
+| `*InternalError` | 컴파일러 불변식이 깨졌습니다. 버그이므로 제보해 주세요. |
+| `ErrNotCompiled`, `ErrSignatureMismatch` | 그 이름의 컴파일된 함수가 없거나, 인자 또는 결과 타입이 호출과 맞지 않습니다. |
+| `ErrConcurrentUse`, `ErrClosed` | `Instance`가 다른 호출을 실행 중이거나, 객체가 이미 닫혔습니다. |
+| `ErrAlreadyBound`, `ErrESModuleBind` | 런타임에 이미 바인딩이 있거나, 바인딩할 수 없는 ES 모듈입니다. |
+
+#### 네이티브 코드 캐시
+
+`Config.Cache`는 Wasmtime이 생성한 네이티브 코드를 저장해, 이후 프로세스가 Cranelift 컴파일을 건너뛰게 합니다:
+
+```go
+cache, err := aot.NewDirCache(filepath.Join(userCacheDir, "aot"), // 없으면 0700으로 생성
+	aot.WithHMACKey(key), // 32바이트 이상의 비밀 난수, Unix 외 플랫폼에서는 필수
+	aot.WithCacheErrorHandler(func(err error) { log.Print(err) }),
+)
+if err != nil {
+	return err
+}
+
+mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{Cache: cache})
+// mod.CacheHit()는 네이티브 코드를 캐시에서 불러왔는지 알려 줍니다.
+```
+
+캐시에서 불러온 네이티브 코드는 코드 자체를 검증하지 않고 실행됩니다. 따라서 캐시는 공유 라이브러리 디렉터리와 같은 신뢰 경계입니다. 모든 아티팩트를 인증하지 않는 한, 덜 신뢰하는 주체가 쓸 수 있는 캐시는 절대 사용하지 마세요. `NewDirCache`는 다음을 확인합니다:
+- **키와 봉투**: 각 아티팩트는 Wasm 바이너리, ABI 매니페스트, Wasmtime 버전, OS와 아키텍처, 엔진 설정에 대한 SHA-256 키로 저장되며, 파일의 봉투(envelope)에도 같은 키가 들어 있어야 합니다.
+- **소유권과 권한(Unix)**: 디렉터리는 심볼릭 링크가 아닌 실제 디렉터리여야 하고, 유효 사용자 소유여야 하며, 그룹이나 다른 사용자가 쓸 수 없어야 합니다. 각 파일은 심볼릭 링크를 따라가지 않고 열며, 같은 규칙을 만족하는 일반 파일이어야 합니다. 이 검사는 모든 읽기와 쓰기 전에 수행됩니다.
+- **HMAC**: `WithHMACKey`를 쓰면 모든 아티팩트를 HMAC-SHA256으로 인증하고, 유효한 태그가 없는 아티팩트는 캐시 미스로 처리합니다. 소유권을 확인할 수 없는 Unix 외 플랫폼에서는 키가 필수입니다(없으면 `NewDirCache`가 실패). 디렉터리를 공유하거나 네트워크 스토리지에 둘 때도 사용을 권장합니다.
+- **ABI 검사**: 역직렬화한 모듈은 import와 export가 예상 레이아웃과 정확히 일치할 때만 사용합니다.
+- **최선 노력(best effort)**: 캐시 문제로 컴파일이 실패하는 일은 없습니다. 거부되었거나, 손상되었거나, 읽을 수 없는 아티팩트는 캐시 미스로 처리하고 `WithCacheErrorHandler` 함수에 보고합니다. `NewDirCache` 자체는 잘못된 인자에서만 실패하고, 사용할 수 없는 디렉터리에서는 모든 조회가 미스가 되므로 에러 핸들러나 `Module.CacheHit()`를 확인하세요.
+
+직접 만든 캐시는 같은 계약 아래에서 `aot.Cache` 인터페이스(`Get`/`Put`)를 구현하면 됩니다.
+
+#### 벤치마크
+
+AOT vs. QuickJS 인터프리터(`go test -run '^$' -bench BenchmarkAOTVsInterpreter -benchtime 200ms -count 6 ./aot`, Apple M5 Ultra, 호출당 시간 중앙값):
+
+| 워크로드 | QuickJS | `aot` (중단 가능) | `aot` (`DisableInterruption`) | 속도 향상 |
 | --- | --- | --- | --- | --- |
-| `Factorial` (재귀 1,000 × 1,000회) | 25.5 ms | 1.49 ms | **1.08 ms** | **17배 – 24배** |
-| `Sieve100k` (`Uint8Array` 소수 체) | 6.56 ms | 0.56 ms | **0.36 ms** | **12배 – 18배** |
-| `Fib30` (재귀 피보나치) | 86.9 ms | 4.19 ms | **4.19 ms** | **21배** |
-| `FloatMath100k` (`Math.sqrt`/`floor`/`trunc`) | 8.01 ms | 0.32 ms | **0.125 ms** | **25배 – 64배** |
+| `Factorial` (재귀 `factorial(10)` 100,000회) | 24.8 ms | 1.41 ms | 0.95 ms | **18배 – 26배** |
+| `Sieve100k` (`Uint8Array` 소수 체) | 6.38 ms | 0.45 ms | 0.29 ms | **14배 – 22배** |
+| `Fib30` (재귀 피보나치) | 85.4 ms | 3.84 ms | 3.82 ms | **22배** |
+| `FloatMath100k` (루프 안의 `Math.sqrt`/`floor`/`abs`와 `%`) | 7.76 ms | 0.23 ms | 0.11 ms | **34배 – 72배** |
+
+중단 검사 비용은 `FloatMath100k`나 소수 체처럼 촘촘한 루프에서 가장 큽니다. 원소 100,000개짜리 슬라이스 두 개를 `dot(a, b)`에 넘기는 호출(`DotProduct100k`, `Func.Call`, 중단 검사 없음)은 복사를 포함해 호출당 93.5 µs가 걸립니다.
 
 ---
 
@@ -860,7 +1025,7 @@ cd benchmarks && go test -bench . -count 8
 4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
 5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
 6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하고, 초대형 C 내장 루프까지 중단해야 할 때만 `StrictInterruption: true`를 사용하세요.
-7. **수치·TypedArray 연산 핫스팟은 [`aot` 패키지](#aot-컴파일)로 AOT 컴파일**하면 동적 JS 함수는 QuickJS에 유지하면서 12배~64배 빠른 Wasmtime 네이티브 속도를 얻을 수 있습니다.
+7. **수치·`Float64Array` 연산 핫스팟은 [`aot` 패키지](#aot-컴파일)로 AOT 컴파일**하면 동적 JS 함수는 QuickJS에 유지하면서 내장 벤치마크 기준 14배~72배 빠른 네이티브 실행을 얻을 수 있습니다. Go에서 직접 호출하거나, 호출당 약 1 µs 이상 일하는 함수를 바인딩하세요. 바인딩된 호출에는 약 0.5 µs의 고정 비용이 있습니다.
 
 ---
 

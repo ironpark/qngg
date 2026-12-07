@@ -1,0 +1,489 @@
+package wasmgen
+
+import (
+	"encoding/binary"
+	"math"
+	"slices"
+)
+
+// Core WebAssembly binary encoding: the handful of section, type and opcode
+// constants this package needs, a module writer and an instruction buffer
+// whose function references are resolved only when the module is
+// assembled (the import count is known only after every body is lowered).
+
+// Value and block types.
+const (
+	tI32  byte = 0x7f
+	tI64  byte = 0x7e
+	tF32  byte = 0x7d
+	tF64  byte = 0x7c
+	tVoid byte = 0x40
+)
+
+// Sections and external kinds.
+const (
+	secType     byte = 1
+	secImport   byte = 2
+	secFunction byte = 3
+	secMemory   byte = 5
+	secGlobal   byte = 6
+	secExport   byte = 7
+	secCode     byte = 10
+
+	externFunc   byte = 0x00
+	externMemory byte = 0x02
+	externGlobal byte = 0x03
+)
+
+// Opcodes.
+const (
+	opUnreachable byte = 0x00
+	opBlock       byte = 0x02
+	opLoop        byte = 0x03
+	opIf          byte = 0x04
+	opElse        byte = 0x05
+	opEnd         byte = 0x0b
+	opBr          byte = 0x0c
+	opBrIf        byte = 0x0d
+	opReturn      byte = 0x0f
+	opCall        byte = 0x10
+	opReturnCall  byte = 0x12
+	opDrop        byte = 0x1a
+	opSelect      byte = 0x1b
+
+	opLocalGet  byte = 0x20
+	opLocalSet  byte = 0x21
+	opLocalTee  byte = 0x22
+	opGlobalGet byte = 0x23
+	opGlobalSet byte = 0x24
+
+	opI32Load    byte = 0x28
+	opF32Load    byte = 0x2a
+	opF64Load    byte = 0x2b
+	opI32Load8S  byte = 0x2c
+	opI32Load8U  byte = 0x2d
+	opI32Load16S byte = 0x2e
+	opI32Load16U byte = 0x2f
+	opI32Store   byte = 0x36
+	opF32Store   byte = 0x38
+	opF64Store   byte = 0x39
+	opI32Store8  byte = 0x3a
+	opI32Store16 byte = 0x3b
+	opMemorySize byte = 0x3f
+	opMemoryGrow byte = 0x40
+
+	opI32Const byte = 0x41
+	opI64Const byte = 0x42
+	opF64Const byte = 0x44
+
+	opI32Eqz byte = 0x45
+	opI32Eq  byte = 0x46
+	opI32Ne  byte = 0x47
+	opI32LtU byte = 0x49
+	opI32GtS byte = 0x4a
+	opI64Eqz byte = 0x50
+	opI64Eq  byte = 0x51
+	opI64LtU byte = 0x54
+	opI64GtU byte = 0x56
+	opI64GeS byte = 0x59
+
+	opF64Eq byte = 0x61
+	opF64Ne byte = 0x62
+	opF64Lt byte = 0x63
+	opF64Gt byte = 0x64
+	opF64Le byte = 0x65
+	opF64Ge byte = 0x66
+
+	opI32Clz  byte = 0x67
+	opI32Add  byte = 0x6a
+	opI32Sub  byte = 0x6b
+	opI32Mul  byte = 0x6c
+	opI32RemU byte = 0x70
+	opI32And  byte = 0x71
+	opI32Or   byte = 0x72
+	opI32Xor  byte = 0x73
+	opI32Shl  byte = 0x74
+	opI32ShrS byte = 0x75
+	opI32ShrU byte = 0x76
+
+	opI64Clz  byte = 0x79
+	opI64Add  byte = 0x7c
+	opI64Sub  byte = 0x7d
+	opI64And  byte = 0x83
+	opI64Or   byte = 0x84
+	opI64Shl  byte = 0x86
+	opI64ShrU byte = 0x88
+
+	opF64Abs      byte = 0x99
+	opF64Neg      byte = 0x9a
+	opF64Ceil     byte = 0x9b
+	opF64Floor    byte = 0x9c
+	opF64Trunc    byte = 0x9d
+	opF64Nearest  byte = 0x9e
+	opF64Sqrt     byte = 0x9f
+	opF64Add      byte = 0xa0
+	opF64Sub      byte = 0xa1
+	opF64Mul      byte = 0xa2
+	opF64Div      byte = 0xa3
+	opF64Min      byte = 0xa4
+	opF64Max      byte = 0xa5
+	opF64Copysign byte = 0xa6
+
+	opI32WrapI64        byte = 0xa7
+	opI64ExtendI32U     byte = 0xad
+	opF32DemoteF64      byte = 0xb6
+	opF64ConvertI32S    byte = 0xb7
+	opF64ConvertI32U    byte = 0xb8
+	opF64PromoteF32     byte = 0xbb
+	opI64ReinterpretF64 byte = 0xbd
+	opF64ReinterpretI64 byte = 0xbf
+
+	opPrefixFC byte = 0xfc
+)
+
+// 0xfc-prefixed sub-opcodes.
+const (
+	fcI32TruncSatF64U uint32 = 3
+	fcI64TruncSatF64S uint32 = 6
+	fcI64TruncSatF64U uint32 = 7
+	fcMemoryFill      uint32 = 11
+)
+
+// Global indices: the module defines exactly these two globals.
+const (
+	globalHeap uint32 = 0
+	globalBail uint32 = 1
+)
+
+// Engine limits enforced by Wasmtime's validator (wasmparser). Emit
+// reports a function that would exceed them instead of producing a module
+// that does not validate.
+const (
+	maxFuncParams = MaxParams
+	maxFuncLocals = MaxLocals // parameters included
+)
+
+// funcRef names a function before the module's index space is fixed.
+type funcRef struct {
+	kind  refKind
+	index int // Hosts index for refHost, ir.Func.Index for refFunc
+}
+
+type refKind uint8
+
+const (
+	refHost  refKind = iota + 1 // an imported Host
+	refFunc                     // a compiled ir.Func
+	refAlloc                    // the internal arena allocator
+)
+
+// fixup is a function index still to be encoded at offset at of a body.
+type fixup struct {
+	at  int
+	ref funcRef
+}
+
+// code is an instruction sequence under construction.
+type code struct {
+	b      []byte
+	fixups []fixup // ascending offsets
+}
+
+func (c *code) op(o ...byte) { c.b = append(c.b, o...) }
+func (c *code) u32(v uint32) { c.b = appendULEB(c.b, uint64(v)) }
+
+func (c *code) fc(sub uint32) {
+	c.op(opPrefixFC)
+	c.u32(sub)
+}
+
+func (c *code) i32Const(v int32) {
+	c.op(opI32Const)
+	c.b = appendSLEB(c.b, int64(v))
+}
+
+func (c *code) i64Const(v int64) {
+	c.op(opI64Const)
+	c.b = appendSLEB(c.b, v)
+}
+
+func (c *code) f64Const(v float64) {
+	c.op(opF64Const)
+	c.b = binary.LittleEndian.AppendUint64(c.b, math.Float64bits(v))
+}
+
+func (c *code) localGet(i uint32) { c.op(opLocalGet); c.u32(i) }
+func (c *code) localSet(i uint32) { c.op(opLocalSet); c.u32(i) }
+func (c *code) localTee(i uint32) { c.op(opLocalTee); c.u32(i) }
+
+func (c *code) globalGet(i uint32) { c.op(opGlobalGet); c.u32(i) }
+func (c *code) globalSet(i uint32) { c.op(opGlobalSet); c.u32(i) }
+
+// structured opens a block, loop or if with block type bt.
+func (c *code) structured(o, bt byte) { c.op(o, bt) }
+func (c *code) end()                  { c.op(opEnd) }
+func (c *code) br(depth uint32)       { c.op(opBr); c.u32(depth) }
+func (c *code) brIf(depth uint32)     { c.op(opBrIf); c.u32(depth) }
+
+// mem emits a load or store with natural alignment 2^align and offset 0.
+func (c *code) mem(o byte, align uint32) {
+	c.op(o)
+	c.u32(align)
+	c.u32(0)
+}
+
+// call emits op (call or return_call) to ref.
+func (c *code) call(o byte, ref funcRef) {
+	c.op(o)
+	c.fixups = append(c.fixups, fixup{at: len(c.b), ref: ref})
+}
+
+// bail stores code into $bail and traps.
+func (c *code) bail(code int32) {
+	c.i32Const(code)
+	c.globalSet(globalBail)
+	c.op(opUnreachable)
+}
+
+// resolve returns the body bytes with every function reference encoded.
+func (c *code) resolve(index func(funcRef) uint32) []byte {
+	out := make([]byte, 0, len(c.b)+3*len(c.fixups))
+	prev := 0
+
+	for _, fx := range c.fixups {
+		out = append(out, c.b[prev:fx.at]...)
+		out = appendULEB(out, uint64(index(fx.ref)))
+		prev = fx.at
+	}
+
+	return append(out, c.b[prev:]...)
+}
+
+// sigType returns the Wasm value type byte of t.
+func sigType(t ValType) byte {
+	switch t {
+	case I32:
+		return tI32
+	case I64:
+		return tI64
+	case F32:
+		return tF32
+	default:
+		return tF64
+	}
+}
+
+// localRun is one entry of a function's local declarations.
+type localRun struct {
+	count uint32
+	typ   byte
+}
+
+// runs compresses a list of local types into declaration runs.
+func runs(types []byte) []localRun {
+	var out []localRun
+
+	for _, t := range types {
+		if n := len(out); n > 0 && out[n-1].typ == t {
+			out[n-1].count++
+
+			continue
+		}
+
+		out = append(out, localRun{count: 1, typ: t})
+	}
+
+	return out
+}
+
+// moduleFunc is one defined function of the module.
+type moduleFunc struct {
+	sig    FuncSig
+	locals []byte // declared local types, after the parameters
+	body   *code  // without the final end
+}
+
+// moduleWriter assembles the binary.
+type moduleWriter struct {
+	types   []FuncSig
+	imports []Import
+	funcs   []moduleFunc
+	exports []FuncExport // function exports; memory and globals are implicit
+}
+
+func (w *moduleWriter) typeIndex(sig FuncSig) uint32 {
+	for i, t := range w.types {
+		if slices.Equal(t.Params, sig.Params) && slices.Equal(t.Results, sig.Results) {
+			return uint32(i)
+		}
+	}
+
+	w.types = append(w.types, sig)
+
+	return uint32(len(w.types) - 1)
+}
+
+// bytes encodes the module. index resolves function references; the
+// exports name defined functions by their position in w.funcs. enter is
+// the function index of $enter.
+func (w *moduleWriter) bytes(index func(funcRef) uint32, exportIndex func(FuncExport) uint32, enter uint32) []byte {
+	// Register every signature first so the type section is complete.
+	importTypes := make([]uint32, len(w.imports))
+	for i, im := range w.imports {
+		importTypes[i] = w.typeIndex(im.Sig)
+	}
+
+	funcTypes := make([]uint32, len(w.funcs))
+	for i, f := range w.funcs {
+		funcTypes[i] = w.typeIndex(f.sig)
+	}
+
+	out := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	out = appendSection(out, secType, w.typeSection())
+
+	if len(w.imports) > 0 {
+		out = appendSection(out, secImport, w.importSection(importTypes))
+	}
+
+	out = appendSection(out, secFunction, vector(funcTypes, func(dst []byte, t uint32) []byte {
+		return appendULEB(dst, uint64(t))
+	}))
+
+	// One memory {min 1, max MaxPages}.
+	mem := appendULEB(nil, 1)
+	mem = append(mem, 0x01)
+	mem = appendULEB(mem, 1)
+	mem = appendULEB(mem, MaxPages)
+	out = appendSection(out, secMemory, mem)
+
+	// $heap (mut i32 = HeapBase) and $bail (mut i32 = 0).
+	glob := appendULEB(nil, 2)
+	glob = append(glob, tI32, 0x01, opI32Const)
+	glob = appendSLEB(glob, HeapBase)
+	glob = append(glob, opEnd, tI32, 0x01, opI32Const)
+	glob = appendSLEB(glob, 0)
+	glob = append(glob, opEnd)
+	out = appendSection(out, secGlobal, glob)
+
+	out = appendSection(out, secExport, w.exportSection(exportIndex, enter))
+
+	return appendSection(out, secCode, w.codeSection(index))
+}
+
+func (w *moduleWriter) typeSection() []byte {
+	return vector(w.types, func(dst []byte, t FuncSig) []byte {
+		dst = append(dst, 0x60)
+		dst = vector2(dst, t.Params, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
+
+		return vector2(dst, t.Results, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
+	})
+}
+
+func (w *moduleWriter) importSection(types []uint32) []byte {
+	sec := appendULEB(nil, uint64(len(w.imports)))
+
+	for i, im := range w.imports {
+		sec = appendName(sec, ImportModule)
+		sec = appendName(sec, im.Name)
+		sec = append(sec, externFunc)
+		sec = appendULEB(sec, uint64(types[i]))
+	}
+
+	return sec
+}
+
+func (w *moduleWriter) exportSection(exportIndex func(FuncExport) uint32, enter uint32) []byte {
+	sec := appendULEB(nil, uint64(4+len(w.exports)))
+	sec = appendName(sec, ExportMemory)
+	sec = append(sec, externMemory, 0)
+	sec = appendName(sec, ExportHeap)
+	sec = append(sec, externGlobal)
+	sec = appendULEB(sec, uint64(globalHeap))
+	sec = appendName(sec, ExportBail)
+	sec = append(sec, externGlobal)
+	sec = appendULEB(sec, uint64(globalBail))
+	sec = appendName(sec, ExportEnter)
+	sec = append(sec, externFunc)
+	sec = appendULEB(sec, uint64(enter))
+
+	for _, ex := range w.exports {
+		sec = appendName(sec, ex.Name)
+		sec = append(sec, externFunc)
+		sec = appendULEB(sec, uint64(exportIndex(ex)))
+	}
+
+	return sec
+}
+
+func (w *moduleWriter) codeSection(index func(funcRef) uint32) []byte {
+	sec := appendULEB(nil, uint64(len(w.funcs)))
+
+	for _, f := range w.funcs {
+		decls := runs(f.locals)
+		body := appendULEB(nil, uint64(len(decls)))
+
+		for _, r := range decls {
+			body = appendULEB(body, uint64(r.count))
+			body = append(body, r.typ)
+		}
+
+		body = append(body, f.body.resolve(index)...)
+		body = append(body, opEnd)
+		sec = appendULEB(sec, uint64(len(body)))
+		sec = append(sec, body...)
+	}
+
+	return sec
+}
+
+func vector[T any](items []T, enc func([]byte, T) []byte) []byte {
+	return vector2(nil, items, enc)
+}
+
+func vector2[T any](dst []byte, items []T, enc func([]byte, T) []byte) []byte {
+	dst = appendULEB(dst, uint64(len(items)))
+	for _, it := range items {
+		dst = enc(dst, it)
+	}
+
+	return dst
+}
+
+func appendName(dst []byte, s string) []byte {
+	dst = appendULEB(dst, uint64(len(s)))
+
+	return append(dst, s...)
+}
+
+func appendSection(dst []byte, id byte, payload []byte) []byte {
+	dst = append(dst, id)
+	dst = appendULEB(dst, uint64(len(payload)))
+
+	return append(dst, payload...)
+}
+
+func appendULEB(dst []byte, v uint64) []byte {
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+
+		if v == 0 {
+			return append(dst, b)
+		}
+
+		dst = append(dst, b|0x80)
+	}
+}
+
+func appendSLEB(dst []byte, v int64) []byte {
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+
+		if (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0) {
+			return append(dst, b)
+		}
+
+		dst = append(dst, b|0x80)
+	}
+}
