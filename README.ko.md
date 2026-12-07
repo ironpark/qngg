@@ -177,7 +177,7 @@ if errors.As(err, &jsErr) {
 | 센티넬 | 의미 |
 | --- | --- |
 | `ErrInterrupted` | 호출의 `context.Context`가 취소되거나 데드라인을 초과함 |
-| `ErrWasmTrap` | QuickJS Wasm 모듈이 트랩됨 (예: 기본값보다 큰 `MaxStackSize`에서 깊게 중첩된 코드가 네이티브 스택을 소진함). `ErrInterrupted`처럼 런타임을 닫아야 함 |
+| `ErrWasmTrap` | QuickJS Wasm 모듈이 트랩됨 (예: 기본값보다 큰 `MaxStackSize`에서 깊게 중첩된 코드가 네이티브 스택을 소진함). `ErrInterrupted`처럼 런타임을 닫거나 `Restore`로 리셋해야 함 |
 | `ErrRuntimeClosed` | `Close()` 이후 런타임 또는 그 값에 접근함 |
 | `ErrPoolClosed` | `Close()` 이후 `Pool`을 사용함 |
 | `ErrFreed` | `Free()` 이후 `*Value`를 사용함 |
@@ -199,7 +199,7 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 ```
 
 > [!WARNING]
-> 중단(interruption)된 런타임의 내부 상태는 정의되지 않습니다. 이후 모든 호출은 실패하며 반드시 `Close()`로 정리해야 합니다(`Pool`은 중단된 런타임을 자동으로 폐기합니다).
+> 중단(interruption)된 런타임의 내부 상태는 정의되지 않습니다. `Close()`로 정리하거나 `Runtime.Restore`로 스냅샷에서 리셋해 복구하기 전까지 이후 모든 호출은 실패합니다. `Pool`은 중단된 런타임을 자동으로 폐기하며, `WithSnapshotReset()`을 쓰면 복원해 재사용합니다.
 
 기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 다만 실행 중인 내장 함수를 중간에 멈추지는 못하므로, 데드라인 시점에 실행 중이던 내장 함수가 끝날 때까지 호출이 늦게 반환됩니다. 수백 MB 문자열에 대한 `indexOf`나 `JSON.stringify`, 수백 KB 문자열에서 긴 패턴을 찾는 `indexOf`는 몇 초가 걸릴 수 있습니다. `Config.MemoryLimit`은 앞의 경우만 제한하고 뒤의 경우는 제한하지 못합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 1 ms 이내에 강제 중단하려면 `Config.StrictInterruption: true`를 설정하세요(연산 오버헤드 ~20–30%). 신뢰할 수 없는 코드에서 데드라인을 반드시 지켜야 할 때 사용합니다. 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `Config.DisableInterruption: true`를 사용합니다.
 
@@ -442,7 +442,7 @@ defer doubled.Free()
 
 ### 런타임 풀
 
-단일 `Runtime`은 동시 사용에 안전하지 않습니다. 여러 고루틴에서 JavaScript를 실행하려면 `Pool`을 사용해 각 호출에 전용 런타임을 할당하고 재사용하세요. `Do` 도중 중단되거나 패닉이 발생한 런타임은 풀로 반환되지 않고 자동 폐기됩니다. `qngg.WithMaxActive(n)`을 전달하면 동시 실행 런타임 수를 제한해 초과 요청이 빈 슬롯을 기다리거나 컨텍스트 취소에 응답하도록 할 수 있습니다.
+단일 `Runtime`은 동시 사용에 안전하지 않습니다. 여러 고루틴에서 JavaScript를 실행하려면 `Pool`을 사용해 각 호출에 전용 런타임을 할당하고 재사용하세요. `Do` 도중 패닉이 발생했거나, `WithSnapshotReset()` 없는 풀에서 중단된 런타임은 풀로 반환되지 않고 자동 폐기됩니다. `qngg.WithMaxActive(n)`을 전달하면 동시 실행 런타임 수를 제한해 초과 요청이 빈 슬롯을 기다리거나 컨텍스트 취소에 응답하도록 할 수 있습니다.
 
 ```go
 pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
@@ -664,7 +664,7 @@ pool, err := qngg.NewPool(
 ```
 
 동작 및 제약 사항:
-- **동시성 및 격리**: `Snapshot`은 불변이며 여러 고루틴에서 동시에 복원해도 안전합니다. 복원된 각 런타임은 독립된 선형 메모리 복사본을 가지며(`Restore` 시 확장된 여유 페이지도 0으로 초기화), 상태 변경이 서로 격리되고 원본 런타임도 `Snapshot()` 이후 계속 사용할 수 있습니다.
+- **동시성 및 격리**: `Snapshot`은 불변이며 여러 고루틴에서 동시에 복원해도 안전합니다. 복원된 각 런타임은 독립된 선형 메모리 복사본을 가지며(`Restore` 시 스냅샷이 저장하지 않는 미사용 C 스택과 확장된 여유 페이지도 0으로 초기화), 상태 변경이 서로 격리되고 원본 런타임도 `Snapshot()` 이후 계속 사용할 수 있습니다. `Restore`는 중단되거나 트랩된 런타임도 복구합니다.
 - **런타임별 독립 설정**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `StrictInterruption`, `LeakCheck`와 0이 아닌 `MemoryLimit`, `MaxStackSize`, `GCThreshold`는 복원된 각 런타임에 독립적으로 적용됩니다.
 - **순수 JS 상태만 캡처**: `Snapshot()`은 메모리 캡처 전 QuickJS GC 실행, 버퍼링된 stdio 플러시, WASI preopen 상태 리셋을 수행합니다. JavaScript 실행 중이거나, 대기 중인 비동기 프로미스가 있거나, GC 후에도 도달 가능한 Go 함수/`ProxyValue`가 남아 있으면 에러를 반환합니다. Go 바인딩은 복원된 각 런타임에 등록하세요.
 - **성능**: 함수 2,000개를 정의하는 125 KB 번들 기준(Apple M5 Ultra), 매번 `New` + `Eval` 시 약 3.8 ms, `EvalBytecode` 시 약 0.95 ms가 걸리는 반면 `snap.New`는 **약 0.22 ms**(약 17배 빠름), 제자리 `rt.Restore(snap)` 및 `WithSnapshotReset()` 풀은 **약 32 µs**(`Eval` 대비 약 119배, 바이트코드 대비 약 30배 빠름)가 소요됩니다.

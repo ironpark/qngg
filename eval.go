@@ -60,7 +60,8 @@ type evalInput struct {
 // as an *Error.
 //
 // Cancelling ctx, or reaching its deadline, interrupts the code, after which
-// the runtime fails every call with ErrInterrupted and must be closed.
+// the runtime fails every call with ErrInterrupted until it is closed, or
+// reset with Runtime.Restore.
 func (r *Runtime) Eval(ctx context.Context, name, src string, opts ...EvalOption) (*Value, error) {
 	return r.eval(ctx, evalInput{name: name, source: &src}, newEvalConfig(opts))
 }

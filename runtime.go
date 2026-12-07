@@ -175,6 +175,7 @@ type Runtime struct {
 	jsCtx                uint64 // JSContext*
 	interruptFlagAddr    uint32 // wasm address of QJSRuntime.interrupt_flag
 	interruptCounterAddr uint32 // wasm address of JSContext.interrupt_counter
+	stack                cStack // the C stack, if the module exports it
 	wasmHash             uint64 // hash of the wasm module bytes
 	global               *Value
 	registry             *proxyRegistry
@@ -245,7 +246,7 @@ func New(config Config) (runtime *Runtime, err error) {
 	}
 
 	if config.Snapshot != nil {
-		if err := runtime.restoreSnapshot(config.Snapshot); err != nil {
+		if err := runtime.restoreSnapshot(config.Snapshot, true); err != nil {
 			runtime.release()
 
 			return nil, err

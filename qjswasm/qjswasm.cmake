@@ -183,6 +183,11 @@ set(QJSWASM_STACK_SIZE 262144 CACHE STRING "Size in bytes of the C stack of qjsw
 target_link_options(qjswasm PRIVATE
     "LINKER:--stack-first"
     "LINKER:-z,stack-size=${QJSWASM_STACK_SIZE}"
+    # Go resets the stack pointer when it restores a snapshot into a runtime
+    # that a trap left mid-call, and leaves the unused stack out of snapshots.
+    "LINKER:--export=__stack_pointer"
+    "LINKER:--export=__stack_low"
+    "LINKER:--export=__stack_high"
 )
 
 target_compile_options(qjswasm PRIVATE "-fvisibility=default")

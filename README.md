@@ -177,7 +177,7 @@ Sentinel errors can be tested with `errors.Is`:
 | Sentinel | Meaning |
 | --- | --- |
 | `ErrInterrupted` | The call's `context.Context` was canceled or its deadline passed. |
-| `ErrWasmTrap` | The QuickJS Wasm module trapped, e.g. deeply nested code exhausted the native stack with a `MaxStackSize` above the default. Like `ErrInterrupted`, the runtime must be closed. |
+| `ErrWasmTrap` | The QuickJS Wasm module trapped, e.g. deeply nested code exhausted the native stack with a `MaxStackSize` above the default. Like `ErrInterrupted`, the runtime must be closed or reset with `Restore`. |
 | `ErrRuntimeClosed` | A runtime or one of its values was used after `Close()`. |
 | `ErrPoolClosed` | A `Pool` was used after `Close()`. |
 | `ErrFreed` | A `*Value` was used after `Free()`. |
@@ -199,7 +199,7 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 ```
 
 > [!WARNING]
-> After interruption, the runtime's state is undefined. All subsequent calls on it fail and it must be closed (`Pool` discards interrupted runtimes automatically).
+> After interruption, the runtime's state is undefined. All subsequent calls on it fail until it is closed or reset from a snapshot with `Runtime.Restore`, which recovers it. `Pool` discards interrupted runtimes automatically, or with `WithSnapshotReset()` restores them for reuse.
 
 By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. It cannot stop a built-in function midway, so a call returns late by the rest of the built-in running at the deadline: seconds for `indexOf` or `JSON.stringify` on a string of hundreds of megabytes, or for `indexOf` of a long pattern in a string of a few hundred kilobytes. `Config.MemoryLimit` bounds the first case but not the second. Set `Config.StrictInterruption: true` to use Wasmtime epoch interruption instead (adds ~20–30% compute overhead, but also interrupts long-running native C built-ins, within a millisecond); use it when a deadline must hold for untrusted code. Set `Config.DisableInterruption: true` to check contexts only before a call starts.
 
@@ -443,7 +443,7 @@ defer doubled.Free()
 
 ### Runtime Pool
 
-A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that are interrupted or panic during `Do` are automatically discarded rather than returned to the pool. Pass `qngg.WithMaxActive(n)` to bound concurrent runtimes and make excess callers wait until a slot opens or their context is done.
+A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that panic during `Do`, or are interrupted in a pool without `WithSnapshotReset()`, are automatically discarded rather than returned to the pool. Pass `qngg.WithMaxActive(n)` to bound concurrent runtimes and make excess callers wait until a slot opens or their context is done.
 
 ```go
 pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
@@ -665,7 +665,7 @@ pool, err := qngg.NewPool(
 ```
 
 Behavior and constraints:
-- **Concurrency & isolation**: a `Snapshot` is immutable and safe to restore concurrently from multiple goroutines. Each restored runtime gets its own linear memory copy (and `Restore` zeroes any extra grown pages); mutations never leak across runtimes, and the original runtime remains usable after `Snapshot()`.
+- **Concurrency & isolation**: a `Snapshot` is immutable and safe to restore concurrently from multiple goroutines. Each restored runtime gets its own linear memory copy (and `Restore` zeroes the unused C stack, which snapshots leave out, and any extra grown pages); mutations never leak across runtimes, and the original runtime remains usable after `Snapshot()`. `Restore` also recovers a runtime that was interrupted or trapped.
 - **Per-runtime configuration**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `StrictInterruption`, `LeakCheck`, and any non-zero `MemoryLimit`, `MaxStackSize`, or `GCThreshold` apply independently to each restored runtime.
 - **Pure JS state only**: `Snapshot()` runs QuickJS GC, flushes buffered stdio, and resets WASI preopen state before capturing memory. It returns an error if JavaScript is currently executing, if async promises are pending, or if Go functions or `ProxyValue`s remain reachable in JavaScript — register Go bindings on each restored runtime instead.
 - **Performance**: for a 125 KB bundle defining 2,000 functions (Apple M5 Ultra), fresh `New` + `Eval` takes ~3.8 ms and `EvalBytecode` takes ~0.95 ms, whereas `snap.New` takes **~0.22 ms** (~17× faster) and in-place `rt.Restore(snap)` / `Pool` with `WithSnapshotReset()` takes **~32 µs** (~119× faster than fresh `Eval`, ~30× faster than bytecode).

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
 const wasmPageSize = 64 << 10
@@ -32,8 +34,10 @@ var (
 type Snapshot struct {
 	wasmHash             uint64
 	wasmBytes            []byte // nil when captured from the embedded qjs.wasm
-	memory               []byte // immutable copy of linear memory
+	memory               []byte // immutable copy of linear memory, less [holeLow, holeHigh)
 	pages                uint64
+	holeLow, holeHigh    uint32 // the unused C stack, which memory leaves out
+	stackPointer         uint32 // __stack_pointer at capture; 0 if not exported
 	scratchBase          uint32
 	qjs                  uint64 // QJSRuntime*
 	jsCtx                uint64 // JSContext*
@@ -54,8 +58,9 @@ func (s *Snapshot) New(config Config) (*Runtime, error) {
 	return New(config)
 }
 
-// Size returns the size in bytes of the captured WebAssembly linear memory
-// image, or 0 for a nil or empty snapshot.
+// Size returns the size in bytes of the captured image of WebAssembly linear
+// memory, which leaves out the unused part of the C stack, or 0 for a nil or
+// empty snapshot.
 func (s *Snapshot) Size() int {
 	if s == nil {
 		return 0
@@ -109,6 +114,19 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 		return nil, fmt.Errorf("unexpected linear memory size %d for %d pages", len(raw), pages)
 	}
 
+	// Between calls the whole C stack below the stack pointer is unused:
+	// leave it out, and zero it when restoring.
+	var holeLow, holeHigh, sp uint32
+	if r.stack.pointer != nil {
+		sp = r.stack.sp(r.store)
+		if sp >= r.stack.low && uint64(sp) <= uint64(len(raw)) {
+			holeLow, holeHigh = r.stack.low, sp
+		}
+	}
+
+	memory := make([]byte, 0, len(raw)-int(holeHigh-holeLow))
+	memory = append(append(memory, raw[:holeLow]...), raw[holeHigh:]...)
+
 	var customWasm []byte
 
 	wasmHash := embeddedHash()
@@ -121,8 +139,11 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 	return &Snapshot{
 		wasmHash:             wasmHash,
 		wasmBytes:            customWasm,
-		memory:               bytes.Clone(raw),
+		memory:               memory,
 		pages:                pages,
+		holeLow:              holeLow,
+		holeHigh:             holeHigh,
+		stackPointer:         sp,
 		scratchBase:          r.scratch.base,
 		qjs:                  r.qjs,
 		jsCtx:                r.jsCtx,
@@ -141,15 +162,23 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 // ProxyValues, pending async promises, and open Config.FS handles are
 // discarded; do not use any *Value obtained before Restore. Any non-zero
 // MemoryLimit, MaxStackSize, or GCThreshold from the runtime's Config is
-// reapplied. Restore fails if the runtime is closed, interrupted, or currently
-// executing JavaScript, or if snap is empty or from a different wasm build.
+// reapplied. Restore fails if the runtime is closed or currently executing
+// JavaScript, or if snap is empty or from a different wasm build.
+//
+// Restore also recovers a runtime that was interrupted (ErrInterrupted) or
+// trapped (ErrWasmTrap): the snapshot replaces all of its memory, and the
+// stack pointer is reset. Output it had buffered but not written is lost.
+// If Restore fails, such a runtime stays unusable.
 func (r *Runtime) Restore(snap *Snapshot) error {
 	if r == nil || r.closed {
 		return ErrRuntimeClosed
 	}
 
-	if err := r.interruptErr(); err != nil {
-		return err
+	// A runtime that stopped mid-call can only run again once its memory
+	// and stack pointer are those of the snapshot.
+	dead := r.interrupt.err != nil
+	if dead && (r.stack.pointer == nil || snap == nil || snap.stackPointer == 0) {
+		return r.interrupt.err
 	}
 
 	if r.callDepth > 0 {
@@ -164,7 +193,7 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 		return errSnapshotMismatch
 	}
 
-	if r.hasOutputOrFS() {
+	if !dead && r.hasOutputOrFS() {
 		if err := r.flushQJS(); err != nil {
 			return err
 		}
@@ -184,7 +213,13 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 		r.filesystem.reset()
 	}
 
-	return r.restoreSnapshot(snap)
+	return r.restoreSnapshot(snap, false)
+}
+
+// recoverable reports whether Restore can recover the runtime after an
+// interruption or a trap.
+func (r *Runtime) recoverable() bool {
+	return !r.closed && r.stack.pointer != nil
 }
 
 // resolveWasmBytes returns the QuickJS wasm bytes and hash for config,
@@ -224,8 +259,9 @@ func resolveWasmBytes(config Config) ([]byte, uint64, error) {
 
 // restoreSnapshot populates a wasm instance's linear memory and runtime
 // handles from snap, skipping QuickJS initialization. It works both for a
-// freshly instantiated runtime and for an existing runtime reset via Restore.
-func (r *Runtime) restoreSnapshot(snap *Snapshot) error {
+// freshly instantiated runtime and for an existing runtime reset via Restore,
+// which may have been interrupted or trapped mid-call.
+func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 	mem := r.instance.GetExport(r.store, "memory").Memory()
 
 	curPages := mem.Size(r.store)
@@ -236,15 +272,38 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot) error {
 	}
 
 	dst := mem.UnsafeData(r.store)
-	if len(dst) < len(snap.memory) {
-		return fmt.Errorf("restored memory size %d is smaller than snapshot size %d", len(dst), len(snap.memory))
+
+	size := int(snap.pages * wasmPageSize)
+	if len(dst) < size {
+		return fmt.Errorf("restored memory size %d is smaller than snapshot size %d", len(dst), size)
 	}
 
-	copy(dst, snap.memory)
+	low, high := int(snap.holeLow), int(snap.holeHigh)
+	copy(dst[:low], snap.memory[:low])
+	copy(dst[high:size], snap.memory[low:])
 
-	// Zero any extra pages grown by a previous workload so no data leaks across Restore.
-	if len(dst) > len(snap.memory) {
-		clear(dst[len(snap.memory):])
+	// Zero the unused stack, which a fresh instance has not used yet, and
+	// any extra pages grown by a previous workload, so no data leaks
+	// across Restore.
+	if !fresh {
+		clear(dst[low:high])
+	}
+
+	if len(dst) > size {
+		clear(dst[size:])
+	}
+
+	if r.stack.pointer != nil && snap.stackPointer != 0 {
+		if err := r.stack.pointer.Set(r.store, wasmtime.ValI32(int32(snap.stackPointer))); err != nil {
+			return fmt.Errorf("failed to reset the stack pointer: %w", err)
+		}
+	}
+
+	// The memory and stack pointer are now those of a runtime between
+	// calls: one that was interrupted or trapped can run again.
+	r.interrupt.err = nil
+	if r.config.StrictInterruption {
+		r.store.SetEpochDeadline(1)
 	}
 
 	r.mem = &wasmMemory{store: r.store, mem: mem, data: dst}

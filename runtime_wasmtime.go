@@ -234,7 +234,50 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 		return fmt.Errorf("failed to instantiate module: %w", err)
 	}
 
+	r.stack = r.findStack()
+
 	return nil
+}
+
+// cStack locates the C stack of the QuickJS module in linear memory: the
+// mutable __stack_pointer global and the bounds of the stack, which wasm-ld
+// exports as immutable globals holding the addresses __stack_low and
+// __stack_high. The zero value means the module does not export them.
+type cStack struct {
+	pointer   *wasmtime.Global
+	low, high uint32
+}
+
+func (r *Runtime) findStack() cStack {
+	global := func(name string) *wasmtime.Global {
+		if ext := r.instance.GetExport(r.store, name); ext != nil {
+			return ext.Global()
+		}
+
+		return nil
+	}
+
+	pointer, low, high := global("__stack_pointer"), global("__stack_low"), global("__stack_high")
+	if pointer == nil || low == nil || high == nil {
+		return cStack{}
+	}
+
+	s := cStack{
+		pointer: pointer,
+		low:     uint32(low.Get(r.store).I32()),
+		high:    uint32(high.Get(r.store).I32()),
+	}
+	if sp := s.sp(r.store); s.low >= s.high || sp < s.low || sp > s.high {
+		return cStack{}
+	}
+
+	return s
+}
+
+// sp returns the stack pointer: between calls into wasm, the top of the
+// stack, with everything from low to it unused.
+func (s cStack) sp(store *wasmtime.Store) uint32 {
+	return uint32(s.pointer.Get(store).I32())
 }
 
 // newWasiConfig grants the capabilities configured in the options: the CWD

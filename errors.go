@@ -14,15 +14,17 @@ var (
 	ErrPoolClosed = errors.New("pool is closed")
 	// ErrInterrupted is returned when the context of a call is done while
 	// JavaScript is running. The runtime is left in an undefined state:
-	// every later call fails with this error, and it must be closed.
+	// every later call fails with this error until it is closed, or reset
+	// with Runtime.Restore.
 	ErrInterrupted = errors.New("javascript interrupted")
 	// ErrWasmTrap is returned when the QuickJS WebAssembly module traps,
 	// which stops it without running any of its cleanup. This happens when
 	// deeply nested code exhausts the native stack Wasmtime gives it before
 	// it reaches the QuickJS stack limit (see Config.MaxStackSize). Like an
 	// interruption, it leaves the runtime in an undefined state: every later
-	// call fails with this error, and it must be closed. Pool discards such
-	// a runtime.
+	// call fails with this error until it is closed, or reset with
+	// Runtime.Restore. Pool discards such a runtime, or with
+	// WithSnapshotReset restores it.
 	ErrWasmTrap = errors.New("webassembly trap")
 	// ErrFreed is returned when a value is used after Free.
 	ErrFreed = errors.New("value is freed")

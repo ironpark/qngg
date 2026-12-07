@@ -25,7 +25,9 @@ func WithMaxActive(n int) PoolOption {
 // WithSnapshotReset resets each reused runtime in place from Config.Snapshot
 // (and re-runs setup, if provided) before handing it to Do. This gives every
 // Do call a clean, isolated JavaScript heap while still reusing Wasmtime
-// stores and instances. Requires Config.Snapshot to be set.
+// stores and instances, including those of runtimes that were interrupted
+// or trapped, which Runtime.Restore recovers. Requires Config.Snapshot to be
+// set.
 func WithSnapshotReset() PoolOption {
 	return func(c *poolConfig) { c.snapshotReset = true }
 }
@@ -84,7 +86,8 @@ func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOp
 // Do runs fn with ctx and a runtime that no other goroutine uses until fn
 // returns. Values created in fn must not be used after it returns. The
 // runtime is returned to the pool unless fn panics or the runtime was
-// interrupted or closed, in which case it is discarded. Globals fn defines
+// closed, or was interrupted or trapped in a pool without
+// WithSnapshotReset, in which case it is discarded. Globals fn defines
 // stay in the runtime for later calls of Do: only what setup defines is
 // guaranteed to be there.
 func (p *Pool) Do(ctx context.Context, fn func(ctx context.Context, rt *Runtime) error) (err error) {
@@ -225,7 +228,7 @@ func (p *Pool) resetRuntime(rt *Runtime) error {
 }
 
 func (p *Pool) put(rt *Runtime, reuse bool) {
-	if reuse && rt.interruptErr() == nil {
+	if reuse && (rt.interruptErr() == nil || p.snapshotReset && rt.recoverable()) {
 		p.mu.Lock()
 		if !p.closed && len(p.idle) < p.size {
 			p.idle = append(p.idle, rt)
