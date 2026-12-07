@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -405,4 +406,124 @@ func TestScriptEvaluation(t *testing.T) {
 	t.Run("Module_Mode", func(t *testing.T) {
 		testModuleModeEvaluation(t)
 	})
+}
+
+// evalWithin runs f, failing the test instead of hanging if it does not
+// return within a few seconds. The runtime f uses is then left open, since
+// closing it while f still runs would crash the test binary.
+func evalWithin(t *testing.T, what string, f func() (*Value, error)) (*Value, error) {
+	t.Helper()
+
+	type result struct {
+		val *Value
+		err error
+	}
+
+	done := make(chan result, 1)
+	go func() {
+		val, err := f()
+		done <- result{val, err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.val, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+
+		return nil, nil
+	}
+}
+
+// TestEvalBytecodeMatchesEval checks that EvalBytecode of the bytecode Compile
+// produces returns the same value or error as Eval of the source with the
+// same options, and leaves the runtime usable.
+func TestEvalBytecodeMatchesEval(t *testing.T) {
+	tla := []EvalOption{TopLevelAwait()}
+	mod := []EvalOption{AsModule()}
+
+	tests := []struct {
+		name string
+		src  string
+		opts []EvalOption
+	}{
+		{"script_value", "40 + 2", nil},
+		{"script_throw", `throw new RangeError("stop");`, nil},
+		{"script_throw_string", `throw "stop";`, nil},
+		{"script_throw_in_function", `function f() { null.x; } f();`, nil},
+		{"script_rejected_promise", `Promise.reject(new TypeError("no"))`, nil},
+		{"module_default", "export default 42", mod},
+		{"module_throw", `throw new RangeError("stop");`, mod},
+		{"module_await", "export default await Promise.resolve(42)", mod},
+		{"module_await_throw", `await 1; throw new RangeError("stop");`, mod},
+		{"tla_value", "await 1; 42", tla},
+		{"tla_const", "const x = await Promise.resolve(5); x * 2", tla},
+		{"tla_without_await", "42", tla},
+		{"tla_object", "await null; ({a: 1, b: [2]})", tla},
+		{"tla_throw", `throw new RangeError("stop");`, tla},
+		{"tla_await_throw", `await 1; throw new RangeError("stop");`, tla},
+		{"tla_await_rejected", `await Promise.reject(new TypeError("no"));`, tla},
+	}
+
+	describe := func(val *Value, err error) string {
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		defer val.Free()
+
+		json, jsonErr := val.jsonStringify()
+		if jsonErr != nil {
+			json = "<" + jsonErr.Error() + ">"
+		}
+
+		return val.String() + " " + json
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			evalRT := must(New(Config{}))
+			defer evalRT.Close()
+			want := describe(evalRT.Eval(ctx, "t.js", test.src, test.opts...))
+			wantAgain := describe(evalRT.Eval(ctx, "t.js", test.src, test.opts...))
+
+			compileRT := must(New(Config{}))
+			bytecode, err := compileRT.Compile("t.js", test.src, test.opts...)
+			assert.NoError(t, err)
+
+			// In the runtime that compiled it, then in another one. They are
+			// closed only if EvalBytecode returns (see evalWithin).
+			for _, rt := range []*Runtime{compileRT, must(New(Config{}))} {
+				got := describe(evalWithin(t, "EvalBytecode", func() (*Value, error) {
+					return rt.EvalBytecode(ctx, bytecode, test.opts...)
+				}))
+				assert.Equal(t, want, got)
+
+				// The runtime still works, the bytecode included.
+				again := describe(evalWithin(t, "EvalBytecode again", func() (*Value, error) {
+					return rt.EvalBytecode(ctx, bytecode, test.opts...)
+				}))
+				assert.Equal(t, wantAgain, again)
+				assert.Equal(t, int32(2), must(rt.EvalAs[int32](ctx, "after.js", "1 + 1")))
+				rt.Close()
+			}
+		})
+	}
+}
+
+// TestEvalBytecodeInterrupted checks that cancelling script bytecode stops it
+// with ErrInterrupted, like Eval.
+func TestEvalBytecodeInterrupted(t *testing.T) {
+	rt := must(New(Config{}))
+	bytecode := must(rt.Compile("loop.js", "for (;;) {}"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err := evalWithin(t, "EvalBytecode", func() (*Value, error) {
+		return rt.EvalBytecode(ctx, bytecode)
+	})
+	assert.ErrorIs(t, err, ErrInterrupted)
+	rt.Close()
 }

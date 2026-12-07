@@ -138,10 +138,10 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eva
                     js_free(ctx, buf);
                 return JS_Throw(ctx, JS_GetException(ctx));
             }
+            /* JS_EvalFunction takes ownership of obj, even when it throws. */
             module_val = JS_EvalFunction(ctx, obj);
             if (JS_IsException(module_val))
             {
-                JS_FreeValue(ctx, obj);
                 if (is_file)
                     js_free(ctx, buf);
                 return JS_Throw(ctx, JS_GetException(ctx));
@@ -418,12 +418,14 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
 {
     bool is_module = (opts.eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE;
-    bool is_compile_only = (opts.eval_flags & JS_EVAL_FLAG_COMPILE_ONLY) > 0;
     JSValue result;
 
-    // compile_only always uses qjs_eval_global
-    if (!is_module || is_compile_only)
-        result = load_buf(ctx, opts, opts.eval_flags, !is_compile_only);
+    // Compiling runs no code: return the compiled function or module as is.
+    if (opts.eval_flags & JS_EVAL_FLAG_COMPILE_ONLY)
+        return load_buf(ctx, opts, opts.eval_flags, false);
+
+    if (!is_module)
+        result = load_buf(ctx, opts, opts.eval_flags, true);
     else
         result = qjs_eval_module(ctx, opts);
 
@@ -467,7 +469,10 @@ uint64_t QJS_Compile(JSContext *ctx, QJSEvalOptions opts)
     opts.eval_flags = opts.eval_flags ? opts.eval_flags : JS_EVAL_TYPE_GLOBAL;
     opts.eval_flags |= JS_EVAL_FLAG_COMPILE_ONLY;
 
-    JSValue val = QJS_Eval(ctx, opts);
+    /* Only compile: QJS_Eval would run the job loop and, with
+     * JS_EVAL_FLAG_ASYNC, replace the compiled function with its "value"
+     * property, which is undefined. */
+    JSValue val = load_buf(ctx, opts, opts.eval_flags, false);
     if (JS_IsException(val))
         return UINT64_MAX;
 
