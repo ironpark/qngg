@@ -58,6 +58,10 @@ jobs:
         platform: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          # TestTablesMatchQuickJS checks aot's opcode and atom tables
+          # against the QuickJS headers, and skips without them.
+          submodules: true
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
@@ -83,6 +87,6 @@ jobs:
         uses: codecov/codecov-action@v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.txt
+          files: ./coverage.txt
           flags: unittests
           slug: ironpark/qngg
