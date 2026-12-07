@@ -18,6 +18,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
     )
 endif()
 
+# Build settings for every target, so they come before any target is
+# defined: directory-scoped settings (add_compile_options, add_link_options,
+# CMAKE_INTERPROCEDURAL_OPTIMIZATION) only apply to targets created after
+# them, and this file is included before QuickJS's CMakeLists.txt defines
+# the qjs library, but defines qjswasm itself.
+set(CMAKE_BUILD_TYPE "Release" CACHE STRING "" FORCE)
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
+
+# -O2 avoids over-inlining in QuickJS's large JS_CallInternal interpreter loop,
+# improving Cranelift register allocation and I-cache density while shrinking
+# the binary; -msimd128 enables Wasm 2.0 SIMD instructions supported by Wasmtime.
+# The link takes -O3 from CMAKE_C_FLAGS_RELEASE; the LTO optimization level
+# does not change the module. Linear memory starts at the size the linker
+# needs: a larger --initial-memory would only make every Snapshot larger.
+add_compile_options(-O2 -msimd128 -DNDEBUG)
+
 # Optional debug flag for runtime address randomization
 option(QJS_DEBUG_RUNTIME_ADDRESS "Enable runtime address randomization debugging" OFF)
 if(QJS_DEBUG_RUNTIME_ADDRESS)
@@ -187,14 +203,3 @@ if(QJS_BUILD_CLI_WITH_MIMALLOC OR QJS_BUILD_CLI_WITH_STATIC_MIMALLOC)
         target_link_libraries(qjswasm mimalloc)
     endif()
 endif()
-
-set(CMAKE_BUILD_TYPE "Release" CACHE STRING "" FORCE)
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
-
-# -O2 avoids over-inlining in QuickJS's large JS_CallInternal interpreter loop,
-# improving Cranelift register allocation and I-cache density while shrinking
-# the binary; -msimd128 enables Wasm 2.0 SIMD instructions supported by Wasmtime.
-add_compile_options(-O2 -msimd128 -DNDEBUG)
-add_link_options(-O3)
-
-add_link_options("LINKER:--initial-memory=1310720") # 20 pages
