@@ -90,3 +90,49 @@ jobs:
           files: ./coverage.txt
           flags: unittests
           slug: ironpark/qngg
+
+  # A short run of every fuzz target, on top of their seed corpora that the
+  # test job runs. Inputs that fail are kept as an artifact.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Fuzz
+        run: |
+          for target in \
+            ./aot:FuzzNumericFastPath ./aot:FuzzCompileMutated ./aot:FuzzDifferential \
+            ./aot/internal/jsmath:FuzzJSMath ./aot/internal/qjsbc:FuzzDecode \
+            ./aot/internal/qjsbc:FuzzDecodeCompiled ./aot/internal/wasmgen:FuzzEmit; do
+            go test "${target%%:*}" -run '^$' -fuzz "^${target##*:}\$" -fuzztime 45s
+          done
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures
+          path: '**/testdata/fuzz/**'
+
+  # Benchmarks of a pull request against its base, as a report in the job
+  # summary; it never fails the build.
+  bench:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Compare with the base branch
+        run: |
+          {
+            echo '### Benchmarks: ${{ github.base_ref }} vs this pull request'
+            echo '```'
+            scripts/bench-compare.sh ${{ github.event.pull_request.base.sha }} 6
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
