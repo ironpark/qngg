@@ -177,6 +177,7 @@ Sentinel errors can be tested with `errors.Is`:
 | Sentinel | Meaning |
 | --- | --- |
 | `ErrInterrupted` | The call's `context.Context` was canceled or its deadline passed. |
+| `ErrWasmTrap` | The QuickJS Wasm module trapped, e.g. deeply nested code exhausted the native stack with a `MaxStackSize` above the default. Like `ErrInterrupted`, the runtime must be closed. |
 | `ErrRuntimeClosed` | A runtime or one of its values was used after `Close()`. |
 | `ErrPoolClosed` | A `Pool` was used after `Close()`. |
 | `ErrFreed` | A `*Value` was used after `Free()`. |
@@ -979,7 +980,7 @@ type Config struct {
 	ModuleLoader        func(ctx context.Context, name string) (string, error) // Custom module resolver (before FS/CWD)
 	Stdout, Stderr      io.Writer // Output for console.log and friends (default: discarded)
 	MemoryLimit         int       // QuickJS heap limit in bytes (exceeding it throws an uncatchable InternalError)
-	MaxStackSize        int       // QuickJS stack limit in bytes
+	MaxStackSize        int       // QuickJS stack limit in bytes (default 96 KiB with 8 MiB thread stacks, at most 224 KiB)
 	GCThreshold         int       // GC trigger threshold in bytes
 	DisableInterruption bool      // Skip interruption checks while JS runs (contexts checked before calls only)
 	StrictInterruption  bool      // Use Wasmtime epoch interruption (~20-30% overhead; also stops native C built-ins)

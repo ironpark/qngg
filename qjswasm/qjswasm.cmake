@@ -157,6 +157,18 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_GetKind"
 )
 
+# The C stack lives at the start of linear memory, below the data, so that
+# overflowing it traps on an out-of-bounds access instead of overwriting
+# static data. QuickJS's stack check is kept within it: qjs.c limits
+# JS_SetMaxStackSize to the region between the linker-defined __stack_low
+# and __stack_high. These are target options because add_link_options only
+# applies to targets created after it.
+set(QJSWASM_STACK_SIZE 262144 CACHE STRING "Size in bytes of the C stack of qjswasm")
+target_link_options(qjswasm PRIVATE
+    "LINKER:--stack-first"
+    "LINKER:-z,stack-size=${QJSWASM_STACK_SIZE}"
+)
+
 target_compile_options(qjswasm PRIVATE "-fvisibility=default")
 
 target_compile_definitions(qjswasm PRIVATE ${qjs_defines})
@@ -185,5 +197,4 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
 add_compile_options(-O2 -msimd128 -DNDEBUG)
 add_link_options(-O3)
 
-add_link_options("LINKER:--stack-first")
 add_link_options("LINKER:--initial-memory=1310720") # 20 pages

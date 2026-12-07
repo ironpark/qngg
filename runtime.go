@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -73,9 +74,9 @@ type Config struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
-	// MemoryLimit, MaxStackSize and GCThreshold configure the QuickJS heap
-	// limit, stack limit and GC trigger threshold, in bytes. Zero keeps the
-	// QuickJS default, which is no heap limit: the 4 GiB of WebAssembly.
+	// MemoryLimit and GCThreshold configure the QuickJS heap limit and GC
+	// trigger threshold, in bytes. Zero keeps the QuickJS default, which for
+	// MemoryLimit is no heap limit: the 4 GiB of WebAssembly.
 	//
 	// An allocation over MemoryLimit throws InternalError "out of memory",
 	// which QuickJS-NG does not let try/catch catch: the call fails with an
@@ -85,9 +86,24 @@ type Config struct {
 	// thrown, which JavaScript can catch.) A limit also bounds the data, and
 	// so the time, of a single built-in call, which the default interruption
 	// cannot stop (see StrictInterruption).
-	MemoryLimit  int
+	MemoryLimit int
+	GCThreshold int
+
+	// MaxStackSize is the QuickJS stack limit in bytes: recursion deeper
+	// than it throws a catchable RangeError ("Maximum call stack size
+	// exceeded", or a SyntaxError from the parser). Zero or less selects
+	// the default, which is sized from the native stack Wasmtime lets wasm
+	// use (half the OS thread stack, at most 2 MiB): 96 KiB, about 290
+	// levels of plain JavaScript recursion, with the 8 MiB thread stacks
+	// Linux and macOS have by default (ulimit -s), and 48 KiB on Windows.
+	// At the default, every recursion QuickJS checks, including deeply
+	// nested source code and JSON, throws before it can exhaust the native
+	// stack. Values above 224 KiB, the C stack linked into the QuickJS
+	// module less a safety margin, are clamped to it. Values above the
+	// default allow deeper JavaScript recursion, but then deeply nested
+	// source code or JSON can exhaust the native stack first, which fails
+	// the call with ErrWasmTrap instead.
 	MaxStackSize int
-	GCThreshold  int
 
 	// DisableInterruption disables context interruption while JavaScript is
 	// running. Contexts passed to calls are then only checked before the call
@@ -358,10 +374,16 @@ func (r *Runtime) flushQJS() (err error) {
 func (r *Runtime) initializeRuntime() {
 	r.mem = &wasmMemory{store: r.store, mem: r.instance.GetExport(r.store, "memory").Memory()}
 	r.scratch.base = uint32(r.malloc(scratchSize))
+
+	stackSize := r.config.stackSizeArg()
+	if stackSize == 0 {
+		stackSize = uint64(defaultMaxStackSize)
+	}
+
 	r.qjs = r.call(
 		xNewQJS,
 		uint64(r.config.MemoryLimit),
-		uint64(r.config.MaxStackSize),
+		stackSize,
 		uint64(r.config.GCThreshold),
 	)
 	r.jsCtx = r.call(xGetContext, r.qjs)
@@ -582,8 +604,8 @@ func (r *Runtime) checkInterrupted() error {
 	return nil
 }
 
-// interruptErr reports why the runtime can no longer run wasm: it is closed
-// or a call was interrupted. It returns nil otherwise.
+// interruptErr reports why the runtime can no longer run wasm: it is closed,
+// or a call was interrupted or trapped. It returns nil otherwise.
 func (r *Runtime) interruptErr() error {
 	if r.closed {
 		return ErrRuntimeClosed
@@ -650,7 +672,12 @@ func (r *Runtime) invoke(f *wasmFunc, args ...uint64) (uint64, error) {
 			return 0, ierr
 		}
 
-		return 0, fmt.Errorf("wasm call failed: %w", err)
+		// A trap unwinds wasm without running the C code that keeps the
+		// QuickJS heap and the C stack pointer consistent, so no later
+		// call may run in this instance.
+		r.interrupt.err = fmt.Errorf("%w: %w", ErrWasmTrap, err)
+
+		return 0, r.interrupt.err
 	}
 
 	if !f.hasResult {
@@ -666,11 +693,11 @@ func (r *Runtime) invoke(f *wasmFunc, args ...uint64) (uint64, error) {
 }
 
 // call invokes the wasm export x. It panics if the call fails, which only
-// happens when the runtime is closed or interrupted, or on a bug.
+// happens when the runtime is closed, interrupted or trapped, or on a bug.
 func (r *Runtime) call(x export, args ...uint64) uint64 {
 	result, err := r.invoke(r.export(x), args...)
 	if err != nil {
-		if errors.Is(err, ErrRuntimeClosed) || errors.Is(err, ErrInterrupted) {
+		if errors.Is(err, ErrRuntimeClosed) || errors.Is(err, ErrInterrupted) || errors.Is(err, ErrWasmTrap) {
 			panic(err)
 		}
 
@@ -807,4 +834,15 @@ func (r *Runtime) clearException() {
 	if uint32(r.call(xHasException, r.jsCtx)) != 0 {
 		r.freeValue(r.call(xGetException, r.jsCtx))
 	}
+}
+
+// stackSizeArg returns MaxStackSize as the size_t argument of New_QJS and
+// QJS_Configure: 0 when it is not set, and saturated to 32 bits, since the
+// C side clamps it to the stack that exists.
+func (c *Config) stackSizeArg() uint64 {
+	if c.MaxStackSize <= 0 {
+		return 0
+	}
+
+	return min(uint64(c.MaxStackSize), math.MaxUint32)
 }

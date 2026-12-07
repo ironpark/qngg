@@ -177,6 +177,7 @@ if errors.As(err, &jsErr) {
 | 센티넬 | 의미 |
 | --- | --- |
 | `ErrInterrupted` | 호출의 `context.Context`가 취소되거나 데드라인을 초과함 |
+| `ErrWasmTrap` | QuickJS Wasm 모듈이 트랩됨 (예: 기본값보다 큰 `MaxStackSize`에서 깊게 중첩된 코드가 네이티브 스택을 소진함). `ErrInterrupted`처럼 런타임을 닫아야 함 |
 | `ErrRuntimeClosed` | `Close()` 이후 런타임 또는 그 값에 접근함 |
 | `ErrPoolClosed` | `Close()` 이후 `Pool`을 사용함 |
 | `ErrFreed` | `Free()` 이후 `*Value`를 사용함 |
@@ -978,7 +979,7 @@ type Config struct {
 	ModuleLoader        func(ctx context.Context, name string) (string, error) // 커스텀 모듈 로더 (FS/CWD보다 우선)
 	Stdout, Stderr      io.Writer // console.log 등의 출력 대상 (기본값: 버림)
 	MemoryLimit         int       // QuickJS 힙 상한 (바이트, 초과 시 잡을 수 없는 InternalError 발생)
-	MaxStackSize        int       // QuickJS 스택 상한 (바이트)
+	MaxStackSize        int       // QuickJS 스택 상한 (바이트, 8 MiB 스레드 스택에서 기본 96 KiB, 최대 224 KiB)
 	GCThreshold         int       // GC 트리거 임계값 (바이트)
 	DisableInterruption bool      // JS 실행 중 중단 체크 생략 (호출 시작 전 컨텍스트만 확인)
 	StrictInterruption  bool      // Wasmtime epoch 인터럽션 사용 (~20–30% 오버헤드; C 내장 루프까지 중단)

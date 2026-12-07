@@ -16,6 +16,36 @@ JSContext *New_QJSContext(JSRuntime *rt)
   return ctx;
 }
 
+#ifdef __wasm__
+/* Bounds of the C stack in linear memory, defined by wasm-ld. */
+extern unsigned char __stack_low;
+extern unsigned char __stack_high;
+#endif
+
+/* Stack kept free below the QuickJS stack limit for C code that runs without
+ * checking it (libc, the Go bridge helpers) and for throwing the RangeError
+ * itself. */
+#define QJS_STACK_RED_ZONE (32 * 1024)
+
+/* qjs_stack_limit returns the stack size to give JS_SetMaxStackSize for a
+ * requested size, 0 meaning the largest. QuickJS measures its stack from the
+ * top captured by JS_NewRuntime and treats any size larger than that address
+ * as "no limit"; in wasm the C stack starts at address 0 (stack-first) and is
+ * only as large as the linker made it, so an unclamped size, including
+ * QuickJS's 1 MiB default, disables the check and lets deep recursion run
+ * past the bottom of the stack. */
+static size_t qjs_stack_limit(size_t requested)
+{
+#ifdef __wasm__
+  size_t avail = (uintptr_t)&__stack_high - (uintptr_t)&__stack_low;
+  size_t max = avail > 2 * QJS_STACK_RED_ZONE ? avail - QJS_STACK_RED_ZONE : avail / 2;
+
+  if (requested == 0 || requested > max)
+    return max;
+#endif
+  return requested;
+}
+
 static int qjs_interrupt_handler(JSContext *ctx, void *opaque)
 {
   (void)ctx;
@@ -56,9 +86,6 @@ QJSRuntime *New_QJS(
   if (gc_threshold > 0)
     JS_SetGCThreshold(runtime, gc_threshold);
 
-  if (max_stack_size > 0)
-    JS_SetMaxStackSize(runtime, max_stack_size);
-
   /* setup the the worker context */
   js_std_set_worker_new_context_func(New_QJSContext);
   /* initialize the standard objects */
@@ -84,6 +111,10 @@ QJSRuntime *New_QJS(
     free(qjs);
     return NULL;
   }
+
+  /* Set last, so that a small limit cannot fail the initialization. The
+   * limit is always set: QuickJS's default does not fit the wasm stack. */
+  JS_SetMaxStackSize(runtime, qjs_stack_limit(max_stack_size));
 
   qjs->runtime = runtime;
   qjs->context = ctx;
@@ -124,7 +155,7 @@ void QJS_Configure(
   if (gc_threshold > 0)
     JS_SetGCThreshold(qjs->runtime, gc_threshold);
   if (max_stack_size > 0)
-    JS_SetMaxStackSize(qjs->runtime, max_stack_size);
+    JS_SetMaxStackSize(qjs->runtime, qjs_stack_limit(max_stack_size));
 }
 
 void QJS_PrepareSnapshot(QJSRuntime *qjs)

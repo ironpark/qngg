@@ -261,7 +261,7 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot) error {
 			xConfigure,
 			r.qjs,
 			uint64(r.config.MemoryLimit),
-			uint64(r.config.MaxStackSize),
+			r.config.stackSizeArg(),
 			uint64(r.config.GCThreshold),
 		)
 	}

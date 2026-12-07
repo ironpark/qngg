@@ -16,6 +16,25 @@ import (
 
 // Wasmtime integration: engines, compiled module caching and instantiation.
 
+// maxWasmStack is the native stack, in bytes, that compiled wasm may use
+// before Wasmtime traps. Wasm runs on the stack of the OS thread that calls
+// it, which must also hold the host frames below and between wasm frames, so
+// wasm gets half of it, as Wasmtime's own 512 KiB default does for the 1 MiB
+// stacks it assumes; a thread stack that wasm overflows kills the process.
+// Wasmtime allows at most 2 MiB (its async stack size), which is what the
+// usual 8 MiB thread stacks of Linux and macOS give; Windows gets 1 MiB.
+var maxWasmStack = min(threadStackSize()/2, 2<<20)
+
+// defaultMaxStackSize is the QuickJS stack limit used when
+// Config.MaxStackSize is not set: 96 KiB with a 2 MiB maxWasmStack. QuickJS
+// only measures the C stack in linear memory, but compiled wasm also uses
+// native stack for every call: 2-3 times as much in JavaScript calls, and up
+// to 17 times as much in the recursive descent of the parser and of
+// JSON.parse and JSON.stringify (measured on amd64 and arm64, with epoch
+// interruption). A 21st of maxWasmStack keeps all of them below it, so that
+// they throw a RangeError instead of trapping.
+var defaultMaxStackSize = maxWasmStack / 64 * 3
+
 // moduleKey identifies a compiled QuickJS module: the wasm bytes it was built
 // from and whether it was compiled for an engine with epoch interruption.
 type moduleKey struct {
@@ -59,6 +78,7 @@ func getEngine(interruptible bool) *wasmtime.Engine {
 		config.SetEpochInterruption(interruptible)
 		// Keep linear memory at a fixed address so Mem can cache its view.
 		config.SetMemoryMayMove(false)
+		config.SetMaxWasmStack(maxWasmStack)
 		engines[idx] = wasmtime.NewEngineWithConfig(config)
 	}
 
