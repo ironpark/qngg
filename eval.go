@@ -86,8 +86,10 @@ func (r *Runtime) EvalFile(ctx context.Context, path string, opts ...EvalOption)
 	return r.eval(ctx, evalInput{name: filepath.ToSlash(path)}, newEvalConfig(opts))
 }
 
-// EvalBytecode is like Eval for bytecode from Compile. Pass the options the
-// bytecode was compiled with: AsModule and TopLevelAwait.
+// EvalBytecode is like Eval for bytecode from Compile. The bytecode records
+// whether it is a module (AsModule) or a script with top-level await
+// (TopLevelAwait), so those options are not needed: it is evaluated the way
+// it was compiled, whatever they say.
 func (r *Runtime) EvalBytecode(ctx context.Context, bytecode []byte, opts ...EvalOption) (*Value, error) {
 	if len(bytecode) == 0 {
 		return nil, errors.New("bytecode is empty")

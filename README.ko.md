@@ -604,7 +604,7 @@ result, err := other.EvalBytecode(ctx, bytecode)
 // result.Int32() == 6765
 ```
 
-ES 모듈은 `Compile`과 `EvalBytecode` 양쪽에 `qngg.AsModule()`을 전달하거나, `LoadModuleBytecode`로 모듈 바이트코드를 등록하세요.
+ES 모듈은 `Compile`에 `qngg.AsModule()`을 전달하거나(`EvalBytecode`는 모듈인지, top-level await를 쓰는지를 바이트코드에서 읽습니다), `LoadModuleBytecode`로 모듈 바이트코드를 등록하세요.
 
 ### 런타임 스냅샷
 

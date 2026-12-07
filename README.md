@@ -605,7 +605,7 @@ result, err := other.EvalBytecode(ctx, bytecode)
 // result.Int32() == 6765
 ```
 
-Pass `qngg.AsModule()` to both `Compile` and `EvalBytecode` for ES modules, or register module bytecode with `LoadModuleBytecode`.
+Pass `qngg.AsModule()` to `Compile` for ES modules (`EvalBytecode` reads from the bytecode whether it is a module or uses top-level await), or register module bytecode with `LoadModuleBytecode`.
 
 ### Runtime Snapshots
 

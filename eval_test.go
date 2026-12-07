@@ -2,6 +2,7 @@ package qngg
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"testing"
 	"time"
@@ -526,4 +527,92 @@ func TestEvalBytecodeInterrupted(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrInterrupted)
 	rt.Close()
+}
+
+// EvalBytecode evaluates bytecode the way it was compiled, whatever the
+// options say: the bytecode records whether it is a module or a script with
+// top-level await.
+func TestEvalBytecodeIgnoresKindOptions(t *testing.T) {
+	kinds := map[string][]EvalOption{
+		"script": nil,
+		"module": {AsModule()},
+		"tla":    {TopLevelAwait()},
+	}
+	sources := map[string]string{
+		"script": "40 + 2",
+		"module": "export default await Promise.resolve(42)",
+		"tla":    "(await Promise.resolve(21)) * 2",
+	}
+
+	ctx := context.Background()
+
+	rt := must(New(Config{}))
+	defer rt.Close()
+
+	for compiled, compileOpts := range kinds {
+		bytecode, err := rt.Compile("t.js", sources[compiled], compileOpts...)
+		assert.NoError(t, err)
+
+		for given, evalOpts := range kinds {
+			t.Run(compiled+"_given_"+given, func(t *testing.T) {
+				v, err := evalWithin(t, "EvalBytecode", func() (*Value, error) {
+					return rt.EvalBytecode(ctx, bytecode, evalOpts...)
+				})
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer v.Free()
+
+				assert.Equal(t, int32(42), v.Int32())
+			})
+		}
+	}
+}
+
+// Errors from bytecode, thrown or rejected, are those of the source, whatever
+// the options EvalBytecode is given.
+func TestEvalBytecodeErrorsIgnoreKindOptions(t *testing.T) {
+	kinds := map[string][]EvalOption{
+		"script": nil,
+		"module": {AsModule()},
+		"tla":    {TopLevelAwait()},
+	}
+	failing := []struct {
+		kind, src string
+	}{
+		{"script", `throw new Error("boom")`},
+		{"script", `Promise.reject(new Error("boom"))`},
+		{"module", `throw new Error("boom"); export default 1`},
+		{"module", `await Promise.reject(new Error("boom")); export default 1`},
+		{"tla", `await Promise.reject(new Error("boom"))`},
+		{"tla", `await 1; throw new Error("boom")`},
+	}
+
+	ctx := context.Background()
+
+	for i, f := range failing {
+		for given, evalOpts := range kinds {
+			t.Run(fmt.Sprintf("%d_%s_given_%s", i, f.kind, given), func(t *testing.T) {
+				rt := must(New(Config{}))
+				defer rt.Close()
+
+				_, want := rt.Eval(ctx, "t.js", f.src, kinds[f.kind]...)
+				if !assert.Error(t, want) {
+					return
+				}
+
+				bytecode, err := rt.Compile("t.js", f.src, kinds[f.kind]...)
+				if !assert.NoError(t, err) {
+					return
+				}
+
+				_, got := evalWithin(t, "EvalBytecode", func() (*Value, error) {
+					return rt.EvalBytecode(ctx, bytecode, evalOpts...)
+				})
+				if assert.Error(t, got) {
+					assert.Equal(t, want.Error(), got.Error())
+				}
+			})
+		}
+	}
 }

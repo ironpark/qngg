@@ -1,20 +1,34 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2475,6 +2475,13 @@
+@@ -2473,8 +2473,27 @@
+ {
+     rt->interrupt_handler = cb;
      rt->interrupt_opaque = opaque;
- }
- 
++}
++
 +/* The countdown to the next interrupt handler call of ctx. Storing 0 makes
 +   the next interrupt check call the handler. */
 +int *JS_GetInterruptCounter(JSContext *ctx)
 +{
 +    return &ctx->interrupt_counter;
+ }
+ 
++/* Whether val, the function bytecode of a script as JS_ReadObject returns
++   it, was compiled with JS_EVAL_FLAG_ASYNC (top-level await). */
++bool JS_IsAsyncFunctionBytecode(JSValueConst val)
++{
++    JSFunctionBytecode *b;
++
++    if (JS_VALUE_GET_TAG(val) != JS_TAG_FUNCTION_BYTECODE)
++        return false;
++    b = JS_VALUE_GET_PTR(val);
++    return b->func_kind == JS_FUNC_ASYNC;
 +}
 +
  void JS_SetCanBlock(JSRuntime *rt, bool can_block)
  {
      rt->can_block = can_block;
-@@ -5249,7 +5256,7 @@
+@@ -5249,7 +5268,7 @@
          depth = max_int(depth, r2->depth);
      }
      if (len > JS_STRING_LEN_MAX) {

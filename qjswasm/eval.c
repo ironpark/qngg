@@ -109,7 +109,9 @@ static JSValue buf_empty_error(JSContext *ctx, bool is_file, QJSEvalOptions *opt
     return JS_ThrowReferenceError(ctx, "in-memory buffer/bytecode is required for evaluation");
 }
 
-static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eval)
+/* Reads bytecode, or compiles source with flags, which evaluates it unless
+ * they include JS_EVAL_FLAG_COMPILE_ONLY. */
+static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags)
 {
     bool is_file = input_is_file(opts);
     size_t buf_len = 0;
@@ -119,35 +121,15 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eva
 
     JSValue module_val;
     if (opts.bytecode_buf != NULL)
-        if (!eval)
+    {
+        module_val = JS_ReadObject(ctx, opts.bytecode_buf, opts.bytecode_len, JS_READ_OBJ_BYTECODE);
+        if (JS_IsException(module_val))
         {
-            module_val = JS_ReadObject(ctx, opts.bytecode_buf, opts.bytecode_len, JS_READ_OBJ_BYTECODE);
-            if (JS_IsException(module_val))
-            {
-                if (is_file)
-                    js_free(ctx, buf);
-                return JS_Throw(ctx, JS_GetException(ctx));
-            }
+            if (is_file)
+                js_free(ctx, buf);
+            return JS_Throw(ctx, JS_GetException(ctx));
         }
-        else
-        {
-            JSValue obj = JS_ReadObject(ctx, opts.bytecode_buf, opts.bytecode_len, JS_READ_OBJ_BYTECODE);
-            if (JS_IsException(obj))
-            {
-                if (is_file)
-                    js_free(ctx, buf);
-                return JS_Throw(ctx, JS_GetException(ctx));
-            }
-            /* JS_EvalFunction takes ownership of obj, even when it throws. */
-            module_val = JS_EvalFunction(ctx, obj);
-            if (JS_IsException(module_val))
-            {
-                if (is_file)
-                    js_free(ctx, buf);
-                return JS_Throw(ctx, JS_GetException(ctx));
-            }
-        }
-
+    }
     else
     {
         const char *src = (const char *)buf;
@@ -348,6 +330,9 @@ JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opa
     return js_module_loader(ctx, module_name, opaque, attributes);
 }
 
+static JSValue qjs_prepare_module(JSContext *ctx, JSValue module_val, bool is_file);
+static JSValue qjs_eval_module_value(JSContext *ctx, JSValue module_val);
+
 /* Loads a module, compiles it (with import.meta support), and resolves it */
 JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts)
 {
@@ -357,12 +342,23 @@ JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts)
     int eval_flags = (opts.eval_flags ? opts.eval_flags : JS_EVAL_TYPE_MODULE);
     eval_flags |= JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY;
 
-    JSValue module_val = load_buf(ctx, opts, eval_flags, false);
+    JSValue module_val = load_buf(ctx, opts, eval_flags);
     if (JS_IsException(module_val))
         return JS_Throw(ctx, JS_GetException(ctx));
 
+    return qjs_prepare_module(ctx, module_val, input_is_file(opts));
+}
+
+/* Resolves the imports of module_val, a module JS_Eval compiled or
+ * JS_ReadObject read, and sets up its import.meta. It takes ownership of
+ * module_val; on success, the module stays in the context's list. */
+static JSValue qjs_prepare_module(JSContext *ctx, JSValue module_val, bool is_file)
+{
     if (JS_VALUE_GET_TAG(module_val) != JS_TAG_MODULE)
+    {
+        JS_FreeValue(ctx, module_val);
         return JS_ThrowTypeError(ctx, "is not a module");
+    }
 
     if (JS_ResolveModule(ctx, module_val) != 0)
     {
@@ -372,7 +368,7 @@ JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts)
         return ex;
     }
 
-    if (js_module_set_import_meta(ctx, module_val, input_is_file(opts), true) < 0)
+    if (js_module_set_import_meta(ctx, module_val, is_file, true) < 0)
     {
         JSValue ex = JS_Throw(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, module_val);
@@ -389,6 +385,13 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
     if (JS_IsException(module_val))
         return module_val;
 
+    return qjs_eval_module_value(ctx, module_val);
+}
+
+/* Evaluates the prepared module module_val, giving its default export, or
+ * else the result of its evaluation. */
+static JSValue qjs_eval_module_value(JSContext *ctx, JSValue module_val)
+{
     JSValue result = JS_EvalFunction(ctx, module_val);
     if (JS_IsPromise(result))
         result = qjs_std_await(ctx, result);
@@ -414,18 +417,54 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
     return result;
 }
 
+/* Evaluates bytecode from QJS_Compile. The bytecode records whether it is
+ * a module, or a script that uses top-level await (async_global), so the
+ * flags it was compiled with need not be given again. */
+static JSValue qjs_eval_bytecode(JSContext *ctx, QJSEvalOptions opts, bool *async_global)
+{
+    *async_global = false;
+
+    JSValue obj = load_buf(ctx, opts, 0);
+    if (JS_IsException(obj))
+        return obj;
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE)
+    {
+        JSValue module_val = qjs_prepare_module(ctx, obj, false);
+        if (JS_IsException(module_val))
+            return module_val;
+
+        return qjs_eval_module_value(ctx, module_val);
+    }
+
+    *async_global = JS_IsAsyncFunctionBytecode(obj);
+
+    /* JS_EvalFunction takes ownership of obj, even when it throws. */
+    JSValue result = JS_EvalFunction(ctx, obj);
+    if (JS_IsException(result))
+        return JS_Throw(ctx, JS_GetException(ctx));
+
+    return result;
+}
+
 /* Evaluates code (as a module or global script) with promise handling */
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
 {
     bool is_module = (opts.eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE;
+    // A script run with JS_EVAL_FLAG_ASYNC evaluates to a promise of
+    // { value: <result> }, which is unwrapped below.
+    bool async_global = (opts.eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_GLOBAL &&
+                        (opts.eval_flags & JS_EVAL_FLAG_ASYNC);
     JSValue result;
 
     // Compiling runs no code: return the compiled function or module as is.
     if (opts.eval_flags & JS_EVAL_FLAG_COMPILE_ONLY)
-        return load_buf(ctx, opts, opts.eval_flags, false);
+        return load_buf(ctx, opts, opts.eval_flags);
 
-    if (!is_module)
-        result = load_buf(ctx, opts, opts.eval_flags, true);
+    if (opts.bytecode_buf)
+        result = qjs_eval_bytecode(ctx, opts, &async_global);
+    else if (!is_module)
+        result = load_buf(ctx, opts, opts.eval_flags);
     else
         result = qjs_eval_module(ctx, opts);
 
@@ -439,16 +478,8 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
     if (JS_HasException(ctx))
         return JS_Throw(ctx, JS_GetException(ctx));
 
-    // If the eval is ran in GLOBAL mode with flag JS_EVAL_FLAG_ASYNC
-    // The result will be an object of: { value: <result> }
-    // We need to extract the value from the object
-    bool is_global = (opts.eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_GLOBAL;
-    bool is_async = (opts.eval_flags & JS_EVAL_FLAG_ASYNC) > 0;
-    bool is_async_global = is_global && is_async;
-    if (is_async_global)
+    if (async_global)
     {
-        // JSValue result_json = JS_JSONStringify(ctx, result, JS_NULL, JS_NULL);
-        // printf("result is: %s\n", JS_ToCString(ctx, result_json));
         JSAtom value_atom = JS_NewAtom(ctx, "value");
         JSValue value = JS_GetProperty(ctx, result, value_atom);
         JS_FreeAtom(ctx, value_atom);
@@ -472,7 +503,7 @@ uint64_t QJS_Compile(JSContext *ctx, QJSEvalOptions opts)
     /* Only compile: QJS_Eval would run the job loop and, with
      * JS_EVAL_FLAG_ASYNC, replace the compiled function with its "value"
      * property, which is undefined. */
-    JSValue val = load_buf(ctx, opts, opts.eval_flags, false);
+    JSValue val = load_buf(ctx, opts, opts.eval_flags);
     if (JS_IsException(val))
         return UINT64_MAX;
 
