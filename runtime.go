@@ -363,7 +363,7 @@ func (r *Runtime) bindInterruptFlag() {
 	}
 
 	buf := r.view(r.interruptFlagAddr, 4)
-	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0])) //nolint:gosec // fixed-address wasm linear memory
+	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0]))
 	r.interrupt.setFlag(ptr)
 }
 
