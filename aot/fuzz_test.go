@@ -674,10 +674,10 @@ const (
 
 // diffHeapBytes caps the QuickJS heap of the differential runtimes. A
 // string argument doubled in nested loops (x += x) then fails within
-// milliseconds with InternalError "out of memory" on both sides, instead of
-// flattening strings of up to 2^30 characters for seconds before
-// InternalError "string too long". Both escape try/catch in this QuickJS
-// build and compare by name and message.
+// milliseconds with InternalError "out of memory" on both sides, which
+// escapes try/catch, instead of flattening strings of up to 2^30 characters
+// for seconds before RangeError "invalid string length". Both compare by
+// name and message.
 const diffHeapBytes = 32 << 20
 
 // newDiffRuntime is a QuickJS runtime for the differential oracle.
@@ -761,8 +761,9 @@ func runDifferential(t *testing.T, data []byte, calls int) diffOutcome {
 		cancel()
 
 		if werr != nil || gerr != nil {
-			// An exception try/catch cannot catch, such as QuickJS's
-			// InternalError "string too long": both sides must end alike.
+			// An exception the program did not catch, or one try/catch
+			// cannot catch, such as QuickJS's InternalError "out of
+			// memory": both sides must end alike.
 			requireSameEscape(t, werr, gerr, describe(i, expr))
 
 			break
@@ -797,17 +798,19 @@ func requireSameEscape(t *testing.T, plain, bound error, label string) {
 	}
 }
 
-// TestDifferentialEscape pins the oracle's handling of exceptions that
-// escape try/catch. Doubling a string argument in a loop, which generated
-// programs found, ends either in InternalError "string too long" (ropes
-// only) or, within diffHeapBytes, in InternalError "out of memory" (the
-// string is flattened); this QuickJS build throws both uncatchably. Plain
-// and bound runtimes must then fail alike and keep working.
+// TestDifferentialEscape pins the oracle's handling of the exceptions of
+// doubling a string argument in a loop, which generated programs found. It
+// ends either in RangeError "invalid string length" (ropes only), which
+// try/catch catches, or, within diffHeapBytes, in InternalError "out of
+// memory" (the string is flattened), which escapes try/catch. Plain and
+// bound runtimes must end alike either way and keep working.
 func TestDifferentialEscape(t *testing.T) {
 	t.Parallel()
 
+	// want is the observed type of a caught exception, or else the
+	// message of the one that escaped.
 	cases := []struct{ name, src, want string }{
-		{"rope", `function f(x, n) { let s = x; for (let i = 0; i < 40; i++) s += s; return s + n; }`, "string too long"},
+		{"rope", `function f(x, n) { let s = x; for (let i = 0; i < 40; i++) s += s; return s + n; }`, "throw:RangeError"},
 		{"flat", `function f(x, n) { let s = x; for (let i = 0; i < 40; i++) { s += s; n += Math.max(s); } return s + n; }`,
 			"out of memory"},
 	}
@@ -825,11 +828,18 @@ func TestDifferentialEscape(t *testing.T) {
 			bound, _, b := bindScriptIn(t, newDiffRuntime(t), viaLoad, tc.src, Config{}, BindConfig{})
 			prepareObserve(t, bound)
 
-			_, werr := observeCallCtx(ctx, t, plain, `f("ab", 1)`, nil)
-			_, gerr := observeCallCtx(ctx, t, bound, `f("ab", 1)`, nil)
+			wobs, werr := observeCallCtx(ctx, t, plain, `f("ab", 1)`, nil)
+			gobs, gerr := observeCallCtx(ctx, t, bound, `f("ab", 1)`, nil)
 
-			require.ErrorContains(t, werr, tc.want)
-			requireSameEscape(t, werr, gerr, "string doubling")
+			if strings.HasPrefix(tc.want, "throw:") {
+				require.NoError(t, werr)
+				require.NoError(t, gerr)
+				require.Equal(t, tc.want, wobs.Type)
+				requireSameObservation(t, wobs, gobs, "string doubling")
+			} else {
+				require.ErrorContains(t, werr, tc.want)
+				requireSameEscape(t, werr, gerr, "string doubling")
+			}
 			require.Equal(t, decline(1), b.Stats())
 
 			// Both runtimes keep working, and the numbers run natively.

@@ -19,6 +19,7 @@ const (
 	xConfigure
 	xPrepareSnapshot
 	xGetInterruptFlag
+	xGetInterruptCounter
 	xFlush
 	xQJSFree
 	xGetContext
@@ -103,15 +104,16 @@ var exportNames = [numExports]string{
 	xFree:     "free",
 	xStdAwait: "qjs_std_await",
 
-	xNewQJS:           "New_QJS",
-	xConfigure:        "QJS_Configure",
-	xPrepareSnapshot:  "QJS_PrepareSnapshot",
-	xGetInterruptFlag: "QJS_GetInterruptFlag",
-	xFlush:            "QJS_Flush",
-	xQJSFree:          "QJS_Free",
-	xGetContext:       "QJS_GetContext",
-	xFreeValue:        "QJS_FreeValue",
-	xCloneValue:       "QJS_CloneValue",
+	xNewQJS:              "New_QJS",
+	xConfigure:           "QJS_Configure",
+	xPrepareSnapshot:     "QJS_PrepareSnapshot",
+	xGetInterruptFlag:    "QJS_GetInterruptFlag",
+	xGetInterruptCounter: "QJS_GetInterruptCounter",
+	xFlush:               "QJS_Flush",
+	xQJSFree:             "QJS_Free",
+	xGetContext:          "QJS_GetContext",
+	xFreeValue:           "QJS_FreeValue",
+	xCloneValue:          "QJS_CloneValue",
 
 	xGetGlobalObject: "JS_GetGlobalObject",
 	xGetException:    "JS_GetException",

@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -74,7 +75,16 @@ type Config struct {
 
 	// MemoryLimit, MaxStackSize and GCThreshold configure the QuickJS heap
 	// limit, stack limit and GC trigger threshold, in bytes. Zero keeps the
-	// QuickJS default.
+	// QuickJS default, which is no heap limit: the 4 GiB of WebAssembly.
+	//
+	// An allocation over MemoryLimit throws InternalError "out of memory",
+	// which QuickJS-NG does not let try/catch catch: the call fails with an
+	// *Error named "InternalError", and the runtime stays usable once the
+	// values are freed. (A promise executor still turns it into a
+	// rejection, and when even the error cannot be allocated, null is
+	// thrown, which JavaScript can catch.) A limit also bounds the data, and
+	// so the time, of a single built-in call, which the default interruption
+	// cannot stop (see StrictInterruption).
 	MemoryLimit  int
 	MaxStackSize int
 	GCThreshold  int
@@ -86,11 +96,18 @@ type Config struct {
 	DisableInterruption bool
 
 	// StrictInterruption uses Wasmtime epoch interruption instead of QuickJS's
-	// built-in interrupt handler. This adds ~25-30% overhead to compute-heavy
+	// built-in interrupt handler. This adds ~20-30% overhead to compute-heavy
 	// JavaScript, but can also interrupt long-running native C built-ins
 	// (such as huge JSON or sort calls) in addition to JavaScript loops,
 	// recursion, RegExp, timers, and async Go calls. Mutually exclusive with
 	// DisableInterruption.
+	//
+	// The default interruption stops JavaScript at its next bytecode branch
+	// or call, so it is late by the rest of the built-in call running when
+	// the context is done: seconds for a search in, or JSON.stringify of, a
+	// string of hundreds of megabytes, and as long as a quadratic search of
+	// a short string takes (MemoryLimit bounds only the former). Set
+	// StrictInterruption when a deadline must hold for untrusted code.
 	StrictInterruption bool
 
 	// CacheDir is a directory where the compiled QuickJS module is cached
@@ -137,15 +154,16 @@ type Runtime struct {
 	callBufs  [][]wasmtime.ValRaw
 	callDepth int
 	// frames of Go functions called from wasm, one per level of nested calls
-	frames            []*callFrame
-	qjs               uint64 // QJSRuntime*
-	jsCtx             uint64 // JSContext*
-	interruptFlagAddr uint32 // wasm address of QJSRuntime.interrupt_flag
-	wasmHash          uint64 // hash of the wasm module bytes
-	global            *Value
-	registry          *proxyRegistry
-	released          *releaseQueue
-	async             *asyncQueue
+	frames               []*callFrame
+	qjs                  uint64 // QJSRuntime*
+	jsCtx                uint64 // JSContext*
+	interruptFlagAddr    uint32 // wasm address of QJSRuntime.interrupt_flag
+	interruptCounterAddr uint32 // wasm address of JSContext.interrupt_counter
+	wasmHash             uint64 // hash of the wasm module bytes
+	global               *Value
+	registry             *proxyRegistry
+	released             *releaseQueue
+	async                *asyncQueue
 	// contents of strings and values fetched in bulk, reused as stacks
 	bulkStrs []string
 	bulkVals []Value
@@ -348,23 +366,29 @@ func (r *Runtime) initializeRuntime() {
 	)
 	r.jsCtx = r.call(xGetContext, r.qjs)
 	r.interruptFlagAddr = uint32(r.call(xGetInterruptFlag, r.qjs))
+	r.interruptCounterAddr = uint32(r.call(xGetInterruptCounter, r.qjs))
 	r.global = r.borrowValue(r.call(xGetGlobalObject, r.jsCtx))
 	r.bindInterruptFlag()
 }
 
-// bindInterruptFlag points the interrupter at QJSRuntime.interrupt_flag inside
-// linear memory. Because the engine is configured with SetMemoryMayMove(false),
-// the base address remains fixed across memory.grow for the store's lifetime.
+// bindInterruptFlag points the interrupter at QJSRuntime.interrupt_flag and
+// the JSContext's interrupt counter inside linear memory. Because the engine
+// is configured with SetMemoryMayMove(false), the base address remains fixed
+// across memory.grow for the store's lifetime.
 func (r *Runtime) bindInterruptFlag() {
-	if r.config.DisableInterruption || r.config.StrictInterruption || r.interruptFlagAddr == 0 {
-		r.interrupt.setFlag(nil)
+	if r.config.DisableInterruption || r.config.StrictInterruption ||
+		r.interruptFlagAddr == 0 || r.interruptCounterAddr == 0 {
+		r.interrupt.setFlag(nil, nil)
 
 		return
 	}
 
-	buf := r.view(r.interruptFlagAddr, 4)
-	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0]))
-	r.interrupt.setFlag(ptr)
+	flag := r.view(r.interruptFlagAddr, 4)
+	counter := r.view(r.interruptCounterAddr, 4)
+	r.interrupt.setFlag(
+		(*atomic.Uint32)(unsafe.Pointer(&flag[0])),
+		(*atomic.Int32)(unsafe.Pointer(&counter[0])),
+	)
 }
 
 // interrupter tracks the context of the current call and stops running
@@ -374,9 +398,10 @@ type interrupter struct {
 	ctx context.Context // of the outermost call into wasm, nil outside calls
 	err error           // why wasm was interrupted; sticky
 
-	mu     sync.Mutex
-	flag   *atomic.Uint32 // &QJSRuntime.interrupt_flag in linear memory (fast mode)
-	active bool           // whether an outermost wasm call is running
+	mu      sync.Mutex
+	flag    *atomic.Uint32 // &QJSRuntime.interrupt_flag in linear memory (fast mode)
+	counter *atomic.Int32  // &JSContext.interrupt_counter in linear memory (fast mode)
+	active  bool           // whether an outermost wasm call is running
 
 	// watched is the context whose cancellation triggers interruption.
 	// It stays registered after the call, since callers tend to reuse a
@@ -385,11 +410,11 @@ type interrupter struct {
 	stopWatched func() bool
 }
 
-func (in *interrupter) setFlag(flag *atomic.Uint32) {
+func (in *interrupter) setFlag(flag *atomic.Uint32, counter *atomic.Int32) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 
-	in.flag = flag
+	in.flag, in.counter = flag, counter
 
 	if flag != nil {
 		flag.Store(0)
@@ -447,14 +472,33 @@ func (in *interrupter) watch(ctx context.Context, engine *wasmtime.Engine, stric
 		return
 	}
 
-	in.stopWatched = context.AfterFunc(ctx, func() {
-		in.mu.Lock()
-		defer in.mu.Unlock()
+	in.stopWatched = context.AfterFunc(ctx, func() { in.raise(ctx) })
+}
 
-		if in.flag != nil && in.watched == ctx && in.active {
-			in.flag.Store(1)
-		}
-	})
+// interruptRepeat is how often raise makes QuickJS check the interrupt flag
+// again until the interrupted call returns.
+const interruptRepeat = time.Millisecond
+
+// raise sets the interrupt flag if the call governed by ctx is running, and
+// makes QuickJS's next interrupt check look at it: QuickJS consults its
+// interrupt handler only every 10000 checks, which takes long when each
+// check is a long built-in call. Wasm decrements the counter without
+// atomics, so a store can be lost in a race; raise repeats it until the call
+// ends.
+func (in *interrupter) raise(ctx context.Context) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	if in.flag == nil || in.watched != ctx || !in.active {
+		return
+	}
+
+	in.flag.Store(1)
+
+	if in.counter != nil {
+		in.counter.Store(0)
+		time.AfterFunc(interruptRepeat, func() { in.raise(ctx) })
+	}
 }
 
 func (in *interrupter) endCall() {
@@ -487,7 +531,7 @@ func (in *interrupter) disable() {
 
 	in.active = false
 	in.unwatchLocked()
-	in.flag = nil
+	in.flag, in.counter = nil, nil
 }
 
 // enter starts a call governed by ctx; the caller must defer exit. Calls

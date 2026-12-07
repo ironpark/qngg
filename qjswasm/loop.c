@@ -135,8 +135,19 @@ JSValue qjs_std_await(JSContext *ctx, JSValue obj)
         }
 
         err = JS_ExecutePendingJob(rt, &ctx1);
-        if (err < 0)
-            js_std_dump_error(ctx1);
+        if (err < 0) {
+            /* An uncatchable exception (an interrupt, out of memory or an
+             * InternalError) ends the job that would have settled the
+             * promise, so it ends the wait too. Other exceptions of jobs
+             * are reported like js_std_await does. */
+            JSValue exc = JS_GetException(ctx1);
+            if (JS_IsUncatchableError(exc)) {
+                JS_FreeValue(ctx, obj);
+                return JS_Throw(ctx, exc);
+            }
+            js_std_dump_error1(ctx1, exc);
+            JS_FreeValue(ctx1, exc);
+        }
         if (err != 0)
             continue;
 

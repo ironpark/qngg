@@ -70,6 +70,9 @@ void QJS_Configure(
     size_t gc_threshold);
 void QJS_PrepareSnapshot(QJSRuntime *qjs);
 uint32_t QJS_GetInterruptFlag(QJSRuntime *qjs);
+uint32_t QJS_GetInterruptCounter(QJSRuntime *qjs);
+/* Added to quickjs.c by qjswasm/patches/quickjs.patch. */
+int *JS_GetInterruptCounter(JSContext *ctx);
 void QJS_Flush(void);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes);

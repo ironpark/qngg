@@ -200,7 +200,10 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 > [!WARNING]
 > 중단(interruption)된 런타임의 내부 상태는 정의되지 않습니다. 이후 모든 호출은 실패하며 반드시 `Close()`로 정리해야 합니다(`Pool`은 중단된 런타임을 자동으로 폐기합니다).
 
-기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 강제 중단하려면 `Config.StrictInterruption: true`를 설정하세요(연산 오버헤드 ~25–30%). 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `Config.DisableInterruption: true`를 사용합니다.
+기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 다만 실행 중인 내장 함수를 중간에 멈추지는 못하므로, 데드라인 시점에 실행 중이던 내장 함수가 끝날 때까지 호출이 늦게 반환됩니다. 수백 MB 문자열에 대한 `indexOf`나 `JSON.stringify`, 수백 KB 문자열에서 긴 패턴을 찾는 `indexOf`는 몇 초가 걸릴 수 있습니다. `Config.MemoryLimit`은 앞의 경우만 제한하고 뒤의 경우는 제한하지 못합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 1 ms 이내에 강제 중단하려면 `Config.StrictInterruption: true`를 설정하세요(연산 오버헤드 ~20–30%). 신뢰할 수 없는 코드에서 데드라인을 반드시 지켜야 할 때 사용합니다. 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `Config.DisableInterruption: true`를 사용합니다.
+
+> [!NOTE]
+> `Config.MemoryLimit`을 넘으면 `InternalError: out of memory`가 발생하며, QuickJS-NG는 이 오류를 `try`/`catch`로 잡을 수 없게 합니다. 호출은 이름이 `InternalError`인 `*qngg.Error`로 실패하고, 런타임은 계속 사용할 수 있습니다.
 
 ---
 
@@ -974,11 +977,11 @@ type Config struct {
 	Transform           func(name, src string) (string, error) // 컴파일 전 소스 변환 (예: typescript.Transform)
 	ModuleLoader        func(ctx context.Context, name string) (string, error) // 커스텀 모듈 로더 (FS/CWD보다 우선)
 	Stdout, Stderr      io.Writer // console.log 등의 출력 대상 (기본값: 버림)
-	MemoryLimit         int       // QuickJS 힙 상한 (바이트)
+	MemoryLimit         int       // QuickJS 힙 상한 (바이트, 초과 시 잡을 수 없는 InternalError 발생)
 	MaxStackSize        int       // QuickJS 스택 상한 (바이트)
 	GCThreshold         int       // GC 트리거 임계값 (바이트)
 	DisableInterruption bool      // JS 실행 중 중단 체크 생략 (호출 시작 전 컨텍스트만 확인)
-	StrictInterruption  bool      // Wasmtime epoch 인터럽션 사용 (~25–30% 오버헤드; C 내장 루프까지 중단)
+	StrictInterruption  bool      // Wasmtime epoch 인터럽션 사용 (~20–30% 오버헤드; C 내장 루프까지 중단)
 	CacheDir            string    // 컴파일된 QuickJS Wasm 모듈의 디스크 캐시 디렉터리
 	DisableBuildCache   bool      // 런타임마다 QuickJS 모듈을 새로 컴파일
 	LeakCheck           bool      // 값 생성 위치를 기록해 Close 시 누수 보고
@@ -1024,7 +1027,7 @@ cd benchmarks && go test -bench . -count 8
 3. **자주 실행하는 스크립트는 바이트코드로 사전 컴파일**(`Compile` / `EvalBytecode`)하세요.
 4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
 5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
-6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하고, 초대형 C 내장 루프까지 중단해야 할 때만 `StrictInterruption: true`를 사용하세요.
+6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하세요. 신뢰할 수 없는 코드처럼 오래 걸리는 C 내장 함수 안에서도 데드라인을 지켜야 할 때만 `StrictInterruption: true`를 사용하세요.
 7. **수치·`Float64Array` 연산 핫스팟은 [`aot` 패키지](#aot-컴파일)로 AOT 컴파일**하면 동적 JS 함수는 QuickJS에 유지하면서 내장 벤치마크 기준 14배~72배 빠른 네이티브 실행을 얻을 수 있습니다. Go에서 직접 호출하거나, 호출당 약 1 µs 이상 일하는 함수를 바인딩하세요. 바인딩된 호출에는 약 0.5 µs의 고정 비용이 있습니다.
 
 ---

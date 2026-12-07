@@ -1,6 +1,7 @@
 package qngg
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -132,6 +133,38 @@ func TestInterrupt(t *testing.T) {
 		_, err := rt.Eval(ctx, "redos.js", `/(a+)+$/.test("a".repeat(40) + "!")`)
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Less(t, time.Since(start), 5*time.Second)
+	})
+
+	// QuickJS calls its interrupt handler only every 10000 interrupt
+	// checks. Each call of a built-in is one, so in a loop of calls that
+	// take ~10 ms each that would be most of a minute.
+	t.Run("LoopOfLongBuiltinsStopsPromptly", func(t *testing.T) {
+		rt, _ := setupRuntime(t)
+		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
+		defer cancel()
+
+		start := time.Now()
+		_, err := rt.Eval(ctx, "scan.js", `
+			let p = "abcdefghij";
+			for (let i = 0; i < 19; i++) p += p;
+			for (let k = 0; k < 500; k++) p.indexOf("zz");`)
+		require.ErrorIs(t, err, ErrInterrupted)
+		assert.Less(t, time.Since(start), 3*time.Second, "unpatched, it takes most of a minute")
+	})
+
+	// The interrupt of a promise job ends the Eval awaiting the promise
+	// rather than being reported on Stderr and dropped.
+	t.Run("PromiseJobIsInterrupted", func(t *testing.T) {
+		var stderr bytes.Buffer
+		rt := must(New(Config{Stderr: &stderr}))
+		defer rt.Close()
+
+		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
+		defer cancel()
+
+		_, err := rt.Eval(ctx, "job.js", `(async () => { await null; for (;;) {} })()`)
+		require.ErrorIs(t, err, ErrInterrupted)
+		assert.Empty(t, stderr.String())
 	})
 
 	t.Run("StrictInterruption", func(t *testing.T) {

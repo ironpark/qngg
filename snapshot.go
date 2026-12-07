@@ -30,15 +30,16 @@ var (
 // functions, ProxyValues, open host files, or pending async promises); register
 // Go bindings on each restored runtime instead.
 type Snapshot struct {
-	wasmHash          uint64
-	wasmBytes         []byte // nil when captured from the embedded qjs.wasm
-	memory            []byte // immutable copy of linear memory
-	pages             uint64
-	scratchBase       uint32
-	qjs               uint64 // QJSRuntime*
-	jsCtx             uint64 // JSContext*
-	interruptFlagAddr uint32 // wasm address of QJSRuntime.interrupt_flag
-	globalRef         uint64 // unowned JSValue of the global object
+	wasmHash             uint64
+	wasmBytes            []byte // nil when captured from the embedded qjs.wasm
+	memory               []byte // immutable copy of linear memory
+	pages                uint64
+	scratchBase          uint32
+	qjs                  uint64 // QJSRuntime*
+	jsCtx                uint64 // JSContext*
+	interruptFlagAddr    uint32 // wasm address of QJSRuntime.interrupt_flag
+	interruptCounterAddr uint32 // wasm address of JSContext.interrupt_counter
+	globalRef            uint64 // unowned JSValue of the global object
 }
 
 // New creates a fresh, isolated Runtime restored from the snapshot with
@@ -118,15 +119,16 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 	}
 
 	return &Snapshot{
-		wasmHash:          wasmHash,
-		wasmBytes:         customWasm,
-		memory:            bytes.Clone(raw),
-		pages:             pages,
-		scratchBase:       r.scratch.base,
-		qjs:               r.qjs,
-		jsCtx:             r.jsCtx,
-		interruptFlagAddr: r.interruptFlagAddr,
-		globalRef:         r.global.ref,
+		wasmHash:             wasmHash,
+		wasmBytes:            customWasm,
+		memory:               bytes.Clone(raw),
+		pages:                pages,
+		scratchBase:          r.scratch.base,
+		qjs:                  r.qjs,
+		jsCtx:                r.jsCtx,
+		interruptFlagAddr:    r.interruptFlagAddr,
+		interruptCounterAddr: r.interruptCounterAddr,
+		globalRef:            r.global.ref,
 	}, nil
 }
 
@@ -250,6 +252,7 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot) error {
 	r.qjs = snap.qjs
 	r.jsCtx = snap.jsCtx
 	r.interruptFlagAddr = snap.interruptFlagAddr
+	r.interruptCounterAddr = snap.interruptCounterAddr
 	r.global = r.borrowValue(snap.globalRef)
 	r.bindInterruptFlag()
 

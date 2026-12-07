@@ -28,6 +28,35 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
     list(APPEND qjs_libs ${CMAKE_THREAD_LIBS_INIT})
 endif()
 
+# The qjs library compiles a copy of quickjs.c with the patches in
+# qjswasm/patches applied, so the submodule stays at its upstream commit.
+set(QJSWASM_PATCH_DIR ${CMAKE_CURRENT_LIST_DIR}/patches)
+function(qjswasm_patch_quickjs)
+    set(dir ${CMAKE_BINARY_DIR}/patched)
+    file(MAKE_DIRECTORY ${dir})
+    configure_file(${CMAKE_SOURCE_DIR}/quickjs.c ${dir}/quickjs.c COPYONLY)
+    file(GLOB patches ${QJSWASM_PATCH_DIR}/*.patch)
+    list(SORT patches)
+    foreach(patch IN LISTS patches)
+        # The ceiling keeps git from finding the submodule's repository, so
+        # it applies the patch to the copy like patch(1) would.
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
+                    git apply ${patch}
+            WORKING_DIRECTORY ${dir}
+            RESULT_VARIABLE failed)
+        if(failed)
+            message(FATAL_ERROR "cannot apply ${patch} to quickjs.c")
+        endif()
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
+    get_target_property(sources qjs SOURCES)
+    list(TRANSFORM sources REPLACE "^quickjs\\.c$" ${dir}/quickjs.c)
+    set_target_properties(qjs PROPERTIES SOURCES "${sources}")
+endfunction()
+# The qjs target is defined after this file is included.
+cmake_language(DEFER CALL qjswasm_patch_quickjs)
+
 add_executable(qjswasm
     # gen/repl.c
     # gen/standalone.c
@@ -60,6 +89,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_Configure"
     "LINKER:--export=QJS_PrepareSnapshot"
     "LINKER:--export=QJS_GetInterruptFlag"
+    "LINKER:--export=QJS_GetInterruptCounter"
     "LINKER:--export=QJS_Flush"
     "LINKER:--export=QJS_Free"
     "LINKER:--export=QJS_GetContext"

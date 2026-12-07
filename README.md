@@ -200,7 +200,10 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 > [!WARNING]
 > After interruption, the runtime's state is undefined. All subsequent calls on it fail and it must be closed (`Pool` discards interrupted runtimes automatically).
 
-By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. Set `Config.StrictInterruption: true` to use Wasmtime epoch interruption instead (adds ~25–30% compute overhead, but also interrupts long-running native C built-ins). Set `Config.DisableInterruption: true` to check contexts only before a call starts.
+By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. It cannot stop a built-in function midway, so a call returns late by the rest of the built-in running at the deadline: seconds for `indexOf` or `JSON.stringify` on a string of hundreds of megabytes, or for `indexOf` of a long pattern in a string of a few hundred kilobytes. `Config.MemoryLimit` bounds the first case but not the second. Set `Config.StrictInterruption: true` to use Wasmtime epoch interruption instead (adds ~20–30% compute overhead, but also interrupts long-running native C built-ins, within a millisecond); use it when a deadline must hold for untrusted code. Set `Config.DisableInterruption: true` to check contexts only before a call starts.
+
+> [!NOTE]
+> Exceeding `Config.MemoryLimit` throws `InternalError: out of memory`, which QuickJS-NG does not let `try`/`catch` catch: the call fails with a `*qngg.Error` named `InternalError`, and the runtime stays usable.
 
 ---
 
@@ -975,11 +978,11 @@ type Config struct {
 	Transform           func(name, src string) (string, error) // Rewrites code before compile (e.g. typescript.Transform)
 	ModuleLoader        func(ctx context.Context, name string) (string, error) // Custom module resolver (before FS/CWD)
 	Stdout, Stderr      io.Writer // Output for console.log and friends (default: discarded)
-	MemoryLimit         int       // QuickJS heap limit in bytes
+	MemoryLimit         int       // QuickJS heap limit in bytes (exceeding it throws an uncatchable InternalError)
 	MaxStackSize        int       // QuickJS stack limit in bytes
 	GCThreshold         int       // GC trigger threshold in bytes
 	DisableInterruption bool      // Skip interruption checks while JS runs (contexts checked before calls only)
-	StrictInterruption  bool      // Use Wasmtime epoch interruption (~25-30% overhead; also stops native C built-ins)
+	StrictInterruption  bool      // Use Wasmtime epoch interruption (~20-30% overhead; also stops native C built-ins)
 	CacheDir            string    // On-disk cache directory for the compiled QuickJS Wasm module
 	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
 	LeakCheck           bool      // Record value allocation sites and report leaks on Close
@@ -1025,7 +1028,7 @@ cd benchmarks && go test -bench . -count 8
 3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
 5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
-6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless you specifically need Wasmtime epoch interruption (`StrictInterruption: true`) for long-running C built-ins.
+6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`StrictInterruption: true`).
 7. **AOT-compile numeric and `Float64Array` hotspots** with the [`aot` package](#aot-compilation) for 14×–72× faster native execution in the bundled benchmarks, leaving dynamic JS functions on QuickJS. Call them from Go, or bind functions that do at least about 1 µs of work per call: a bound call has a fixed cost of about 0.5 µs.
 
 ---

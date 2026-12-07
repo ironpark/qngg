@@ -142,6 +142,17 @@ uint32_t QJS_GetInterruptFlag(QJSRuntime *qjs)
   return (uint32_t)(uintptr_t)&qjs->interrupt_flag;
 }
 
+/* QuickJS calls the interrupt handler only every 10000 interrupt checks
+ * (bytecode branches and calls, and some native loops). When the checks are
+ * far apart, as when each is a long built-in call, setting interrupt_flag
+ * alone takes that many checks to stop JavaScript. Go therefore also stores
+ * 0 to the counter at this address, so that the next check calls the
+ * handler. */
+uint32_t QJS_GetInterruptCounter(QJSRuntime *qjs)
+{
+  return (uint32_t)(uintptr_t)JS_GetInterruptCounter(qjs->context);
+}
+
 void QJS_Flush(void)
 {
   fflush(NULL);
