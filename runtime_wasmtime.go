@@ -179,7 +179,7 @@ func writeModuleCache(module *wasmtime.Module, cacheFile string) error {
 func (r *Runtime) instantiate(module *wasmtime.Module) error {
 	r.store = wasmtime.NewStore(r.engine)
 
-	if !r.config.DisableInterruption {
+	if r.config.StrictInterruption {
 		// Wasm reaches its epoch deadline whenever the shared engine epoch is
 		// bumped, which happens when the context of a call in any runtime is
 		// done. The interrupter then stops this store only if its own call's
@@ -268,7 +268,7 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	                        const char *src, size_t src_len);
 //	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len);
 func (r *Runtime) defineProxy() error {
-	tys := getProxyTypes(!r.config.DisableInterruption)
+	tys := getProxyTypes(r.config.StrictInterruption)
 
 	// The handlers live in a process-wide registry until the linker is
 	// freed, so they must not keep the runtime alive: a runtime that is

@@ -426,6 +426,113 @@ func TestSnapshotErrors(t *testing.T) {
 	})
 }
 
+func TestSnapshotRestoreInPlace(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	base, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer base.Close()
+
+	v, err := base.Eval(ctx, "init.js", `
+		globalThis.counter = 10;
+		globalThis.bump = (n) => { globalThis.counter += n; return globalThis.counter; };
+	`)
+	require.NoError(t, err)
+	v.Free()
+
+	snap, err := base.Snapshot()
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+
+	rt, err := snap.New(qngg.Config{Stdout: &out})
+	require.NoError(t, err)
+
+	// Grow memory beyond snapshot pages and leave buffered stdout before Restore.
+	v, err = rt.Eval(ctx, "dirty.js", `
+		import * as std from "qjs:std";
+		globalThis.big = new Uint8Array(3 * 1024 * 1024);
+		globalThis.big.fill(0xAB);
+		std.out.puts("before-restore;");
+		export default bump(90);
+	`, qngg.AsModule())
+	require.NoError(t, err)
+	assert.Equal(t, int32(100), v.Int32())
+	v.Free()
+
+	require.NoError(t, rt.Set("hostFn", func() int { return 99 }))
+
+	// Restore in place: state, globals, and Go bindings reset cleanly; stdout flushed.
+	require.NoError(t, rt.Restore(snap))
+	assert.Equal(t, "before-restore;", out.String())
+
+	got, err := rt.EvalAs[int](ctx, "clean.js", `typeof hostFn === "undefined" && typeof big === "undefined" ? bump(5) : -1`)
+	require.NoError(t, err)
+	assert.Equal(t, 15, got)
+
+	// Verify further large allocation works after restoring into a previously grown memory.
+	extra, err := rt.EvalAs[int](ctx, "alloc.js", `const b = new Uint8Array(4 * 1024 * 1024); b[b.length - 1] = 77; b[b.length - 1]`)
+	require.NoError(t, err)
+	assert.Equal(t, 77, extra)
+
+	// Buffered stdout written before Close must be flushed by fast Close.
+	v, err = rt.Eval(ctx, "flush.js", `
+		import * as std from "qjs:std";
+		std.out.puts("before-close");
+	`, qngg.AsModule())
+	require.NoError(t, err)
+	v.Free()
+
+	require.NoError(t, rt.Close())
+	assert.Equal(t, "before-restore;before-close", out.String())
+
+	// Restore on a closed runtime returns ErrRuntimeClosed.
+	require.ErrorIs(t, rt.Restore(snap), qngg.ErrRuntimeClosed)
+}
+
+func TestPoolWithSnapshotReset(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// WithSnapshotReset requires Config.Snapshot.
+	_, err := qngg.NewPool(2, qngg.Config{}, nil, qngg.WithSnapshotReset())
+	require.Error(t, err)
+
+	base, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer base.Close()
+
+	v, err := base.Eval(ctx, "init.js", `globalThis.visits = 0;`)
+	require.NoError(t, err)
+	v.Free()
+
+	snap, err := base.Snapshot()
+	require.NoError(t, err)
+
+	// Pool of size 1 forces reuse of the exact same Runtime across all calls.
+	pool, err := qngg.NewPool(1, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+		return rt.Set("bonus", 10)
+	}, qngg.WithSnapshotReset())
+	require.NoError(t, err)
+	defer pool.Close()
+
+	for i := range 5 {
+		got, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
+			return rt.EvalAs[int](ctx, "req.js", fmt.Sprintf(`
+				if (globalThis.leaked) throw new Error("state leaked!");
+				globalThis.leaked = "req-%d";
+				globalThis.visits += 1;
+				globalThis.visits + bonus;
+			`, i))
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 11, got)
+	}
+}
+
 func BenchmarkSnapshotRestore(b *testing.B) {
 	ctx := context.Background()
 
@@ -532,6 +639,42 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 			}
 
 			rt.Close()
+		}
+	})
+
+	b.Run("InPlaceRestore", func(b *testing.B) {
+		rt, err := snap.New(qngg.Config{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer rt.Close()
+
+		for b.Loop() {
+			if err := rt.Restore(snap); err != nil {
+				b.Fatal(err)
+			}
+
+			got, err := rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			if err != nil || got != 10*1235+1234*7 {
+				b.Fatalf("got %d, err %v", got, err)
+			}
+		}
+	})
+
+	b.Run("PoolSnapshotReset", func(b *testing.B) {
+		pool, err := qngg.NewPool(1, qngg.Config{Snapshot: snap}, nil, qngg.WithSnapshotReset())
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer pool.Close()
+
+		for b.Loop() {
+			got, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
+				return rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			})
+			if err != nil || got != 10*1235+1234*7 {
+				b.Fatalf("got %d, err %v", got, err)
+			}
 		}
 	})
 }

@@ -122,4 +122,43 @@ func TestInterrupt(t *testing.T) {
 		defer v.Free()
 		assert.Equal(t, int32(42), v.Int32())
 	})
+
+	t.Run("RegExpReDoSStopped", func(t *testing.T) {
+		rt, _ := setupRuntime(t)
+		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
+		defer cancel()
+
+		start := time.Now()
+		_, err := rt.Eval(ctx, "redos.js", `/(a+)+$/.test("a".repeat(40) + "!")`)
+		require.ErrorIs(t, err, ErrInterrupted)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
+
+	t.Run("StrictInterruption", func(t *testing.T) {
+		rt := must(New(Config{StrictInterruption: true}))
+		defer rt.Close()
+
+		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
+		defer cancel()
+
+		_, err := rt.Eval(ctx, "strict.js", `for (;;) {}`)
+		require.ErrorIs(t, err, ErrInterrupted)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("MutuallyExclusiveInterruptFlags", func(t *testing.T) {
+		_, err := New(Config{DisableInterruption: true, StrictInterruption: true})
+		require.Error(t, err)
+	})
+
+	t.Run("CanceledPriorContextDoesNotPoisonBackgroundCall", func(t *testing.T) {
+		rt, _ := setupRuntime(t)
+		ctx, cancel := context.WithTimeout(bg, time.Second)
+		v := must(rt.Eval(ctx, "ok.js", `1 + 2`))
+		v.Free()
+		cancel()
+		time.Sleep(10 * time.Millisecond)
+
+		assert.Equal(t, int32(7), evalInt(t, rt, `3 + 4`))
+	})
 }

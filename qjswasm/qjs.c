@@ -16,6 +16,13 @@ JSContext *New_QJSContext(JSRuntime *rt)
   return ctx;
 }
 
+static int qjs_interrupt_handler(JSContext *ctx, void *opaque)
+{
+  (void)ctx;
+  QJSRuntime *qjs = (QJSRuntime *)opaque;
+  return __atomic_load_n(&qjs->interrupt_flag, __ATOMIC_RELAXED) != 0;
+}
+
 QJSRuntime *New_QJS(
     size_t memory_limit,
     size_t max_stack_size,
@@ -28,10 +35,20 @@ QJSRuntime *New_QJS(
   randomize_address_space();
 #endif
 
+  QJSRuntime *qjs = (QJSRuntime *)malloc(sizeof(QJSRuntime));
+  if (!qjs)
+    return NULL;
+  qjs->interrupt_flag = 0;
+
   runtime = JS_NewRuntime();
 
   if (!runtime)
+  {
+    free(qjs);
     return NULL;
+  }
+
+  JS_SetInterruptHandler(runtime, qjs_interrupt_handler, qjs);
 
   if (memory_limit > 0)
     JS_SetMemoryLimit(runtime, memory_limit);
@@ -55,6 +72,7 @@ QJSRuntime *New_QJS(
   if (!ctx)
   {
     JS_FreeRuntime(runtime);
+    free(qjs);
     return NULL;
   }
 
@@ -63,14 +81,7 @@ QJSRuntime *New_QJS(
   {
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
-    return NULL;
-  }
-
-  QJSRuntime *qjs = (QJSRuntime *)malloc(sizeof(QJSRuntime));
-  if (!qjs)
-  {
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(runtime);
+    free(qjs);
     return NULL;
   }
 
@@ -118,9 +129,20 @@ void QJS_Configure(
 
 void QJS_PrepareSnapshot(QJSRuntime *qjs)
 {
+  qjs->interrupt_flag = 0;
   JS_RunGC(qjs->runtime);
   fflush(NULL);
 #ifdef __wasi__
   __wasilibc_reset_preopens();
 #endif
+}
+
+uint32_t QJS_GetInterruptFlag(QJSRuntime *qjs)
+{
+  return (uint32_t)(uintptr_t)&qjs->interrupt_flag;
+}
+
+void QJS_Flush(void)
+{
+  fflush(NULL);
 }

@@ -121,6 +121,24 @@ func (s *wasiFS) close() {
 	clear(s.files)
 }
 
+// reset closes all open handles except the preopened root directory (FD 3)
+// and restores stdio flags so the filesystem can be reused after Restore.
+func (s *wasiFS) reset() {
+	for fd, f := range s.files {
+		if fd == 3 {
+			f.entries = nil
+
+			continue
+		}
+
+		_ = f.file.Close()
+		delete(s.files, fd)
+	}
+
+	s.nextFD = 4
+	s.stdClosed = [3]bool{}
+}
+
 // defineFilesystem replaces filesystem and polling imports. Clocks share
 // the polling time base. Native WASI must never receive a virtual fd.
 func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {

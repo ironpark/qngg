@@ -31,7 +31,7 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **Interruptible execution**: cancel a `context.Context` or set a deadline to stop runaway scripts — even infinite loops like `for (;;) {}`.
 - **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
-- **Fast startup & snapshots**: a new runtime starts in well under a millisecond, and `Runtime.Snapshot` clones preloaded JavaScript heaps into isolated runtimes in ~0.3 ms without re-parsing or re-running initialization code.
+- **Fast startup & snapshots**: a new runtime starts in well under a millisecond, `Snapshot.New` clones preloaded JavaScript heaps into isolated runtimes in ~0.22 ms, and `Runtime.Restore` resets an existing runtime in place in **~32 µs** (~31,000 isolated resets/sec).
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
@@ -199,7 +199,7 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 > [!WARNING]
 > After interruption, the runtime's state is undefined. All subsequent calls on it fail and it must be closed (`Pool` discards interrupted runtimes automatically).
 
-Interruption checks add ~30% overhead to compute-heavy JavaScript. For trusted code where maximum compute speed matters, set `Config.DisableInterruption: true`; contexts are then checked only before a call starts.
+By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. Set `Config.StrictInterruption: true` to use Wasmtime epoch interruption instead (adds ~25–30% compute overhead, but also interrupts long-running native C built-ins). Set `Config.DisableInterruption: true` to check contexts only before a call starts.
 
 ---
 
@@ -646,19 +646,24 @@ msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
 // msg == "[TenantA] Alice (#1)"
 ```
 
-`Snapshot` also plugs directly into `Config.Snapshot` for `qngg.New` and `qngg.NewPool`, so pool workers restore from the snapshot automatically (including when replacing an interrupted runtime):
+`Snapshot` also plugs directly into `Config.Snapshot` for `qngg.New` and `qngg.NewPool`, and `Runtime.Restore(snap)` resets an existing runtime in place without recreating the Wasmtime store. Pass `qngg.WithSnapshotReset()` to `NewPool` to reset reused workers automatically before every `Do` call:
 
 ```go
-pool, err := qngg.NewPool(8, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
-	return rt.Set("prefix", func() string { return "[Worker]" })
-})
+pool, err := qngg.NewPool(
+	8,
+	qngg.Config{Snapshot: snap},
+	func(rt *qngg.Runtime) error {
+		return rt.Set("prefix", func() string { return "[Worker]" })
+	},
+	qngg.WithSnapshotReset(),
+)
 ```
 
 Behavior and constraints:
-- **Concurrency & isolation**: a `Snapshot` is immutable and safe to restore concurrently from multiple goroutines. Each restored runtime gets its own linear memory copy; mutations never leak across runtimes, and the original runtime remains usable after `Snapshot()`.
-- **Per-runtime configuration**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `LeakCheck`, and any non-zero `MemoryLimit`, `MaxStackSize`, or `GCThreshold` apply independently to each restored runtime.
+- **Concurrency & isolation**: a `Snapshot` is immutable and safe to restore concurrently from multiple goroutines. Each restored runtime gets its own linear memory copy (and `Restore` zeroes any extra grown pages); mutations never leak across runtimes, and the original runtime remains usable after `Snapshot()`.
+- **Per-runtime configuration**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `StrictInterruption`, `LeakCheck`, and any non-zero `MemoryLimit`, `MaxStackSize`, or `GCThreshold` apply independently to each restored runtime.
 - **Pure JS state only**: `Snapshot()` runs QuickJS GC, flushes buffered stdio, and resets WASI preopen state before capturing memory. It returns an error if JavaScript is currently executing, if async promises are pending, or if Go functions or `ProxyValue`s remain reachable in JavaScript — register Go bindings on each restored runtime instead.
-- **Performance**: for a 125 KB bundle defining 2,000 functions (Apple M5 Ultra), fresh `New` + `Eval` takes ~4.5 ms and `EvalBytecode` takes ~1.16 ms, whereas `snap.New` restores the full initialized heap, runs a call, and closes in **~0.30 ms** (~15× faster than fresh `Eval`, ~3.8× faster than bytecode).
+- **Performance**: for a 125 KB bundle defining 2,000 functions (Apple M5 Ultra), fresh `New` + `Eval` takes ~3.8 ms and `EvalBytecode` takes ~0.95 ms, whereas `snap.New` takes **~0.22 ms** (~17× faster) and in-place `rt.Restore(snap)` / `Pool` with `WithSnapshotReset()` takes **~32 µs** (~119× faster than fresh `Eval`, ~30× faster than bytecode).
 
 ---
 
@@ -718,13 +723,14 @@ v.Clone()                                      // New owned reference to the sam
 v.Free()                                       // Release the value
 
 // Pool & Snapshot
-pool, err := qngg.NewPool(size, config, setup, qngg.WithMaxActive(limit))
+pool, err := qngg.NewPool(size, config, setup, qngg.WithMaxActive(limit), qngg.WithSnapshotReset())
 pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
 out, err := pool.DoAs[T](ctx, func(ctx context.Context, rt *qngg.Runtime) (T, error) { ... })
 pool.Close()
 
 snap, err := rt.Snapshot()                     // Capture initialized JS state
 restored, err := snap.New(qngg.Config{})       // Restore into a fresh isolated Runtime
+err = rt.Restore(snap)                         // Reset an existing Runtime in place (~32 µs)
 snap.Size()                                    // Captured linear memory size in bytes
 ```
 
@@ -742,7 +748,8 @@ type Config struct {
 	MemoryLimit         int       // QuickJS heap limit in bytes
 	MaxStackSize        int       // QuickJS stack limit in bytes
 	GCThreshold         int       // GC trigger threshold in bytes
-	DisableInterruption bool      // ~30% faster compute, but contexts can no longer interrupt running code
+	DisableInterruption bool      // Skip interruption checks while JS runs (contexts checked before calls only)
+	StrictInterruption  bool      // Use Wasmtime epoch interruption (~25-30% overhead; also stops native C built-ins)
 	CacheDir            string    // On-disk cache directory for the compiled QuickJS Wasm module
 	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
 	LeakCheck           bool      // Record value allocation sites and report leaks on Close
@@ -761,7 +768,7 @@ The [benchmarks](benchmarks) module runs the same workloads across QNGG, [goja](
 | Workload | QNGG | goja | v8go |
 | --- | --- | --- | --- |
 | New runtime, run `1 + 1`, close | 0.18 ms | **0.002 ms** | 0.49 ms |
-| Compute: 100,000 × recursive `factorial(10)` | 30 ms (24 ms with `DisableInterruption`) | 65 ms | **1.7 ms** |
+| Compute: 100,000 × recursive `factorial(10)` | 25 ms | 65 ms | **1.7 ms** |
 | 10,000 calls from JavaScript into a Go function | **2.6 ms** typed, 2.7 ms as a `Function` | 2.7 ms | 12.9 ms |
 | Go struct → JavaScript function → Go map | 5.6 µs | **4.1 µs** | 5.1 µs (through JSON) |
 
@@ -784,11 +791,11 @@ cd benchmarks && go test -bench . -count 8
 ### Optimization Tips
 
 1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
-2. **Use `Runtime.Snapshot`** when you need strict per-request isolation with preloaded JS libraries (~15× faster than re-evaluating a bundle per runtime).
+2. **Use `Runtime.Snapshot` + `Runtime.Restore` (or `WithSnapshotReset()`)** when you need strict per-request isolation with preloaded JS libraries (~32 µs per reset, ~119× faster than re-evaluating a 125 KB bundle).
 3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
 5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
-6. **Set `DisableInterruption`** only for trusted, compute-heavy scripts where ~30% extra throughput matters.
+6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless you specifically need Wasmtime epoch interruption (`StrictInterruption: true`) for long-running C built-ins.
 
 ---
 

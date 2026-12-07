@@ -11,7 +11,8 @@ import (
 type PoolOption func(*poolConfig)
 
 type poolConfig struct {
-	maxActive int
+	maxActive     int
+	snapshotReset bool
 }
 
 // WithMaxActive limits how many runtimes a Pool may run concurrently. When
@@ -21,14 +22,23 @@ func WithMaxActive(n int) PoolOption {
 	return func(c *poolConfig) { c.maxActive = n }
 }
 
+// WithSnapshotReset resets each reused runtime in place from Config.Snapshot
+// (and re-runs setup, if provided) before handing it to Do. This gives every
+// Do call a clean, isolated JavaScript heap while still reusing Wasmtime
+// stores and instances. Requires Config.Snapshot to be set.
+func WithSnapshotReset() PoolOption {
+	return func(c *poolConfig) { c.snapshotReset = true }
+}
+
 // Pool runs JavaScript from several goroutines by handing each one a
 // runtime of its own. Runtimes are created on demand and reused; up to size
 // idle runtimes are kept.
 type Pool struct {
-	config Config
-	setup  func(*Runtime) error
-	sem    chan struct{} // nil unless WithMaxActive was set
-	done   chan struct{} // closed on Close
+	config        Config
+	setup         func(*Runtime) error
+	snapshotReset bool
+	sem           chan struct{} // nil unless WithMaxActive was set
+	done          chan struct{} // closed on Close
 
 	mu     sync.Mutex
 	idle   []*Runtime
@@ -52,17 +62,22 @@ func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOp
 		}
 	}
 
+	if cfg.snapshotReset && config.Snapshot == nil {
+		return nil, errors.New("WithSnapshotReset requires Config.Snapshot to be set")
+	}
+
 	var sem chan struct{}
 	if cfg.maxActive > 0 {
 		sem = make(chan struct{}, cfg.maxActive)
 	}
 
 	return &Pool{
-		config: config,
-		setup:  setup,
-		sem:    sem,
-		done:   make(chan struct{}),
-		size:   size,
+		config:        config,
+		setup:         setup,
+		snapshotReset: cfg.snapshotReset,
+		sem:           sem,
+		done:          make(chan struct{}),
+		size:          size,
 	}, nil
 }
 
@@ -167,6 +182,14 @@ func (p *Pool) get() (*Runtime, error) {
 		p.idle = p.idle[:n-1]
 		p.mu.Unlock()
 
+		if p.snapshotReset {
+			if err := p.resetRuntime(rt); err != nil {
+				_ = rt.Close()
+
+				return nil, err
+			}
+		}
+
 		return rt, nil
 	}
 	p.mu.Unlock()
@@ -185,6 +208,20 @@ func (p *Pool) get() (*Runtime, error) {
 	}
 
 	return rt, nil
+}
+
+func (p *Pool) resetRuntime(rt *Runtime) error {
+	if err := rt.Restore(p.config.Snapshot); err != nil {
+		return fmt.Errorf("failed to reset runtime from snapshot: %w", err)
+	}
+
+	if p.setup != nil {
+		if err := p.setup(rt); err != nil {
+			return fmt.Errorf("pool setup failed: %w", err)
+		}
+	}
+
+	return nil
 }
 
 func (p *Pool) put(rt *Runtime, reuse bool) {

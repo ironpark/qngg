@@ -59,6 +59,8 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=New_QJS"
     "LINKER:--export=QJS_Configure"
     "LINKER:--export=QJS_PrepareSnapshot"
+    "LINKER:--export=QJS_GetInterruptFlag"
+    "LINKER:--export=QJS_Flush"
     "LINKER:--export=QJS_Free"
     "LINKER:--export=QJS_GetContext"
     "LINKER:--export=QJS_FreeValue"

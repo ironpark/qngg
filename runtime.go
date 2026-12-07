@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -78,11 +79,19 @@ type Config struct {
 	MaxStackSize int
 	GCThreshold  int
 
-	// DisableInterruption compiles QuickJS without interruption checks,
-	// which makes compute-heavy JavaScript about 30% faster. Contexts passed
-	// to calls are then only checked before the call starts, so a runaway
-	// script can no longer be stopped.
+	// DisableInterruption disables context interruption while JavaScript is
+	// running. Contexts passed to calls are then only checked before the call
+	// starts, so a runaway script can no longer be stopped. Mutually exclusive
+	// with StrictInterruption.
 	DisableInterruption bool
+
+	// StrictInterruption uses Wasmtime epoch interruption instead of QuickJS's
+	// built-in interrupt handler. This adds ~25-30% overhead to compute-heavy
+	// JavaScript, but can also interrupt long-running native C built-ins
+	// (such as huge JSON or sort calls) in addition to JavaScript loops,
+	// recursion, RegExp, timers, and async Go calls. Mutually exclusive with
+	// DisableInterruption.
+	StrictInterruption bool
 
 	// CacheDir is a directory where the compiled QuickJS module is cached
 	// across processes. Empty disables the on-disk cache.
@@ -128,13 +137,15 @@ type Runtime struct {
 	callBufs  [][]wasmtime.ValRaw
 	callDepth int
 	// frames of Go functions called from wasm, one per level of nested calls
-	frames   []*callFrame
-	qjs      uint64 // QJSRuntime*
-	jsCtx    uint64 // JSContext*
-	global   *Value
-	registry *proxyRegistry
-	released *releaseQueue
-	async    *asyncQueue
+	frames            []*callFrame
+	qjs               uint64 // QJSRuntime*
+	jsCtx             uint64 // JSContext*
+	interruptFlagAddr uint32 // wasm address of QJSRuntime.interrupt_flag
+	wasmHash          uint64 // hash of the wasm module bytes
+	global            *Value
+	registry          *proxyRegistry
+	released          *releaseQueue
+	async             *asyncQueue
 	// contents of strings and values fetched in bulk, reused as stacks
 	bulkStrs []string
 	bulkVals []Value
@@ -158,6 +169,10 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, errors.New("FS and CWD are mutually exclusive")
 	}
 
+	if config.DisableInterruption && config.StrictInterruption {
+		return nil, errors.New("DisableInterruption and StrictInterruption are mutually exclusive")
+	}
+
 	if err := wasmtime.LoadError(); err != nil {
 		return nil, fmt.Errorf("failed to load wasmtime: %w", err)
 	}
@@ -168,7 +183,7 @@ func New(config Config) (runtime *Runtime, err error) {
 	}
 
 	engine, module, err := getCompiledModule(
-		!config.DisableInterruption,
+		config.StrictInterruption,
 		config.DisableBuildCache,
 		config.CacheDir,
 		qjsBytes,
@@ -181,6 +196,7 @@ func New(config Config) (runtime *Runtime, err error) {
 	runtime = &Runtime{
 		config:    config,
 		engine:    engine,
+		wasmHash:  hash,
 		interrupt: &interrupter{},
 		registry:  newProxyRegistry(),
 		released:  &releaseQueue{},
@@ -283,14 +299,16 @@ func (r *Runtime) Close() (err error) {
 
 	leakErr := r.leakError()
 
-	// An interrupted runtime cannot run wasm anymore and its QuickJS state
-	// may be inconsistent; releasing the store frees its memory as a whole.
-	if r.qjs != 0 && r.interruptErr() == nil {
-		err = r.freeQJS()
+	// Flush any buffered stdio/file output before releasing the wasm store,
+	// which reclaims the entire QuickJS linear memory heap at once without
+	// walking and freeing individual JS objects.
+	if r.qjs != 0 && r.interruptErr() == nil && r.hasOutputOrFS() {
+		err = r.flushQJS()
 	}
 
+	r.qjs = 0
 	r.closed = true
-	r.interrupt.unwatch()
+	r.interrupt.disable()
 	r.async.close()
 	r.release()
 	r.registry.Clear()
@@ -299,17 +317,21 @@ func (r *Runtime) Close() (err error) {
 	return errors.Join(err, leakErr)
 }
 
-// freeQJS frees the QuickJS runtime.
-func (r *Runtime) freeQJS() (err error) {
+// hasOutputOrFS reports whether the runtime has any output stream or
+// filesystem that could hold buffered C stdio writes.
+func (r *Runtime) hasOutputOrFS() bool {
+	return r.config.Stdout != nil || r.config.Stderr != nil || r.config.CWD != "" || r.config.FS != nil
+}
+
+// flushQJS flushes buffered C stdio and file streams in the wasm instance.
+func (r *Runtime) flushQJS() (err error) {
 	defer func() {
 		if rerr := anyToError(recover()); rerr != nil {
-			err = fmt.Errorf("failed to free QJS runtime: %w", rerr)
+			err = fmt.Errorf("failed to flush QJS runtime: %w", rerr)
 		}
 	}()
 
-	qjs := r.qjs
-	r.qjs = 0
-	r.call(xQJSFree, qjs)
+	r.call(xFlush)
 
 	return nil
 }
@@ -325,7 +347,24 @@ func (r *Runtime) initializeRuntime() {
 		uint64(r.config.GCThreshold),
 	)
 	r.jsCtx = r.call(xGetContext, r.qjs)
+	r.interruptFlagAddr = uint32(r.call(xGetInterruptFlag, r.qjs))
 	r.global = r.borrowValue(r.call(xGetGlobalObject, r.jsCtx))
+	r.bindInterruptFlag()
+}
+
+// bindInterruptFlag points the interrupter at QJSRuntime.interrupt_flag inside
+// linear memory. Because the engine is configured with SetMemoryMayMove(false),
+// the base address remains fixed across memory.grow for the store's lifetime.
+func (r *Runtime) bindInterruptFlag() {
+	if r.config.DisableInterruption || r.config.StrictInterruption || r.interruptFlagAddr == 0 {
+		r.interrupt.setFlag(nil)
+
+		return
+	}
+
+	buf := r.view(r.interruptFlagAddr, 4)
+	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0])) //nolint:gosec // points to QJSRuntime.interrupt_flag inside fixed-address wasm linear memory
+	r.interrupt.setFlag(ptr)
 }
 
 // interrupter tracks the context of the current call and stops running
@@ -335,11 +374,26 @@ type interrupter struct {
 	ctx context.Context // of the outermost call into wasm, nil outside calls
 	err error           // why wasm was interrupted; sticky
 
-	// watched is the context whose cancellation bumps the engine epoch.
+	mu     sync.Mutex
+	flag   *atomic.Uint32 // &QJSRuntime.interrupt_flag in linear memory (fast mode)
+	active bool           // whether an outermost wasm call is running
+
+	// watched is the context whose cancellation triggers interruption.
 	// It stays registered after the call, since callers tend to reuse a
-	// context for several calls; a stale bump only costs a check.
+	// context for several calls; stale callbacks are ignored via watched/active.
 	watched     context.Context
 	stopWatched func() bool
+}
+
+func (in *interrupter) setFlag(flag *atomic.Uint32) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	in.flag = flag
+
+	if flag != nil {
+		flag.Store(0)
+	}
 }
 
 // check runs whenever the engine epoch passes the store's deadline: on any
@@ -355,21 +409,92 @@ func (in *interrupter) check() (uint64, error) {
 }
 
 // watch makes the cancellation of ctx interrupt wasm.
-func (in *interrupter) watch(ctx context.Context, engine *wasmtime.Engine) {
-	if ctx == in.watched || ctx.Done() == nil {
+func (in *interrupter) watch(ctx context.Context, engine *wasmtime.Engine, strict bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	in.active = true
+
+	if ctx.Done() == nil {
+		in.unwatchLocked()
+
+		if in.flag != nil {
+			in.flag.Store(0)
+		}
+
 		return
 	}
 
-	in.unwatch()
-	in.watched, in.stopWatched = ctx, context.AfterFunc(ctx, engine.IncrementEpoch)
+	if ctx == in.watched {
+		if in.flag != nil {
+			in.flag.Store(0)
+		}
+
+		return
+	}
+
+	in.unwatchLocked()
+
+	if in.flag != nil {
+		in.flag.Store(0)
+	}
+
+	in.watched = ctx
+
+	if strict {
+		in.stopWatched = context.AfterFunc(ctx, engine.IncrementEpoch)
+
+		return
+	}
+
+	in.stopWatched = context.AfterFunc(ctx, func() {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+
+		if in.flag != nil && in.watched == ctx && in.active {
+			in.flag.Store(1)
+		}
+	})
+}
+
+func (in *interrupter) endCall() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	in.active = false
+}
+
+func (in *interrupter) flagTriggered() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	return in.flag != nil && in.flag.Load() != 0
 }
 
 func (in *interrupter) unwatch() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	in.unwatchLocked()
+}
+
+func (in *interrupter) unwatchLocked() {
 	if in.stopWatched != nil {
 		in.stopWatched()
 	}
 
 	in.watched, in.stopWatched = nil, nil
+}
+
+// disable detaches the interrupt flag before the wasm store is closed so an
+// in-flight AfterFunc callback can never write to freed linear memory.
+func (in *interrupter) disable() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+
+	in.active = false
+	in.unwatchLocked()
+	in.flag = nil
 }
 
 // enter starts a call governed by ctx; the caller must defer exit. Calls
@@ -386,8 +511,9 @@ func (r *Runtime) enter(ctx context.Context) error {
 
 	if r.callDepth == 0 {
 		r.interrupt.ctx = ctx
+
 		if !r.config.DisableInterruption {
-			r.interrupt.watch(ctx, r.engine)
+			r.interrupt.watch(ctx, r.engine, r.config.StrictInterruption)
 		}
 	}
 
@@ -397,8 +523,26 @@ func (r *Runtime) enter(ctx context.Context) error {
 // exit ends a call started by enter.
 func (r *Runtime) exit() {
 	if r.callDepth == 0 {
+		r.interrupt.endCall()
 		r.interrupt.ctx = nil
 	}
+}
+
+// checkInterrupted reports whether the runtime is closed, already interrupted,
+// or whose active call context was canceled under fast interruption.
+func (r *Runtime) checkInterrupted() error {
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if !r.config.DisableInterruption && !r.config.StrictInterruption &&
+		r.interrupt.ctx != nil && r.interrupt.ctx.Err() != nil {
+		r.interrupt.err = fmt.Errorf("%w: %w", ErrInterrupted, context.Cause(r.interrupt.ctx))
+
+		return r.interrupt.err
+	}
+
+	return nil
 }
 
 // interruptErr reports why the runtime can no longer run wasm: it is closed
@@ -609,6 +753,12 @@ func (r *Runtime) status(res uint64) (bool, error) {
 
 // takeException clears the pending exception and returns it as an error.
 func (r *Runtime) takeException() error {
+	if r.interrupt.flagTriggered() {
+		if err := r.checkInterrupted(); err != nil {
+			return err
+		}
+	}
+
 	exc := r.newValue(r.call(xGetException, r.jsCtx))
 	defer exc.Free()
 

@@ -33,6 +33,7 @@ typedef struct QJSRuntime
 {
   JSRuntime *runtime;
   JSContext *context;
+  uint32_t interrupt_flag;
 } QJSRuntime;
 
 bool file_exists(const char *path);
@@ -68,6 +69,8 @@ void QJS_Configure(
     size_t max_stack_size,
     size_t gc_threshold);
 void QJS_PrepareSnapshot(QJSRuntime *qjs);
+uint32_t QJS_GetInterruptFlag(QJSRuntime *qjs);
+void QJS_Flush(void);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes);
 JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts);

@@ -124,7 +124,7 @@ func (r *Runtime) callGoFunction(thisRef uint64, argc, argv, id, resolvers uint3
 		err = errors.New("jsFunctionProxy: function not found")
 	}
 
-	if ierr := r.interruptErr(); ierr != nil {
+	if ierr := r.checkInterrupted(); ierr != nil {
 		return 0, ierr
 	}
 
