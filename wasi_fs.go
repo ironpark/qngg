@@ -132,6 +132,7 @@ func (s *wasiFS) reset() {
 		}
 
 		_ = f.file.Close()
+
 		delete(s.files, fd)
 	}
 

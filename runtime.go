@@ -363,7 +363,7 @@ func (r *Runtime) bindInterruptFlag() {
 	}
 
 	buf := r.view(r.interruptFlagAddr, 4)
-	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0])) //nolint:gosec // points to QJSRuntime.interrupt_flag inside fixed-address wasm linear memory
+	ptr := (*atomic.Uint32)(unsafe.Pointer(&buf[0])) //nolint:gosec // fixed-address wasm linear memory
 	r.interrupt.setFlag(ptr)
 }
 
@@ -469,13 +469,6 @@ func (in *interrupter) flagTriggered() bool {
 	defer in.mu.Unlock()
 
 	return in.flag != nil && in.flag.Load() != 0
-}
-
-func (in *interrupter) unwatch() {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-
-	in.unwatchLocked()
 }
 
 func (in *interrupter) unwatchLocked() {
