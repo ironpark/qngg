@@ -144,7 +144,10 @@ endif()
 set(CMAKE_BUILD_TYPE "Release" CACHE STRING "" FORCE)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
 
-add_compile_options(-O3 -DNDEBUG)
+# -O2 avoids over-inlining in QuickJS's large JS_CallInternal interpreter loop,
+# improving Cranelift register allocation and I-cache density while shrinking
+# the binary; -msimd128 enables Wasm 2.0 SIMD instructions supported by Wasmtime.
+add_compile_options(-O2 -msimd128 -DNDEBUG)
 add_link_options(-O3)
 
 add_link_options("LINKER:--stack-first")

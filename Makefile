@@ -17,7 +17,7 @@ define build_wasm
 	rm -rf $(BUILD_DIR)
 	cmake -S qjswasm/quickjs -B $(BUILD_DIR) $(CMAKE_FLAGS) $(1)
 	cmake --build $(BUILD_DIR) --target qjswasm --parallel
-	$(WASM_OPT) -O3 --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o qjs.wasm
+	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o qjs.wasm
 endef
 
 build:
