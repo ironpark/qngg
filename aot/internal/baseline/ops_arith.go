@@ -178,7 +178,15 @@ func (fc *funcCompiler) emitToBoolConsuming(valLocal uint32) {
 	fc.c.i32Const(0)
 	fc.c.op(opI32Ne)
 	fc.c.elseOp()
-	// Fast path 2: float64 (truthy iff d == d && d != 0.0).
+	// Fast path 2: JS_TAG_OBJECT is always truthy (HTMLDDA is unused in qngg).
+	fc.c.localGet(valLocal)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tI32)
+	fc.emitFreeKnownRC(valLocal, 0, false)
+	fc.c.i32Const(1)
+	fc.c.elseOp()
+	// Fast path 3: float64 (truthy iff d == d && d != 0.0).
 	fc.emitIsFloat64(valLocal)
 	fc.c.ifOpen(tI32)
 	fc.c.localGet(valLocal)
@@ -197,6 +205,7 @@ func (fc *funcCompiler) emitToBoolConsuming(valLocal uint32) {
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(valLocal)
 	fc.c.callRT(rtToBool)
+	fc.c.end()
 	fc.c.end()
 	fc.c.end()
 }
@@ -532,8 +541,21 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	a := fc.stackSlot[ci.depth-2]
 	b := fc.stackSlot[ci.depth-1]
 	op := ci.inst.Op
+	isStrict := op == qjsbc.OpStrictEq || op == qjsbc.OpStrictNeq
+	isEqOp := isStrict || op == qjsbc.OpEq || op == qjsbc.OpNeq
 
-	fc.emitBothIntCheck(a, b)
+	if isStrict {
+		// Fast path 1 (strict): int / bool / null / undefined (tags 0..3) are
+		// strictly equal iff their 64-bit NaN-boxed representations match.
+		fc.c.localGet(a)
+		fc.c.localGet(b)
+		fc.c.op(opI64Or)
+		fc.c.u64Const(4 << 32)
+		fc.c.op(opI64LtU)
+	} else {
+		fc.emitBothIntCheck(a, b)
+	}
+
 	fc.c.ifOpen(tI32)
 	fc.pushFrame(ctrlIf, -1)
 
@@ -560,6 +582,11 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	fc.pushFrame(ctrlBlock, -1)
 	fc.c.block(tVoid) // $cmp_slow
 	fc.pushFrame(ctrlBlock, -1)
+
+	if isEqOp {
+		fc.emitEqObjAndNullishFast(a, b, op)
+	}
+
 	fc.emitUnboxNumberToF64OrSlow(a, fc.tmpF0, 0)
 	fc.emitUnboxNumberToF64OrSlow(b, fc.tmpF1, 0)
 	fc.c.localGet(fc.tmpF0)
@@ -584,6 +611,81 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	fc.popFrame()
 	fc.c.end() // $cmp_done
 	fc.popFrame()
+	fc.c.end()
+}
+
+// emitEqObjAndNullishFast handles object-object pointer equality and
+// null/undefined equality inline inside emitCmpBoolI32's $cmp_slow block
+// (branching to $cmp_done at label 2 inside each if with the i32 result).
+func (fc *funcCompiler) emitEqObjAndNullishFast(a, b uint32, op qjsbc.Op) {
+	// Both operands are JS_TAG_OBJECT iff (a & b) >= ObjectTagThreshold.
+	// Two objects are equal (== and ===) iff they share the same pointer.
+	fc.c.localGet(a)
+	fc.c.localGet(b)
+	fc.c.op(opI64And)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(a)
+	fc.c.localGet(b)
+
+	if op == qjsbc.OpEq || op == qjsbc.OpStrictEq {
+		fc.c.op(opI64Eq)
+	} else {
+		fc.c.op(opI64Ne)
+	}
+
+	fc.c.localSet(fc.tmpI0)
+	fc.emitFreeKnownRC(a, 0, false)
+	fc.emitFreeKnownRC(b, 0, false)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.br(2) // -> $cmp_done with i32 result
+	fc.c.end()
+
+	// Either operand is JSNull or JSUndefined (HTMLDDA is unused in qngg).
+	// (v & ^uint64(1<<32)) == JSNull matches exclusively JSNull and JSUndefined.
+	const nullishMask = ^uint64(1 << 32)
+
+	fc.c.localGet(a)
+	fc.c.u64Const(nullishMask)
+	fc.c.op(opI64And)
+	fc.c.u64Const(JSNull)
+	fc.c.op(opI64Eq)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.localGet(b)
+	fc.c.u64Const(nullishMask)
+	fc.c.op(opI64And)
+	fc.c.u64Const(JSNull)
+	fc.c.op(opI64Eq)
+	fc.c.localTee(fc.tmpI1)
+	fc.c.op(opI32Or)
+	fc.c.ifOpen(tVoid)
+
+	switch op {
+	case qjsbc.OpEq:
+		fc.c.localGet(fc.tmpI0)
+		fc.c.localGet(fc.tmpI1)
+		fc.c.op(opI32And)
+	case qjsbc.OpNeq:
+		fc.c.localGet(fc.tmpI0)
+		fc.c.localGet(fc.tmpI1)
+		fc.c.op(opI32And)
+		fc.c.op(opI32Eqz)
+	case qjsbc.OpStrictEq:
+		fc.c.localGet(a)
+		fc.c.localGet(b)
+		fc.c.op(opI64Eq)
+	case qjsbc.OpStrictNeq:
+		fc.c.localGet(a)
+		fc.c.localGet(b)
+		fc.c.op(opI64Ne)
+	}
+
+	fc.c.localSet(fc.tmpI0)
+	fc.emitFreeIfRC(a)
+	fc.emitFreeIfRC(b)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.br(2) // -> $cmp_done with i32 result
 	fc.c.end()
 }
 

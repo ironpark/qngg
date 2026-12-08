@@ -96,9 +96,7 @@ func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
 	fc.c.end() // $slow
 
 	if borrowed {
-		fc.c.localGet(fc.borrowedObj)
-		fc.c.localSet(stackObjSlot)
-		fc.emitDupIfRC(stackObjSlot)
+		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
 	}
 
 	fc.emitGetArrayElSlow(ci, keepObj)
@@ -272,9 +270,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.end() // $slow
 
 	if borrowed {
-		fc.c.localGet(fc.borrowedObj)
-		fc.c.localSet(stackObjSlot)
-		fc.emitDupIfRC(stackObjSlot)
+		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
 	}
 
 	fc.emitPutArrayElSlow(ci)
@@ -353,13 +349,15 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	fc.popFrame()
 	fc.c.end() // $slow
 
-	if borrowed {
-		fc.c.localGet(fc.borrowedObj)
-		fc.c.localSet(stackObjSlot)
-		fc.emitDupIfRC(stackObjSlot)
-	}
+	if fc.icFastEnabled(ci) {
+		fc.emitGetFieldIC(ci, false, AtomLength)
+	} else {
+		if borrowed {
+			fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth-1, ci.catches)
+		}
 
-	fc.emitGetFieldSlow(ci, false, AtomLength)
+		fc.emitGetFieldSlow(ci, false, AtomLength)
+	}
 
 	fc.popFrame()
 	fc.c.end() // $done

@@ -196,19 +196,22 @@ type funcCompiler struct {
 	needCPool      bool
 	needBCBuf      bool
 	needOuterVRs   bool
+	needRT         bool
 	needStackFrame bool
 	fnBytecode     uint32
 	fnCPool        uint32
 	fnBCBuf        uint32
 	outerVarRefs   uint32
+	fnRT           uint32
 	fnStackFrame   uint32
 
 	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
 	curPC int
 
-	// Active borrowed-object local for the instruction currently being emitted
-	// (eliminates redundant dup/free RMW bounces on non-captured array locals).
+	// Active borrowed-object source for the instruction currently being emitted
+	// (eliminates redundant dup/free RMW bounces on non-captured locals/args/this).
 	hasBorrowedObj bool
+	borrowedIsThis bool
 	borrowedObj    uint32
 
 	// Control and epilogue locals.
@@ -301,25 +304,34 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 			continue
 		}
 
-		in := ci.inst
-		if in.Op == qjsbc.OpPushConst {
-			k := fn.CPool[in.A].Kind
-			if k == qjsbc.ConstString || k == qjsbc.ConstFunc || k == qjsbc.ConstOther {
-				fc.needCPool = true
-				fc.needBytecode = true
-			}
-		}
+		fc.scanInstPrologueNeeds(ci)
+	}
+}
 
-		if in.Atom >= qjsbc.FirstLocalAtom && in.Atom&qjsbc.AtomTagInt == 0 {
-			fc.needBCBuf = true
+func (fc *funcCompiler) scanInstPrologueNeeds(ci *cfgInst) {
+	in := ci.inst
+	if in.Op == qjsbc.OpPushConst {
+		k := fc.fn.CPool[in.A].Kind
+		if k == qjsbc.ConstString || k == qjsbc.ConstFunc || k == qjsbc.ConstOther {
+			fc.needCPool = true
 			fc.needBytecode = true
 		}
+	}
 
-		if fc.abi.OffRTCurStackFrame != 0 && opRCContract(ci).canThrow {
-			fc.needStackFrame = true
-			fc.needBCBuf = true
-			fc.needBytecode = true
-		}
+	if in.Atom >= qjsbc.FirstLocalAtom && in.Atom&qjsbc.AtomTagInt == 0 {
+		fc.needBCBuf = true
+		fc.needBytecode = true
+	}
+
+	if fc.abi.OffRTCurStackFrame != 0 && opRCContract(ci).canThrow {
+		fc.needStackFrame = true
+		fc.needRT = true
+		fc.needBCBuf = true
+		fc.needBytecode = true
+	}
+
+	if fc.icFastEnabled(ci) {
+		fc.needRT = true
 	}
 }
 
@@ -366,6 +378,10 @@ func (fc *funcCompiler) assignLocals() {
 
 	if fc.needOuterVRs {
 		fc.outerVarRefs = fc.allocLocal(tI32)
+	}
+
+	if fc.needRT {
+		fc.fnRT = fc.allocLocal(tI32)
 	}
 
 	if fc.needStackFrame {
@@ -434,10 +450,16 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.localSet(fc.outerVarRefs)
 	}
 
-	if fc.needStackFrame {
+	if fc.needRT {
 		fc.mod.needMemory = true
 		fc.c.localGet(paramCtx)
 		fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
+		fc.c.localSet(fc.fnRT)
+	}
+
+	if fc.needStackFrame {
+		fc.mod.needMemory = true
+		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
 		fc.c.localSet(fc.fnStackFrame)
 	}
@@ -682,14 +704,21 @@ func (fc *funcCompiler) emitDispatcher() {
 	fc.c.end()
 }
 
+// borrowedSource describes a non-captured local, arg, or `this` borrowed
+// directly by a downstream array or property IC operation.
+type borrowedSource struct {
+	localReg uint32
+	isThis   bool
+}
+
 // emitBlockBody emits all instructions and the outgoing transfer of block b.
 func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 	var (
 		skipPush     map[int]bool
-		borrowedObjs map[int]uint32
+		borrowedObjs map[int]borrowedSource
 	)
 
-	if fc.opt.EnableArrayFastPath {
+	if fc.opt.EnableArrayFastPath || (fc.opt.EnableICFastPath && fc.abi.hasPropIC()) {
 		skipPush, borrowedObjs = fc.analyzeBorrowedObjs(b)
 	}
 
@@ -723,19 +752,21 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 
 		if skipPush[i] {
 			// Leave non-RC JSUndefined in stackSlot[depth] so any intermediate
-			// exception unwind is a safe no-op while the target array op borrows
-			// the non-captured local directly.
+			// exception unwind is a safe no-op while the target op borrows
+			// the non-captured local/arg/this directly.
 			fc.c.u64Const(JSUndefined)
 			fc.c.localSet(fc.stackSlot[ci.depth])
 
 			continue
 		}
 
-		if localReg, ok := borrowedObjs[i]; ok {
+		if src, ok := borrowedObjs[i]; ok {
 			fc.hasBorrowedObj = true
-			fc.borrowedObj = localReg
+			fc.borrowedIsThis = src.isThis
+			fc.borrowedObj = src.localReg
 			fc.emitInst(ci)
 			fc.hasBorrowedObj = false
+			fc.borrowedIsThis = false
 
 			continue
 		}
@@ -752,78 +783,74 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 	}
 }
 
-// analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg loads inside
-// block b whose value is consumed exclusively as the target object of a later
-// OpGetLength, OpGetArrayEl, or OpPutArrayEl (including chained `x[i] = ...`
-// via OpInsert3 + OpPutArrayEl) without intervening writes to that local or
-// accesses to its stack slot.
-func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) (map[int]bool, map[int]uint32) {
+// analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg/OpPushThis
+// loads inside block b whose value is consumed exclusively as the target object
+// of a later array or property IC op (including chained `x[i] = ...` and
+// `this.x = ...` via OpInsert3/OpInsert2) without intervening writes to that
+// local or accesses to its stack slot.
+func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) (map[int]bool, map[int]borrowedSource) {
 	var (
 		skipPush     map[int]bool
-		borrowedObjs map[int]uint32
+		borrowedObjs map[int]borrowedSource
 	)
 
 	for i := b.start; i < b.end-1; i++ {
 		ci := &fc.cfg.insts[i]
 
-		isArg, idx, localReg, ok := fc.nonCapturedLoad(ci.inst)
+		isArg, isThis, idx, localReg, ok := fc.borrowableLoad(ci.inst)
 		if !ok {
 			continue
 		}
 
-		consumer, matched := fc.findBorrowedArrayConsumer(b, i, ci.depth, isArg, idx)
+		consumer, matched := fc.findBorrowedConsumer(b, i, ci.depth, isArg, isThis, idx)
 		if !matched {
 			continue
 		}
 
 		if skipPush == nil {
 			skipPush = make(map[int]bool)
-			borrowedObjs = make(map[int]uint32)
+			borrowedObjs = make(map[int]borrowedSource)
 		}
 
 		skipPush[i] = true
-		borrowedObjs[consumer] = localReg
+		borrowedObjs[consumer] = borrowedSource{localReg: localReg, isThis: isThis}
 	}
 
 	return skipPush, borrowedObjs
 }
 
-func (fc *funcCompiler) nonCapturedLoad(in qjsbc.Inst) (isArg bool, idx int, localReg uint32, ok bool) {
+func (fc *funcCompiler) borrowableLoad(in qjsbc.Inst) (isArg, isThis bool, idx int, localReg uint32, ok bool) {
 	switch in.Op {
 	case qjsbc.OpGetLoc:
 		idx = int(in.A)
 		if _, isCap := fc.locVarRef[idx]; !isCap {
-			return false, idx, fc.varLocal[idx], true
+			return false, false, idx, fc.varLocal[idx], true
 		}
 	case qjsbc.OpGetArg:
 		idx = int(in.A)
 		if _, isCap := fc.argVarRef[idx]; !isCap {
-			return true, idx, fc.argLocal[idx], true
+			return true, false, idx, fc.argLocal[idx], true
 		}
+	case qjsbc.OpPushThis:
+		return false, true, -1, paramThisVal, true
 	}
 
-	return false, 0, 0, false
+	return false, false, 0, 0, false
 }
 
-func (fc *funcCompiler) findBorrowedArrayConsumer(b *cfgBlock, start, slotD int, isArg bool, idx int) (int, bool) {
+func (fc *funcCompiler) findBorrowedConsumer(
+	b *cfgBlock,
+	start, slotD int,
+	isArg, isThis bool,
+	idx int,
+) (int, bool) {
 	for k := start + 1; k < b.end; k++ {
-		ck := &fc.cfg.insts[k]
-		op := ck.inst.Op
-
-		switch {
-		case op == qjsbc.OpGetLength && ck.depth == slotD+1:
-			return k, true
-		case op == qjsbc.OpGetArrayEl && ck.depth == slotD+2:
-			return k, true
-		case op == qjsbc.OpPutArrayEl && ck.depth == slotD+3:
-			return k, true
-		case op == qjsbc.OpInsert3 && ck.depth == slotD+3 &&
-			k+1 < b.end && fc.cfg.insts[k+1].inst.Op == qjsbc.OpPutArrayEl &&
-			fc.cfg.insts[k+1].depth == slotD+4:
-			return k + 1, true
+		if consumer, matched := fc.matchBorrowedConsumer(b, k, slotD); matched {
+			return consumer, true
 		}
 
-		if isWriteToLocal(ck.inst, isArg, idx) || isUnsafeBorrowBarrier(op) {
+		ck := &fc.cfg.insts[k]
+		if (!isThis && isWriteToLocal(ck.inst, isArg, idx)) || isUnsafeBorrowBarrier(ck.inst.Op) {
 			return -1, false
 		}
 
@@ -834,6 +861,100 @@ func (fc *funcCompiler) findBorrowedArrayConsumer(b *cfgBlock, start, slotD int,
 	}
 
 	return -1, false
+}
+
+func (fc *funcCompiler) matchBorrowedConsumer(b *cfgBlock, k, slotD int) (int, bool) {
+	ck := &fc.cfg.insts[k]
+	delta := ck.depth - slotD
+
+	switch ck.inst.Op {
+	case qjsbc.OpGetLength:
+		if delta == 1 && (fc.opt.EnableArrayFastPath || fc.icFastEnabled(ck)) {
+			return k, true
+		}
+	case qjsbc.OpGetArrayEl:
+		if delta == 2 && fc.opt.EnableArrayFastPath {
+			return k, true
+		}
+	case qjsbc.OpPutArrayEl:
+		if delta == 3 && fc.opt.EnableArrayFastPath {
+			return k, true
+		}
+	case qjsbc.OpGetField:
+		if delta == 1 && fc.icFastEnabled(ck) {
+			return k, true
+		}
+	case qjsbc.OpPutField:
+		if delta == 2 && fc.icFastEnabled(ck) {
+			return k, true
+		}
+	case qjsbc.OpInsert3:
+		return fc.matchChainedPut(b, k, delta, 3, qjsbc.OpPutArrayEl)
+	case qjsbc.OpInsert2:
+		return fc.matchChainedPut(b, k, delta, 2, qjsbc.OpPutField)
+	}
+
+	return -1, false
+}
+
+func (fc *funcCompiler) matchChainedPut(b *cfgBlock, k, delta, wantDelta int, putOp qjsbc.Op) (int, bool) {
+	if delta != wantDelta || k+1 >= b.end {
+		return -1, false
+	}
+
+	next := &fc.cfg.insts[k+1]
+	if next.inst.Op != putOp || next.depth != fc.cfg.insts[k].depth+1 {
+		return -1, false
+	}
+
+	if putOp == qjsbc.OpPutArrayEl && !fc.opt.EnableArrayFastPath {
+		return -1, false
+	}
+
+	if putOp == qjsbc.OpPutField && !fc.icFastEnabled(next) {
+		return -1, false
+	}
+
+	return k + 1, true
+}
+
+// emitMaterializeBorrowedObj copies a borrowed local/arg/`this` into
+// stackObjSlot as an owned JSValue before entering a C slow path.
+// For non-strict `this`, coerces non-object receivers via qjs_rt_push_this.
+func (fc *funcCompiler) emitMaterializeBorrowedObj(
+	stackObjSlot uint32,
+	isThis bool,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	if !isThis || fc.fn.Strict {
+		fc.c.localGet(fc.borrowedObj)
+		fc.c.localSet(stackObjSlot)
+		fc.emitDupIfRC(stackObjSlot)
+
+		return
+	}
+
+	// Non-strict `this`: if already JS_TAG_OBJECT, dup directly; otherwise box via qjs_rt_push_this.
+	fc.mod.useRT(rtPushThis)
+	fc.c.localGet(paramThisVal)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.c.localGet(paramThisVal)
+	fc.c.localSet(stackObjSlot)
+	fc.emitDupIfRC(stackObjSlot)
+	fc.c.elseOp()
+	fc.emitUpdateCurPC()
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(paramThisVal)
+	fc.c.callRT(rtPushThis)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localSet(stackObjSlot)
+	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+	fc.popFrame()
+	fc.c.end()
 }
 
 func isWriteToLocal(in qjsbc.Inst, isArg bool, idx int) bool {

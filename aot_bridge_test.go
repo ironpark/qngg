@@ -50,7 +50,9 @@ func TestAOTBridgeABIOffsets(t *testing.T) {
 	assert.NotZero(t, abi1.Float64TagAddend)
 
 	assert.Equal(t, uint32(8), abi1.PropertySize)
-	assert.Equal(t, uint32(16), abi1.PropICSize)
+	assert.Equal(t, uint32(32), abi1.PropICSize)
+	assert.NotZero(t, abi1.ShapeID)
+	assert.NotZero(t, abi1.RuntimeProtoEpoch)
 	assert.NotZero(t, abi1.ObjFastArrayMask)
 	assert.NotZero(t, abi1.ObjExtensibleMask)
 	assert.NotZero(t, abi1.ObjIsExoticMask)

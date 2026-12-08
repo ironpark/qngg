@@ -22,8 +22,99 @@ typedef JSValue (*JSAOTFunc)(
     JSValueConst *argv,
     void *ic_data);
 
-/* Fixed 16-byte per-site inline cache slot (populated in Phase 3). */
-#define QJS_AOT_PROP_IC_SIZE 16u
+/*
+ * Per-site 2-way polymorphic inline cache (32 bytes = 2 x 16-byte entries).
+ * Entry layout:
+ *   +0  shape_id    : 0 = empty, 0xFFFFFFFF = megamorphic, 1..0xFFFFFFFE = valid
+ *   +4  slot_offset : byte offset into holder->prop (prop_idx * sizeof(JSProperty))
+ *   +8  proto_epoch : JSRuntime.proto_epoch at fill (0 for own data property)
+ *   +12 holder_ptr  : 0 for own data property; JSObject* of prototype holder
+ */
+typedef struct QJSAOTPropICEntry {
+    uint32_t shape_id;
+    uint32_t slot_offset;
+    uint32_t proto_epoch;
+    uint32_t holder_ptr;
+} QJSAOTPropICEntry;
+
+typedef struct QJSAOTPropIC {
+    QJSAOTPropICEntry e[2];
+} QJSAOTPropIC;
+
+#define QJS_AOT_IC_MEGAMORPHIC 0xFFFFFFFFu
+#define QJS_AOT_PROP_IC_SIZE   ((uint32_t)sizeof(QJSAOTPropIC))
+
+static void qjs_invalidate_all_aot_ics(JSRuntime *rt)
+{
+    struct list_head *el;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            JSFunctionBytecode *b = (JSFunctionBytecode *)p;
+            if (b->aot_ic && b->aot_ic_count > 0) {
+                memset(b->aot_ic, 0,
+                       (size_t)b->aot_ic_count * sizeof(QJSAOTPropIC));
+            }
+        }
+    }
+}
+
+static uint32_t qjs_next_shape_id(JSRuntime *rt)
+{
+    if (unlikely(rt->next_shape_id >= 0xFFFFFFFEu)) {
+        if (rt->next_shape_id == 0xFFFFFFFEu) {
+            /* Exhausted: invalidate all ICs once and pin at 0xFFFFFFFF so
+             * new shapes get shape_id = 0 (uncacheable, ABA-free). */
+            rt->next_shape_id = 0xFFFFFFFFu;
+            qjs_invalidate_all_aot_ics(rt);
+        }
+        return 0;
+    }
+    return ++rt->next_shape_id;
+}
+
+static void qjs_bump_proto_epoch(JSRuntime *rt)
+{
+    if (unlikely(rt->proto_epoch >= 0xFFFFFFFEu)) {
+        qjs_invalidate_all_aot_ics(rt);
+        rt->proto_epoch = 1;
+        return;
+    }
+    ++rt->proto_epoch;
+}
+
+static void qjs_aot_ic_fill(QJSAOTPropIC *ic, uint32_t shape_id,
+                            uint32_t slot_offset, uint32_t proto_epoch,
+                            uint32_t holder_ptr)
+{
+    if (!ic || shape_id == 0 || shape_id == QJS_AOT_IC_MEGAMORPHIC)
+        return;
+    if (ic->e[0].shape_id == QJS_AOT_IC_MEGAMORPHIC)
+        return;
+    if (ic->e[0].shape_id == 0 || ic->e[0].shape_id == shape_id) {
+        ic->e[0].shape_id = shape_id;
+        ic->e[0].slot_offset = slot_offset;
+        ic->e[0].proto_epoch = proto_epoch;
+        ic->e[0].holder_ptr = holder_ptr;
+        return;
+    }
+    if (ic->e[1].shape_id == 0 || ic->e[1].shape_id == shape_id) {
+        ic->e[1].shape_id = shape_id;
+        ic->e[1].slot_offset = slot_offset;
+        ic->e[1].proto_epoch = proto_epoch;
+        ic->e[1].holder_ptr = holder_ptr;
+        return;
+    }
+    ic->e[0].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+    ic->e[1].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+}
+
+static inline bool qjs_ic_obj_allows_atom(const JSObject *p, JSAtom atom)
+{
+    if (likely(!p->is_exotic))
+        return true;
+    return p->class_id == JS_CLASS_ARRAY && !__JS_AtomIsTaggedInt(atom);
+}
 
 /* Saved/restored on the C stack around each AOT dispatch for new.target / super(). */
 static JSValue aot_cur_new_target = JS_UNDEFINED;
@@ -295,7 +386,7 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_SIZEOF_JSPROPERTY]      = (uint32_t)sizeof(JSProperty);
     f[QJS_ABI_PROP_OFF_VALUE]         = (uint32_t)offsetof(JSProperty, u.value);
     f[QJS_ABI_SHAPE_OFF_PROTO]        = (uint32_t)offsetof(JSShape, proto);
-    f[QJS_ABI_SHAPE_OFF_SHAPE_ID]     = 0; /* populated in Phase 3 */
+    f[QJS_ABI_SHAPE_OFF_SHAPE_ID]     = (uint32_t)offsetof(JSShape, shape_id);
     f[QJS_ABI_VARREF_OFF_PVALUE]      = (uint32_t)offsetof(JSVarRef, pvalue);
     f[QJS_ABI_VARREF_OFF_VALUE]       = (uint32_t)offsetof(JSVarRef, value);
     f[QJS_ABI_BC_OFF_BYTECODE_BUF]    = (uint32_t)offsetof(JSFunctionBytecode, byte_code_buf);
@@ -309,7 +400,7 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_CTX_STD_ARR_PROTO_OFF]  = std_arr_proto_off;
     f[QJS_ABI_CTX_STD_ARR_PROTO_MASK] = std_arr_proto_mask;
     f[QJS_ABI_CTX_OFF_CLASS_PROTO]    = (uint32_t)offsetof(JSContext, class_proto);
-    f[QJS_ABI_RT_OFF_PROTO_EPOCH]     = 0; /* populated in Phase 3 */
+    f[QJS_ABI_RT_OFF_PROTO_EPOCH]     = (uint32_t)offsetof(JSRuntime, proto_epoch);
     f[QJS_ABI_RT_OFF_CUR_EXCEPTION]   = (uint32_t)offsetof(JSRuntime, current_exception);
     f[QJS_ABI_TA_OFF_BUFFER]          = (uint32_t)offsetof(JSTypedArray, buffer);
     f[QJS_ABI_AB_OFF_DETACHED]        = (uint32_t)offsetof(JSArrayBuffer, detached);
@@ -379,6 +470,7 @@ static int32_t qjs_bind_aot_bc(JSContext *ctx, JSFunctionBytecode *b,
         return -1;
     if (table_slot == 0) {
         b->aot_slot = 0;
+        b->aot_ic_count = 0;
         if (b->aot_ic) {
             js_free_rt(ctx->rt, b->aot_ic);
             b->aot_ic = NULL;
@@ -396,6 +488,7 @@ static int32_t qjs_bind_aot_bc(JSContext *ctx, JSFunctionBytecode *b,
     if (b->aot_ic)
         js_free_rt(ctx->rt, b->aot_ic);
     b->aot_ic = new_ic;
+    b->aot_ic_count = ic_count;
     b->aot_slot = table_slot;
     return 0;
 }
@@ -427,6 +520,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
                 if (b->aot_slot != 0)
                     count++;
                 b->aot_slot = 0;
+                b->aot_ic_count = 0;
                 if (b->aot_ic) {
                     js_free_rt(rt, b->aot_ic);
                     b->aot_ic = NULL;
@@ -491,6 +585,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindSlots(JSContext *ctx, const uint32_t *slots,
             if (b->aot_slot != 0 &&
                 qjs_slot_in_list(b->aot_slot, slots, count, sorted)) {
                 b->aot_slot = 0;
+                b->aot_ic_count = 0;
                 if (b->aot_ic) {
                     js_free_rt(rt, b->aot_ic);
                     b->aot_ic = NULL;
@@ -892,23 +987,41 @@ QJS_AOT_EXPORT JSValue qjs_rt_to_propkey(JSContext *ctx, JSValue v)
 
 /* Fields / Arrays / Globals / Refs */
 
-/* Borrows obj. */
+/* Borrows obj. Populates 2-way polymorphic IC on own or prototype data hit. */
 QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
                                            JSAtom atom, uint32_t ic)
 {
-    (void)ic;
     JSValueConst orig_obj = obj;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSObject *orig_p = JS_VALUE_GET_OBJ(obj);
+        JSObject *p = orig_p;
+        bool cacheable_chain = qjs_ic_obj_allows_atom(orig_p, atom);
         for (;;) {
             JSProperty *pr;
             JSShapeProperty *prs = find_own_property(&pr, p, atom);
             if (prs) {
                 if (unlikely(prs->flags & JS_PROP_TMASK))
                     break;
+                if (ic && likely(cacheable_chain)) {
+                    uint32_t sid = orig_p->shape->shape_id;
+                    uint32_t slot_off = (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop);
+                    if (p == orig_p) {
+                        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
+                                        sid, slot_off, 0, 0);
+                    } else if (qjs_ic_obj_allows_atom(p, atom)) {
+                        uint32_t epoch = ctx->rt->proto_epoch;
+                        if (unlikely(epoch == 0)) {
+                            ctx->rt->proto_epoch = 1;
+                            epoch = 1;
+                        }
+                        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
+                                        sid, slot_off, epoch,
+                                        (uint32_t)(uintptr_t)p);
+                    }
+                }
                 return js_dup(pr->u.value);
             }
-            if (unlikely(p->is_exotic)) {
+            if (unlikely(!qjs_ic_obj_allows_atom(p, atom))) {
                 obj = JS_MKPTR(JS_TAG_OBJECT, p);
                 break;
             }
@@ -920,21 +1033,28 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
     return JS_GetPropertyInternal(ctx, obj, atom, orig_obj, false);
 }
 
-/* Consumes obj and val. */
+/* Consumes obj and val. Populates 2-way polymorphic IC on own writable data hit. */
 QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                                            JSAtom atom, JSValue val,
                                            uint32_t ic)
 {
-    (void)ic;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
-        JSProperty *pr;
-        JSShapeProperty *prs = find_own_property(&pr, p, atom);
-        if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
-                                         JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
-            set_value(ctx, &pr->u.value, val);
-            JS_FreeValue(ctx, obj);
-            return 0;
+        if (likely(qjs_ic_obj_allows_atom(p, atom))) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                             JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
+                if (ic) {
+                    uint32_t sid = p->shape->shape_id;
+                    uint32_t slot_off = (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop);
+                    qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
+                                    sid, slot_off, 0, 0);
+                }
+                set_value(ctx, &pr->u.value, val);
+                JS_FreeValue(ctx, obj);
+                return 0;
+            }
         }
     }
     int ret = JS_SetPropertyInternal2(ctx, obj, atom, val, obj,

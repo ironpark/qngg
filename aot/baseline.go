@@ -302,6 +302,7 @@ func compileAndBindBaseline(
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
+		EnableICFastPath:    abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
 	})
 	if err != nil {
 		return nil, &InternalError{Stage: baselineStage, Cause: err}

@@ -128,7 +128,10 @@ func bindBaselineEntry(
 		t.Fatalf("%s: ParseABI: %v", name, err)
 	}
 
-	out, err := Compile(file, abi, Options{EnableArrayFastPath: true})
+	out, err := Compile(file, abi, Options{
+		EnableArrayFastPath: true,
+		EnableICFastPath:    true,
+	})
 	if err != nil {
 		t.Fatalf("%s: baseline.Compile: %v", name, err)
 	}
