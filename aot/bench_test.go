@@ -40,6 +40,15 @@ function floatLoop(n) {
 	return Math.trunc(s);
 }
 `
+	benchTrigJS = `
+function trig(n) {
+	let s = 0;
+	for (let i = 1; i <= n; i++) {
+		s += Math.sin(i * 0.001) * Math.cos(i * 0.002) + Math.pow(i * 0.001, 1.5) + Math.log(i);
+	}
+	return s;
+}
+`
 	benchDotJS = `
 function dot(a, b) {
 	let s = 0;
@@ -139,6 +148,7 @@ func BenchmarkAOTVsInterpreter(b *testing.B) {
 	benchWorkload(b, "Sieve100k", benchSieveJS, "sieve", 100000)
 	benchWorkload(b, "Fib30", benchFibJS, "fib", 30)
 	benchWorkload(b, "FloatMath100k", benchFloatMathJS, "floatLoop", 100000)
+	benchWorkload(b, "Trig100k", benchTrigJS, "trig", 100000)
 
 	b.Run("DotProduct100k", func(b *testing.B) {
 		const n = 100000

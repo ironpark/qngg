@@ -38,7 +38,9 @@ type InstanceConfig struct {
 //
 // An Instance is not safe for concurrent use: a call made while another one
 // is running on the same Instance fails with ErrConcurrentUse. Create one
-// Instance per goroutine; they are cheap and share the compiled code.
+// Instance per goroutine; they are cheap and share the compiled code. An
+// Instance of a Module that uses Math functions also holds the 64 KiB
+// memory of the libm module they run in.
 //
 // A call that is interrupted, traps or fails leaves the Instance usable.
 type Instance struct {
@@ -210,7 +212,28 @@ func (in *Instance) build() error {
 		return &InternalError{Stage: "instantiate", Cause: err}
 	}
 
-	inst, err := m.eng.linker.Instantiate(store, m.native)
+	// The functions the module imports come from an instance of libm.wasm
+	// in the same store, which only modules that use them need.
+	var imports []wasmtime.AsExtern
+
+	if len(m.manifest.Imports) > 0 {
+		lm, err := wasmtime.NewInstance(store, m.eng.libm, nil)
+		if err != nil {
+			return fail(err)
+		}
+
+		imports = make([]wasmtime.AsExtern, len(m.manifest.Imports))
+		for i, im := range m.manifest.Imports {
+			f := lm.GetFunc(store, im.Name)
+			if f == nil {
+				return fail(fmt.Errorf("libm.wasm has no %s", im.Name))
+			}
+
+			imports[i] = f
+		}
+	}
+
+	inst, err := wasmtime.NewInstance(store, m.native, imports)
 	if err != nil {
 		return fail(err)
 	}

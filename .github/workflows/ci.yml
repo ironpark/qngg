@@ -105,7 +105,8 @@ jobs:
           for target in \
             ./aot:FuzzNumericFastPath ./aot:FuzzCompileMutated ./aot:FuzzDifferential \
             ./aot/internal/jsmath:FuzzJSMath ./aot/internal/qjsbc:FuzzDecode \
-            ./aot/internal/qjsbc:FuzzDecodeCompiled ./aot/internal/wasmgen:FuzzEmit; do
+            ./aot/internal/qjsbc:FuzzDecodeCompiled ./aot/internal/wasmgen:FuzzEmit \
+            ./aot/internal/libm:FuzzLibm; do
             go test "${target%%:*}" -run '^$' -fuzz "^${target##*:}\$" -fuzztime 45s
           done
       - name: Upload failing inputs

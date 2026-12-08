@@ -106,8 +106,9 @@ type Output struct {
 	Manifest Manifest
 }
 
-// Host is a host function generated code may import. The runtime defines
-// every Host once per engine; Emit imports only those it needs.
+// Host is a function generated code may import. The runtime provides them
+// from libm.wasm (package libm), compiled from the libc QuickJS-NG runs;
+// Emit imports only those it needs.
 type Host struct {
 	Name string
 	Sig  FuncSig
@@ -123,12 +124,12 @@ var (
 	sigI1 = FuncSig{Params: []ValType{F64}, Results: []ValType{I32}}
 )
 
-// Hosts lists every host function, by import name. The implementations are
-// bit-identical to QuickJS-NG's Math functions and % (see package jsmath),
-// so compiled code observes exactly what the interpreter would. Generated
-// code computes % inline (an exact port of the same fmod); "fmod" stays in
-// the table so that the import ABI, and modules cached against it, do not
-// change.
+// Hosts lists every function generated code may import, by import name,
+// with a Go implementation bit-identical to QuickJS-NG's Math functions and
+// % (see package jsmath): the reference libm.wasm is tested against, and
+// what the package's own tests link. Generated code computes % inline (an
+// exact port of the same fmod); "fmod" stays in the table so that the
+// import ABI, and modules cached against it, do not change.
 var Hosts = []Host{
 	{Name: "fmod", Sig: sigF2, F2: jsmath.Mod},
 	{Name: "pow", Sig: sigF2, F2: JSPow},

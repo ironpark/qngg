@@ -1,9 +1,10 @@
-.PHONY: build build-debug build-linux verify-wasm clean test lint
+.PHONY: build build-debug build-linux libm verify-wasm clean test lint
 
 # Toolchain used to build qjs.wasm: wasi-sdk 34 and binaryen 133.
 WASI_SDK ?= /opt/wasi-sdk
 WASM_OPT ?= wasm-opt
 BUILD_DIR := qjswasm/quickjs/build
+LIBM := aot/internal/libm
 
 CMAKE_FLAGS := \
 		-DQJS_BUILD_LIBC=OFF \
@@ -20,20 +21,28 @@ define build_wasm
 	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o qjs.wasm
 endef
 
-build:
+build: libm
 	$(call build_wasm,)
+
+# The functions aot-compiled code imports, from the same wasi-libc as
+# qjs.wasm: one page of memory, its data above an 8 KiB stack.
+libm:
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip1 --sysroot=$(WASI_SDK)/share/wasi-sysroot \
+		-O2 -nostartfiles -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8192 \
+		-Wl,--initial-memory=65536 -Wl,--max-memory=65536 -Wl,--strip-all \
+		-o $(LIBM)/libm.wasm qjswasm/libm.c
 
 build-debug:
 	$(call build_wasm,-DQJS_DEBUG_RUNTIME_ADDRESS=ON)
 
-# Rebuilds qjs.wasm from source and fails if it differs from the committed
-# file: the build is reproducible, so the committed module must be exactly
-# what the sources and toolchain produce. The committed module is built with
-# the Linux toolchain packages, which give the same bytes on amd64 and arm64;
-# the macOS packages of wasi-sdk ship differently built libraries, so on
-# macOS use build-linux.
+# Rebuilds qjs.wasm and libm.wasm from source and fails if either differs
+# from the committed file: the build is reproducible, so each must be
+# exactly what the sources and toolchain produce. The committed modules are
+# built with the Linux toolchain packages, which give the same bytes on amd64
+# and arm64; the macOS packages of wasi-sdk ship differently built
+# libraries, so on macOS use build-linux.
 verify-wasm: build
-	git diff --exit-code --stat -- qjs.wasm
+	git diff --exit-code --stat -- qjs.wasm $(LIBM)/libm.wasm
 
 # Builds qjs.wasm in a Linux container, with the toolchain installed by
 # scripts/install-wasm-toolchain.sh, like CI does. Run it on macOS before

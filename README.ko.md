@@ -836,7 +836,7 @@ for _, s := range mod.Skipped() {
 
 #### 시맨틱
 
-- **정확한 결과**: 컴파일된 코드는 QuickJS와 비트 단위로 같은 결과를 계산합니다. `NaN`, 무한대, `-0`, `%`, `**`, 정수 변환, `Math.round`, TypedArray 저장이 모두 해당합니다. 초월 함수(`Math.sin`, `exp`, `pow` 등)도 마찬가지인데, QuickJS-NG가 `qjs.wasm` 안에서 쓰는 musl 기반 libm을 Go로 옮기고 검증한 포트를 호출하기 때문입니다. `Config.StrictTranscendentals`를 켜면 초월 함수를 쓰는 함수는 모두 QuickJS에 남습니다(`SkipTranscendentalStrict`). 결과는 어느 쪽이든 같으므로, 이 옵션은 그 포트에 대한 의존만 없앱니다.
+- **정확한 결과**: 컴파일된 코드는 QuickJS와 비트 단위로 같은 결과를 계산합니다. `NaN`, 무한대, `-0`, `%`, `**`, 정수 변환, `Math.round`, TypedArray 저장이 모두 해당합니다. 초월 함수(`Math.sin`, `exp`, `pow` 등)도 마찬가지인데, QuickJS-NG가 실행하는 것과 같은 libm 코드, 즉 `qjs.wasm`의 wasi-libc를 별도의 작은 WebAssembly 모듈로 컴파일해 컴파일된 코드가 직접 호출하기 때문입니다(호출당 수 ns). `Config.StrictTranscendentals`를 켜면 초월 함수를 쓰는 함수는 모두 QuickJS에 남습니다(`SkipTranscendentalStrict`). 결과는 어느 쪽이든 같습니다.
 - **예외와 `undefined`**: 컴파일된 코드는 QuickJS가 예외를 던질 지점에서 멈춥니다. `new Float64Array(-1)`(`RangeError`)과 선언 전에 `let`을 읽는 경우(`ReferenceError`)가 그 예입니다. 범위를 벗어난 읽기가 관찰 가능한 `undefined`를 만드는 경우와 `NaN` 인덱스에서도 멈춥니다. 직접 호출은 이때 `Kind`가 `TrapRangeError`, `TrapUninitialized`, `TrapOutOfBounds`인 `*TrapError`로 실패합니다. 바인딩된 호출은 QuickJS가 처음부터 다시 실행하므로(`DeoptBailouts`로 집계) JavaScript는 QuickJS 자신의 예외, `undefined`, `NaN` 인덱스로 생기는 속성까지 QuickJS와 똑같은 동작을 봅니다. 숫자로 쓰이는 범위 밖 읽기는 `NaN`이 되고, 범위 밖이나 소수 인덱스에 대한 쓰기는 JavaScript와 마찬가지로 무시됩니다.
 - **배열 반영**: 배열의 변경 내용은 전부 아니면 전무 방식으로, 함수가 수정할 수 있는 매개변수(`ParamInfo.Mutated`)에 대해서만 반영됩니다. 트랩, 실패, 중단된 호출은 아무것도 쓰지 않으며, 그래서 투명한 재실행이 안전합니다. 메모리를 공유하는 뷰(겹치는 Go 슬라이스, 한 버퍼 위의 `Float64Array`들)는 호출 안에서도 바깥과 똑같이 별칭 관계를 유지합니다.
 - **리소스 한도**: 컴파일된 코드는 QuickJS의 한도가 아니라 자체 스택(`Config.MaxWasmStackBytes`)과 메모리(`InstanceConfig.MaxMemoryBytes`) 한도 아래에서 실행되며, 꼬리 호출은 상수 스택으로 실행합니다. 따라서 QuickJS라면 스택이나 메모리가 부족했을 호출을 컴파일된 코드가 끝낼 수도 있고, 그 반대일 수도 있습니다. 한도를 넘으면 직접 호출은 `TrapStackOverflow` 또는 `TrapMemoryLimit`으로 실패하고, 바인딩된 호출은 런타임의 한도 아래에서 QuickJS가 다시 실행합니다.
@@ -895,8 +895,9 @@ AOT vs. QuickJS 인터프리터(`go test -run '^$' -bench BenchmarkAOTVsInterpre
 | `Sieve100k` (`Uint8Array` 소수 체) | 6.38 ms | 0.45 ms | 0.29 ms | **14배 – 22배** |
 | `Fib30` (재귀 피보나치) | 85.4 ms | 3.84 ms | 3.82 ms | **22배** |
 | `FloatMath100k` (루프 안의 `Math.sqrt`/`floor`/`abs`와 `%`) | 7.76 ms | 0.23 ms | 0.11 ms | **34배 – 72배** |
+| `Trig100k` (루프 안의 `Math.sin`/`cos`/`pow`/`log`) | 11.0 ms | 4.11 ms | 3.71 ms | **2.7배 – 3.0배** |
 
-중단 검사 비용은 `FloatMath100k`나 소수 체처럼 촘촘한 루프에서 가장 큽니다. 원소 100,000개짜리 슬라이스 두 개를 `dot(a, b)`에 넘기는 호출(`DotProduct100k`, `Func.Call`, 중단 검사 없음)은 복사를 포함해 호출당 93.5 µs가 걸립니다.
+중단 검사 비용은 `FloatMath100k`나 소수 체처럼 촘촘한 루프에서 가장 큽니다. `Trig100k`는 대부분의 시간을 libm 함수 자체에서 쓰며, 이 함수들은 양쪽 모두 컴파일된 WebAssembly로 실행됩니다. 원소 100,000개짜리 슬라이스 두 개를 `dot(a, b)`에 넘기는 호출(`DotProduct100k`, `Func.Call`, 중단 검사 없음)은 복사를 포함해 호출당 93.5 µs가 걸립니다.
 
 ---
 

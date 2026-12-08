@@ -26,9 +26,10 @@
 // # Semantics
 //
 // Results are bit-identical to QuickJS, the transcendental Math functions
-// included: compiled code calls a verified Go port of the libm QuickJS-NG
-// is built with, so Config.StrictTranscendentals, which leaves the functions
-// that use them to QuickJS, only removes the dependency on that port. Where
+// included: compiled code calls the very libm code QuickJS-NG runs, the
+// wasi-libc of qjs.wasm compiled to a small WebAssembly module of its own,
+// so Config.StrictTranscendentals, which leaves the functions that use them
+// to QuickJS, does not change any result. Where
 // QuickJS would throw, or where an out-of-bounds read would produce an
 // observable undefined, a direct call fails with a *TrapError and a bound
 // call is run again by QuickJS. Array arguments are written back only when
@@ -63,6 +64,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/libm"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/unit"
 	"github.com/ironpark/qngg/aot/internal/wasmgen"
@@ -105,10 +107,9 @@ type Config struct {
 	// StrictTranscendentals skips every function that uses a transcendental
 	// Math function (sin, cos, tan, asin, acos, atan, atan2, exp, log, log2,
 	// log10, cbrt, hypot, and pow with an exponent other than a constant 0,
-	// 1 or 2), leaving them to QuickJS. Compiled code calls these through
-	// host functions that are a bit-exact port of the libm QuickJS-NG is
-	// built with, so results are identical to QuickJS either way; the option
-	// remains for callers who prefer not to depend on that port.
+	// 1 or 2), leaving them to QuickJS. Compiled code runs these with the
+	// libm code QuickJS-NG itself runs, so results are identical either way;
+	// the option remains for callers who want them run by QuickJS.
 	StrictTranscendentals bool
 
 	// MaxWasmStackBytes is the maximum stack compiled code may use, in
@@ -634,11 +635,11 @@ type engineKey struct {
 	maxWasmStack  int
 }
 
-// engineEntry is one engine of the pool with its immutable linker, which
-// defines every host function generated code may import.
+// engineEntry is one engine of the pool with libm.wasm compiled for it,
+// which provides every function generated code may import.
 type engineEntry struct {
 	engine  *wasmtime.Engine
-	linker  *wasmtime.Linker
+	libm    *wasmtime.Module
 	profile string // identifies the engine configuration in cache keys
 	bump    func() // engine.IncrementEpoch
 }
@@ -672,20 +673,17 @@ func engineFor(key engineKey) (*engineEntry, error) {
 	}
 
 	engine := wasmtime.NewEngineWithConfig(cfg)
-	linker := wasmtime.NewLinker(engine)
 
-	for i := range wasmgen.Hosts {
-		if err := defineHost(linker, &wasmgen.Hosts[i]); err != nil {
-			linker.Close()
-			engine.Close()
+	lm, err := compileLibm(engine)
+	if err != nil {
+		engine.Close()
 
-			return nil, &InternalError{Func: wasmgen.Hosts[i].Name, Stage: "link", Cause: err}
-		}
+		return nil, err
 	}
 
 	e := &engineEntry{
 		engine: engine,
-		linker: linker,
+		libm:   lm,
 		profile: "epoch=" + strconv.FormatBool(key.interruptible) +
 			";stack=" + strconv.Itoa(key.maxWasmStack) + ";bulk-memory;tail-call",
 		bump: engine.IncrementEpoch,
@@ -695,76 +693,53 @@ func engineFor(key engineKey) (*engineEntry, error) {
 	return e, nil
 }
 
-// defineHost defines one host function in linker, taking and returning raw
-// values without reflection.
-func defineHost(linker *wasmtime.Linker, h *wasmgen.Host) error {
-	var fn func(*wasmtime.Caller, []wasmtime.ValRaw) *wasmtime.Trap
+var errLibmExport = errors.New("libm.wasm does not export it with its signature")
 
-	switch {
-	case h.F1 != nil:
-		f := h.F1
-		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
-			v[0] = rawF64(f(rawToF64(v[0])))
-
-			return nil
-		}
-	case h.F2 != nil:
-		f := h.F2
-		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
-			v[0] = rawF64(f(rawToF64(v[0]), rawToF64(v[1])))
-
-			return nil
-		}
-	case h.I1 != nil:
-		f := h.I1
-		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
-			v[0] = wasmtime.ValRawI32(f(rawToF64(v[0])))
-
-			return nil
-		}
-	default:
-		return errors.New("host function has no implementation")
-	}
-
-	ty, err := hostFuncType(h.Sig)
+// compileLibm compiles libm.wasm for engine and checks that it exports
+// every function of wasmgen.Hosts with its signature.
+func compileLibm(engine *wasmtime.Engine) (*wasmtime.Module, error) {
+	lm, err := wasmtime.NewModule(engine, libm.Wasm)
 	if err != nil {
-		return err
+		return nil, &InternalError{Stage: "link", Cause: fmt.Errorf("compile libm.wasm: %w", err)}
 	}
 
-	if err := linker.FuncNewUnchecked(wasmgen.ImportModule, h.Name, ty, fn); err != nil {
-		return fmt.Errorf("define host function: %w", err)
+	exports := map[string]*wasmtime.FuncType{}
+
+	for _, ex := range lm.Exports() {
+		if ft := ex.Type().FuncType(); ft != nil {
+			exports[ex.Name()] = ft
+		}
 	}
 
-	return nil
+	for _, h := range wasmgen.Hosts {
+		ft, ok := exports[h.Name]
+		if !ok || !sameSig(ft, h.Sig) {
+			lm.Close()
+
+			return nil, &InternalError{Func: h.Name, Stage: "link", Cause: errLibmExport}
+		}
+	}
+
+	return lm, nil
 }
 
-func hostFuncType(sig wasmgen.FuncSig) (*wasmtime.FuncType, error) {
-	conv := func(ts []wasmgen.ValType) ([]*wasmtime.ValType, error) {
-		out := make([]*wasmtime.ValType, len(ts))
-
-		for i, t := range ts {
-			k, ok := wasmValKind(t)
-			if !ok {
-				return nil, fmt.Errorf("unknown value type %d", t)
-			}
-
-			out[i] = wasmtime.NewValType(k)
+func sameSig(ft *wasmtime.FuncType, sig wasmgen.FuncSig) bool {
+	same := func(got []*wasmtime.ValType, want []wasmgen.ValType) bool {
+		if len(got) != len(want) {
+			return false
 		}
 
-		return out, nil
+		for i, t := range want {
+			k, ok := wasmValKind(t)
+			if !ok || got[i].Kind() != k {
+				return false
+			}
+		}
+
+		return true
 	}
 
-	params, err := conv(sig.Params)
-	if err != nil {
-		return nil, err
-	}
-
-	results, err := conv(sig.Results)
-	if err != nil {
-		return nil, err
-	}
-
-	return wasmtime.NewFuncType(params, results), nil
+	return same(ft.Params(), sig.Params) && same(ft.Results(), sig.Results)
 }
 
 func rawF64(x float64) wasmtime.ValRaw { return wasmtime.ValRawI64(int64(math.Float64bits(x))) }

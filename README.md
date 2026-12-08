@@ -837,7 +837,7 @@ for _, s := range mod.Skipped() {
 
 #### Semantics
 
-- **Exact results**: compiled code computes what QuickJS computes, bit for bit. This covers `NaN`, infinities, `-0`, `%`, `**`, integer conversions, `Math.round`, and typed-array stores. It also covers the transcendental functions (`Math.sin`, `exp`, `pow`, ...), which call a verified Go port of the musl-based libm that QuickJS-NG uses inside `qjs.wasm`. `Config.StrictTranscendentals` leaves every function that uses a transcendental to QuickJS (`SkipTranscendentalStrict`). Results are identical either way, so the option only removes the dependency on that port.
+- **Exact results**: compiled code computes what QuickJS computes, bit for bit. This covers `NaN`, infinities, `-0`, `%`, `**`, integer conversions, `Math.round`, and typed-array stores. It also covers the transcendental functions (`Math.sin`, `exp`, `pow`, ...), which run the very libm code QuickJS-NG runs: the wasi-libc of `qjs.wasm`, compiled to a small WebAssembly module that compiled code calls directly, at a few nanoseconds per call. `Config.StrictTranscendentals` leaves every function that uses a transcendental to QuickJS (`SkipTranscendentalStrict`); results are identical either way.
 - **Exceptions and `undefined`**: compiled code stops where QuickJS would throw. Examples are `new Float64Array(-1)` (`RangeError`) and reading a `let` before its declaration (`ReferenceError`). It also stops where an out-of-bounds read would produce an observable `undefined`, and on a `NaN` index. A direct call then fails with a `*TrapError` whose `Kind` is `TrapRangeError`, `TrapUninitialized`, or `TrapOutOfBounds`. A bound call is run again from the start by QuickJS (counted in `DeoptBailouts`), so JavaScript sees exactly what QuickJS does: its own exception, the `undefined`, or the property a `NaN` index creates. Out-of-bounds reads used as numbers give `NaN`, and out-of-bounds or fractional-index writes are ignored, as in JavaScript.
 - **Array write-back**: arrays are written back all-or-nothing, and only for parameters the function may mutate (`ParamInfo.Mutated`). A call that traps, fails, or is interrupted writes nothing, which is what makes the transparent re-run safe. Views that share memory (overlapping Go slices, or `Float64Array`s over one buffer) alias inside the call exactly as outside.
 - **Resource limits**: compiled code runs under its own stack (`Config.MaxWasmStackBytes`) and memory (`InstanceConfig.MaxMemoryBytes`) limits rather than QuickJS's, and it runs tail calls in constant stack. A call can therefore complete in compiled code where QuickJS would run out of stack or memory, or the reverse. Over its limits, a direct call fails with `TrapStackOverflow` or `TrapMemoryLimit`, and a bound call is run again by QuickJS under the runtime's limits.
@@ -896,8 +896,9 @@ AOT vs. the QuickJS interpreter (`go test -run '^$' -bench BenchmarkAOTVsInterpr
 | `Sieve100k` (`Uint8Array` prime sieve) | 6.38 ms | 0.45 ms | 0.29 ms | **14× – 22×** |
 | `Fib30` (recursive Fibonacci) | 85.4 ms | 3.84 ms | 3.82 ms | **22×** |
 | `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%` in a loop) | 7.76 ms | 0.23 ms | 0.11 ms | **34× – 72×** |
+| `Trig100k` (`Math.sin`/`cos`/`pow`/`log` in a loop) | 11.0 ms | 4.11 ms | 3.71 ms | **2.7× – 3.0×** |
 
-The interruption checks cost most in tight loops such as `FloatMath100k` and the sieve. Passing two 100,000-element slices to `dot(a, b)` (`DotProduct100k`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
+The interruption checks cost most in tight loops such as `FloatMath100k` and the sieve. In `Trig100k` most of the time is spent in the libm functions themselves, which run as compiled WebAssembly in both cases. Passing two 100,000-element slices to `dot(a, b)` (`DotProduct100k`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
 
 ---
 

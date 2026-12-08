@@ -150,8 +150,8 @@ const (
 	// ±Inf and a finite; otherwise fmod (exact, sign of a, -0 preserved).
 	OpMod
 	// OpPow: ECMAScript a ** b and Math.pow: NaN if b is NaN, NaN if |a| == 1
-	// and b is ±Inf, otherwise C pow(a, b). (Implemented by the "pow" host
-	// import: package jsmath, bit-identical to QuickJS-NG's libm.)
+	// and b is ±Inf, otherwise C pow(a, b). (Implemented by the "pow"
+	// import, from libm.wasm: QuickJS-NG's own libm.)
 	OpPow
 	// OpNeg: -a (sign flip, -0 for +0). Args: Number → Number.
 	OpNeg
@@ -267,7 +267,8 @@ const (
 	MathIsNaN    // 1: Number.isNaN on a number → Bool
 	MathIsFinite // 1: Number.isFinite on a number → Bool
 
-	// Host-imported (package jsmath, bit-identical to QuickJS-NG's libm).
+	// Imported from libm.wasm, QuickJS-NG's own libm (package jsmath is
+	// the Go reference).
 
 	MathSin   // 1
 	MathCos   // 1
@@ -293,7 +294,7 @@ const NumMathFns = int(numMathFns)
 type MathFnInfo struct {
 	Name           string // JS property name on Math (or Number for isNaN/isFinite)
 	Arity          int    // exact argument count, or -1 for variadic (≥2)
-	Transcendental bool   // implemented by a host import (package jsmath)
+	Transcendental bool   // implemented by an import from libm.wasm
 	ReturnsBool    bool
 }
 

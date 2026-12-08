@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -606,4 +607,75 @@ func TestCacheCustomImplementation(t *testing.T) {
 	c.m[cacheTestKeyA(t)] = []byte("not an artifact")
 	require.False(t, cacheTestLoad(t, c, cacheTestModuleA(), cacheTestManifestA()))
 	require.True(t, cacheTestLoad(t, c, cacheTestModuleA(), cacheTestManifestA()))
+}
+
+// defineHost defines a Go stand-in for a function generated code imports.
+func defineHost(linker *wasmtime.Linker, h *wasmgen.Host) error {
+	var fn func(*wasmtime.Caller, []wasmtime.ValRaw) *wasmtime.Trap
+
+	switch {
+	case h.F1 != nil:
+		f := h.F1
+		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
+			v[0] = rawF64(f(rawToF64(v[0])))
+
+			return nil
+		}
+	case h.F2 != nil:
+		f := h.F2
+		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
+			v[0] = rawF64(f(rawToF64(v[0]), rawToF64(v[1])))
+
+			return nil
+		}
+	case h.I1 != nil:
+		f := h.I1
+		fn = func(_ *wasmtime.Caller, v []wasmtime.ValRaw) *wasmtime.Trap {
+			v[0] = wasmtime.ValRawI32(f(rawToF64(v[0])))
+
+			return nil
+		}
+	default:
+		return errors.New("host function has no implementation")
+	}
+
+	ty, err := hostFuncType(h.Sig)
+	if err != nil {
+		return err
+	}
+
+	if err := linker.FuncNewUnchecked(wasmgen.ImportModule, h.Name, ty, fn); err != nil {
+		return fmt.Errorf("define host function: %w", err)
+	}
+
+	return nil
+}
+
+func hostFuncType(sig wasmgen.FuncSig) (*wasmtime.FuncType, error) {
+	conv := func(ts []wasmgen.ValType) ([]*wasmtime.ValType, error) {
+		out := make([]*wasmtime.ValType, len(ts))
+
+		for i, t := range ts {
+			k, ok := wasmValKind(t)
+			if !ok {
+				return nil, fmt.Errorf("unknown value type %d", t)
+			}
+
+			out[i] = wasmtime.NewValType(k)
+		}
+
+		return out, nil
+	}
+
+	params, err := conv(sig.Params)
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := conv(sig.Results)
+	if err != nil {
+		return nil, err
+	}
+
+	return wasmtime.NewFuncType(params, results), nil
 }
