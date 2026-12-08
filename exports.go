@@ -96,6 +96,19 @@ const (
 	xGetProxyID
 	xGetKind
 
+	xGetABIOffsets
+	xBindAOTSlot
+	xUnbindAOT
+	xUnbindAllAOT
+	xCountActiveAOT
+	xGetFunctionBytecode
+	xBindAOTByPtr
+	xGetBytecodeCpoolCount
+	xGetBytecodeCpool
+	xWriteBytecode
+	xEvalFunction
+	xEvalLoaded
+
 	numExports
 )
 
@@ -184,6 +197,19 @@ var exportNames = [numExports]string{
 	xNewProxyValue:        "QJS_NewProxyValue",
 	xGetProxyID:           "QJS_GetProxyID",
 	xGetKind:              "QJS_GetKind",
+
+	xGetABIOffsets:         "QJS_GetABIOffsets",
+	xBindAOTSlot:           "QJS_BindAOTSlot",
+	xUnbindAOT:             "QJS_UnbindAOT",
+	xUnbindAllAOT:          "QJS_UnbindAllAOT",
+	xCountActiveAOT:        "QJS_CountActiveAOT",
+	xGetFunctionBytecode:   "QJS_GetFunctionBytecode",
+	xBindAOTByPtr:          "QJS_BindAOTByPtr",
+	xGetBytecodeCpoolCount: "QJS_GetBytecodeCpoolCount",
+	xGetBytecodeCpool:      "QJS_GetBytecodeCpool",
+	xWriteBytecode:         "QJS_WriteBytecode",
+	xEvalFunction:          "JS_EvalFunction",
+	xEvalLoaded:            "QJS_EvalLoaded",
 }
 
 func (x export) String() string { return exportNames[x] }

@@ -1,0 +1,650 @@
+package qngg
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/ironpark/qngg/internal/aotbridge"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
+)
+
+const maxABIOffsetsFields = 1024
+
+var _ = aotbridge.RegisterHostResolver(resolveAOTHost)
+
+func resolveAOTHost(v any) (aotbridge.Host, error) {
+	rt, ok := v.(*Runtime)
+	if !ok || rt == nil {
+		return nil, errors.New("qngg: expected non-nil *qngg.Runtime")
+	}
+
+	if err := rt.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	return aotHost{rt: rt}, nil
+}
+
+// aotState tracks a Runtime's dynamic __indirect_function_table slot allocator
+// and cached QJS_GetABIOffsets metadata.
+type aotState struct {
+	table     *wasmtime.Table
+	baseSlot  uint32 // initial qjs.wasm table size; never overwritten
+	grownEnd  uint32 // current table size (>= baseSlot)
+	nextSlot  uint32 // bump cursor in [baseSlot, grownEnd]
+	freeSlots []uint32
+	live      []bool // indexed by slot - baseSlot; prevents double-free
+	allocated int
+	cap       int
+	gen       uint64 // monotonic generation, bumped on Snapshot/Restore
+
+	abiLoaded bool
+	abi       aotbridge.ABIOffsets
+}
+
+func (s *aotState) clearOnRelease() {
+	s.table = nil
+	s.baseSlot = 0
+	s.grownEnd = 0
+	s.nextSlot = 0
+	s.freeSlots = nil
+	s.live = nil
+	s.allocated = 0
+	s.abiLoaded = false
+	s.abi = aotbridge.ABIOffsets{}
+	s.gen++
+}
+
+// resetAOTSlots nulls every dynamically installed __indirect_function_table
+// entry, resets the slot allocator so existing table capacity is reused, and
+// bumps the generation counter. Called on Snapshot (after QJS_PrepareSnapshot)
+// and on Restore.
+func (r *Runtime) resetAOTSlots() {
+	s := &r.aot
+	if s.table != nil && !r.closed && r.store != nil {
+		nullRef := wasmtime.ValFuncref(nil)
+
+		for slot := s.baseSlot; slot < s.nextSlot; slot++ {
+			_ = s.table.Set(r.store, uint64(slot), nullRef)
+		}
+	}
+
+	s.nextSlot = s.baseSlot
+	s.freeSlots = s.freeSlots[:0]
+	clear(s.live)
+	s.allocated = 0
+	s.gen++
+}
+
+func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
+	if err := r.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	if r.aot.table != nil {
+		return r.aot.table, nil
+	}
+
+	ext := r.instance.GetExport(r.store, aotbridge.IndirectTableExport)
+	if ext == nil {
+		return nil, aotbridge.ErrNotSupported
+	}
+
+	tbl := ext.Table()
+	if tbl == nil {
+		return nil, aotbridge.ErrNotSupported
+	}
+
+	size := tbl.Size(r.store)
+	if size == 0 || size > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("%w: unexpected table size %d", aotbridge.ErrNotSupported, size)
+	}
+
+	base := uint32(size)
+	r.aot.table = tbl
+	r.aot.baseSlot = base
+	r.aot.grownEnd = base
+	r.aot.nextSlot = base
+
+	return tbl, nil
+}
+
+func (r *Runtime) ensureAOTLinker() (*wasmtime.Linker, error) {
+	if err := r.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	if r.aotLinker != nil {
+		return r.aotLinker, nil
+	}
+
+	linker := wasmtime.NewLinker(r.engine)
+	if err := linker.DefineInstance(r.store, aotbridge.QJSImportModule, r.instance); err != nil {
+		linker.Close()
+
+		return nil, fmt.Errorf("qngg: define %q instance for AOT linking: %w", aotbridge.QJSImportModule, err)
+	}
+
+	r.aotLinker = linker
+
+	return linker, nil
+}
+
+func (r *Runtime) hasExport(x export) bool {
+	if r.funcs[x] != nil {
+		return true
+	}
+
+	return r.instance != nil && r.instance.GetFunc(r.store, x.String()) != nil
+}
+
+// aotHost implements aotbridge.Host for a *Runtime.
+type aotHost struct {
+	rt *Runtime
+}
+
+// Engine returns the Wasmtime engine backing the runtime.
+func (h aotHost) Engine() *wasmtime.Engine { return h.rt.engine }
+
+// Store returns the Wasmtime store backing the runtime.
+func (h aotHost) Store() *wasmtime.Store { return h.rt.store }
+
+// Interruptible reports whether the runtime uses Wasmtime epoch interruption.
+func (h aotHost) Interruptible() bool { return h.rt.config.StrictInterruption }
+
+// ABIOffsets reads and caches QJS_GetABIOffsets from qjs.wasm.
+func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
+	r := h.rt
+	if err := r.interruptErr(); err != nil {
+		return aotbridge.ABIOffsets{}, err
+	}
+
+	if r.aot.abiLoaded {
+		return r.aot.abi, nil
+	}
+
+	if !r.hasExport(xGetABIOffsets) {
+		return aotbridge.ABIOffsets{}, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	count := int(r.call(xGetABIOffsets, 0, 0))
+	if count <= 0 || count > maxABIOffsetsFields {
+		return aotbridge.ABIOffsets{}, fmt.Errorf("%w: invalid field count %d", aotbridge.ErrABIMismatch, count)
+	}
+
+	byteLen := uint32(count) * 4
+
+	buf := r.alloc(byteLen)
+	defer r.drop(buf)
+
+	got := int(r.call(xGetABIOffsets, uint64(buf.ptr), uint64(count)))
+	if got != count {
+		return aotbridge.ABIOffsets{}, fmt.Errorf("%w: wrote %d fields, expected %d", aotbridge.ErrABIMismatch, got, count)
+	}
+
+	view := r.view(buf.ptr, byteLen)
+	raw := make([]uint32, count)
+
+	for i := range count {
+		raw[i] = binary.LittleEndian.Uint32(view[4*i:])
+	}
+
+	abi, err := aotbridge.ParseABIOffsets(raw)
+	if err != nil {
+		return aotbridge.ABIOffsets{}, fmt.Errorf("qngg: parse ABI offsets: %w", err)
+	}
+
+	r.aot.abi = abi
+	r.aot.abiLoaded = true
+
+	return abi, nil
+}
+
+// CompileModule compiles Wasm bytes on the runtime's shared engine.
+func (h aotHost) CompileModule(wasm []byte) (*wasmtime.Module, error) {
+	r := h.rt
+	if err := r.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	mod, err := wasmtime.NewModule(r.engine, wasm)
+	if err != nil {
+		return nil, fmt.Errorf("qngg: compile AOT module: %w", err)
+	}
+
+	return mod, nil
+}
+
+// Instantiate links mod against qjs.wasm ("qjs") in the runtime's Store.
+func (h aotHost) Instantiate(mod *wasmtime.Module) (*wasmtime.Instance, error) {
+	if mod == nil {
+		return nil, errors.New("qngg: nil AOT module")
+	}
+
+	linker, err := h.rt.ensureAOTLinker()
+	if err != nil {
+		return nil, err
+	}
+
+	inst, err := linker.Instantiate(h.rt.store, mod)
+	if err != nil {
+		return nil, fmt.Errorf("qngg: instantiate AOT module: %w", err)
+	}
+
+	return inst, nil
+}
+
+// Table returns the runtime's indirect function table allocator.
+func (h aotHost) Table() aotbridge.Table { return aotTable(h) }
+
+// Binder returns the runtime's QuickJS bytecode AOT binder.
+func (h aotHost) Binder() aotbridge.Binder { return aotBinder(h) }
+
+// Memory returns direct access to qjs.wasm's shared linear memory.
+func (h aotHost) Memory() aotbridge.Memory { return aotMemory(h) }
+
+// aotTable implements aotbridge.Table for a *Runtime.
+type aotTable struct {
+	rt *Runtime
+}
+
+// Cap returns the maximum number of dynamic AOT slots permitted.
+func (t aotTable) Cap() int { return t.rt.aot.cap }
+
+// SetCap updates the dynamic AOT table slot cap.
+func (t aotTable) SetCap(limit int) error {
+	if limit <= 0 {
+		return fmt.Errorf("qngg: invalid AOT table cap %d", limit)
+	}
+
+	if limit < t.rt.aot.allocated {
+		return fmt.Errorf("qngg: AOT table cap %d is below currently allocated %d slots", limit, t.rt.aot.allocated)
+	}
+
+	t.rt.aot.cap = limit
+
+	return nil
+}
+
+// Base returns the initial __indirect_function_table size owned by qjs.wasm.
+func (t aotTable) Base() (uint32, error) {
+	if _, err := t.rt.ensureAOTTable(); err != nil {
+		return 0, err
+	}
+
+	return t.rt.aot.baseSlot, nil
+}
+
+// Allocated returns the number of currently live dynamic AOT table slots.
+func (t aotTable) Allocated() int { return t.rt.aot.allocated }
+
+// Available returns the remaining dynamic AOT slots before Cap.
+func (t aotTable) Available() int { return max(0, t.rt.aot.cap-t.rt.aot.allocated) }
+
+// Generation returns the monotonic AOT table generation counter.
+func (t aotTable) Generation() uint64 { return t.rt.aot.gen }
+
+// InstallFuncs atomically installs funcs into __indirect_function_table.
+func (t aotTable) InstallFuncs(funcs []*wasmtime.Func) ([]uint32, uint64, error) {
+	r := t.rt
+
+	tbl, err := r.ensureAOTTable()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	n := len(funcs)
+	if n == 0 {
+		return nil, r.aot.gen, nil
+	}
+
+	for i, fn := range funcs {
+		if fn == nil {
+			return nil, 0, fmt.Errorf("qngg: nil wasm function at index %d", i)
+		}
+	}
+
+	s := &r.aot
+	if s.allocated+n > s.cap {
+		return nil, 0, fmt.Errorf("%w: need %d slots, %d/%d used", aotbridge.ErrTableCapReached, n, s.allocated, s.cap)
+	}
+
+	fromFree := min(n, len(s.freeSlots))
+	rem := n - fromFree
+	availGrown := int(s.grownEnd - s.nextSlot)
+	fromBump := min(rem, availGrown)
+	needGrow := rem - fromBump
+
+	if needGrow > 0 {
+		oldSize, err := tbl.Grow(r.store, uint64(needGrow), wasmtime.ValFuncref(nil))
+		if err != nil {
+			return nil, 0, fmt.Errorf("qngg: grow indirect function table by %d: %w", needGrow, err)
+		}
+
+		s.grownEnd = uint32(oldSize) + uint32(needGrow)
+	}
+
+	slots := make([]uint32, n)
+	freeBase := len(s.freeSlots) - fromFree
+
+	for i := range fromFree {
+		slots[i] = s.freeSlots[freeBase+i]
+	}
+
+	bumpStart := s.nextSlot
+	for i := range rem {
+		slots[fromFree+i] = bumpStart + uint32(i)
+	}
+
+	for i, fn := range funcs {
+		if err := tbl.Set(r.store, uint64(slots[i]), wasmtime.ValFuncref(fn)); err != nil {
+			nullRef := wasmtime.ValFuncref(nil)
+			for j := range i {
+				_ = tbl.Set(r.store, uint64(slots[j]), nullRef)
+			}
+
+			return nil, 0, fmt.Errorf("qngg: set indirect table slot %d: %w", slots[i], err)
+		}
+	}
+
+	s.freeSlots = s.freeSlots[:freeBase]
+	s.nextSlot = bumpStart + uint32(rem)
+
+	if needed := int(s.nextSlot - s.baseSlot); len(s.live) < needed {
+		grown := make([]bool, needed)
+		copy(grown, s.live)
+		s.live = grown
+	}
+
+	for _, slot := range slots {
+		s.live[slot-s.baseSlot] = true
+	}
+
+	s.allocated += n
+
+	return slots, s.gen, nil
+}
+
+// FreeSlots nulls and recycles slots if gen matches the current generation.
+func (t aotTable) FreeSlots(slots []uint32, gen uint64) {
+	r := t.rt
+	s := &r.aot
+
+	if r.closed || r.interruptErr() != nil || gen != s.gen || s.table == nil || len(slots) == 0 {
+		return
+	}
+
+	nullRef := wasmtime.ValFuncref(nil)
+
+	for _, slot := range slots {
+		if slot < s.baseSlot || slot >= s.nextSlot {
+			continue
+		}
+
+		idx := int(slot - s.baseSlot)
+		if idx >= len(s.live) || !s.live[idx] {
+			continue
+		}
+
+		_ = s.table.Set(r.store, uint64(slot), nullRef)
+		s.live[idx] = false
+		s.freeSlots = append(s.freeSlots, slot)
+		s.allocated--
+	}
+}
+
+// aotBinder implements aotbridge.Binder for a *Runtime.
+type aotBinder struct {
+	rt *Runtime
+}
+
+// BindValue binds a *Value JS function to slot with icCount IC entries.
+func (b aotBinder) BindValue(val any, slot, icCount uint32) (err error) {
+	raw, err := b.unwrapValue(val)
+	if err != nil {
+		return err
+	}
+
+	r := b.rt
+	if !r.hasExport(xBindAOTSlot) {
+		return aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	rc := int32(r.call(xBindAOTSlot, r.jsCtx, raw, uint64(slot), uint64(icCount)))
+
+	return mapBindResult(rc)
+}
+
+// UnbindValue unbinds a *Value JS function and frees its IC array.
+func (b aotBinder) UnbindValue(val any) (err error) {
+	raw, err := b.unwrapValue(val)
+	if err != nil {
+		return err
+	}
+
+	r := b.rt
+	if !r.hasExport(xUnbindAOT) {
+		return aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	rc := int32(r.call(xUnbindAOT, r.jsCtx, raw))
+
+	return mapBindResult(rc)
+}
+
+// BindBytecodePtr binds a JSFunctionBytecode* directly to slot with icCount IC entries.
+func (b aotBinder) BindBytecodePtr(bcPtr, slot, icCount uint32) (err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if !r.hasExport(xBindAOTByPtr) {
+		return aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	rc := int32(r.call(xBindAOTByPtr, r.jsCtx, uint64(bcPtr), uint64(slot), uint64(icCount)))
+
+	return mapBindResult(rc)
+}
+
+// UnbindAll zeroes aot_slot and frees aot_ic across all live bytecode functions.
+func (b aotBinder) UnbindAll() (_ int, err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xUnbindAllAOT) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	n := int(int32(r.call(xUnbindAllAOT, r.jsCtx)))
+
+	return n, nil
+}
+
+// ActiveCount returns the number of live bytecode functions with aot_slot != 0.
+func (b aotBinder) ActiveCount() (_ int, err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xCountActiveAOT) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	n := int(int32(r.call(xCountActiveAOT, r.jsCtx)))
+
+	return n, nil
+}
+
+// FunctionBytecodePtr returns the JSFunctionBytecode* for val, or 0 if none.
+func (b aotBinder) FunctionBytecodePtr(val any) (_ uint32, err error) {
+	raw, err := b.unwrapValue(val)
+	if err != nil {
+		return 0, err
+	}
+
+	return b.RawBytecodePtr(raw)
+}
+
+// RawBytecodePtr returns the JSFunctionBytecode* for a raw JSValue, or 0.
+func (b aotBinder) RawBytecodePtr(raw uint64) (_ uint32, err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xGetFunctionBytecode) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	return uint32(r.call(xGetFunctionBytecode, raw)), nil
+}
+
+// BytecodeCpoolCount returns b->cpool_count for bcPtr.
+func (b aotBinder) BytecodeCpoolCount(bcPtr uint32) (_ int, err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xGetBytecodeCpoolCount) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	return int(int32(r.call(xGetBytecodeCpoolCount, uint64(bcPtr)))), nil
+}
+
+// BytecodeCpool returns the borrowed raw JSValue at b->cpool[idx].
+func (b aotBinder) BytecodeCpool(bcPtr uint32, idx int) (_ uint64, err error) {
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xGetBytecodeCpool) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	return r.call(xGetBytecodeCpool, uint64(bcPtr), uint64(uint32(idx))), nil
+}
+
+func (b aotBinder) unwrapValue(val any) (uint64, error) {
+	v, ok := val.(*Value)
+	if !ok || v == nil {
+		return 0, errors.New("qngg: expected non-nil *qngg.Value")
+	}
+
+	if err := v.check(); err != nil {
+		return 0, err
+	}
+
+	if v.rt != b.rt {
+		return 0, errors.New("qngg: value belongs to a different runtime")
+	}
+
+	return v.ref, nil
+}
+
+// aotMemory implements aotbridge.Memory for a *Runtime.
+type aotMemory struct {
+	rt *Runtime
+}
+
+// Malloc allocates size bytes in qjs.wasm linear memory.
+func (m aotMemory) Malloc(size uint32) (_ uint32, err error) {
+	r := m.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	ptr := uint32(r.malloc(uint64(max(size, 1))))
+	if ptr == 0 {
+		return 0, aotbridge.ErrOutOfMemory
+	}
+
+	return ptr, nil
+}
+
+// Free releases a pointer previously returned by Malloc.
+func (m aotMemory) Free(ptr uint32) {
+	m.rt.free(uint64(ptr))
+}
+
+// Read copies size bytes from qjs.wasm linear memory at ptr.
+func (m aotMemory) Read(ptr, size uint32) ([]byte, error) {
+	r := m.rt
+	if err := r.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	if size == 0 {
+		return nil, nil
+	}
+
+	view, ok := r.mem.view(ptr, size)
+	if !ok {
+		return nil, fmt.Errorf("%w: %d bytes at %#x", errIndexOutOfRange, size, ptr)
+	}
+
+	return bytes.Clone(view), nil
+}
+
+// Write writes data into qjs.wasm linear memory at ptr.
+func (m aotMemory) Write(ptr uint32, data []byte) error {
+	r := m.rt
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if len(data) == 0 {
+		return nil
+	}
+
+	view, ok := r.mem.view(ptr, uint32(len(data)))
+	if !ok {
+		return fmt.Errorf("%w: %d bytes at %#x", errIndexOutOfRange, len(data), ptr)
+	}
+
+	copy(view, data)
+
+	return nil
+}
+
+func mapBindResult(rc int32) error {
+	switch rc {
+	case 0:
+		return nil
+	case -1:
+		return aotbridge.ErrInvalidTarget
+	case -2:
+		return aotbridge.ErrOutOfMemory
+	default:
+		return fmt.Errorf("qngg: unexpected AOT bind result %d", rc)
+	}
+}

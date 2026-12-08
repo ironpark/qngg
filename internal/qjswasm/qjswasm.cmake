@@ -46,6 +46,7 @@ endif()
 
 # The qjs library compiles a copy of quickjs.c with the patches in
 # internal/qjswasm/patches applied, so the submodule stays at its upstream commit.
+set(QJSWASM_DIR ${CMAKE_CURRENT_LIST_DIR})
 set(QJSWASM_PATCH_DIR ${CMAKE_CURRENT_LIST_DIR}/patches)
 function(qjswasm_patch_quickjs)
     set(dir ${CMAKE_BINARY_DIR}/patched)
@@ -69,6 +70,7 @@ function(qjswasm_patch_quickjs)
     get_target_property(sources qjs SOURCES)
     list(TRANSFORM sources REPLACE "^quickjs\\.c$" ${dir}/quickjs.c)
     set_target_properties(qjs PROPERTIES SOURCES "${sources}")
+    target_include_directories(qjs PRIVATE ${QJSWASM_DIR})
 endfunction()
 # The qjs target is defined after this file is included.
 cmake_language(DEFER CALL qjswasm_patch_quickjs)
@@ -97,6 +99,8 @@ set_target_properties(qjswasm PROPERTIES
 )
 
 target_link_options(qjswasm PRIVATE
+    "LINKER:--export-table"
+    "LINKER:--growable-table"
     "LINKER:--export=malloc"
     "LINKER:--export=free"
     "LINKER:--export=qjs_std_await"
@@ -121,6 +125,8 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=JS_GetProperty"
     "LINKER:--export=JS_ToBool"
     "LINKER:--export=QJS_Eval"
+    "LINKER:--export=QJS_EvalLoaded"
+    "LINKER:--export=JS_EvalFunction"
     "LINKER:--export=QJS_Load"
     "LINKER:--export=QJS_Compile"
     "LINKER:--export=QJS_ToStringBuf"
@@ -171,6 +177,24 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_NewProxyValue"
     "LINKER:--export=QJS_GetProxyID"
     "LINKER:--export=QJS_GetKind"
+    "LINKER:--export=QJS_GetABIOffsets"
+    "LINKER:--export=QJS_BindAOTSlot"
+    "LINKER:--export=QJS_UnbindAOT"
+    "LINKER:--export=QJS_UnbindAllAOT"
+    "LINKER:--export=QJS_CountActiveAOT"
+    "LINKER:--export=QJS_GetFunctionBytecode"
+    "LINKER:--export=QJS_BindAOTByPtr"
+    "LINKER:--export=QJS_GetBytecodeCpoolCount"
+    "LINKER:--export=QJS_GetBytecodeCpool"
+    "LINKER:--export=QJS_WriteBytecode"
+    "LINKER:--export=qjs_rt_dup_value"
+    "LINKER:--export=qjs_rt_free_value"
+    "LINKER:--export=qjs_rt_check_stack"
+    "LINKER:--export=qjs_rt_poll_interrupt"
+    "LINKER:--export=qjs_rt_add"
+    "LINKER:--export=qjs_rt_call"
+    "LINKER:--export=qjs_rt_throw"
+    "LINKER:--export=qjs_rt_catch_exception"
 )
 
 # The C stack lives at the start of linear memory, below the data, so that

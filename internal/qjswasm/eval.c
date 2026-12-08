@@ -490,6 +490,46 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
     return result;
 }
 
+/* Evaluates a previously compiled JS_TAG_FUNCTION_BYTECODE or JS_TAG_MODULE
+ * value (taking ownership of obj) with full promise/event-loop parity. */
+JSValue QJS_EvalLoaded(JSContext *ctx, JSValue obj)
+{
+    if (JS_IsException(obj))
+        return JS_Throw(ctx, JS_GetException(ctx));
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE)
+    {
+        JSValue module_val = qjs_prepare_module(ctx, obj, false);
+        if (JS_IsException(module_val))
+            return module_val;
+
+        return qjs_eval_module_value(ctx, module_val);
+    }
+
+    bool async_global = JS_IsAsyncFunctionBytecode(obj);
+    JSValue result = JS_EvalFunction(ctx, obj);
+    if (JS_IsException(result))
+        return JS_Throw(ctx, JS_GetException(ctx));
+
+    if (JS_IsPromise(result))
+        result = qjs_std_await(ctx, result);
+
+    qjs_std_loop(ctx);
+    if (JS_HasException(ctx))
+        return JS_Throw(ctx, JS_GetException(ctx));
+
+    if (async_global)
+    {
+        JSAtom value_atom = JS_NewAtom(ctx, "value");
+        JSValue value = JS_GetProperty(ctx, result, value_atom);
+        JS_FreeAtom(ctx, value_atom);
+        JS_FreeValue(ctx, result);
+        result = value;
+    }
+
+    return result;
+}
+
 /*
  * Compiles code (as a module or global script) to bytecode, returned as
  * (ptr << 32 | len). The caller releases the bytecode with js_free. On

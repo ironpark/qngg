@@ -98,10 +98,11 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 		return nil, errSnapshotPending
 	}
 
-	// Free queued Go-side values, then run GC so unreachable Go functions
-	// and ProxyValues are finalized before checking the proxy registry.
+	// Free queued Go-side values, then run GC and unbind all AOT slots in C
+	// before checking the proxy registry or capturing linear memory.
 	r.freeReleased()
 	r.call(xPrepareSnapshot, r.qjs)
+	r.resetAOTSlots()
 
 	if r.registry.Len() > 0 {
 		return nil, errSnapshotProxies
@@ -208,6 +209,7 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 	r.bulkStrs = r.bulkStrs[:0]
 	r.bulkVals = r.bulkVals[:0]
 	r.builders = r.builders[:0]
+	r.resetAOTSlots()
 
 	if r.filesystem != nil {
 		r.filesystem.Reset()

@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/ironpark/qngg/internal/wasifs"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -149,6 +150,11 @@ type Config struct {
 	// was taken from.
 	Snapshot *Snapshot
 
+	// MaxAOTTableSlots limits the number of dynamic __indirect_function_table
+	// slots that shared-memory AOT modules may allocate in this runtime.
+	// Zero selects the default (16,384 slots); negative values fail New.
+	MaxAOTTableSlots int
+
 	// quickJSWasm replaces the embedded QuickJS build, for tests.
 	quickJSWasm []byte
 }
@@ -160,6 +166,7 @@ type Runtime struct {
 	config     Config
 	store      *wasmtime.Store
 	linker     *wasmtime.Linker
+	aotLinker  *wasmtime.Linker
 	instance   *wasmtime.Instance
 	engine     *wasmtime.Engine
 	funcs      [numExports]*wasmFunc
@@ -167,6 +174,7 @@ type Runtime struct {
 	filesystem *wasifs.WASI
 	scratch    scratch
 	interrupt  *interrupter
+	aot        aotState
 	// argument buffers for invoke, one per level of nested wasm calls
 	callBufs  [][]wasmtime.ValRaw
 	callDepth int
@@ -209,6 +217,10 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, errors.New("DisableInterruption and StrictInterruption are mutually exclusive")
 	}
 
+	if config.MaxAOTTableSlots < 0 {
+		return nil, fmt.Errorf("negative MaxAOTTableSlots %d", config.MaxAOTTableSlots)
+	}
+
 	if err := wasmtime.LoadError(); err != nil {
 		return nil, fmt.Errorf("failed to load wasmtime: %w", err)
 	}
@@ -229,11 +241,17 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
 	}
 
+	aotTableCap := config.MaxAOTTableSlots
+	if aotTableCap == 0 {
+		aotTableCap = aotbridge.DefaultMaxTableSlots
+	}
+
 	runtime = &Runtime{
 		config:    config,
 		engine:    engine,
 		wasmHash:  hash,
 		interrupt: &interrupter{},
+		aot:       aotState{cap: aotTableCap, gen: 1},
 		registry:  newProxyRegistry(),
 		released:  &releaseQueue{},
 		async:     newAsyncQueue(),

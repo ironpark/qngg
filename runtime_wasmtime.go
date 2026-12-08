@@ -79,6 +79,10 @@ func getEngine(interruptible bool) *wasmtime.Engine {
 		// Keep linear memory at a fixed address so Mem can cache its view.
 		config.SetMemoryMayMove(false)
 		config.SetMaxWasmStack(maxWasmStack)
+		// Shared-memory AOT modules compile on this engine and may use bulk
+		// memory and tail calls.
+		config.SetWasmBulkMemory(true)
+		config.SetWasmTailCall(true)
 		engines[idx] = wasmtime.NewEngineWithConfig(config)
 	}
 
@@ -175,7 +179,7 @@ func qjsCacheKey(qjsBytes []byte, interruptible bool) wasmcache.Key {
 		h.Write(b)
 	}
 
-	h.Write([]byte("qngg-qjs-cache-v1"))
+	h.Write([]byte("qngg-qjs-cache-v2"))
 	writeField([]byte(wasmtime.Version))
 	writeField([]byte(runtime.GOOS))
 	writeField([]byte(runtime.GOARCH))
@@ -496,6 +500,11 @@ func (r *Runtime) release() {
 		r.filesystem = nil
 	}
 
+	if r.aotLinker != nil {
+		r.aotLinker.Close()
+		r.aotLinker = nil
+	}
+
 	if r.store != nil {
 		r.store.Close()
 		r.store = nil
@@ -506,6 +515,7 @@ func (r *Runtime) release() {
 		r.linker = nil
 	}
 
+	r.aot.clearOnRelease()
 	r.instance = nil
 	r.funcs = [numExports]*wasmFunc{}
 }

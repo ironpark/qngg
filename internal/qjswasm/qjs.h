@@ -74,11 +74,13 @@ uint32_t QJS_GetInterruptCounter(QJSRuntime *qjs);
 /* Added to quickjs.c by internal/qjswasm/patches/quickjs.patch. */
 int *JS_GetInterruptCounter(JSContext *ctx);
 bool JS_IsAsyncFunctionBytecode(JSValueConst val);
+uint32_t QJS_UnbindAllAOT(JSContext *ctx);
 void QJS_Flush(void);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes);
 JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts);
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts);
+JSValue QJS_EvalLoaded(JSContext *ctx, JSValue obj);
 uint64_t QJS_Compile(JSContext *ctx, QJSEvalOptions opts);
 
 uint64_t QJS_GetArrayBuffer(JSContext *ctx, JSValueConst obj);

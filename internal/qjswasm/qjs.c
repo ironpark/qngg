@@ -164,6 +164,7 @@ void QJS_PrepareSnapshot(QJSRuntime *qjs)
 {
   qjs->interrupt_flag = 0;
   JS_RunGC(qjs->runtime);
+  QJS_UnbindAllAOT(qjs->context);
   fflush(NULL);
 #ifdef __wasi__
   __wasilibc_reset_preopens();

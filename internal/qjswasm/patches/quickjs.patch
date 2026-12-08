@@ -1,6 +1,25 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2520,6 +2520,25 @@
+@@ -888,6 +888,8 @@
+     int pc2line_len;
+     uint8_t *pc2line_buf;
+     char *source;
++    uint32_t aot_slot;
++    void *aot_ic;
+ } JSFunctionBytecode;
+ 
+ typedef struct JSBoundFunction {
+@@ -1282,6 +1284,9 @@
+ static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
+                                JSValueConst this_obj, JSValueConst new_target,
+                                int argc, JSValueConst *argv, int flags);
++static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
++                                JSValueConst this_obj, int argc,
++                                JSValueConst *argv, int flags);
+ static JSValue JS_CallConstructorInternal(JSContext *ctx,
+                                           JSValueConst func_obj,
+                                           JSValueConst new_target,
+@@ -2520,6 +2525,25 @@
  {
      rt->interrupt_handler = cb;
      rt->interrupt_opaque = opaque;
@@ -26,7 +45,7 @@
  }
  
  void JS_SetCanBlock(JSRuntime *rt, bool can_block)
-@@ -5430,7 +5449,7 @@
+@@ -5430,7 +5454,7 @@
          depth = max_int(depth, r2->depth);
      }
      if (len > JS_STRING_LEN_MAX) {
@@ -35,7 +54,16 @@
          goto fail;
      }
      r = js_malloc(ctx, sizeof(*r));
-@@ -21029,6 +21048,11 @@
+@@ -18301,6 +18325,8 @@
+                          argv, flags);
+     }
+     b = p->u.func.function_bytecode;
++    if (unlikely(b->aot_slot != 0))
++        return qjs_aot_dispatch(b, func_obj, this_obj, argc, argv, flags);
+ 
+     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
+         arg_allocated_size = b->arg_count;
+@@ -21029,6 +21055,11 @@
                          break;
                      }
                      pc += diff - 5;
@@ -47,3 +75,17 @@
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
+@@ -37545,6 +37576,7 @@
+     JS_FreeAtomRT(rt, b->filename);
+     js_free_rt(rt, b->pc2line_buf);
+     js_free_rt(rt, b->source);
++    js_free_rt(rt, b->aot_ic);
+ 
+     remove_gc_object(&b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
+@@ -65390,3 +65422,5 @@
+ #undef malloc
+ #undef free
+ #undef realloc
++
++#include "aot_rt.c"
