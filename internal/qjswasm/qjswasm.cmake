@@ -188,6 +188,8 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_GetBytecodeCpoolCount"
     "LINKER:--export=QJS_GetBytecodeCpool"
     "LINKER:--export=QJS_WriteBytecode"
+    "LINKER:--export=QJS_SetTierUpThreshold"
+    "LINKER:--export=QJS_GetTierUpThreshold"
     "LINKER:--export=qjs_rt_dup_value"
     "LINKER:--export=qjs_rt_free_value"
     "LINKER:--export=qjs_rt_check_stack"

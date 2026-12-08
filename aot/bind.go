@@ -30,6 +30,20 @@ type BindConfig struct {
 	// call otherwise makes for those are then skipped. The checks of the
 	// arguments themselves are never skipped.
 	TrustedBindings bool
+
+	// SharedMemory links eligible Tier 2 compiled functions directly into
+	// qjs.wasm's shared WebAssembly linear memory and __indirect_function_table
+	// via in-place JSAOTFunc guard wrappers, bypassing Go host-function calls
+	// and staging-buffer Float64Array copies.
+	//
+	// With TrustedBindings set, every eligible function (including Math,
+	// inter-function calls, and zero-copy Float64Array kernels that do not
+	// allocate local arena arrays or bail after storing into an array) uses
+	// direct shared-memory dispatch. Without TrustedBindings, only eligible
+	// functions with no mutable global, builtin, or TypedArray dependencies
+	// use direct shared-memory dispatch; all remaining functions stay on the
+	// standard isolated Instance + JavaScript wrapper path.
+	SharedMemory bool
 }
 
 // BindStats counts the calls of the bound functions of a Binding.
@@ -65,6 +79,7 @@ type Binding struct {
 	// values point into is gone.
 	global *qngg.Value
 	inst   *Instance
+	shared *sharedBindState
 	names  []string
 	funcs  []boundFunc
 
@@ -306,6 +321,16 @@ func (m *Module) bind(
 		return nil, err
 	}
 
+	if cfg.SharedMemory && len(plan.funcs) > 0 {
+		return m.bindShared(ctx, rt, plan, cfg, kit, hook)
+	}
+
+	return m.bindIsolated(ctx, rt, plan, cfg, kit, hook)
+}
+
+func (m *Module) bindIsolated(
+	ctx context.Context, rt *qngg.Runtime, plan *bindPlan, cfg BindConfig, kit *qngg.Value, hook func(k int),
+) (*Binding, error) {
 	inst, err := m.Instantiate(cfg.Instance)
 	if err != nil {
 		return nil, err
@@ -341,12 +366,13 @@ func (b *Binding) BoundFunctions() []string { return slices.Clone(b.names) }
 func (b *Binding) Stats() BindStats {
 	if !b.closed && !b.stale() {
 		b.refreshDeclines()
+		b.shared.refresh()
 	}
 
 	return BindStats{
-		NativeCalls:   b.nativeCalls,
-		GuardDeclines: b.goDeclines + b.jsDeclines,
-		DeoptBailouts: b.deopts,
+		NativeCalls:   b.nativeCalls + b.shared.nativeCount(),
+		GuardDeclines: b.goDeclines + b.jsDeclines + b.shared.declineCount(),
+		DeoptBailouts: b.deopts + b.shared.deoptCount(),
 	}
 }
 
@@ -365,6 +391,8 @@ func (b *Binding) Close() error {
 	// After Runtime.Restore the values point into a heap that no longer
 	// exists: they must not be used, not even freed.
 	if !b.stale() {
+		b.shared.refresh()
+
 		if b.closeFn != nil {
 			// This fails only when the runtime is closed or interrupted,
 			// and then there is nothing left to restore.
@@ -382,10 +410,16 @@ func (b *Binding) Close() error {
 		b.statsFn.Free()
 	}
 
+	b.shared.close()
+
 	b.bail, b.closeFn, b.statsFn = nil, nil, nil
 	b.stage.reset()
 
-	return b.inst.Close()
+	if b.inst != nil {
+		return b.inst.Close()
+	}
+
+	return nil
 }
 
 // stale reports that the runtime was reset with Runtime.Restore since Bind.

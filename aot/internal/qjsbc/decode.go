@@ -8,6 +8,20 @@ import (
 // Decode parses and validates a BC_VERSION 29 image. Every error it returns
 // is a *Error. It never panics, whatever the input.
 func Decode(data []byte, lim Limits) (*File, error) {
+	return decodeImage(data, lim, scopeScript)
+}
+
+// DecodeFunction parses and validates a BC_VERSION 29 image containing a single
+// standalone JSFunctionBytecode serialized by JS_WriteObject (such as a hot
+// nested closure or method captured during automatic tier-up). Unlike Decode,
+// the root function may declare closure variables captured from an enclosing
+// scope not present in the image; nested child functions are still validated
+// against their decoded parent.
+func DecodeFunction(data []byte, lim Limits) (*File, error) {
+	return decodeImage(data, lim, scopeDetached)
+}
+
+func decodeImage(data []byte, lim Limits, rootScope funcScope) (*File, error) {
 	lim = lim.WithDefaults()
 
 	if len(data) < 6 {
@@ -33,7 +47,7 @@ func Decode(data []byte, lim Limits) (*File, error) {
 		return nil, err
 	}
 
-	if err := r.readRoot(); err != nil {
+	if err := r.readRoot(rootScope); err != nil {
 		return nil, err
 	}
 
@@ -83,9 +97,9 @@ func bcChecksum(p []byte) uint32 {
 // pre-order (each function before the functions in its constant pool).
 func (f *File) Funcs() []*Func { return f.funcs }
 
-// readRoot decodes the root object, which must be a function (script) or a
-// module.
-func (r *reader) readRoot() error {
+// readRoot decodes the root object, which must be a function (script or
+// detached function bytecode) or a module.
+func (r *reader) readRoot(rootScope funcScope) error {
 	start := r.pos
 
 	tag, err := r.u8("root tag")
@@ -95,7 +109,7 @@ func (r *reader) readRoot() error {
 
 	switch tag {
 	case bcTagFunctionBytecode:
-		root, err := r.readFunction(nil, scopeScript)
+		root, err := r.readFunction(nil, rootScope)
 		if err != nil {
 			return err
 		}
@@ -104,6 +118,10 @@ func (r *reader) readRoot() error {
 
 		return nil
 	case bcTagModule:
+		if rootScope == scopeDetached {
+			return r.errAt(start, ErrMalformed, "root object has tag %d, want function bytecode", tag)
+		}
+
 		return r.readModule()
 	default:
 		return r.errAt(start, ErrMalformed, "root object has tag %d, want function bytecode or module", tag)

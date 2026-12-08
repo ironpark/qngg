@@ -276,7 +276,12 @@ enum {
     QJS_ABI_RT_OFF_CUR_STACK_FRAME = 77,
     QJS_ABI_SF_OFF_CUR_PC          = 78,
 
-    QJS_ABI_NUM_FIELDS             = 79
+    /* Phase 4 Tier 2 shared-memory guard fields */
+    QJS_ABI_SF_IS_CTOR_OFF         = 79,
+    QJS_ABI_SF_IS_CTOR_MASK        = 80,
+    QJS_ABI_AB_OFF_MAX_BYTE_LEN    = 81,
+
+    QJS_ABI_NUM_FIELDS             = 82
 };
 
 static void qjs_find_set_bit(const void *buf, size_t len,
@@ -314,10 +319,12 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     uint32_t f[QJS_ABI_NUM_FIELDS];
     JSObject obj_probe;
     JSContext ctx_probe;
+    JSStackFrame sf_probe;
     uint32_t fast_array_off = 0, fast_array_mask = 0;
     uint32_t extensible_off = 0, extensible_mask = 0;
     uint32_t is_exotic_off = 0, is_exotic_mask = 0;
     uint32_t std_arr_proto_off = 0, std_arr_proto_mask = 0;
+    uint32_t sf_is_ctor_off = 0, sf_is_ctor_mask = 0;
 
     if (!out || cap == 0)
         return QJS_ABI_NUM_FIELDS;
@@ -337,6 +344,10 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     memset(&ctx_probe, 0, sizeof(ctx_probe));
     ctx_probe.std_array_prototype = 1;
     qjs_find_set_bit(&ctx_probe, sizeof(ctx_probe), &std_arr_proto_off, &std_arr_proto_mask);
+
+    memset(&sf_probe, 0, sizeof(sf_probe));
+    sf_probe.is_constructor = true;
+    qjs_find_set_bit(&sf_probe, sizeof(sf_probe), &sf_is_ctor_off, &sf_is_ctor_mask);
 
     f[QJS_ABI_VERSION]                = QJS_ABI_CURRENT_VERSION;
     f[QJS_ABI_FIELD_COUNT]            = QJS_ABI_NUM_FIELDS;
@@ -428,6 +439,10 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_RT_OFF_CUR_STACK_FRAME] = (uint32_t)offsetof(JSRuntime, current_stack_frame);
     f[QJS_ABI_SF_OFF_CUR_PC]          = (uint32_t)offsetof(JSStackFrame, cur_pc);
 
+    f[QJS_ABI_SF_IS_CTOR_OFF]         = sf_is_ctor_off;
+    f[QJS_ABI_SF_IS_CTOR_MASK]        = sf_is_ctor_mask;
+    f[QJS_ABI_AB_OFF_MAX_BYTE_LEN]    = (uint32_t)offsetof(JSArrayBuffer, max_byte_length);
+
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;
     f[QJS_ABI_HASH_HI] = (uint32_t)(h >> 32);
@@ -516,6 +531,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
             JSFunctionBytecode *b = (JSFunctionBytecode *)p;
+            b->call_count = 0;
             if (b->aot_slot != 0 || b->aot_ic != NULL) {
                 if (b->aot_slot != 0)
                     count++;
@@ -586,6 +602,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindSlots(JSContext *ctx, const uint32_t *slots,
                 qjs_slot_in_list(b->aot_slot, slots, count, sorted)) {
                 b->aot_slot = 0;
                 b->aot_ic_count = 0;
+                b->call_count = 0;
                 if (b->aot_ic) {
                     js_free_rt(rt, b->aot_ic);
                     b->aot_ic = NULL;
@@ -651,6 +668,160 @@ QJS_AOT_EXPORT uint64_t QJS_WriteBytecode(JSContext *ctx, JSValueConst val)
     if (!buf)
         return UINT64_MAX;
     return ((uint64_t)(uintptr_t)buf << 32) | (uint32_t)len;
+}
+
+/* --- Phase 4 automatic hot-function tier-up --- */
+
+#ifdef __wasm__
+__attribute__((import_module("env"), import_name("jsHostTierUp")))
+extern int32_t jsHostTierUp(
+    const uint8_t *bc_buf, uint32_t bc_len,
+    uint32_t *slots, uint32_t *ic_counts, uint32_t func_count);
+#else
+static int32_t jsHostTierUp(
+    const uint8_t *bc_buf, uint32_t bc_len,
+    uint32_t *slots, uint32_t *ic_counts, uint32_t func_count)
+{
+    (void)bc_buf; (void)bc_len; (void)slots; (void)ic_counts; (void)func_count;
+    return 0;
+}
+#endif
+
+QJS_AOT_EXPORT void QJS_SetTierUpThreshold(JSContext *ctx, uint32_t threshold)
+{
+    if (!ctx || !ctx->rt)
+        return;
+    if (threshold >= 0xFFFFu)
+        threshold = 0xFFFEu;
+    ctx->rt->aot_tierup_threshold = (uint16_t)threshold;
+}
+
+QJS_AOT_EXPORT uint32_t QJS_GetTierUpThreshold(JSContext *ctx)
+{
+    if (!ctx || !ctx->rt)
+        return 0;
+    return (uint32_t)ctx->rt->aot_tierup_threshold;
+}
+
+#define QJS_AOT_TIERUP_MAX_DEPTH 256u
+#define QJS_AOT_TIERUP_MAX_FUNCS 4096u
+
+typedef struct QJSTierUpList {
+    JSFunctionBytecode **items;
+    uint32_t count;
+    uint32_t cap;
+    bool overflow;
+} QJSTierUpList;
+
+static void qjs_collect_bc_preorder(JSFunctionBytecode *b,
+                                    QJSTierUpList *list, uint32_t depth)
+{
+    if (!b || list->overflow || depth > QJS_AOT_TIERUP_MAX_DEPTH) {
+        list->overflow = true;
+        return;
+    }
+    if (list->count >= list->cap) {
+        uint32_t new_cap = list->cap ? list->cap * 2u : 64u;
+        if (new_cap > QJS_AOT_TIERUP_MAX_FUNCS)
+            new_cap = QJS_AOT_TIERUP_MAX_FUNCS;
+        if (list->count >= new_cap) {
+            list->overflow = true;
+            return;
+        }
+        JSFunctionBytecode **grown = (JSFunctionBytecode **)realloc(
+            list->items, (size_t)new_cap * sizeof(JSFunctionBytecode *));
+        if (!grown) {
+            list->overflow = true;
+            return;
+        }
+        list->items = grown;
+        list->cap = new_cap;
+    }
+    list->items[list->count++] = b;
+    for (int i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
+            JSFunctionBytecode *child =
+                (JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[i]);
+            qjs_collect_bc_preorder(child, list, depth + 1u);
+            if (list->overflow)
+                return;
+        }
+    }
+}
+
+static bool aot_in_tierup = false;
+
+static __attribute__((noinline)) bool qjs_aot_try_tierup(JSRuntime *rt,
+                                                         JSFunctionBytecode *b)
+{
+    JSContext *ctx = b->realm;
+    if (!ctx || aot_in_tierup)
+        return false;
+
+    /* Mark permanently attempted so recursive/uncompilable functions never re-trigger. */
+    b->call_count = 0xFFFFu;
+    aot_in_tierup = true;
+
+    /* Tier-up is transparent: preserve exception state and swallow OOM silently. */
+    JSValue saved_exc = rt->current_exception;
+    rt->current_exception = JS_UNINITIALIZED;
+
+    QJSTierUpList list = { NULL, 0, 0, false };
+    uint32_t *slots = NULL;
+    uint32_t *ic_counts = NULL;
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0;
+
+    qjs_collect_bc_preorder(b, &list, 0);
+    if (list.overflow || list.count == 0)
+        goto done;
+
+    slots = (uint32_t *)malloc((size_t)list.count * sizeof(uint32_t));
+    ic_counts = (uint32_t *)calloc((size_t)list.count, sizeof(uint32_t));
+    if (!slots || !ic_counts)
+        goto done;
+
+    for (uint32_t i = 0; i < list.count; i++)
+        slots[i] = list.items[i]->aot_slot;
+
+    bc_buf = JS_WriteObject(ctx, &bc_len,
+                            JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b),
+                            JS_WRITE_OBJ_BYTECODE);
+    if (!bc_buf || bc_len == 0 || bc_len > UINT32_MAX)
+        goto done;
+
+    int32_t n = jsHostTierUp(bc_buf, (uint32_t)bc_len,
+                             slots, ic_counts, list.count);
+    if (n > 0) {
+        for (uint32_t i = 0; i < list.count; i++) {
+            JSFunctionBytecode *fn = list.items[i];
+            if (slots[i] != 0 && fn->aot_slot == 0) {
+                if (qjs_bind_aot_bc(ctx, fn, slots[i], ic_counts[i]) == 0)
+                    fn->call_count = 0xFFFFu;
+            }
+        }
+    }
+
+done:
+    if (bc_buf)
+        js_free(ctx, bc_buf);
+    free(ic_counts);
+    free(slots);
+    free(list.items);
+    if (!JS_IsUninitialized(rt->current_exception))
+        JS_FreeValueRT(rt, rt->current_exception);
+    rt->current_exception = saved_exc;
+    aot_in_tierup = false;
+    return b->aot_slot != 0;
+}
+
+static bool qjs_aot_maybe_tierup(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    if (unlikely(b->func_kind != JS_FUNC_NORMAL || b->call_count == 0xFFFFu))
+        return false;
+    if (likely(++b->call_count < rt->aot_tierup_threshold))
+        return false;
+    return qjs_aot_try_tierup(rt, b);
 }
 
 /* --- Phase 0 core qjs_rt_* slow-path exports --- */

@@ -157,32 +157,35 @@ type ABI struct {
 	OffObjFuncHomeObject  uint32
 
 	// Property, shape, var_ref, bytecode, context, runtime, typed array offsets.
-	SizeofJSProperty        uint32
-	OffPropValue            uint32
-	OffShapeProto           uint32
-	OffShapeID              uint32
-	OffVarRefPValue         uint32
-	OffVarRefValue          uint32
-	OffFuncBCByteCodeBuf    uint32
-	OffFuncBCByteCodeLen    uint32
-	OffFuncBCCPool          uint32
-	OffFuncBCAOTSlot        uint32
-	OffFuncBCAOTIC          uint32
-	OffCtxRuntime           uint32
-	OffCtxInterruptCounter  uint32
-	OffCtxGlobalObj         uint32
-	OffCtxStdArrayProtoByte uint32
-	MaskCtxStdArrayProto    uint32
-	OffCtxClassProto        uint32
-	OffRTProtoEpoch         uint32
-	OffRTCurrentException   uint32
-	OffRTCurStackFrame      uint32
-	OffStackFrameCurPC      uint32
-	OffTypedArrayBuffer     uint32
-	OffArrayBufferDetached  uint32
-	OffArrayBufferImmutable uint32
-	SizeofPropIC            uint32
-	RefcountNegOffset       uint32
+	SizeofJSProperty         uint32
+	OffPropValue             uint32
+	OffShapeProto            uint32
+	OffShapeID               uint32
+	OffVarRefPValue          uint32
+	OffVarRefValue           uint32
+	OffFuncBCByteCodeBuf     uint32
+	OffFuncBCByteCodeLen     uint32
+	OffFuncBCCPool           uint32
+	OffFuncBCAOTSlot         uint32
+	OffFuncBCAOTIC           uint32
+	OffCtxRuntime            uint32
+	OffCtxInterruptCounter   uint32
+	OffCtxGlobalObj          uint32
+	OffCtxStdArrayProtoByte  uint32
+	MaskCtxStdArrayProto     uint32
+	OffCtxClassProto         uint32
+	OffRTProtoEpoch          uint32
+	OffRTCurrentException    uint32
+	OffRTCurStackFrame       uint32
+	OffStackFrameCurPC       uint32
+	OffStackFrameIsCtorByte  uint32
+	MaskStackFrameIsCtor     uint32
+	OffTypedArrayBuffer      uint32
+	OffArrayBufferDetached   uint32
+	OffArrayBufferImmutable  uint32
+	OffArrayBufferMaxByteLen uint32
+	SizeofPropIC             uint32
+	RefcountNegOffset        uint32
 
 	// QuickJS class IDs (for Phase 2 array / TypedArray fast paths).
 	ClassObject           uint32
@@ -371,6 +374,12 @@ func ParseABI(raw []uint32) (ABI, error) {
 	if len(raw) >= 79 {
 		abi.OffRTCurStackFrame = raw[77]
 		abi.OffStackFrameCurPC = raw[78]
+	}
+
+	if len(raw) >= 82 {
+		abi.OffStackFrameIsCtorByte = raw[79]
+		abi.MaskStackFrameIsCtor = raw[80]
+		abi.OffArrayBufferMaxByteLen = raw[81]
 	}
 
 	if err := abi.Validate(); err != nil {

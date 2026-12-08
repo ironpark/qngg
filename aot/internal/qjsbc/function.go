@@ -5,9 +5,10 @@ package qjsbc
 type funcScope uint8
 
 const (
-	scopeNested funcScope = iota // constant-pool entry of another function
-	scopeScript                  // root of a script
-	scopeModule                  // body of a module
+	scopeNested   funcScope = iota // constant-pool entry of another function
+	scopeScript                    // root of a script
+	scopeModule                    // body of a module
+	scopeDetached                  // standalone serialized function bytecode (e.g. hot closure on tier-up)
 )
 
 // Function flag bits (JS_WriteFunctionTag, bc_set_flags order).
@@ -369,6 +370,10 @@ func (r *reader) checkClosureVar(start int, cv *ClosureVar, parent *Func, scope 
 	switch {
 	case scope == scopeModule:
 		if cv.Type == ClosureModuleDecl || cv.Type == ClosureModuleImport {
+			return nil
+		}
+	case scope == scopeDetached:
+		if cv.Type <= ClosureGlobalRef || cv.Type == ClosureModuleDecl || cv.Type == ClosureModuleImport {
 			return nil
 		}
 	case scope == scopeScript:

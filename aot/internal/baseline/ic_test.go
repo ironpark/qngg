@@ -343,3 +343,79 @@ func TestPropICAndEqFastPathsParity(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipPreorderAndPhase4ABI(t *testing.T) {
+	t.Parallel()
+
+	// Verify ParseABI handles 82-field Phase 4 ABI payload cleanly.
+	toU32 := func(v int32) uint32 { return uint32(v) }
+	raw := make([]uint32, 82)
+	raw[0] = 1
+	raw[4] = 8
+	raw[5] = toU32(TagFirst)
+	raw[6] = toU32(TagSymbol)
+	raw[7] = toU32(TagString)
+	raw[8] = toU32(TagStringRope)
+	raw[9] = toU32(TagObject)
+	raw[10] = toU32(TagInt)
+	raw[11] = toU32(TagBool)
+	raw[12] = toU32(TagNull)
+	raw[13] = toU32(TagUndefined)
+	raw[14] = toU32(TagUninitialized)
+	raw[15] = toU32(TagCatchOffset)
+	raw[16] = toU32(TagException)
+	raw[17] = toU32(TagShortBigInt)
+	raw[18] = toU32(TagFloat64)
+	raw[19] = uint32(Float64TagAddend)
+	raw[35] = 24
+	raw[38] = 8
+	raw[44] = 12
+	raw[77] = 40
+	raw[78] = 20
+	raw[79] = 30
+	raw[80] = 4
+	raw[81] = 28
+
+	abi, err := ParseABI(raw)
+	if err != nil {
+		t.Fatalf("ParseABI(82): %v", err)
+	}
+
+	if abi.OffStackFrameIsCtorByte != 30 || abi.MaskStackFrameIsCtor != 4 || abi.OffArrayBufferMaxByteLen != 28 {
+		t.Fatalf("Phase 4 ABI fields mismatch: %+v", abi)
+	}
+
+	// Verify Options.SkipPreorder skips already-bound functions without reporting them as Skipped.
+	rt, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatalf("qngg.New: %v", err)
+	}
+	defer rt.Close()
+
+	bc, err := rt.Compile("skip.js", `function a() { return 1; } function b() { return 2; }`)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+
+	out, err := Compile(file, DefaultABI(), Options{
+		EnableArrayFastPath: true,
+		EnableICFastPath:    true,
+		SkipPreorder:        map[int]bool{0: true, 1: true},
+	})
+	if err != nil {
+		t.Fatalf("Compile(SkipPreorder): %v", err)
+	}
+
+	if len(out.Funcs) != 1 || out.Funcs[0].PreorderIndex != 2 {
+		t.Fatalf("expected only PreorderIndex 2 compiled, got %+v", out.Funcs)
+	}
+
+	if len(out.Skipped) != 0 {
+		t.Fatalf("SkipPreorder entries should not appear in Skipped, got %+v", out.Skipped)
+	}
+}

@@ -156,6 +156,10 @@ func (e *funcEmitter) blockType(tail bool) byte {
 
 // body emits the function body.
 func (e *funcEmitter) body() error {
+	if e.m.shared && e.m.recursive[e.f.Index] {
+		e.emitSharedRecursionPrologue()
+	}
+
 	s := e.cfg
 	if !s.selfTail {
 		return e.doTree(0, true)
@@ -168,6 +172,10 @@ func (e *funcEmitter) body() error {
 
 	e.c.structured(opLoop, e.blockType(true))
 	e.push(frameSelf, -1)
+
+	if e.m.shared && !e.m.disableInterrupts {
+		e.emitSharedInterruptCheck()
+	}
 
 	if s.selfReset {
 		e.c.localGet(s.selfHP)
@@ -217,6 +225,10 @@ func (e *funcEmitter) doTree(x int, tail bool) error {
 
 	e.c.structured(opLoop, e.blockType(tail))
 	e.push(frameLoop, x)
+
+	if e.m.shared && !e.m.disableInterrupts {
+		e.emitSharedInterruptCheck()
+	}
 
 	if hp != noLocal {
 		e.c.localGet(hp)
@@ -268,6 +280,10 @@ func (e *funcEmitter) nodeWithin(x int, ys []int, tail bool) error {
 	case ir.TermBranch:
 		return e.branch(b, tail)
 	case ir.TermReturn:
+		if e.m.shared && e.m.recursive[e.f.Index] && !e.m.disableStackCheck {
+			e.emitSharedRecursionDec()
+		}
+
 		if v := b.Term.Value; v != nil {
 			e.get(v)
 		}
@@ -276,7 +292,7 @@ func (e *funcEmitter) nodeWithin(x int, ys []int, tail bool) error {
 	case ir.TermTailCall:
 		return e.tailCall(b)
 	case ir.TermBail:
-		e.c.bail(int32(b.Term.Bail))
+		e.emitBail(int32(b.Term.Bail))
 	default:
 		return fmt.Errorf("%w: b%d terminator kind %d", errUnsupported, x, b.Term.Kind)
 	}
@@ -446,6 +462,16 @@ func (e *funcEmitter) tailCall(b *ir.Block) error {
 		e.c.br(d)
 
 		return nil
+	}
+
+	if e.m.shared {
+		if !e.m.disableInterrupts {
+			e.emitSharedInterruptCheck()
+		}
+
+		if e.m.recursive[e.f.Index] && !e.m.disableStackCheck {
+			e.emitSharedRecursionDec()
+		}
 	}
 
 	e.args(t.Args)

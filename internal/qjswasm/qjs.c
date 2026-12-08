@@ -163,6 +163,7 @@ void QJS_Configure(
 void QJS_PrepareSnapshot(QJSRuntime *qjs)
 {
   qjs->interrupt_flag = 0;
+  QJS_SetTierUpThreshold(qjs->context, 0);
   JS_RunGC(qjs->runtime);
   QJS_UnbindAllAOT(qjs->context);
   fflush(NULL);

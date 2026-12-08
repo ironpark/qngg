@@ -26,11 +26,13 @@ func TestAOTBridgeABIOffsets(t *testing.T) {
 
 	assert.Equal(t, uint32(aotbridge.ABIVersion), abi1.Version)
 	assert.Equal(t, uint32(len(abi1.Raw)), abi1.FieldCount)
-	assert.GreaterOrEqual(t, abi1.FieldCount, uint32(79))
+	assert.GreaterOrEqual(t, abi1.FieldCount, uint32(82))
 	assert.NotZero(t, abi1.Hash)
 	assert.Equal(t, aotbridge.ComputeABIHash(abi1.Raw), abi1.Hash)
 	assert.NotZero(t, abi1.RuntimeCurStackFrame)
 	assert.NotZero(t, abi1.StackFrameCurPC)
+	assert.NotZero(t, abi1.StackFrameIsCtorMask)
+	assert.NotZero(t, abi1.ArrayBufferMaxByteLen)
 
 	assert.Equal(t, uint32(8), abi1.JSValueSize)
 	assert.Equal(t, int32(-9), abi1.TagFirst)
@@ -1026,6 +1028,267 @@ func buildPhase0IndirectDriverModule() []byte {
 		0x0b, // end func
 	}
 
+	codeSec := wasmVec(wasmSized(body))
+
+	var out []byte
+	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	out = wasmSection(out, 1, typeSec)
+	out = wasmSection(out, 2, importSec)
+	out = wasmSection(out, 3, funcSec)
+	out = wasmSection(out, 7, exportSec)
+	out = wasmSection(out, 10, codeSec)
+
+	return out
+}
+
+func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	rt, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+
+	// Default threshold is 0 (disabled).
+	thr, err := host.Loader().TierUpThreshold()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0), thr)
+
+	// Threshold 0xFFFF is clamped to 0xFFFE in C.
+	noopHandler := func(_ []byte, existing []uint32) ([]uint32, []uint32) {
+		return make([]uint32, len(existing)), make([]uint32, len(existing))
+	}
+	require.NoError(t, host.Loader().SetTierUp(0xFFFF, noopHandler))
+
+	thr, err = host.Loader().TierUpThreshold()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0xFFFE), thr)
+
+	// Define add with sentinel +1000000 in JS body: calls 1..4 run interpreted,
+	// call 5 triggers env.jsHostTierUp, installs buildPhase0PoCModule().add
+	// synchronously inside the host callback, and dispatches it immediately.
+	v, err := rt.Eval(ctx, "tierup.js", `
+		function add(a, b) { return a + b + 1000000; }
+		function declined(x) { return x * 3 + 1; }
+	`)
+	require.NoError(t, err)
+	v.Free()
+
+	var (
+		tierUpCalls int
+		tierUpMod   *wasmtime.Module
+		tierUpSlots []uint32
+		tierUpGen   uint64
+	)
+
+	defer func() {
+		if tierUpMod != nil {
+			tierUpMod.Close()
+		}
+	}()
+
+	require.NoError(t, host.Loader().SetTierUp(5, func(bc []byte, existing []uint32) ([]uint32, []uint32) {
+		tierUpCalls++
+		if len(bc) == 0 || len(existing) == 0 {
+			return nil, nil
+		}
+
+		mod, cerr := host.CompileModule(buildPhase0PoCModule())
+		if cerr != nil {
+			return nil, nil
+		}
+
+		inst, ierr := host.Instantiate(mod)
+		if ierr != nil {
+			mod.Close()
+
+			return nil, nil
+		}
+
+		fn := inst.GetFunc(host.Store(), "add")
+		if fn == nil {
+			mod.Close()
+
+			return nil, nil
+		}
+
+		slots, gen, serr := host.Table().InstallFuncs([]*wasmtime.Func{fn})
+		if serr != nil {
+			mod.Close()
+
+			return nil, nil
+		}
+
+		tierUpMod = mod
+		tierUpSlots = slots
+		tierUpGen = gen
+
+		out := make([]uint32, len(existing))
+		out[0] = slots[0]
+
+		return out, make([]uint32, len(existing))
+	}))
+
+	// Calls 1..4 stay on QuickJS interpreter (+1000000 sentinel).
+	for i := 1; i <= 4; i++ {
+		got, err := rt.EvalAs[int64](ctx, "cold.js", `add(20, 22)`)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1_000_042), got, "call %d should remain interpreted", i)
+		assert.Equal(t, 0, tierUpCalls)
+	}
+
+	// Call 5 hits threshold=5, compiles synchronously inside jsHostTierUp, and
+	// runs compiled Wasm add immediately (returning 42 instead of 1000042).
+	got5, err := rt.EvalAs[int64](ctx, "hot5.js", `add(20, 22)`)
+	require.NoError(t, err)
+	assert.Equal(t, int64(42), got5)
+	assert.Equal(t, 1, tierUpCalls)
+	require.Len(t, tierUpSlots, 1)
+
+	active, err := host.Binder().ActiveCount()
+	require.NoError(t, err)
+	assert.Equal(t, 1, active)
+
+	// Subsequent calls stay compiled without re-invoking jsHostTierUp.
+	got6, err := rt.EvalAs[int64](ctx, "hot6.js", `add(10, 5)`)
+	require.NoError(t, err)
+	assert.Equal(t, int64(15), got6)
+	assert.Equal(t, 1, tierUpCalls)
+
+	// Test JS_UNINITIALIZED fallthrough: bind a Wasm JSAOTFunc returning
+	// JS_UNINITIALIZED (0x00000004_00000000) to `declined` and verify QuickJS
+	// seamlessly falls through to the interpreter.
+	declineMod, err := host.CompileModule(buildPhase4DeclineModule())
+	require.NoError(t, err)
+	defer declineMod.Close()
+
+	declineInst, err := host.Instantiate(declineMod)
+	require.NoError(t, err)
+
+	declineFn := declineInst.GetFunc(host.Store(), "decline")
+	require.NotNil(t, declineFn)
+
+	dSlots, dGen, err := host.Table().InstallFuncs([]*wasmtime.Func{declineFn})
+	require.NoError(t, err)
+	defer host.Table().FreeSlots(dSlots, dGen)
+
+	declinedJS, err := rt.Get("declined")
+	require.NoError(t, err)
+	defer declinedJS.Free()
+
+	require.NoError(t, host.Binder().BindValue(declinedJS, dSlots[0], 0))
+
+	gotDeclined, err := rt.EvalAs[int64](ctx, "decline.js", `declined(7)`)
+	require.NoError(t, err)
+	assert.Equal(t, int64(22), gotDeclined)
+
+	// Test EnsureModule companion linking (idempotent registration + cross-module call).
+	compMod, err := host.CompileModule(buildCompanionModule())
+	require.NoError(t, err)
+	defer compMod.Close()
+
+	require.NoError(t, host.Loader().EnsureModule("companion", compMod))
+	require.NoError(t, host.Loader().EnsureModule("companion", compMod))
+
+	callerMod, err := host.CompileModule(buildCompanionCallerModule())
+	require.NoError(t, err)
+	defer callerMod.Close()
+
+	callerInst, err := host.Instantiate(callerMod)
+	require.NoError(t, err)
+
+	callFn := callerInst.GetFunc(host.Store(), "call_companion")
+	require.NotNil(t, callFn)
+
+	res, err := callFn.Call(host.Store(), int32(21))
+	require.NoError(t, err)
+	assert.Equal(t, int32(42), res)
+
+	// Snapshot clears AOT slots and zeroes aot_tierup_threshold.
+	snap, err := rt.Snapshot()
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+
+	thr, err = host.Loader().TierUpThreshold()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0), thr)
+
+	active, err = host.Binder().ActiveCount()
+	require.NoError(t, err)
+	assert.Equal(t, 0, active)
+
+	// After snapshot, add runs interpreted again.
+	gotAfterSnap, err := rt.EvalAs[int64](ctx, "after_snap.js", `add(1, 2)`)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1_000_003), gotAfterSnap)
+
+	// FreeSlots with stale generation is a safe no-op.
+	host.Table().FreeSlots(tierUpSlots, tierUpGen)
+}
+
+// buildPhase4DeclineModule emits a JSAOTFunc returning JS_UNINITIALIZED
+// (tag 4 << 32) so JS_CallInternal falls through to the interpreter.
+func buildPhase4DeclineModule() []byte {
+	const (
+		tI32 byte = 0x7f
+		tI64 byte = 0x7e
+	)
+
+	typeSec := wasmVec([]byte{0x60, 6, tI32, tI64, tI64, tI32, tI32, tI32, 1, tI64})
+	funcSec := []byte{1, 0}
+	exportSec := wasmVec(append(wasmName("decline"), 0x00, 0x00))
+
+	body := []byte{0, 0x42}
+	body = appendSLEB64(body, int64(4)<<32)
+	body = append(body, 0x0b)
+
+	codeSec := wasmVec(wasmSized(body))
+
+	var out []byte
+	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	out = wasmSection(out, 1, typeSec)
+	out = wasmSection(out, 3, funcSec)
+	out = wasmSection(out, 7, exportSec)
+	out = wasmSection(out, 10, codeSec)
+
+	return out
+}
+
+// buildCompanionModule exports "double": (i32) -> (i32).
+func buildCompanionModule() []byte {
+	const tI32 byte = 0x7f
+
+	typeSec := wasmVec([]byte{0x60, 1, tI32, 1, tI32})
+	funcSec := []byte{1, 0}
+	exportSec := wasmVec(append(wasmName("double"), 0x00, 0x00))
+	body := []byte{0, 0x20, 0, 0x20, 0, 0x6a, 0x0b} // local.get 0; local.get 0; i32.add
+	codeSec := wasmVec(wasmSized(body))
+
+	var out []byte
+	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	out = wasmSection(out, 1, typeSec)
+	out = wasmSection(out, 3, funcSec)
+	out = wasmSection(out, 7, exportSec)
+	out = wasmSection(out, 10, codeSec)
+
+	return out
+}
+
+// buildCompanionCallerModule imports "companion"."double" and exports "call_companion".
+func buildCompanionCallerModule() []byte {
+	const tI32 byte = 0x7f
+
+	typeSec := wasmVec([]byte{0x60, 1, tI32, 1, tI32})
+	imp := append(wasmName("companion"), wasmName("double")...)
+	imp = append(imp, 0x00, 0x00)
+	importSec := wasmVec(imp)
+	funcSec := []byte{1, 0}
+	exportSec := wasmVec(append(wasmName("call_companion"), 0x00, 0x01))
+	body := []byte{0, 0x20, 0, 0x10, 0, 0x0b} // local.get 0; call 0
 	codeSec := wasmVec(wasmSized(body))
 
 	var out []byte

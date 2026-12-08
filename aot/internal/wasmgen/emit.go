@@ -16,6 +16,15 @@ type moduleEmitter struct {
 
 	hostUsed  []bool // by Hosts index
 	allocUsed bool
+
+	// Shared-memory Tier 2 mode (EmitShared only; all zero for standard Emit).
+	shared            bool
+	disableInterrupts bool
+	disableStackCheck bool
+	recursive         []bool // Funcs[i] participates in a non-self-tail recursion cycle
+	funcCanBail       []bool // Funcs[i] may set $bail != 0 (deopt or interrupt)
+	needRecDepth      bool
+	needPollInt       bool
 }
 
 func emit(mod *ir.Module) (*Output, error) {

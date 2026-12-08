@@ -109,6 +109,8 @@ const (
 	xWriteBytecode
 	xEvalFunction
 	xEvalLoaded
+	xSetTierUpThreshold
+	xGetTierUpThreshold
 
 	numExports
 )
@@ -212,6 +214,8 @@ var exportNames = [numExports]string{
 	xWriteBytecode:         "QJS_WriteBytecode",
 	xEvalFunction:          "JS_EvalFunction",
 	xEvalLoaded:            "QJS_EvalLoaded",
+	xSetTierUpThreshold:    "QJS_SetTierUpThreshold",
+	xGetTierUpThreshold:    "QJS_GetTierUpThreshold",
 }
 
 func (x export) String() string { return exportNames[x] }

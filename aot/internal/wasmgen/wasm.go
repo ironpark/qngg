@@ -58,6 +58,7 @@ const (
 	opGlobalSet byte = 0x24
 
 	opI32Load    byte = 0x28
+	opI64Load    byte = 0x29
 	opF32Load    byte = 0x2a
 	opF64Load    byte = 0x2b
 	opI32Load8S  byte = 0x2c
@@ -79,12 +80,17 @@ const (
 	opI32Eqz byte = 0x45
 	opI32Eq  byte = 0x46
 	opI32Ne  byte = 0x47
+	opI32LtS byte = 0x48
 	opI32LtU byte = 0x49
 	opI32GtS byte = 0x4a
+	opI32GtU byte = 0x4b
+	opI32GeS byte = 0x4e
 	opI64Eqz byte = 0x50
 	opI64Eq  byte = 0x51
+	opI64Ne  byte = 0x52
 	opI64LtU byte = 0x54
 	opI64GtU byte = 0x56
+	opI64GeU byte = 0x58
 	opI64GeS byte = 0x59
 
 	opF64Eq byte = 0x61
@@ -143,6 +149,7 @@ const (
 
 // 0xfc-prefixed sub-opcodes.
 const (
+	fcI32TruncSatF64S uint32 = 2
 	fcI32TruncSatF64U uint32 = 3
 	fcI64TruncSatF64S uint32 = 6
 	fcI64TruncSatF64U uint32 = 7
@@ -172,9 +179,10 @@ type funcRef struct {
 type refKind uint8
 
 const (
-	refHost  refKind = iota + 1 // an imported Host
-	refFunc                     // a compiled ir.Func
-	refAlloc                    // the internal arena allocator
+	refHost    refKind = iota + 1 // an imported Host
+	refFunc                       // a compiled ir.Func
+	refAlloc                      // the internal arena allocator
+	refPollInt                    // "qjs"."qjs_rt_poll_interrupt" in shared mode
 )
 
 // fixup is a function index still to be encoded at offset at of a body.
@@ -207,6 +215,8 @@ func (c *code) i64Const(v int64) {
 	c.b = appendSLEB(c.b, v)
 }
 
+func (c *code) u64Const(v uint64) { c.i64Const(int64(v)) }
+
 func (c *code) f64Const(v float64) {
 	c.op(opF64Const)
 	c.b = binary.LittleEndian.AppendUint64(c.b, math.Float64bits(v))
@@ -230,6 +240,13 @@ func (c *code) mem(o byte, align uint32) {
 	c.op(o)
 	c.u32(align)
 	c.u32(0)
+}
+
+// memOff emits a load or store with alignment 2^align and byte offset off.
+func (c *code) memOff(o byte, align, off uint32) {
+	c.op(o)
+	c.u32(align)
+	c.u32(off)
 }
 
 // call emits op (call or return_call) to ref.
@@ -370,8 +387,10 @@ func (w *moduleWriter) bytes(index func(funcRef) uint32, exportIndex func(FuncEx
 	return appendSection(out, secCode, w.codeSection(index))
 }
 
-func (w *moduleWriter) typeSection() []byte {
-	return vector(w.types, func(dst []byte, t FuncSig) []byte {
+func (w *moduleWriter) typeSection() []byte { return encodeTypeSection(w.types) }
+
+func encodeTypeSection(types []FuncSig) []byte {
+	return vector(types, func(dst []byte, t FuncSig) []byte {
 		dst = append(dst, 0x60)
 		dst = vector2(dst, t.Params, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
 
@@ -416,9 +435,13 @@ func (w *moduleWriter) exportSection(exportIndex func(FuncExport) uint32, enter 
 }
 
 func (w *moduleWriter) codeSection(index func(funcRef) uint32) []byte {
-	sec := appendULEB(nil, uint64(len(w.funcs)))
+	return encodeCodeSection(w.funcs, index)
+}
 
-	for _, f := range w.funcs {
+func encodeCodeSection(funcs []moduleFunc, index func(funcRef) uint32) []byte {
+	sec := appendULEB(nil, uint64(len(funcs)))
+
+	for _, f := range funcs {
 		decls := runs(f.locals)
 		body := appendULEB(nil, uint64(len(decls)))
 

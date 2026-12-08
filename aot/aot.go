@@ -266,11 +266,14 @@ type Module struct {
 	esModule      bool
 	cacheHit      bool
 	interruptible bool
+	strictTrans   bool
+	limits        CompileLimits
 
-	mu     sync.Mutex
-	closed bool
-	refs   int              // the Module itself plus every open Instance
-	native *wasmtime.Module // closed when refs drops to zero
+	mu       sync.Mutex
+	closed   bool
+	refs     int              // the Module itself plus every open Instance
+	native   *wasmtime.Module // closed when refs drops to zero
+	bytecode []byte           // compact QuickJS bytecode for on-demand SharedMemory bind; cleared on Close
 }
 
 // Compile compiles src with rt.Compile and translates every supported
@@ -351,6 +354,9 @@ func CompileBytecode(bytecode []byte, cfg Config) (*Module, error) {
 	m.manifest = out.Manifest
 	m.cacheHit = hit
 	m.native = native
+	m.bytecode = slices.Clone(bytecode)
+	m.strictTrans = cfg.StrictTranscendentals
+	m.limits = cfg.Limits
 
 	return m, nil
 }
@@ -498,6 +504,7 @@ func (m *Module) Close() error {
 	}
 
 	m.closed = true
+	m.bytecode = nil
 	m.releaseLocked()
 
 	return nil
@@ -691,6 +698,31 @@ func engineFor(key engineKey) (*engineEntry, error) {
 	engines[key] = e
 
 	return e, nil
+}
+
+var (
+	sharedLibmMu sync.Mutex
+	sharedLibm   = map[*wasmtime.Engine]*wasmtime.Module{}
+)
+
+// libmForEngine compiles and caches libm.wasm once per Wasmtime engine so
+// shared-memory Tier 2 bindings can link "libm" into qngg.Runtime's store.
+func libmForEngine(engine *wasmtime.Engine) (*wasmtime.Module, error) {
+	sharedLibmMu.Lock()
+	defer sharedLibmMu.Unlock()
+
+	if lm, ok := sharedLibm[engine]; ok {
+		return lm, nil
+	}
+
+	lm, err := compileLibm(engine)
+	if err != nil {
+		return nil, err
+	}
+
+	sharedLibm[engine] = lm
+
+	return lm, nil
 }
 
 var errLibmExport = errors.New("libm.wasm does not export it with its signature")

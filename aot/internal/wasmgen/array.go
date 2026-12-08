@@ -132,7 +132,7 @@ func (e *funcEmitter) load(v *ir.Value) {
 
 	switch kind := e.index(a, i); kind {
 	case indexNaN:
-		e.c.bail(int32(ir.BailOutOfBounds))
+		e.emitBail(int32(ir.BailOutOfBounds))
 	case indexInvalid:
 		e.outOfBounds(v, kind)
 	default:
@@ -166,7 +166,7 @@ func (e *funcEmitter) validLoad(v *ir.Value, kind indexKind) {
 // pushes NaN unless the (dynamic) index is NaN, which bails in either mode.
 func (e *funcEmitter) outOfBounds(v *ir.Value, kind indexKind) {
 	if v.OOB == ir.OOBBail {
-		e.c.bail(int32(ir.BailOutOfBounds))
+		e.emitBail(int32(ir.BailOutOfBounds))
 
 		return
 	}
@@ -186,7 +186,7 @@ func (e *funcEmitter) bailIfNaN(i *ir.Value) {
 	e.get(i)
 	e.c.op(opF64Ne)
 	e.c.structured(opIf, tVoid)
-	e.c.bail(int32(ir.BailOutOfBounds))
+	e.emitBail(int32(ir.BailOutOfBounds))
 	e.c.end()
 }
 
@@ -199,7 +199,7 @@ func (e *funcEmitter) store(v *ir.Value) {
 
 	switch kind {
 	case indexNaN:
-		e.c.bail(int32(ir.BailOutOfBounds))
+		e.emitBail(int32(ir.BailOutOfBounds))
 
 		return
 	case indexInvalid:

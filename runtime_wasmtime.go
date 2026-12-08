@@ -49,6 +49,7 @@ type proxyFuncTypes struct {
 	pending    *wasmtime.FuncType
 	transform  *wasmtime.FuncType
 	loadModule *wasmtime.FuncType
+	tierUp     *wasmtime.FuncType
 }
 
 var (
@@ -108,6 +109,7 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 			pending:    wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
 			transform:  wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
 			loadModule: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i64}),
+			tierUp:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
 		}
 	}
 
@@ -483,6 +485,29 @@ func (r *Runtime) defineProxy() error {
 
 	if err := r.linker.FuncNewUnchecked("env", "jsHostLoadModule", tys.loadModule, loadModule); err != nil {
 		return fmt.Errorf("failed to define jsHostLoadModule: %w", err)
+	}
+
+	tierUp := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := weakRuntime.Value()
+		if rt == nil {
+			vals[0] = wasmtime.ValRawI32(0)
+
+			return nil
+		}
+
+		n := rt.handleTierUp(
+			caller,
+			uint32(vals[0].I32()), uint32(vals[1].I32()),
+			uint32(vals[2].I32()), uint32(vals[3].I32()),
+			uint32(vals[4].I32()),
+		)
+		vals[0] = wasmtime.ValRawI32(n)
+
+		return nil
+	}
+
+	if err := r.linker.FuncNewUnchecked("env", "jsHostTierUp", tys.tierUp, tierUp); err != nil {
+		return fmt.Errorf("failed to define jsHostTierUp: %w", err)
 	}
 
 	return nil

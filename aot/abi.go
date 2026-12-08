@@ -372,7 +372,7 @@ func loadModule(
 
 	mod, err = wasmtime.NewModule(eng, wasm)
 	if err != nil {
-		return nil, false, &InternalError{Stage: "wasmtime", Cause: err}
+		return nil, false, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
 
 	if err := checkModuleABI(mod, m); err != nil {

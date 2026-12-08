@@ -22,9 +22,15 @@ func (m *wasmMemory) Size() uint32 {
 // view returns the `size` bytes of linear memory at `addr`, backed by the
 // memory itself, or false if the range is out of bounds.
 func (m *wasmMemory) view(addr, size uint32) ([]byte, bool) {
+	return m.viewStore(m.store, addr, size)
+}
+
+// viewStore is view using store (such as a *wasmtime.Caller during a host
+// callback) if the cached linear memory slice needs refreshing after growth.
+func (m *wasmMemory) viewStore(store wasmtime.Storelike, addr, size uint32) ([]byte, bool) {
 	end := uint64(addr) + uint64(size)
 	if end > uint64(len(m.data)) {
-		m.data = m.mem.UnsafeData(m.store)
+		m.data = m.mem.UnsafeData(store)
 		if end > uint64(len(m.data)) {
 			return nil, false
 		}

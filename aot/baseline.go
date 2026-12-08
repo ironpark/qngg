@@ -16,6 +16,7 @@ import (
 const (
 	baselineStage    = "baseline"
 	instantiateStage = "instantiate"
+	wasmtimeStage    = "wasmtime"
 )
 
 // BaselineConfig configures general-purpose shared-memory Baseline AOT
@@ -373,7 +374,7 @@ func compileAndBindBaseline(
 
 	mod, err := host.CompileModule(out.Wasm)
 	if err != nil {
-		return nil, &InternalError{Stage: "wasmtime", Cause: err}
+		return nil, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
 
 	inst, err := host.Instantiate(mod)

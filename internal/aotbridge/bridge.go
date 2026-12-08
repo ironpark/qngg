@@ -131,9 +131,12 @@ type ABIOffsets struct {
 	RuntimeCurrentException uint32
 	RuntimeCurStackFrame    uint32
 	StackFrameCurPC         uint32
+	StackFrameIsCtorOff     uint32
+	StackFrameIsCtorMask    uint32
 	TypedArrayBuffer        uint32
 	ArrayBufferDetached     uint32
 	ArrayBufferImmutable    uint32
+	ArrayBufferMaxByteLen   uint32
 	PropICSize              uint32
 	RefcountNegOffset       uint32
 
@@ -291,6 +294,12 @@ func ParseABIOffsets(raw []uint32) (ABIOffsets, error) {
 		out.StackFrameCurPC = raw[abiStackFrameCurPC]
 	}
 
+	if len(raw) > abiArrayBufferMaxByteLen {
+		out.StackFrameIsCtorOff = raw[abiStackFrameIsCtorOff]
+		out.StackFrameIsCtorMask = raw[abiStackFrameIsCtorMask]
+		out.ArrayBufferMaxByteLen = raw[abiArrayBufferMaxByteLen]
+	}
+
 	return out, nil
 }
 
@@ -375,9 +384,12 @@ const (
 
 	abiFieldCount
 
-	// Optional Phase 1+ trailing fields (present when len(raw) >= 79).
-	abiRuntimeCurStackFrame = 77
-	abiStackFrameCurPC      = 78
+	// Optional Phase 1+ / Phase 4+ trailing fields.
+	abiRuntimeCurStackFrame  = 77
+	abiStackFrameCurPC       = 78
+	abiStackFrameIsCtorOff   = 79
+	abiStackFrameIsCtorMask  = 80
+	abiArrayBufferMaxByteLen = 81
 )
 
 // Host exposes a qngg.Runtime's shared-memory Wasmtime store, indirect
@@ -389,9 +401,10 @@ type Host interface {
 	// Modules compiled on this engine can be instantiated in Store and cached
 	// across runtimes sharing the same interruption configuration.
 	Engine() *wasmtime.Engine
-	// Store returns the Wasmtime Store hosting qjs.wasm and same-store AOT
-	// modules.
-	Store() *wasmtime.Store
+	// Store returns the Wasmtime Storelike hosting qjs.wasm and same-store AOT
+	// modules (the active *wasmtime.Caller during synchronous host callbacks,
+	// or the runtime's *wasmtime.Store otherwise).
+	Store() wasmtime.Storelike
 	// Interruptible reports whether the runtime's Engine has epoch
 	// interruption enabled (Config.StrictInterruption).
 	Interruptible() bool
@@ -430,8 +443,21 @@ const (
 	ScriptTopLevelAwait
 )
 
+// TierUpHandler compiles a hot serialized JSFunctionBytecode subtree
+// synchronously when JS_CallInternal hits the runtime's call_count threshold.
+//
+// The handler runs inside a Wasmtime host import callback and MUST NOT call
+// back into qjs.wasm exports (only Host.CompileModule, Host.Instantiate,
+// Host.Store, and Host.Table() are safe). existingSlots[i] is non-zero if
+// preorder function i already has an aot_slot. The returned newSlots and
+// icCounts (indexed by preorder function index) tell qjs.wasm which newly
+// compiled slots to bind.
+type TierUpHandler func(bc []byte, existingSlots []uint32) (newSlots, icCounts []uint32)
+
 // Loader compiles or reads QuickJS scripts and modules into un-evaluated
-// LoadedScript handles so AOT slots can be bound before execution.
+// LoadedScript handles so AOT slots can be bound before execution, configures
+// automatic hot-function tier-up, and links companion modules (such as libm)
+// into the runtime's AOT linker.
 type Loader interface {
 	// CompileAndLoad compiles src under name without running it.
 	CompileAndLoad(ctx context.Context, name, src string, flags ScriptFlags) (LoadedScript, error)
@@ -439,6 +465,21 @@ type Loader interface {
 	CompileAndLoadFile(ctx context.Context, path string, flags ScriptFlags) (LoadedScript, error)
 	// LoadBytecode reads serialized QuickJS bytecode without running it.
 	LoadBytecode(ctx context.Context, bytecode []byte) (LoadedScript, error)
+
+	// SetTierUp sets QuickJS's hot-function call_count threshold (0 disables
+	// automatic tier-up) and registers handler for env.jsHostTierUp.
+	SetTierUp(threshold uint16, handler TierUpHandler) error
+	// TierUpThreshold returns the runtime's current automatic tier-up threshold.
+	TierUpThreshold() (uint16, error)
+	// EnsureModule instantiates mod once per runtime in Store and defines its
+	// exports under moduleName (for example "libm") in the AOT linker.
+	EnsureModule(moduleName string, mod *wasmtime.Module) error
+	// DisableInterruption reports whether Config.DisableInterruption is set on
+	// the owning runtime.
+	DisableInterruption() bool
+	// InterruptFlagAddr returns the wasm linear-memory address of
+	// QJSRuntime.interrupt_flag for fast shared-memory loop interruption checks.
+	InterruptFlagAddr() uint32
 }
 
 // LoadedScript holds an un-evaluated QuickJS bytecode object

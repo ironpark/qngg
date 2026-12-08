@@ -75,6 +75,8 @@ uint32_t QJS_GetInterruptCounter(QJSRuntime *qjs);
 int *JS_GetInterruptCounter(JSContext *ctx);
 bool JS_IsAsyncFunctionBytecode(JSValueConst val);
 uint32_t QJS_UnbindAllAOT(JSContext *ctx);
+void QJS_SetTierUpThreshold(JSContext *ctx, uint32_t threshold);
+uint32_t QJS_GetTierUpThreshold(JSContext *ctx);
 void QJS_Flush(void);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes);

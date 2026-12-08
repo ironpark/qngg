@@ -33,15 +33,18 @@ func resolveAOTHost(v any) (aotbridge.Host, error) {
 // aotState tracks a Runtime's dynamic __indirect_function_table slot allocator
 // and cached QJS_GetABIOffsets metadata.
 type aotState struct {
-	table     *wasmtime.Table
-	baseSlot  uint32 // initial qjs.wasm table size; never overwritten
-	grownEnd  uint32 // current table size (>= baseSlot)
-	nextSlot  uint32 // bump cursor in [baseSlot, grownEnd]
-	freeSlots []uint32
-	live      []bool // indexed by slot - baseSlot; prevents double-free
-	allocated int
-	cap       int
-	gen       uint64 // monotonic generation, bumped on Snapshot/Restore
+	table         *wasmtime.Table
+	activeCaller  *wasmtime.Caller // non-nil only inside env.jsHostTierUp
+	tierUpHandler aotbridge.TierUpHandler
+	definedMods   map[string]bool
+	baseSlot      uint32 // initial qjs.wasm table size; never overwritten
+	grownEnd      uint32 // current table size (>= baseSlot)
+	nextSlot      uint32 // bump cursor in [baseSlot, grownEnd]
+	freeSlots     []uint32
+	live          []bool // indexed by slot - baseSlot; prevents double-free
+	allocated     int
+	cap           int
+	gen           uint64 // monotonic generation, bumped on Snapshot/Restore
 
 	abiLoaded bool
 	abi       aotbridge.ABIOffsets
@@ -49,6 +52,9 @@ type aotState struct {
 
 func (s *aotState) clearOnRelease() {
 	s.table = nil
+	s.activeCaller = nil
+	s.tierUpHandler = nil
+	s.definedMods = nil
 	s.baseSlot = 0
 	s.grownEnd = 0
 	s.nextSlot = 0
@@ -60,10 +66,22 @@ func (s *aotState) clearOnRelease() {
 	s.gen++
 }
 
+func (r *Runtime) storelike() wasmtime.Storelike {
+	if r.aot.activeCaller != nil {
+		return r.aot.activeCaller
+	}
+
+	if r.store == nil {
+		return nil
+	}
+
+	return r.store
+}
+
 // resetAOTSlots nulls every dynamically installed __indirect_function_table
-// entry, resets the slot allocator so existing table capacity is reused, and
-// bumps the generation counter. Called on Snapshot (after QJS_PrepareSnapshot)
-// and on Restore.
+// entry, resets the slot allocator so existing table capacity is reused,
+// detaches any active tier-up callback, and bumps the generation counter.
+// Called on Snapshot (after QJS_PrepareSnapshot) and on Restore.
 func (r *Runtime) resetAOTSlots() {
 	s := &r.aot
 	if s.table != nil && !r.closed && r.store != nil {
@@ -74,11 +92,81 @@ func (r *Runtime) resetAOTSlots() {
 		}
 	}
 
+	s.tierUpHandler = nil
 	s.nextSlot = s.baseSlot
 	s.freeSlots = s.freeSlots[:0]
 	clear(s.live)
 	s.allocated = 0
 	s.gen++
+}
+
+// handleTierUp services the env.jsHostTierUp host import synchronously from
+// inside JS_CallInternal without re-entering qjs.wasm.
+func (r *Runtime) handleTierUp(
+	caller *wasmtime.Caller, bcBuf, bcLen, slotsPtr, icCountsPtr, funcCount uint32,
+) int32 {
+	handler := r.aot.tierUpHandler
+	if handler == nil || bcLen == 0 || funcCount == 0 || r.mem == nil {
+		return 0
+	}
+
+	bcView, ok := r.mem.viewStore(caller, bcBuf, bcLen)
+	if !ok {
+		return -1
+	}
+
+	bcCopy := bytes.Clone(bcView)
+
+	tableBytes := funcCount * 4
+
+	slotsView, ok := r.mem.viewStore(caller, slotsPtr, tableBytes)
+	if !ok {
+		return -1
+	}
+
+	existing := make([]uint32, funcCount)
+	for i := range funcCount {
+		existing[i] = binary.LittleEndian.Uint32(slotsView[4*i:])
+	}
+
+	r.aot.activeCaller = caller
+	defer func() { r.aot.activeCaller = nil }()
+
+	newSlots, icCounts := handler(bcCopy, existing)
+
+	// Re-acquire linear memory slices after handler (in case anything grew).
+	slotsView, ok = r.mem.viewStore(caller, slotsPtr, tableBytes)
+	if !ok {
+		return -1
+	}
+
+	icView, ok := r.mem.viewStore(caller, icCountsPtr, tableBytes)
+	if !ok {
+		return -1
+	}
+
+	var bound int32
+
+	for i := range funcCount {
+		var slot, ic uint32
+
+		if int(i) < len(newSlots) {
+			slot = newSlots[i]
+		}
+
+		if int(i) < len(icCounts) {
+			ic = icCounts[i]
+		}
+
+		binary.LittleEndian.PutUint32(slotsView[4*i:], slot)
+		binary.LittleEndian.PutUint32(icView[4*i:], ic)
+
+		if slot != 0 && existing[i] == 0 {
+			bound++
+		}
+	}
+
+	return bound
 }
 
 func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
@@ -90,7 +178,9 @@ func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
 		return r.aot.table, nil
 	}
 
-	ext := r.instance.GetExport(r.store, aotbridge.IndirectTableExport)
+	st := r.storelike()
+
+	ext := r.instance.GetExport(st, aotbridge.IndirectTableExport)
 	if ext == nil {
 		return nil, aotbridge.ErrNotSupported
 	}
@@ -100,7 +190,7 @@ func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
 		return nil, aotbridge.ErrNotSupported
 	}
 
-	size := tbl.Size(r.store)
+	size := tbl.Size(st)
 	if size == 0 || size > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("%w: unexpected table size %d", aotbridge.ErrNotSupported, size)
 	}
@@ -124,7 +214,7 @@ func (r *Runtime) ensureAOTLinker() (*wasmtime.Linker, error) {
 	}
 
 	linker := wasmtime.NewLinker(r.engine)
-	if err := linker.DefineInstance(r.store, aotbridge.QJSImportModule, r.instance); err != nil {
+	if err := linker.DefineInstance(r.storelike(), aotbridge.QJSImportModule, r.instance); err != nil {
 		linker.Close()
 
 		return nil, fmt.Errorf("qngg: define %q instance for AOT linking: %w", aotbridge.QJSImportModule, err)
@@ -151,8 +241,8 @@ type aotHost struct {
 // Engine returns the Wasmtime engine backing the runtime.
 func (h aotHost) Engine() *wasmtime.Engine { return h.rt.engine }
 
-// Store returns the Wasmtime store backing the runtime.
-func (h aotHost) Store() *wasmtime.Store { return h.rt.store }
+// Store returns the active Wasmtime Storelike backing the runtime.
+func (h aotHost) Store() wasmtime.Storelike { return h.rt.storelike() }
 
 // Interruptible reports whether the runtime uses Wasmtime epoch interruption.
 func (h aotHost) Interruptible() bool { return h.rt.config.StrictInterruption }
@@ -233,7 +323,7 @@ func (h aotHost) Instantiate(mod *wasmtime.Module) (*wasmtime.Instance, error) {
 		return nil, err
 	}
 
-	inst, err := linker.Instantiate(h.rt.store, mod)
+	inst, err := linker.Instantiate(h.rt.storelike(), mod)
 	if err != nil {
 		return nil, fmt.Errorf("qngg: instantiate AOT module: %w", err)
 	}
@@ -325,8 +415,10 @@ func (t aotTable) InstallFuncs(funcs []*wasmtime.Func) ([]uint32, uint64, error)
 	fromBump := min(rem, availGrown)
 	needGrow := rem - fromBump
 
+	st := r.storelike()
+
 	if needGrow > 0 {
-		oldSize, err := tbl.Grow(r.store, uint64(needGrow), wasmtime.ValFuncref(nil))
+		oldSize, err := tbl.Grow(st, uint64(needGrow), wasmtime.ValFuncref(nil))
 		if err != nil {
 			return nil, 0, fmt.Errorf("qngg: grow indirect function table by %d: %w", needGrow, err)
 		}
@@ -347,10 +439,10 @@ func (t aotTable) InstallFuncs(funcs []*wasmtime.Func) ([]uint32, uint64, error)
 	}
 
 	for i, fn := range funcs {
-		if err := tbl.Set(r.store, uint64(slots[i]), wasmtime.ValFuncref(fn)); err != nil {
+		if err := tbl.Set(st, uint64(slots[i]), wasmtime.ValFuncref(fn)); err != nil {
 			nullRef := wasmtime.ValFuncref(nil)
 			for j := range i {
-				_ = tbl.Set(r.store, uint64(slots[j]), nullRef)
+				_ = tbl.Set(st, uint64(slots[j]), nullRef)
 			}
 
 			return nil, 0, fmt.Errorf("qngg: set indirect table slot %d: %w", slots[i], err)
@@ -384,6 +476,7 @@ func (t aotTable) FreeSlots(slots []uint32, gen uint64) {
 		return
 	}
 
+	st := r.storelike()
 	nullRef := wasmtime.ValFuncref(nil)
 
 	for _, slot := range slots {
@@ -396,7 +489,7 @@ func (t aotTable) FreeSlots(slots []uint32, gen uint64) {
 			continue
 		}
 
-		_ = s.table.Set(r.store, uint64(slot), nullRef)
+		_ = s.table.Set(st, uint64(slot), nullRef)
 		s.live[idx] = false
 		s.freeSlots = append(s.freeSlots, slot)
 		s.allocated--
@@ -718,6 +811,106 @@ func (l aotLoader) LoadBytecode(ctx context.Context, bytecode []byte) (aotbridge
 
 	return l.load(ctx, evalInput{name: bytecodeName, bytecode: bytecode}, jsEvalFlagCompileOnly)
 }
+
+// SetTierUp sets QuickJS's hot-function call_count threshold and host callback.
+func (l aotLoader) SetTierUp(threshold uint16, handler aotbridge.TierUpHandler) (err error) {
+	r := l.rt
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if !r.hasExport(xSetTierUpThreshold) {
+		return aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	if threshold == 0 || handler == nil {
+		r.aot.tierUpHandler = nil
+		r.call(xSetTierUpThreshold, r.jsCtx, 0)
+
+		return nil
+	}
+
+	// Ensure ABI offsets, table, and linker are initialized outside the host
+	// callback so jsHostTierUp never re-enters qjs.wasm.
+	if _, err := (aotHost(l)).ABIOffsets(); err != nil {
+		return err
+	}
+
+	if _, err := r.ensureAOTTable(); err != nil {
+		return err
+	}
+
+	if _, err := r.ensureAOTLinker(); err != nil {
+		return err
+	}
+
+	r.aot.tierUpHandler = handler
+	r.call(xSetTierUpThreshold, r.jsCtx, uint64(threshold))
+
+	return nil
+}
+
+// TierUpThreshold returns QuickJS's current automatic tier-up threshold.
+func (l aotLoader) TierUpThreshold() (_ uint16, err error) {
+	r := l.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xGetTierUpThreshold) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	return uint16(r.call(xGetTierUpThreshold, r.jsCtx)), nil
+}
+
+// EnsureModule instantiates mod once per runtime and registers its exports
+// under moduleName in the runtime's AOT linker.
+func (l aotLoader) EnsureModule(moduleName string, mod *wasmtime.Module) error {
+	if moduleName == "" || mod == nil {
+		return errors.New("qngg: invalid companion module registration")
+	}
+
+	r := l.rt
+
+	linker, err := r.ensureAOTLinker()
+	if err != nil {
+		return err
+	}
+
+	if r.aot.definedMods[moduleName] {
+		return nil
+	}
+
+	st := r.storelike()
+
+	inst, err := wasmtime.NewInstance(st, mod, nil)
+	if err != nil {
+		return fmt.Errorf("qngg: instantiate companion module %q: %w", moduleName, err)
+	}
+
+	if err := linker.DefineInstance(st, moduleName, inst); err != nil {
+		return fmt.Errorf("qngg: define companion module %q: %w", moduleName, err)
+	}
+
+	if r.aot.definedMods == nil {
+		r.aot.definedMods = map[string]bool{}
+	}
+
+	r.aot.definedMods[moduleName] = true
+
+	return nil
+}
+
+// DisableInterruption reports whether Config.DisableInterruption is set.
+func (l aotLoader) DisableInterruption() bool { return l.rt.config.DisableInterruption }
+
+// InterruptFlagAddr returns the linear-memory address of QJSRuntime.interrupt_flag.
+func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
 
 func (l aotLoader) load(
 	ctx context.Context, in evalInput, evalFlags uint64,

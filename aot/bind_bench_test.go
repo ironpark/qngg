@@ -39,6 +39,7 @@ func BenchmarkBindCallOverhead(b *testing.B) {
 		{"QuickJS", false, BindConfig{}},
 		{"Default", true, BindConfig{}},
 		{"Trusted", true, BindConfig{TrustedBindings: true}},
+		{"Shared", true, BindConfig{TrustedBindings: true, SharedMemory: true}},
 	}
 
 	for _, loop := range bindBenchLoops {
@@ -108,5 +109,90 @@ function run(n) { let s = 0; for (let i = 0; i < n; i++) s += ` + loop.expr + `;
 				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/calls, "ns/call")
 			})
 		}
+	}
+}
+
+// BenchmarkBindLargeFloat64Array compares zero-copy SharedMemory dispatch
+// against staging-buffer Trusted dispatch and plain QuickJS on a 10,000-element
+// Float64Array read/write kernel.
+func BenchmarkBindLargeFloat64Array(b *testing.B) {
+	const kernelJS = `
+function scaleAdd(k, a, b) {
+	const n = a.length < b.length ? a.length : b.length;
+	let s = 0;
+	for (let i = 0; i < n; i++) {
+		const v = k * a[i] + b[i];
+		b[i] = v;
+		s += v;
+	}
+	return s;
+}
+`
+
+	modes := []struct {
+		name string
+		bind bool
+		cfg  BindConfig
+	}{
+		{"QuickJS", false, BindConfig{}},
+		{"TrustedCopy", true, BindConfig{TrustedBindings: true}},
+		{"SharedZeroCopy", true, BindConfig{TrustedBindings: true, SharedMemory: true}},
+	}
+
+	for _, mode := range modes {
+		b.Run(mode.name, func(b *testing.B) {
+			ctx := context.Background()
+
+			rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer rt.Close()
+
+			if mode.bind {
+				mod, binding, err := Load(ctx, rt, "kernel.js", kernelJS, Config{}, mode.cfg)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer mod.Close()
+				defer binding.Close()
+			} else {
+				v, err := rt.Eval(ctx, "kernel.js", kernelJS)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				v.Free()
+			}
+
+			v, err := rt.Eval(ctx, "setup.js", `
+				const a = new Float64Array(10000);
+				const out = new Float64Array(10000);
+				for (let i = 0; i < a.length; i++) a[i] = 1.0001;
+				function run() { return scaleAdd(1.0, a, out); }
+			`)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+
+			run, err := rt.Get("run")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer run.Free()
+
+			b.ResetTimer()
+
+			for range b.N {
+				v, err := run.Call(ctx, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				v.Free()
+			}
+		})
 	}
 }

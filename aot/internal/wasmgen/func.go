@@ -425,11 +425,16 @@ func (e *funcEmitter) bitwise(v *ir.Value, op byte) {
 // call lowers OpCall: the arguments by the callee ABI, then the result
 // into v's local (or dropped).
 func (e *funcEmitter) call(v *ir.Value) {
+	callee := int(v.Aux)
 	e.args(v.Args)
-	e.c.call(opCall, funcRef{kind: refFunc, index: int(v.Aux)})
+	e.c.call(opCall, funcRef{kind: refFunc, index: callee})
 
 	if v.Type.Kind == ir.KindNumber || v.Type.Kind == ir.KindBool {
 		e.set(v)
+	}
+
+	if e.m.shared && e.m.funcCanBail[callee] {
+		e.emitSharedBailCheck()
 	}
 }
 

@@ -30,6 +30,9 @@ type Options struct {
 	EnableArrayFastPath bool
 	// EnableICFastPath enables Phase 3 inline property IC guards.
 	EnableICFastPath bool
+	// SkipPreorder, if non-nil, omits the listed preorder function indices from
+	// compilation (used by automatic tier-up to skip already-bound children).
+	SkipPreorder map[int]bool
 }
 
 // CompiledFunc describes one function compiled into the output Wasm module.
@@ -86,6 +89,10 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 	out := &Output{}
 
 	for preIdx, fn := range file.Funcs() {
+		if opt.SkipPreorder[preIdx] {
+			continue
+		}
+
 		name := funcDebugName(file, fn, preIdx)
 
 		if reason, pc := unsupportedReason(fn); reason != "" {

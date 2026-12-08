@@ -1,25 +1,27 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -427,6 +427,8 @@
+@@ -427,6 +427,9 @@
      void *user_opaque;
      void *libc_opaque;
      JSRuntimeFinalizerState *finalizers;
 +    uint32_t next_shape_id;
 +    uint32_t proto_epoch;
++    uint16_t aot_tierup_threshold;
  };
  
  typedef struct JSStackFrame {
-@@ -888,6 +890,9 @@
+@@ -888,6 +891,10 @@
      int pc2line_len;
      uint8_t *pc2line_buf;
      char *source;
 +    uint32_t aot_slot;
 +    void *aot_ic;
 +    uint32_t aot_ic_count;
++    uint16_t call_count;
  } JSFunctionBytecode;
  
  typedef struct JSBoundFunction {
-@@ -1124,6 +1129,7 @@
+@@ -1124,6 +1131,7 @@
      int deleted_prop_count;
      JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
      JSObject *proto;
@@ -27,13 +29,14 @@
      uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
  };
  
-@@ -1282,6 +1288,11 @@
+@@ -1282,6 +1290,12 @@
  static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
 +static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
 +                                JSValueConst this_obj, JSValueConst new_target,
 +                                int argc, JSValueConst *argv, int flags);
++static bool qjs_aot_maybe_tierup(JSRuntime *rt, JSFunctionBytecode *b);
 +static uint32_t qjs_next_shape_id(JSRuntime *rt);
 +static void qjs_bump_proto_epoch(JSRuntime *rt);
  static JSValue JS_CallConstructorInternal(JSContext *ctx,
@@ -128,16 +131,22 @@
      return 0;
  }
  
-@@ -18301,6 +18340,8 @@
+@@ -18301,6 +18343,14 @@
                           argv, flags);
      }
      b = p->u.func.function_bytecode;
-+    if (unlikely(b->aot_slot != 0))
-+        return qjs_aot_dispatch(b, func_obj, this_obj, new_target, argc, argv, flags);
++    if (unlikely(b->aot_slot != 0 ||
++                 (rt->aot_tierup_threshold != 0 &&
++                  qjs_aot_maybe_tierup(rt, b)))) {
++        JSValue aot_ret = qjs_aot_dispatch(b, func_obj, this_obj, new_target,
++                                           argc, argv, flags);
++        if (likely(!JS_IsUninitialized(aot_ret)))
++            return aot_ret;
++    }
  
      if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
          arg_allocated_size = b->arg_count;
-@@ -21029,6 +21070,11 @@
+@@ -21029,6 +21079,11 @@
                          break;
                      }
                      pc += diff - 5;
@@ -149,7 +158,7 @@
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
-@@ -37545,6 +37591,7 @@
+@@ -37545,6 +37600,7 @@
      JS_FreeAtomRT(rt, b->filename);
      js_free_rt(rt, b->pc2line_buf);
      js_free_rt(rt, b->source);
@@ -157,7 +166,7 @@
  
      remove_gc_object(&b->header);
      if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
-@@ -65390,3 +65437,5 @@
+@@ -65390,3 +65446,5 @@
  #undef malloc
  #undef free
  #undef realloc
