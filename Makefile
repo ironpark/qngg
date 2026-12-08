@@ -31,6 +31,7 @@ libm:
 		-O2 -nostartfiles -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8192 \
 		-Wl,--initial-memory=65536 -Wl,--max-memory=65536 -Wl,--strip-all \
 		-o $(LIBM)/libm.wasm qjswasm/libm.c
+	chmod 644 $(LIBM)/libm.wasm # the linker marks its output executable
 
 build-debug:
 	$(call build_wasm,-DQJS_DEBUG_RUNTIME_ADDRESS=ON)
