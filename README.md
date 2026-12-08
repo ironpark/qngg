@@ -39,10 +39,10 @@ QNGG fits plugin systems, user-defined rules and formulas, templating, and runni
 | If you need... | Consider |
 | --- | --- |
 | Untrusted or multi-tenant scripts, memory limits, interruption, no cgo | **QNGG** |
-| The fastest heavy JavaScript compute and can ship cgo and V8 binaries | [v8go](https://github.com/tommie/v8go) |
+| The fastest general/dynamic JavaScript compute and can ship cgo and V8 binaries | [v8go](https://github.com/tommie/v8go) |
 | The cheapest startup and Go interop, for trusted scripts | [goja](https://github.com/dop251/goja) |
 
-See [Compared with goja and v8go](#compared-with-goja-and-v8go) for measurements.
+See [Performance](#performance) for measurements.
 
 ## Quick Start
 
@@ -57,80 +57,98 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/ironpark/qngg"
 )
 
 func main() {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New(qngg.Config{MemoryLimit: 32 << 20}) // 32 MiB JavaScript heap
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rt.Close()
 
-	result, err := rt.Eval(context.Background(), "main.js", `
-		const person = { name: "Alice", age: 30, city: "New York" };
-		Object.entries(person).map(([k, v]) => k + ": " + v).join(", ");
-	`)
-	if err != nil {
+	// Go functions become JavaScript functions; a returned error is thrown in JS.
+	prices := map[string]float64{"apple": 1.25, "pear": 2}
+	if err := rt.Set("price", func(sku string) (float64, error) {
+		if p, ok := prices[sku]; ok {
+			return p, nil
+		}
+		return 0, fmt.Errorf("unknown SKU %q", sku)
+	}); err != nil {
 		log.Fatal(err)
 	}
-	defer result.Free()
 
-	fmt.Println(result.String()) // name: Alice, age: 30, city: New York
+	// Every call that runs JavaScript takes a context, so deadlines stop runaway scripts.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	total, err := rt.EvalAs[float64](ctx, "rule.js", `3 * price("apple") + price("pear")`)
+	fmt.Println(total, err) // 5.75 <nil>
+
+	_, err = rt.Eval(ctx, "rule.js", `price("kiwi")`)
+	var jsErr *qngg.Error
+	fmt.Println(errors.As(err, &jsErr), jsErr.Message) // true unknown SKU "kiwi"
+
+	_, err = rt.Eval(ctx, "rule.js", `for (;;) {}`)
+	fmt.Println(errors.Is(err, qngg.ErrInterrupted)) // true
 }
 ```
 
-A second example exposes a Go function to untrusted code and bounds it with a memory limit and a deadline:
+## Performance
 
-```go
-prices := map[string]float64{"apple": 1.25, "pear": 2}
+### Compared with goja and v8go
 
-rt, err := qngg.New(qngg.Config{MemoryLimit: 32 << 20}) // a 32 MiB JavaScript heap
-if err != nil {
-	log.Fatal(err)
-}
-defer rt.Close()
+The [benchmarks](benchmarks/README.md) module runs the same workloads across QNGG, QNGG with [`aot`](#aot-compilation), [goja](https://github.com/dop251/goja), and [v8go](https://github.com/tommie/v8go) (the maintained fork). For `QNGG (aot)`, each cell shows `interruptible (DisableInterruption)` for direct `Func.CallFloat64` calls. Medians of 8 runs on an Apple M5 Ultra (macOS):
 
-// Go functions become JavaScript functions; a returned error is thrown.
-err = rt.Set("price", func(sku string) (float64, error) {
-	if p, ok := prices[sku]; ok {
-		return p, nil
-	}
-	return 0, fmt.Errorf("unknown SKU %q", sku)
-})
-if err != nil {
-	log.Fatal(err)
-}
+| Workload | QNGG | QNGG (`aot`) | goja | v8go |
+| --- | --- | --- | --- | --- |
+| New runtime, run `1 + 1`, close | 0.20 ms | — | **0.002 ms** | 0.54 ms |
+| 10,000 calls from JavaScript into a Go function | **2.86 ms** typed, 2.95 ms `Function` | — | 2.88 ms | 13.2 ms |
+| Go struct → JavaScript function → Go map | 5.3 µs | — | **4.8 µs** | 5.2 µs (through JSON) |
+| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.3 ms | **1.41 ms** (**0.94 ms**) | 66.9 ms | 1.78 ms |
+| Compute: `Sieve100k` (`Uint8Array` prime sieve) | 6.23 ms | 0.42 ms (**0.30 ms**) | 17.4 ms | 0.32 ms |
+| Compute: `Fib30` (recursive Fibonacci) | 88.9 ms | **3.80 ms** (3.83 ms) | 167 ms | 4.72 ms |
+| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 7.56 ms | 0.23 ms (0.11 ms) | 27.1 ms | **0.07 ms** |
+| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`) | 11.3 ms | 4.18 ms (3.64 ms) | 42.5 ms | **1.58 ms** |
 
-// Every call that runs JavaScript takes a context, so a deadline stops runaway code.
-ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-defer cancel()
+Notes on `QNGG (aot)`:
+- **Speedup vs. QuickJS**: **15×–71×** faster on `Factorial`, `Sieve100k`, `Fib30`, and `FloatMath100k`, and **2.7×–3.1×** faster on `Trig100k` (where most time is spent inside `libm.wasm`, running QuickJS-NG's own `wasi-libc` for bit-identical results). Interruption checks cost most in tight loops such as `FloatMath100k` and `Sieve100k`.
+- **Go slice interop**: passing two 100,000-element Go slices to `dot(a, b)` (`go test -run '^$' -bench BenchmarkAOTVsInterpreter/DotProduct100k ./aot`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
 
-total, err := rt.EvalAs[float64](ctx, "rule.js", `3 * price("apple") + price("pear")`)
-fmt.Println(total, err) // 5.75 <nil>
+Trade-offs:
+- **v8go**: JIT-compiled and fastest for general dynamic JavaScript and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~2–4× slower than QNGG and allocates on the Go heap (no per-script memory limit).
+- **QNGG**: runs general JavaScript ~2–4× faster than goja without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For supported numeric and `Float64Array` kernels, **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`). One call across the Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
 
-_, err = rt.Eval(ctx, "rule.js", `price("kiwi")`)
-var jsErr *qngg.Error
-fmt.Println(errors.As(err, &jsErr), jsErr.Message) // true unknown SKU "kiwi"
+**Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~0.9 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms. See [benchmarks/README.md](benchmarks/README.md) for reproduction commands and methodology (`v8go` requires cgo and clang 21+).
 
-_, err = rt.Eval(ctx, "rule.js", `for (;;) {}`)
-fmt.Println(errors.Is(err, qngg.ErrInterrupted)) // true
-```
+### Optimization Tips
+
+1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
+2. **Use `Runtime.Snapshot` + `Runtime.Restore` (or `WithSnapshotReset()`)** when you need strict per-request isolation with preloaded JS libraries (~31 µs per reset, ~117× faster than re-evaluating a 125 KB bundle).
+3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
+4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
+5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
+6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`StrictInterruption: true`).
+7. **AOT-compile numeric and `Float64Array` hotspots** with the [`aot` package](#aot-compilation) for 15×–71× faster native execution in the bundled benchmarks (about 3× for code dominated by transcendental `Math` functions), leaving dynamic JS functions on QuickJS. Call them from Go, or bind functions that do at least about 1 µs of work per call: a bound call has a fixed cost of about 0.5 µs.
 
 ## Contents
 
 - [Core Concepts](#core-concepts) — [Values and Memory](#values-and-memory), [Errors](#errors), [Timeouts and Cancellation](#timeouts-and-cancellation)
 - [Go-JS Interoperability](#go-js-interoperability) — [Go Functions](#go-functions), [Calling JavaScript from Go](#calling-javascript-from-go), [Type Conversions](#type-conversions), [ProxyValue](#proxyvalue)
 - [Async and Concurrency](#async-and-concurrency) — [Async Operations](#async-operations), [Runtime Pool](#runtime-pool)
-- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems), [Bytecode Compilation](#bytecode-compilation), [Runtime Snapshots](#runtime-snapshots), [AOT Compilation](#aot-compilation)
-- [API Reference](#api-reference) — [Core Types](#core-types), [Key Methods](#key-methods), [Configuration](#configuration)
-- [Performance](#performance) — [Compared with goja and v8go](#compared-with-goja-and-v8go), [Optimization Tips](#optimization-tips)
+- [Modules, TypeScript, and Filesystems](#modules-typescript-and-filesystems) — [ES Modules](#es-modules), [TypeScript](#typescript), [Virtual Filesystems](#virtual-filesystems)
+- [Bytecode, Snapshots, and AOT](#bytecode-snapshots-and-aot) — [Bytecode Compilation](#bytecode-compilation), [Runtime Snapshots](#runtime-snapshots), [AOT Compilation](#aot-compilation)
+- [Configuration and API](#configuration-and-api)
 - [Architecture and Security](#architecture-and-security) — [Architecture](#architecture), [Security](#security), [Wasmtime Native Library](#wasmtime-native-library), [Verifying the Binaries](#verifying-the-binaries)
-- [Building from Source](#building-from-source)
-- [License](#license) & [Acknowledgments](#acknowledgments)
+- [Building from Source](#building-from-source) · [License](#license) · [Acknowledgments](#acknowledgments)
+
+**More documentation**: [AOT Reference](docs/aot-reference.md) · [AOT Compiler Architecture](docs/aot.md) · [Benchmarks](benchmarks/README.md) · [Fork Notes & Migration from `fastschema/qjs`](FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
 
 ---
 
@@ -632,6 +650,10 @@ Constraints and behavior:
 - **Metadata & polling**: regular files are always reported ready for readiness handlers, and modification time is reported for all three WASI timestamps.
 - **Ownership & concurrency**: `rt.Close()` closes open file handles created by that runtime but leaves the filesystem and output writers open for the caller. A filesystem shared across a `Pool` must be safe for concurrent access (as `afero.MemMapFs` is).
 
+---
+
+## Bytecode, Snapshots, and AOT
+
 ### Bytecode Compilation
 
 Compile scripts once and execute the bytecode in any runtime, skipping parsing:
@@ -716,9 +738,7 @@ Behavior and constraints:
 
 ### AOT Compilation
 
-For CPU-bound JavaScript functions such as math kernels, pricing formulas, scoring rules, and signal or array processing, the `github.com/ironpark/qngg/aot` package compiles the supported subset of functions from QuickJS-NG bytecode into Core WebAssembly in pure Go. Wasmtime's Cranelift compiler then turns that into native code, with no external toolchain (`CGO_ENABLED=0` compatible). Every function outside the subset is reported and stays on QuickJS. You can call compiled functions directly from Go, or bind them into a `Runtime` so that JavaScript calls them transparently. For compiler internals, SSA IR, ABI layout, and cache security design, see [docs/aot.md](docs/aot.md). For every option, error, and limit, see [docs/aot-reference.md](docs/aot-reference.md).
-
-The examples below use this script:
+For CPU-bound JavaScript functions (math kernels, pricing formulas, scoring rules, array processing), `github.com/ironpark/qngg/aot` compiles the supported numeric and `Float64Array` subset from QuickJS-NG bytecode into Core WebAssembly in pure Go, which Wasmtime Cranelift executes as native code (`CGO_ENABLED=0`, no external toolchain). Unsupported functions are reported in `mod.Skipped()` and stay on QuickJS.
 
 ```go
 const src = `
@@ -731,134 +751,45 @@ function normalize(a) {
 }
 function label(n) { return "n = " + n; } // strings are not compiled: stays on QuickJS
 `
-```
 
-#### Calling Compiled Functions from Go
-
-```go
-// rt only compiles src to bytecode here; nothing is evaluated.
-mod, err := aot.Compile(rt, "kernels.js", src, aot.Config{})
+// Option 1: Compile, evaluate once, and transparently accelerate JavaScript calls.
+mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
 if err != nil {
 	return err
 }
 defer mod.Close()
+defer binding.Close()
 
+out, err := rt.EvalAs[string](ctx, "main.js", `
+	const w = new Float64Array([1, 2, 5]);
+	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
+`)
+// out == "8, 0.125 0.25 0.625, 3628800, n = 3, 4"
+// binding.Stats() == {NativeCalls:2 GuardDeclines:1 DeoptBailouts:0}: plain array fell back to QuickJS
+
+// Option 2: Call compiled functions directly from Go (no JS boundary overhead).
 inst, err := mod.Instantiate() // cheap: create one per goroutine
 if err != nil {
 	return err
 }
 defer inst.Close()
 
-factorial, err := inst.Func("factorial") // resolve once, call many times
-if err != nil {
-	return err
-}
-f10, err := factorial.CallFloat64(ctx, 10) // 3628800, without allocating
+fact, _ := inst.Func("factorial")
+f10, err := fact.CallFloat64(ctx, 10) // 3628800, allocation-free
 
 w := []float64{1, 2, 5}
-res, err := inst.Call(ctx, "normalize", aot.Float64s(w))
-if err != nil {
-	return err
-}
-sum, _ := res.Float64() // 8; w is now [0.125 0.25 0.625]
-
-_, err = inst.Func("label") // errors.Is(err, aot.ErrNotCompiled)
+res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w is now [0.125 0.25 0.625]
 ```
 
-- **Arguments and results**: `Func.Call` takes one `Arg` per formal parameter: `aot.Num(x)` for a number, `aot.Float64s(slice)` for a `Float64Array`. It returns a `Result` (`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`). A wrong count or kind fails with `ErrSignatureMismatch`. `aot.CompileBytecode` compiles bytecode from `Runtime.Compile` without a runtime.
-- **Allocation-free calls**: `CallFloat64` and `CallBool` take `float64` arguments directly. They do not allocate when `ctx` can never be canceled (as with `context.Background()`) or when the module was compiled with `aot.Config{DisableInterruption: true}`. With `InstanceConfig.TrimAboveBytes` set, a function that uses linear memory costs one small allocation per call.
-- **Slices**: slices are copied into the instance's memory. Slices that overlap alias inside the call exactly as they do in Go. Results are written back only for parameters the function may mutate, and only when the call succeeds.
-
-#### Accelerating JavaScript Transparently
-
-`aot.Load` compiles a script, evaluates it once, and binds the compiled functions into the runtime:
-
-```go
-mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
-if err != nil {
-	return err // nothing is bound, but the script may have run
-}
-defer mod.Close()
-defer binding.Close() // puts the original functions back
-
-// JavaScript keeps calling the functions by name.
-out, err := rt.EvalAs[string](ctx, "main.js", `
-	const w = new Float64Array([1, 2, 5]);
-	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
-`)
-// out == "8, 0.125 0.25 0.625, 3628800, n = 3, 4"
-
-st := binding.Stats() // {NativeCalls:2 GuardDeclines:1 DeoptBailouts:0}: the plain array went to QuickJS
-```
-
-Every compiled script-level function declaration is replaced by a guard wrapper. A call whose arguments have the compiled types (numbers and `Float64Array`s) runs native code. Anything else goes to the original function: a string, a plain array, a missing argument, `new`, or a dependency such as `Math.sqrt` that was replaced in the meantime. Resource limits aside (see Semantics below), JavaScript therefore sees what QuickJS would compute. `Binding.Stats()` counts the calls on each path (`NativeCalls`, `GuardDeclines`, `DeoptBailouts`), and `Binding.Close()` restores the original functions.
-
-**When binding pays off**: calling a trivial bound function from JavaScript costs about 520 ns, against about 29 ns for the same function on plain QuickJS (median per call, `BenchmarkBindCallOverhead`). That floor is the QuickJS↔Go host boundary: a no-op `qngg.Function` already costs about 293 ns, while calling the compiled function directly from Go takes about 82 ns. Bind functions that do more than roughly 0.5–1 µs of work per call, such as loops and array kernels, not one-line helpers. `BindConfig{TrustedBindings: true}` skips the per-call checks that the bound functions, `Math`, `Number`, and the TypedArray builtins are still the originals (about 280 ns for `Math` plus one method). It is your promise that JavaScript never replaces them while the binding is open. The arguments are always checked.
-
-To bind a script you evaluate yourself (`Module.Bind`), to bind in a `Pool`, and for what binding cannot make transparent, see [Binding](docs/aot-reference.md#binding).
-
-#### What Gets Compiled
-
-- **Functions**: script-level function declarations, global `const f = function/arrow` bindings, and ES module functions (`aot.Config{AsModule: true}`). Module functions are named by their export names; the others are compiled as internal callees.
-- **Types**: parameters are numbers or `Float64Array`s (`[]float64` from Go), and unused parameters accept anything. The result is a number, a boolean, or `undefined`, with one kind per function.
-- **Operations**: `number` arithmetic including `%` and `**`, bitwise and shift operators, comparisons, `let`/`const`/`var` locals, `if`/`switch`/loops, recursion and mutual recursion, tail calls (in constant stack), and calls between compiled functions.
-- **Builtins**: `Math` methods `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max` (any arity), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, and two-argument `hypot`. Also the `Math` and `Number` constants, `Number.isNaN`/`isFinite`, and global `const`s with constant numeric values.
-- **Arrays**: elements and `length` of `Float64Array` parameters, plus local typed arrays created with `new T(length)` for `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, and `Float64` arrays.
-- **Not compiled**: strings, objects and plain arrays, `this` and `arguments`, closures and nested functions, `try`/`catch` and `throw`, `async` functions and generators, default/rest/destructuring parameters, reassignable globals (`let`/`var`), and every function in a file that uses `eval` or `with`. A function that calls one of these is not compiled either.
-
-`mod.Functions()` lists the compiled functions, and `mod.Skipped()` every function left to QuickJS with a `SkipCode` that says why; see [Compiled Functions and Skip Codes](docs/aot-reference.md#compiled-functions-and-skip-codes).
-
-#### Semantics
-
-Compiled code computes what QuickJS computes, bit for bit, the transcendental `Math` functions included: they run the very libm code QuickJS-NG runs, compiled to a small WebAssembly module. Where QuickJS would throw, or an out-of-bounds read would produce an observable `undefined`, a direct call fails with a `*TrapError` and a bound call is run again from the start by QuickJS. Arrays are written back only when a call succeeds. Compiled code runs under its own stack and memory limits, and checks the call's `context.Context` at loop headers and function entries.
-
-The reference covers the details: [Semantics](docs/aot-reference.md#semantics), [Resources, Interruption, and Concurrency](docs/aot-reference.md#resources-interruption-and-concurrency) (with the error types), and the [Native-Code Cache](docs/aot-reference.md#native-code-cache) (`Config.Cache`), which lets later processes skip Cranelift compilation. See [Performance](#performance) for the full benchmark comparison across QNGG, `aot`, `goja`, and `v8go`.
+- **Exact QuickJS semantics**: bit-identical to QuickJS-NG—including `NaN`, `-0`, `%`, `**`, typed arrays, and transcendental `Math` functions (which call QuickJS-NG's own `wasi-libc` compiled to `libm.wasm`). On traps or observable out-of-bounds `undefined`, direct calls return `*TrapError` and bound calls re-run transparently on QuickJS without mutating arrays.
+- **Guard wrappers & fallback**: `aot.Load` installs guard wrappers that dispatch numbers and `Float64Array`s to native code and fall back to QuickJS for any other argument type, constructor call, or monkey-patched builtin.
+- **Full details**: see [docs/aot-reference.md](docs/aot-reference.md) for the complete [supported subset](docs/aot-reference.md#what-gets-compiled), [skip codes](docs/aot-reference.md#compiled-functions-and-skip-codes), [binding & pool usage](docs/aot-reference.md#binding), [error types & resource limits](docs/aot-reference.md#resources-interruption-and-concurrency), and the [native-code cache](docs/aot-reference.md#native-code-cache), and [docs/aot.md](docs/aot.md) for compiler internals.
 
 ---
 
-## API Reference
+## Configuration and API
 
-See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete generated documentation.
-
-### Core Types
-
-| Type | Description |
-| --- | --- |
-| `Runtime` | QuickJS runtime and global context in its own Wasm instance. Not safe for concurrent use. |
-| `Value` | JavaScript value handle. Free every owned value with `Free()`. |
-| `Function` / `FunctionCall` | Go callback callable from JavaScript and its invocation context. |
-| `Error` | JavaScript exception returned by calls or thrown from Go callbacks. |
-| `Pool` | Concurrency-safe pool of runtimes. |
-| `Snapshot` | Immutable, concurrency-safe capture of a runtime's initialized JS state for fast isolated restores. |
-| `Config` | Configuration options passed to `qngg.New`, `qngg.NewPool`, and `Snapshot.New`. |
-
-### Key Methods
-
-The most used methods; [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) lists them all.
-
-```go
-// Runtime
-rt, err := qngg.New(qngg.Config{})       // Create a runtime; rt.Close() frees it and every remaining value
-rt.Eval(ctx, name, src, opts...)         // Run a script (or a module with AsModule); also EvalAs[T], EvalFile
-rt.Compile(name, src, opts...)           // Compile to bytecode for EvalBytecode or LoadModuleBytecode
-rt.LoadModule(ctx, name, src)            // Register a module that later code can import
-rt.Set(name, goValue), rt.Get(name)      // Read and write globals; Go functions, structs and maps convert
-rt.SetFunc(name, fn)                     // Expose a Go function; rt.Set(name, qngg.Async(fn)) runs it on a goroutine
-rt.NewPromise(), rt.NewProxyValue(v)     // A promise with a thread-safe Resolver; a Go value passed by reference
-rt.Snapshot(), rt.Restore(snap)          // Capture the JavaScript state, and reset a runtime to it in place
-
-// Value
-v.Get(name), v.Set(name, val), v.Index(i)
-v.Call(ctx, this, args...), v.Invoke(ctx, method, args...), v.Await(ctx)
-v.As[T](), v.CallAs[T](ctx, this, args...) // Convert to a Go type
-v.Free()                                 // Release the value
-
-// Pool
-pool, err := qngg.NewPool(size, config, setup, qngg.WithSnapshotReset())
-err = pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error { ... })
-```
-
-### Configuration
+See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete generated API documentation covering `Runtime`, `Value`, `Function`, `Error`, `Pool`, `Snapshot`, and the optional `aot` and `typescript` subpackages.
 
 ```go
 type Config struct {
@@ -880,55 +811,6 @@ type Config struct {
 	Snapshot            *Snapshot // Restore initialized JS state from a Runtime.Snapshot
 }
 ```
-
----
-
-## Performance
-
-### Compared with goja and v8go
-
-The [benchmarks](benchmarks) module runs the same workloads across QNGG, QNGG with [`aot`](#aot-compilation), [goja](https://github.com/dop251/goja), and [v8go](https://github.com/tommie/v8go) (the maintained fork). For `QNGG (aot)`, each cell shows `interruptible (DisableInterruption)` for direct `Func.CallFloat64` calls. Medians of 8 runs on an Apple M5 Ultra (macOS):
-
-| Workload | QNGG | QNGG (`aot`) | goja | v8go |
-| --- | --- | --- | --- | --- |
-| New runtime, run `1 + 1`, close | 0.20 ms | — | **0.002 ms** | 0.54 ms |
-| 10,000 calls from JavaScript into a Go function | **2.86 ms** typed, 2.95 ms `Function` | — | 2.88 ms | 13.2 ms |
-| Go struct → JavaScript function → Go map | 5.3 µs | — | **4.8 µs** | 5.2 µs (through JSON) |
-| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.3 ms | **1.41 ms** (**0.94 ms**) | 66.9 ms | 1.78 ms |
-| Compute: `Sieve100k` (`Uint8Array` prime sieve) | 6.23 ms | 0.42 ms (**0.30 ms**) | 17.4 ms | 0.32 ms |
-| Compute: `Fib30` (recursive Fibonacci) | 88.9 ms | **3.80 ms** (3.83 ms) | 167 ms | 4.72 ms |
-| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 7.56 ms | 0.23 ms (0.11 ms) | 27.1 ms | **0.07 ms** |
-| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`) | 11.3 ms | 4.18 ms (3.64 ms) | 42.5 ms | **1.58 ms** |
-
-Notes on `QNGG (aot)`:
-- **Speedup vs. QuickJS**: **15×–71×** faster on `Factorial`, `Sieve100k`, `Fib30`, and `FloatMath100k`, and **2.7×–3.1×** faster on `Trig100k` (where most time is spent inside `libm.wasm`, running QuickJS-NG's own `wasi-libc` for bit-identical results). Interruption checks cost most in tight loops such as `FloatMath100k` and `Sieve100k`.
-- **Go slice interop**: passing two 100,000-element Go slices to `dot(a, b)` (`go test -run '^$' -bench BenchmarkAOTVsInterpreter/DotProduct100k ./aot`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
-
-Trade-offs:
-- **v8go**: JIT-compiled and fastest for general dynamic JavaScript and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~2–4× slower than QNGG and allocates on the Go heap (no per-script memory limit).
-- **QNGG**: runs general JavaScript ~2–4× faster than goja without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For supported numeric and `Float64Array` kernels, **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`). One call across the Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
-
-**Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~0.9 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms.
-
-To reproduce:
-
-```bash
-cd benchmarks && go test -bench . -count 8
-# On macOS, add: CGO_CXXFLAGS=-nostdinc++
-```
-
-*`v8go` requires cgo and clang 21+. Go benchmark allocation numbers exclude V8's C++ heap and QNGG's WebAssembly linear memory.*
-
-### Optimization Tips
-
-1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
-2. **Use `Runtime.Snapshot` + `Runtime.Restore` (or `WithSnapshotReset()`)** when you need strict per-request isolation with preloaded JS libraries (~31 µs per reset, ~117× faster than re-evaluating a 125 KB bundle).
-3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
-4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
-5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
-6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`StrictInterruption: true`).
-7. **AOT-compile numeric and `Float64Array` hotspots** with the [`aot` package](#aot-compilation) for 15×–71× faster native execution in the bundled benchmarks (about 3× for code dominated by transcendental `Math` functions), leaving dynamic JS functions on QuickJS. Call them from Go, or bind functions that do at least about 1 µs of work per call: a bound call has a fixed cost of about 0.5 µs.
 
 ---
 

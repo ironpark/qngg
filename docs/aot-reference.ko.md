@@ -1,6 +1,12 @@
 # AOT 레퍼런스
 
-[README](../README.ko.md#aot-컴파일)의 개요에서 다루지 않는 `github.com/ironpark/qngg/aot` 패키지의 상세 레퍼런스입니다. 컴파일러 내부 구조는 [aot.md](aot.md)(영문)를 참고하세요. 예제는 README 예제의 스크립트 `src`와 런타임 `rt`를 사용합니다.
+[README](../README.ko.md#aot-컴파일)의 개요에서 다루지 않는 `github.com/ironpark/qngg/aot` 패키지의 상세 레퍼런스입니다. 컴파일러 내부 구조는 [aot.md](aot.md)(영문)를 참고하세요. 예제는 README AOT 개요의 스크립트 `src`(`factorial`, `normalize`, `label`)와 런타임 `rt`를 사용합니다.
+
+## Go에서 컴파일된 함수 호출
+
+- **인자와 결과**: `Func.Call`은 형식 매개변수마다 `Arg`를 하나씩 받습니다. 숫자는 `aot.Num(x)`, `Float64Array`는 `aot.Float64s(slice)`입니다. 반환값은 `Result`(`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`)입니다. 인자 개수나 종류가 틀리면 `ErrSignatureMismatch`로 실패합니다. `aot.CompileBytecode`는 `Runtime.Compile`이 만든 바이트코드를 런타임 없이 컴파일합니다.
+- **할당 없는 호출**: `CallFloat64`와 `CallBool`은 `float64` 인자를 그대로 받습니다. `ctx`가 취소될 수 없는 경우(`context.Background()` 등)나 모듈을 `aot.Config{DisableInterruption: true}`로 컴파일한 경우에는 할당하지 않습니다. `InstanceConfig.TrimAboveBytes`를 설정하면 선형 메모리를 쓰는 함수는 호출마다 작은 할당이 한 번 생깁니다.
+- **슬라이스**: 슬라이스는 인스턴스 메모리로 복사됩니다. 메모리가 겹치는 슬라이스는 호출 안에서도 Go에서와 똑같이 별칭 관계를 유지합니다. 함수가 수정한 내용은 수정할 수 있는 매개변수에 대해서만, 호출이 성공했을 때만 슬라이스에 반영됩니다.
 
 ## 바인딩
 
@@ -48,11 +54,22 @@ defer pool.Close()
 
 이 setup 함수에서처럼 `Close` 없이 버려진 `Binding`은 런타임이 더 이상 래퍼를 참조하지 않게 되면 가비지 컬렉터가 해제합니다.
 
+**바인딩이 이득인 경우**: 간단한 바인딩된 함수를 JavaScript에서 호출하면 약 520 ns가 들고, 같은 함수를 일반 QuickJS에서 호출하면 약 29 ns입니다(호출당 중앙값, `BenchmarkBindCallOverhead`). 이 하한은 QuickJS↔Go 호스트 경계 비용입니다. 아무 일도 하지 않는 `qngg.Function`만으로 약 293 ns가 들고, 컴파일된 함수를 Go에서 직접 호출하면 약 82 ns입니다. 그러므로 한 줄짜리 헬퍼가 아니라, 루프나 배열 커널처럼 호출당 대략 0.5~1 µs 이상 일하는 함수를 바인딩하세요. `BindConfig{TrustedBindings: true}`는 바인딩된 함수, `Math`, `Number`, TypedArray 내장 객체가 원래 것 그대로인지 확인하는 호출별 검사를 건너뜁니다(`Math`와 메서드 하나 기준 약 280 ns). 이는 바인딩이 열려 있는 동안 JavaScript가 이들을 교체하지 않는다는 호출자의 약속입니다. 인자 검사는 항상 수행됩니다.
+
 투명성의 한계:
 - **함수 정체성**: 설치된 래퍼는 다른 함수 객체입니다. `name`, `length`, `prototype` 객체, `new`, `instanceof`, `this`는 그대로 동작하지만, `toString()`과 그 밖의 자체 속성은 다릅니다.
 - **설치 대상**: 스크립트 최상위 함수 선언만 설치됩니다. 전역 `const f = function/arrow`는 컴파일되며 다른 컴파일된 함수가 호출할 때 네이티브로 실행되지만, 전역 렉시컬 바인딩은 교체할 수 없으므로 설치되지 않습니다.
 - **ES 모듈**: 모듈은 바인딩할 수 없습니다(`ErrESModuleBind`). `aot.Config{AsModule: true}`로 컴파일해 export된 함수를 Go에서 호출하세요.
 - **중단**: 컨텍스트가 끝난 상태의 바인딩된 호출은 QuickJS 자체의 인터럽트 처리에 제어를 넘깁니다.
+
+## 컴파일 대상
+
+- **함수**: 스크립트 최상위 함수 선언, 전역 `const f = function/arrow` 바인딩, ES 모듈 함수(`aot.Config{AsModule: true}`)입니다. 모듈 함수는 export 이름으로 불리며, export되지 않은 함수는 내부 피호출 함수로 컴파일됩니다.
+- **타입**: 매개변수는 숫자 또는 `Float64Array`(Go에서는 `[]float64`)이며, 사용하지 않는 매개변수는 어떤 값이든 받습니다. 결과는 숫자, 불리언, `undefined` 중 함수마다 한 종류입니다.
+- **연산**: `%`와 `**`를 포함한 `number` 산술, 비트·시프트 연산, 비교, `let`/`const`/`var` 지역 변수, `if`/`switch`/반복문, 재귀와 상호 재귀, 꼬리 호출(상수 스택), 컴파일된 함수 간 호출을 지원합니다.
+- **내장 객체**: `Math` 메서드 `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max`(인자 수 무관), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, 인자 두 개의 `hypot`을 지원합니다. 또한 `Math`·`Number` 상수, `Number.isNaN`/`isFinite`, 상수 숫자 값을 가진 전역 `const`를 지원합니다.
+- **배열**: `Float64Array` 매개변수의 원소와 `length`, 그리고 `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, `Float64` 배열을 `new T(length)`로 만든 지역 TypedArray를 지원합니다.
+- **컴파일되지 않는 것**: 문자열, 객체와 일반 배열, `this`와 `arguments`, 클로저와 중첩 함수, `try`/`catch`와 `throw`, `async` 함수와 제너레이터, 기본값·나머지·구조 분해 매개변수, 재할당 가능한 전역(`let`/`var`), 그리고 `eval`이나 `with`를 쓰는 파일의 모든 함수. 이런 함수를 호출하는 함수도 컴파일되지 않습니다.
 
 ## 컴파일된 함수와 SkipCode
 

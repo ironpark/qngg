@@ -1,6 +1,12 @@
 # AOT Reference
 
-This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#aot-compilation). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` and the runtime `rt` of the README's examples.
+This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#aot-compilation). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` (`factorial`, `normalize`, `label`) and runtime `rt` from the README's AOT overview.
+
+## Calling Compiled Functions from Go
+
+- **Arguments and results**: `Func.Call` takes one `Arg` per formal parameter: `aot.Num(x)` for a number, `aot.Float64s(slice)` for a `Float64Array`. It returns a `Result` (`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`). A wrong count or kind fails with `ErrSignatureMismatch`. `aot.CompileBytecode` compiles bytecode from `Runtime.Compile` without a runtime.
+- **Allocation-free calls**: `CallFloat64` and `CallBool` take `float64` arguments directly. They do not allocate when `ctx` can never be canceled (as with `context.Background()`) or when the module was compiled with `aot.Config{DisableInterruption: true}`. With `InstanceConfig.TrimAboveBytes` set, a function that uses linear memory costs one small allocation per call.
+- **Slices**: slices are copied into the instance's memory. Slices that overlap alias inside the call exactly as they do in Go. Results are written back only for parameters the function may mutate, and only when the call succeeds.
 
 ## Binding
 
@@ -48,11 +54,22 @@ defer pool.Close()
 
 A `Binding` dropped without `Close`, like the ones created in this setup function, is released by the garbage collector once its runtime no longer references its wrappers.
 
+**When binding pays off**: calling a trivial bound function from JavaScript costs about 520 ns, against about 29 ns for the same function on plain QuickJS (median per call, `BenchmarkBindCallOverhead`). That floor is the QuickJS↔Go host boundary: a no-op `qngg.Function` already costs about 293 ns, while calling the compiled function directly from Go takes about 82 ns. Bind functions that do more than roughly 0.5–1 µs of work per call, such as loops and array kernels, not one-line helpers. `BindConfig{TrustedBindings: true}` skips the per-call checks that the bound functions, `Math`, `Number`, and the TypedArray builtins are still the originals (about 280 ns for `Math` plus one method). It is your promise that JavaScript never replaces them while the binding is open. The arguments are always checked.
+
 Limits of transparency:
 - **Function identity**: the installed wrapper is a different function object. `name`, `length`, the `prototype` object, `new`, `instanceof`, and `this` behave as before, but `toString()` and any other own properties differ.
 - **What is installed**: only script-level function declarations are installed. A global `const f = function/arrow` is compiled and runs natively when other compiled functions call it, but it is not installed, because a global lexical binding cannot be replaced.
 - **ES modules**: modules cannot be bound (`ErrESModuleBind`). Compile them with `aot.Config{AsModule: true}` and call their exports from Go.
 - **Interruption**: a bound call whose context is done hands control back to QuickJS's own interrupt handling.
+
+## What Gets Compiled
+
+- **Functions**: script-level function declarations, global `const f = function/arrow` bindings, and ES module functions (`aot.Config{AsModule: true}`). Module functions are named by their export names; the others are compiled as internal callees.
+- **Types**: parameters are numbers or `Float64Array`s (`[]float64` from Go), and unused parameters accept anything. The result is a number, a boolean, or `undefined`, with one kind per function.
+- **Operations**: `number` arithmetic including `%` and `**`, bitwise and shift operators, comparisons, `let`/`const`/`var` locals, `if`/`switch`/loops, recursion and mutual recursion, tail calls (in constant stack), and calls between compiled functions.
+- **Builtins**: `Math` methods `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max` (any arity), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, and two-argument `hypot`. Also the `Math` and `Number` constants, `Number.isNaN`/`isFinite`, and global `const`s with constant numeric values.
+- **Arrays**: elements and `length` of `Float64Array` parameters, plus local typed arrays created with `new T(length)` for `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, and `Float64` arrays.
+- **Not compiled**: strings, objects and plain arrays, `this` and `arguments`, closures and nested functions, `try`/`catch` and `throw`, `async` functions and generators, default/rest/destructuring parameters, reassignable globals (`let`/`var`), and every function in a file that uses `eval` or `with`. A function that calls one of these is not compiled either.
 
 ## Compiled Functions and Skip Codes
 
