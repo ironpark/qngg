@@ -1,7 +1,8 @@
-package qngg
+// Package wasifs emulates WASI preview1 filesystem, clock, and polling
+// imports over a caller-supplied virtual filesystem backend.
+package wasifs
 
 import (
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,10 +15,108 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"weak"
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
+
+// File is the open file interface expected from a filesystem backend. Its
+// method set matches qngg.File and afero.File using standard-library types.
+type File interface { //nolint:interfacebloat // matches qngg.File / afero.File
+	io.Closer
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+	io.Writer
+	io.WriterAt
+
+	Name() string
+	Readdir(count int) ([]os.FileInfo, error)
+	Readdirnames(n int) ([]string, error)
+	Stat() (os.FileInfo, error)
+	Sync() error
+	Truncate(size int64) error
+	WriteString(s string) (int, error)
+}
+
+// FSBackend matches qngg.FSBackend[F] and afero.Fs.
+type FSBackend[F File] interface { //nolint:interfacebloat // matches qngg.FSBackend / afero.Fs
+	Create(name string) (F, error)
+	Mkdir(name string, perm os.FileMode) error
+	MkdirAll(path string, perm os.FileMode) error
+	Open(name string) (F, error)
+	OpenFile(name string, flag int, perm os.FileMode) (F, error)
+	Remove(name string) error
+	RemoveAll(path string) error
+	Rename(oldname, newname string) error
+	Stat(name string) (os.FileInfo, error)
+	Name() string
+	Chmod(name string, mode os.FileMode) error
+	Chown(name string, uid, gid int) error
+	Chtimes(name string, atime, mtime time.Time) error
+}
+
+// FS is the adapted backend interface used internally by WASI.
+type FS interface {
+	FSBackend[File]
+}
+
+// Lstater optionally exposes symbolic-link metadata.
+type Lstater interface {
+	LstatIfPossible(name string) (os.FileInfo, bool, error)
+}
+
+type fsAdapter[F File] struct {
+	FSBackend[F]
+}
+
+func (s *fsAdapter[F]) Create(name string) (File, error) { return asFile(s.FSBackend.Create(name)) }
+func (s *fsAdapter[F]) Open(name string) (File, error)   { return asFile(s.FSBackend.Open(name)) }
+func (s *fsAdapter[F]) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
+	return asFile(s.FSBackend.OpenFile(name, flag, perm))
+}
+
+func (s *fsAdapter[F]) LstatIfPossible(name string) (os.FileInfo, bool, error) {
+	return lstatIfPossible(s.FSBackend, name)
+}
+
+func asFile[F File](f F, err error) (File, error) {
+	if err != nil {
+		return nil, err
+	}
+
+	return f, nil
+}
+
+func lstatIfPossible(backend interface {
+	Stat(name string) (os.FileInfo, error)
+}, name string) (os.FileInfo, bool, error) {
+	if lstater, ok := backend.(Lstater); ok {
+		return lstater.LstatIfPossible(name) //nolint:wrapcheck // preserve backend errors
+	}
+
+	if lstater, ok := backend.(interface {
+		Lstat(name string) (os.FileInfo, error)
+	}); ok {
+		info, err := lstater.Lstat(name)
+
+		return info, true, err //nolint:wrapcheck // preserve backend errors
+	}
+
+	info, err := backend.Stat(name)
+
+	return info, false, err //nolint:wrapcheck // preserve backend errors
+}
+
+// IsHookedImport reports whether the given WASI import should be intercepted
+// by WASI so native WASI never sees a virtual file descriptor.
+func IsHookedImport(module, name string) bool {
+	if module != "wasi_snapshot_preview1" {
+		return false
+	}
+
+	return strings.HasPrefix(name, "fd_") || strings.HasPrefix(name, "path_") ||
+		name == "poll_oneoff" || name == "clock_time_get"
+}
 
 // WASI preview1 ABI values, independent of the host OS:
 // https://github.com/WebAssembly/WASI/blob/snapshot-01/phases/snapshot/docs.md
@@ -72,7 +171,8 @@ type wasiFile struct {
 	entries []os.FileInfo // snapshot for fd_readdir cookies
 }
 
-type wasiFS struct {
+// WASI holds open virtual descriptors and clock state for one runtime.
+type WASI struct {
 	fs         FS
 	writable   bool
 	files      map[uint32]*wasiFile
@@ -84,7 +184,15 @@ type wasiFS struct {
 	memory     *wasmtime.Memory // looked up on the first call
 }
 
-func newWasiFS(fsys FS, writable bool, stdout, stderr io.Writer) (*wasiFS, error) {
+// New opens the filesystem root and returns a WASI bridge for one runtime.
+func New[F File](backend FSBackend[F], writable bool, stdout, stderr io.Writer) (*WASI, error) {
+	var fsys FS
+	if f, ok := any(backend).(FS); ok {
+		fsys = f
+	} else {
+		fsys = &fsAdapter[F]{FSBackend: backend}
+	}
+
 	root, err := fsys.Open(string(filepath.Separator))
 	if err != nil {
 		return nil, fmt.Errorf("open filesystem root: %w", err)
@@ -101,19 +209,20 @@ func newWasiFS(fsys FS, writable bool, stdout, stderr io.Writer) (*wasiFS, error
 		return nil, fmt.Errorf("stat filesystem root: %w", err)
 	}
 
-	s := &wasiFS{
+	s := &WASI{
 		fs: fsys, writable: writable, nextFD: 4, stdout: stdout, stderr: stderr,
 		clockStart: time.Now(),
 		files:      map[uint32]*wasiFile{3: {file: root, path: "/", isDir: true, rights: wasiAllRights}},
 	}
 	// Linker callbacks use a weak Runtime reference, so abandoned runtimes
 	// can be collected. Their outstanding backend handles need cleanup too.
-	runtime.SetFinalizer(s, (*wasiFS).close)
+	runtime.SetFinalizer(s, (*WASI).Close)
 
 	return s, nil
 }
 
-func (s *wasiFS) close() {
+// Close closes every open file handle created by this bridge.
+func (s *WASI) Close() {
 	for _, f := range s.files {
 		_ = f.file.Close()
 	}
@@ -121,9 +230,9 @@ func (s *wasiFS) close() {
 	clear(s.files)
 }
 
-// reset closes all open handles except the preopened root directory (FD 3)
+// Reset closes all open handles except the preopened root directory (FD 3)
 // and restores stdio flags so the filesystem can be reused after Restore.
-func (s *wasiFS) reset() {
+func (s *WASI) Reset() {
 	for fd, f := range s.files {
 		if fd == 3 {
 			f.entries = nil
@@ -140,62 +249,12 @@ func (s *wasiFS) reset() {
 	s.stdClosed = [3]bool{}
 }
 
-// defineFilesystem replaces filesystem and polling imports. Clocks share
-// the polling time base. Native WASI must never receive a virtual fd.
-func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {
-	var err error
-
-	r.filesystem, err = newWasiFS(r.config.FS, r.config.WritableFS,
-		cmp.Or[io.Writer](r.config.Stdout, io.Discard), cmp.Or[io.Writer](r.config.Stderr, io.Discard))
-	if err != nil {
-		return err
-	}
-
-	r.linker.AllowShadowing(true)
-	defer r.linker.AllowShadowing(false)
-
-	weakRuntime := weak.Make(r)
-
-	for _, imp := range module.Imports() {
-		namePtr := imp.Name()
-		if imp.Module() != "wasi_snapshot_preview1" || namePtr == nil {
-			continue
-		}
-
-		name := *namePtr
-		if !strings.HasPrefix(name, "fd_") && !strings.HasPrefix(name, "path_") &&
-			name != "poll_oneoff" && name != "clock_time_get" {
-			continue
-		}
-
-		ty := imp.Type().FuncType()
-		params := ty.Params()
-
-		err = r.linker.FuncNewUnchecked(imp.Module(), name, ty,
-			func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-				rt := weakRuntime.Value()
-				if rt == nil {
-					return wasmtime.NewTrap("qjs runtime has been released")
-				}
-
-				trap := rt.callFilesystem(caller, vals, params, name)
-
-				runtime.KeepAlive(rt)
-
-				return trap
-			})
-		if err != nil {
-			return fmt.Errorf("link %s: %w", name, err)
-		}
-	}
-
-	return nil
-}
-
-// callFilesystem runs the WASI import name with the raw arguments vals.
-func (r *Runtime) callFilesystem(
-	caller *wasmtime.Caller, vals []wasmtime.ValRaw, params []*wasmtime.ValType, name string,
-) *wasmtime.Trap {
+// Call runs the WASI import name with the raw arguments vals, writes the
+// errno result to vals[0], and reports whether a blocking poll was cut short
+// by done.
+func (s *WASI) Call(
+	caller *wasmtime.Caller, vals []wasmtime.ValRaw, params []*wasmtime.ValType, name string, done <-chan struct{},
+) bool {
 	var args [10]uint64
 
 	for i, param := range params {
@@ -206,32 +265,19 @@ func (r *Runtime) callFilesystem(
 		}
 	}
 
-	fsys := r.filesystem
-	if fsys.memory == nil {
-		fsys.memory = caller.GetExport("memory").Memory()
+	if s.memory == nil {
+		s.memory = caller.GetExport("memory").Memory()
 	}
 
-	call := wasiFSCall{fs: fsys, mem: fsys.memory.UnsafeData(caller), args: args}
-	if r.interrupt.ctx != nil {
-		call.done = r.interrupt.ctx.Done()
-	}
-
+	call := wasiFSCall{fs: s, mem: s.memory.UnsafeData(caller), args: args, done: done}
 	errno := call.run(name)
-	// Trap now: the epoch bump that would stop wasm runs asynchronously,
-	// so wasm could otherwise finish before observing the interruption.
-	if call.interrupted && !r.config.DisableInterruption {
-		if _, err := r.interrupt.check(); err != nil {
-			return wasmtime.NewTrap(err.Error())
-		}
-	}
-
 	vals[0] = wasmtime.ValRawI32(int32(errno))
 
-	return nil
+	return call.interrupted
 }
 
 type wasiFSCall struct {
-	fs   *wasiFS
+	fs   *WASI
 	mem  []byte
 	args [10]uint64
 	done <-chan struct{}
@@ -308,7 +354,7 @@ func (c *wasiFSCall) resolve(fd, addr, size uint64) (string, os.FileInfo, uint32
 // checkPath checks the complete backend path, including the descriptor's
 // ancestors, and returns the info of its final component. Symbolic links are
 // rejected, so that info is the same as Stat's.
-func (s *wasiFS) checkPath(resolved string) (os.FileInfo, uint32) {
+func (s *WASI) checkPath(resolved string) (os.FileInfo, uint32) {
 	var info os.FileInfo
 
 	// resolved is clean, so each prefix ending before a "/" is an ancestor.

@@ -1,6 +1,6 @@
 //go:build !unix && !windows
 
-package aot
+package wasmcache
 
 // isSharingViolation is false where opening a file never conflicts with
 // other handles to it.

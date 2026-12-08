@@ -1,4 +1,4 @@
-package qngg
+package wasifs
 
 import (
 	"encoding/binary"
@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func (s *wasiFS) clock(id uint64) (uint64, uint32) {
+func (s *WASI) clock(id uint64) (uint64, uint32) {
 	switch id {
 	case 0: // realtime
 		return uint64(time.Now().UnixNano()), 0

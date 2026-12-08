@@ -858,7 +858,7 @@ QNGG는 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)를 통�
 
 ### 바이너리 검증
 
-QNGG는 `go build`가 직접 컴파일하지 않는 사전 빌드 바이너리(`qjs.wasm`, `aot` 패키지용 같은 libm인 `aot/internal/libm/libm.wasm`, Wasmtime 공유 라이브러리)를 포함합니다. CI가 매 푸시마다 모두 자동 검증하며 로컬에서도 직접 검증할 수 있습니다:
+QNGG는 `go build`가 직접 컴파일하지 않는 사전 빌드 바이너리(`internal/qjswasm/qjs.wasm`, `aot` 패키지용 같은 libm인 `aot/internal/libm/libm.wasm`, Wasmtime 공유 라이브러리)를 포함합니다. CI가 매 푸시마다 모두 자동 검증하며 로컬에서도 직접 검증할 수 있습니다:
 
 - **재현 가능한 WebAssembly 모듈**: 고정된 툴체인으로 Linux(`amd64` 또는 `arm64`)에서 소스부터 다시 빌드하면 커밋된 `qjs.wasm`, `libm.wasm`과 바이트 단위로 완전히 일치합니다:
 

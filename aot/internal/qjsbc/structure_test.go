@@ -722,7 +722,7 @@ func TestNestingLimit(t *testing.T) {
 
 // The opcode and atom tables must match the vendored QuickJS headers.
 func TestTablesMatchQuickJS(t *testing.T) {
-	const dir = "../../../qjswasm/quickjs/"
+	const dir = "../../../internal/qjswasm/quickjs/"
 
 	src, err := os.ReadFile(dir + "quickjs-opcode.h")
 	if err != nil {

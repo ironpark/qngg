@@ -1,4 +1,4 @@
-package qngg
+package wasifs
 
 import (
 	"encoding/binary"
@@ -475,7 +475,7 @@ func (c *wasiFSCall) modifyPath(name string) uint32 {
 	return wasiErrno(c.fs.fs.Remove(p))
 }
 
-func (s *wasiFS) checkEmptyDirectory(p string) uint32 {
+func (s *WASI) checkEmptyDirectory(p string) uint32 {
 	dir, err := s.fs.Open(p)
 	if err != nil {
 		return wasiErrno(err)
@@ -544,7 +544,7 @@ func isRootPath(p string) bool {
 	return p == string(filepath.Separator)
 }
 
-func (s *wasiFS) checkRename(oldPath string, oldInfo os.FileInfo, newPath string, newInfo os.FileInfo) uint32 {
+func (s *WASI) checkRename(oldPath string, oldInfo os.FileInfo, newPath string, newInfo os.FileInfo) uint32 {
 	if oldInfo.IsDir() && strings.HasPrefix(filepath.ToSlash(newPath), filepath.ToSlash(oldPath)+"/") {
 		return wasiInval
 	}

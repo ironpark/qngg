@@ -1,6 +1,6 @@
 //go:build unix
 
-package aot
+package wasmcache
 
 import (
 	"errors"
@@ -10,9 +10,10 @@ import (
 	"syscall"
 )
 
-// requireCacheHMAC reports whether NewDirCache insists on WithHMACKey. Unix
-// can verify file ownership, so an HMAC key is optional there.
-const requireCacheHMAC = false
+// RequireHMAC reports whether a cache on this platform should require an
+// HMAC key because file ownership cannot be checked portably. Unix verifies
+// effective-UID ownership and mode bits, so HMAC is optional here.
+const RequireHMAC = false
 
 // openCacheFile opens path read-only without following a symbolic link in
 // the final component (the open fails instead) and without blocking on a

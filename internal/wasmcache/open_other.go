@@ -1,6 +1,6 @@
 //go:build !unix
 
-package aot
+package wasmcache
 
 import (
 	"fmt"
@@ -9,10 +9,9 @@ import (
 	"time"
 )
 
-// requireCacheHMAC reports whether NewDirCache insists on WithHMACKey. File
-// ownership cannot be checked portably here, so every artifact must be
-// authenticated.
-const requireCacheHMAC = true
+// RequireHMAC reports whether a cache on this platform should require an
+// HMAC key because file ownership cannot be checked portably.
+const RequireHMAC = true
 
 // maxSharingRetryDelay bounds the backoff of openCacheFile while another
 // handle holds the file in a mode the open cannot share: about 60 ms in all.
@@ -33,7 +32,7 @@ func openCacheFile(path string) (*os.File, error) {
 	}
 
 	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file (%v)", errCacheFileUnsafe, path, fi.Mode().Type())
+		return nil, fmt.Errorf("%w: %s is not a regular file (%v)", ErrFileUnsafe, path, fi.Mode().Type())
 	}
 
 	for delay := time.Millisecond; ; delay *= 2 {

@@ -242,7 +242,7 @@ func runModeGlobalTests(t *testing.T, tests []modeGlobalTest, isScript bool) {
 			var val *Value
 			var err error
 
-			fileName := path.Join("./testdata/01_global", test.file)
+			fileName := path.Join("./tests/testdata/01_global", test.file)
 			if isScript {
 				script := fileContent(fileName)
 				val, err = runtime.Eval(context.Background(), fileName, script)
@@ -334,7 +334,7 @@ func runModeModuleTests(t *testing.T, tests []modeModuleTest, isScript bool) {
 			defer runtime.Close()
 
 			if !isScript {
-				moduleMainFile := filepath.Join("./testdata/02_module", test.moduleDir, "999_index.js")
+				moduleMainFile := filepath.Join("./tests/testdata/02_module", test.moduleDir, "999_index.js")
 				val, err := runtime.EvalFile(context.Background(), moduleMainFile, AsModule())
 				defer val.Free()
 				if !test.wantError {
@@ -344,7 +344,7 @@ func runModeModuleTests(t *testing.T, tests []modeModuleTest, isScript bool) {
 				return
 			}
 
-			moduleDir := filepath.Join("./testdata/02_module", test.moduleDir)
+			moduleDir := filepath.Join("./tests/testdata/02_module", test.moduleDir)
 			moduleFiles, err := glob(moduleDir, ".js")
 			assert.NoError(t, err)
 

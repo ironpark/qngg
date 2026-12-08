@@ -1,6 +1,6 @@
 //go:build windows
 
-package aot
+package wasmcache
 
 import (
 	"errors"

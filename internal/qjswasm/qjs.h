@@ -71,7 +71,7 @@ void QJS_Configure(
 void QJS_PrepareSnapshot(QJSRuntime *qjs);
 uint32_t QJS_GetInterruptFlag(QJSRuntime *qjs);
 uint32_t QJS_GetInterruptCounter(QJSRuntime *qjs);
-/* Added to quickjs.c by qjswasm/patches/quickjs.patch. */
+/* Added to quickjs.c by internal/qjswasm/patches/quickjs.patch. */
 int *JS_GetInterruptCounter(JSContext *ctx);
 bool JS_IsAsyncFunctionBytecode(JSValueConst val);
 void QJS_Flush(void);

@@ -14,10 +14,11 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/ironpark/qngg/internal/wasifs"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
-//go:embed qjs.wasm
+//go:embed internal/qjswasm/qjs.wasm
 var wasmBytes []byte
 
 // Config configures a Runtime. The zero value is a sandboxed runtime: no
@@ -163,7 +164,7 @@ type Runtime struct {
 	engine     *wasmtime.Engine
 	funcs      [numExports]*wasmFunc
 	mem        *wasmMemory
-	filesystem *wasiFS
+	filesystem *wasifs.WASI
 	scratch    scratch
 	interrupt  *interrupter
 	// argument buffers for invoke, one per level of nested wasm calls

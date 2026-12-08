@@ -185,7 +185,7 @@ func TestNewInvalidJsInputErr_SuccessfulJSONStringify(t *testing.T) {
 
 // Exceeding the maximum string length is a RangeError that try/catch can
 // catch, as in other engines; QuickJS-NG 0.18 threw an uncatchable
-// InternalError when the string was a rope (qjswasm/patches/quickjs.patch).
+// InternalError when the string was a rope (internal/qjswasm/patches/quickjs.patch).
 func TestStringTooLongIsCatchable(t *testing.T) {
 	rt, _ := setupRuntime(t)
 

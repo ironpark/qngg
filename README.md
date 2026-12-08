@@ -859,7 +859,7 @@ QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/) via [wasmtime-pure-go]
 
 ### Verifying the Binaries
 
-QNGG ships prebuilt binaries that `go build` does not compile: `qjs.wasm` (QuickJS-NG compiled to WebAssembly), `aot/internal/libm/libm.wasm` (the same libm, for the `aot` package), and the Wasmtime shared libraries. CI verifies them on every push, and you can verify them locally:
+QNGG ships prebuilt binaries that `go build` does not compile: `internal/qjswasm/qjs.wasm` (QuickJS-NG compiled to WebAssembly), `aot/internal/libm/libm.wasm` (the same libm, for the `aot` package), and the Wasmtime shared libraries. CI verifies them on every push, and you can verify them locally:
 
 - **Reproducible WebAssembly modules**: rebuilding from source with the pinned toolchain on Linux (`amd64` or `arm64`) reproduces the committed `qjs.wasm` and `libm.wasm` byte for byte:
 

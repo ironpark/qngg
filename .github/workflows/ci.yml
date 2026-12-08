@@ -41,7 +41,7 @@ jobs:
         with:
           name: rebuilt-wasm
           path: |
-            qjs.wasm
+            internal/qjswasm/qjs.wasm
             aot/internal/libm/libm.wasm
 
   # The Wasmtime libraries embedded by wasmtime-pure-go must be those of the

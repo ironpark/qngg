@@ -45,7 +45,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
 endif()
 
 # The qjs library compiles a copy of quickjs.c with the patches in
-# qjswasm/patches applied, so the submodule stays at its upstream commit.
+# internal/qjswasm/patches applied, so the submodule stays at its upstream commit.
 set(QJSWASM_PATCH_DIR ${CMAKE_CURRENT_LIST_DIR}/patches)
 function(qjswasm_patch_quickjs)
     set(dir ${CMAKE_BINARY_DIR}/patched)

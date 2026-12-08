@@ -1,9 +1,16 @@
 package qngg
 
 import (
+	"cmp"
+	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"time"
+	"weak"
+
+	"github.com/ironpark/qngg/internal/wasifs"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
 // File is an open file in a filesystem. It has the same method set as
@@ -119,4 +126,66 @@ func lstatIfPossible(backend interface {
 	info, err := backend.Stat(name)
 
 	return info, false, err //nolint:wrapcheck // preserve backend errors
+}
+
+// defineFilesystem replaces filesystem and polling imports. Clocks share
+// the polling time base. Native WASI must never receive a virtual fd.
+func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {
+	var err error
+
+	r.filesystem, err = wasifs.New(r.config.FS, r.config.WritableFS,
+		cmp.Or[io.Writer](r.config.Stdout, io.Discard), cmp.Or[io.Writer](r.config.Stderr, io.Discard))
+	if err != nil {
+		return err //nolint:wrapcheck // wrapped by caller
+	}
+
+	r.linker.AllowShadowing(true)
+	defer r.linker.AllowShadowing(false)
+
+	weakRuntime := weak.Make(r)
+
+	for _, imp := range module.Imports() {
+		namePtr := imp.Name()
+		if namePtr == nil || !wasifs.IsHookedImport(imp.Module(), *namePtr) {
+			continue
+		}
+
+		name := *namePtr
+		ty := imp.Type().FuncType()
+		params := ty.Params()
+
+		err = r.linker.FuncNewUnchecked(imp.Module(), name, ty,
+			func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+				rt := weakRuntime.Value()
+				if rt == nil {
+					return wasmtime.NewTrap("qjs runtime has been released")
+				}
+
+				var done <-chan struct{}
+				if rt.interrupt.ctx != nil {
+					done = rt.interrupt.ctx.Done()
+				}
+
+				interrupted := rt.filesystem.Call(caller, vals, params, name, done)
+
+				// Trap now: the epoch bump that would stop wasm runs asynchronously,
+				// so wasm could otherwise finish before observing the interruption.
+				var trap *wasmtime.Trap
+
+				if interrupted && !rt.config.DisableInterruption {
+					if _, err := rt.interrupt.check(); err != nil {
+						trap = wasmtime.NewTrap(err.Error())
+					}
+				}
+
+				runtime.KeepAlive(rt)
+
+				return trap
+			})
+		if err != nil {
+			return fmt.Errorf("link %s: %w", name, err)
+		}
+	}
+
+	return nil
 }

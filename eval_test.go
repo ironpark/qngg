@@ -111,11 +111,11 @@ func testLoadOperations(t *testing.T) {
 			file: "03_mixed_load.js",
 			prepare: func(rt *Runtime) {
 				noErr(rt.LoadModule(context.Background(), "mod_a.js", "export const getA = () => 'A';"))
-				noErr(rt.LoadModuleFile(context.Background(), "./testdata/04_load/03_mixed/mod_b"))
-				noErr(rt.LoadModuleFile(context.Background(), "./testdata/04_load/03_mixed/mod_c"))
+				noErr(rt.LoadModuleFile(context.Background(), "./tests/testdata/04_load/03_mixed/mod_b"))
+				noErr(rt.LoadModuleFile(context.Background(), "./tests/testdata/04_load/03_mixed/mod_c"))
 				bytesD := must(rt.Compile("mod_d.js", "export const getD = () => 'D';", AsModule()))
 				noErr(rt.LoadModuleBytecode(context.Background(), bytesD))
-				bytesE := must(rt.CompileFile("./testdata/04_load/03_mixed/mod_e", AsModule()))
+				bytesE := must(rt.CompileFile("./tests/testdata/04_load/03_mixed/mod_e", AsModule()))
 				noErr(rt.LoadModuleBytecode(context.Background(), bytesE))
 			},
 			code: `import { getA } from 'mod_a.js'; import { getB } from './03_mixed/mod_b'; import { getC } from './03_mixed/mod_c'; import { getD } from 'mod_d.js'; import { getE } from './03_mixed/mod_e'; export const moduleExported = getA() + getB() + getC() + getD() + getE();`,
@@ -125,7 +125,7 @@ func testLoadOperations(t *testing.T) {
 		},
 	}
 
-	runLoadTests(t, tests, "./testdata/04_load")
+	runLoadTests(t, tests, "./tests/testdata/04_load")
 }
 
 func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
@@ -330,7 +330,7 @@ func TestModuleLoading(t *testing.T) {
 				options: []EvalOption{AsModule()},
 				expectErr: func(t *testing.T, err error) {
 					assert.Error(t, err)
-					assert.Contains(t, err.Error(), "No such file or directory: testdata/00_loader/not_found.js")
+					assert.Contains(t, err.Error(), "No such file or directory: tests/testdata/00_loader/not_found.js")
 				},
 			},
 			{
@@ -342,7 +342,7 @@ func TestModuleLoading(t *testing.T) {
 				},
 			},
 		}
-		runEvalTests(t, tests, "./testdata/00_loader")
+		runEvalTests(t, tests, "./tests/testdata/00_loader")
 	})
 
 	t.Run("Auto_Extensions", func(t *testing.T) {
@@ -380,7 +380,7 @@ func TestModuleLoading(t *testing.T) {
 				},
 			},
 		}
-		runEvalTests(t, tests, "./testdata/00_loader")
+		runEvalTests(t, tests, "./tests/testdata/00_loader")
 	})
 }
 
@@ -394,7 +394,7 @@ func TestCompilation(t *testing.T) {
 			{name: "compile_module_file", file: "02_module/index.js", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, "Hello from lib_a", val.String()) }},
 		}
 
-		runCompileTests(t, tests, "./testdata/03_compile")
+		runCompileTests(t, tests, "./tests/testdata/03_compile")
 	})
 }
 

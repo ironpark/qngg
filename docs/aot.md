@@ -49,7 +49,7 @@ aot/
     ir/                   # Monomorphic SSA IR, dominators/loop forest, parallel-move sequencer, ir.Verify
     irinterp/             # Pure-Go reference interpreter for ir.Module (differential test oracle)
     wasmgen/              # Core WebAssembly emitter, Ramsey CFG structuring, $alloc arena, inline numerics
-    libm/                 # Embedded libm.wasm built from qjswasm/libm.c with wasi-sdk 34
+    libm/                 # Embedded libm.wasm built from internal/qjswasm/libm.c with wasi-sdk 34
     jsmath/               # Pure-Go, FMA-disabled port of wasi-libc (musl/msun/ARM) math routines
     seamtest/             # Cross-stage differential pipeline tests (QuickJS <-> irinterp <-> Wasmtime)
 ```
@@ -186,7 +186,7 @@ Local typed arrays (`new Float64Array(n)`, `new Uint8Array(n)`, etc., across all
   - Variadic `Math.min` / `Math.max`: left-folded inline `f64.min` / `f64.max` (which match ECMAScript `NaN` propagation and `-0 < +0` ordering).
   - Canonical TypedArray indexing: checks `f64.convert_i32_u(i32.trunc_sat_f64_u(idx)) == idx && idx <u len` (accepting `-0.0` as `0`, rejecting fractional, negative, infinite, and `>= 2^32` indices) and applies exact element conversions (`Uint8Clamped` round-half-to-even clamping, `Float32` demote/promote, `ToInt32` width truncation).
 - **`libm.wasm` and `jsmath`**:
-  - Host `math` libraries differ by 1–2 ULP across OSes and CPU architectures. To achieve platform-independent 0-ULP parity with `qjs.wasm`, `qjswasm/libm.c` compiles the transcendental functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `hypot`), `pow` (with ECMAScript's `|a| == 1 && !isfinite(b) -> NaN` rule), `fmod`, and `to_int32_slow` against the **exact same `wasi-sdk 34` `wasi-libc`** as `qjs.wasm`, producing the embedded 1-page `aot/internal/libm/libm.wasm`.
+  - Host `math` libraries differ by 1–2 ULP across OSes and CPU architectures. To achieve platform-independent 0-ULP parity with `qjs.wasm`, `internal/qjswasm/libm.c` compiles the transcendental functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `hypot`), `pow` (with ECMAScript's `|a| == 1 && !isfinite(b) -> NaN` rule), `fmod`, and `to_int32_slow` against the **exact same `wasi-sdk 34` `wasi-libc`** as `qjs.wasm`, producing the embedded 1-page `aot/internal/libm/libm.wasm`.
   - At instantiation time, `libm.wasm` is instantiated in the same `wasmtime.Store` and linked directly to the AOT module's imports. Calls are direct Wasm-to-Wasm calls costing a few nanoseconds (versus ~200 ns to cross into Go).
   - `aot/internal/jsmath` is a line-by-line pure-Go port of those same `wasi-libc` routines (musl, FreeBSD `msun`, and ARM `optimized-routines`) with explicit `float64(a*b)` rounding barriers to prevent hardware FMA fusion. It powers `irinterp` and constant folding, and serves as the bit-exact test reference for `libm.wasm`.
 
@@ -202,11 +202,11 @@ Local typed arrays (`new Float64Array(n)`, `new Uint8Array(n)`, etc., across all
 
 ---
 
-## 8. Transparent QuickJS Binding (`aot/bind.go` and `qjswasm`)
+## 8. Transparent QuickJS Binding (`aot/bind.go` and `internal/qjswasm`)
 
 `aot.Load` (and `Module.Bind`) accelerates script-level global function declarations inside a `qngg.Runtime` without changing observable JavaScript semantics.
 
-1. **Zero-Getter TypedArray Introspection (`QJS_GetTypedArrayInfo`)**: `qjswasm/helpers.c` exports a small C helper that inspects QuickJS internal slots (`JS_GetTypedArrayType`, `JS_GetTypedArrayBuffer`, `JS_GetArrayBuffer`, `JS_IsImmutableArrayBuffer`) without invoking JavaScript getters or prototype lookups. Go receives `qngg.TypedArrayInfo{Kind, Addr, ByteLen, Immutable}` and copies bytes in bulk via `ReadTypedArrayBytes` / `WriteTypedArrayBytes`.
+1. **Zero-Getter TypedArray Introspection (`QJS_GetTypedArrayInfo`)**: `internal/qjswasm/helpers.c` exports a small C helper that inspects QuickJS internal slots (`JS_GetTypedArrayType`, `JS_GetTypedArrayBuffer`, `JS_GetArrayBuffer`, `JS_IsImmutableArrayBuffer`) without invoking JavaScript getters or prototype lookups. Go receives `qngg.TypedArrayInfo{Kind, Addr, ByteLen, Immutable}` and copies bytes in bulk via `ReadTypedArrayBytes` / `WriteTypedArrayBytes`.
 2. **Pre-Evaluation Builtin Capture and Atomic Installation**:
    - `aot.Load` snapshots `Math`, `Number`, their methods/constants, and the TypedArray constructors *before* evaluating the user script, then compiles, evaluates the script once, and binds. If the script itself monkey-patches a builtin that a compiled function depends on, pre-flight verification detects the mismatch and refuses to bind (`*BindError`) before installing anything.
    - Pre-flight verification checks every target global with `Object.getOwnPropertyDescriptor` (must be a writable/configurable data property holding a function) and verifies every folded `StaticConst` with `Object.is`.

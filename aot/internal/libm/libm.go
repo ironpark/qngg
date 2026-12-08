@@ -1,5 +1,5 @@
 // Package libm embeds libm.wasm, the functions compiled code imports, built
-// from qjswasm/libm.c with the wasi-libc of the wasi-sdk that builds
+// from internal/qjswasm/libm.c with the wasi-libc of the wasi-sdk that builds
 // qjs.wasm.
 //
 // QuickJS-NG computes Math.sin, Math.pow, % and the rest by calling that

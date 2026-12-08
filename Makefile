@@ -3,7 +3,8 @@
 # Toolchain used to build qjs.wasm: wasi-sdk 34 and binaryen 133.
 WASI_SDK ?= /opt/wasi-sdk
 WASM_OPT ?= wasm-opt
-BUILD_DIR := qjswasm/quickjs/build
+QJSWASM := internal/qjswasm
+BUILD_DIR := $(QJSWASM)/quickjs/build
 LIBM := aot/internal/libm
 
 CMAKE_FLAGS := \
@@ -11,14 +12,14 @@ CMAKE_FLAGS := \
 		-DQJS_BUILD_CLI_WITH_MIMALLOC=OFF \
 		-DWASI_SDK_PREFIX=$(WASI_SDK) \
 		-DCMAKE_TOOLCHAIN_FILE=$(WASI_SDK)/share/cmake/wasi-sdk-p1.cmake \
-		-DCMAKE_PROJECT_INCLUDE=$(CURDIR)/qjswasm/qjswasm.cmake
+		-DCMAKE_PROJECT_INCLUDE=$(CURDIR)/$(QJSWASM)/qjswasm.cmake
 
 define build_wasm
 	@echo "Configuring and building qjs..."
 	rm -rf $(BUILD_DIR)
-	cmake -S qjswasm/quickjs -B $(BUILD_DIR) $(CMAKE_FLAGS) $(1)
+	cmake -S $(QJSWASM)/quickjs -B $(BUILD_DIR) $(CMAKE_FLAGS) $(1)
 	cmake --build $(BUILD_DIR) --target qjswasm --parallel
-	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o qjs.wasm
+	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o $(QJSWASM)/qjs.wasm
 endef
 
 build: libm
@@ -30,7 +31,7 @@ libm:
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip1 --sysroot=$(WASI_SDK)/share/wasi-sysroot \
 		-O2 -nostartfiles -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8192 \
 		-Wl,--initial-memory=65536 -Wl,--max-memory=65536 -Wl,--strip-all \
-		-o $(LIBM)/libm.wasm qjswasm/libm.c
+		-o $(LIBM)/libm.wasm $(QJSWASM)/libm.c
 	chmod 644 $(LIBM)/libm.wasm # the linker marks its output executable
 
 build-debug:
@@ -43,7 +44,7 @@ build-debug:
 # and arm64; the macOS packages of wasi-sdk ship differently built
 # libraries, so on macOS use build-linux.
 verify-wasm: build
-	git diff --exit-code --stat -- qjs.wasm $(LIBM)/libm.wasm
+	git diff --exit-code --stat -- $(QJSWASM)/qjs.wasm $(LIBM)/libm.wasm
 
 # Builds qjs.wasm in a Linux container, with the toolchain installed by
 # scripts/install-wasm-toolchain.sh, like CI does. Run it on macOS before

@@ -2,19 +2,13 @@ package aot
 
 import (
 	"bytes"
-	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"runtime"
 
-	"github.com/ironpark/qngg/internal/atomicfile"
+	"github.com/ironpark/qngg/internal/wasmcache"
 )
 
 // CacheKey identifies one compiled artifact. It is a SHA-256 digest over the
@@ -104,8 +98,9 @@ func NewDirCache(dir string, opts ...DirCacheOption) (Cache, error) {
 		}
 	}
 
-	if cfg.hmacKeySet && len(cfg.hmacKey) < minHMACKeyBytes {
-		return nil, fmt.Errorf("aot: cache HMAC key is %d bytes, need at least %d", len(cfg.hmacKey), minHMACKeyBytes)
+	if cfg.hmacKeySet && len(cfg.hmacKey) < wasmcache.MinHMACKeyBytes {
+		return nil, fmt.Errorf("aot: cache HMAC key is %d bytes, need at least %d",
+			len(cfg.hmacKey), wasmcache.MinHMACKeyBytes)
 	}
 
 	if requireCacheHMAC && !cfg.hmacKeySet {
@@ -117,48 +112,34 @@ func NewDirCache(dir string, opts ...DirCacheOption) (Cache, error) {
 		onError = func(error) {}
 	}
 
-	abs, err := filepath.Abs(dir)
+	store, err := wasmcache.NewDir(wasmcache.Config{
+		Dir:       dir,
+		Ext:       ".qaot",
+		Magic:     "QAOT1",
+		MACDomain: "QAOT1-mac",
+		HMACKey:   cfg.hmacKey,
+	})
 	if err != nil {
-		onError(fmt.Errorf("aot: cache directory: %w", err))
-
-		abs = filepath.Clean(dir)
+		return nil, fmt.Errorf("aot: %w", err)
 	}
 
-	c := &dirCache{dir: abs, hmacKey: cfg.hmacKey, onError: onError}
-	if err := c.ensureDir(); err != nil {
-		onError(err)
+	c := &dirCache{dir: store.DirPath(), store: store, onError: onError}
+	if err := store.EnsureDir(); err != nil {
+		onError(fmt.Errorf("aot: %w", err))
 	}
 
 	return c, nil
 }
 
-const (
-	cacheFileExt = ".qaot"
-
-	// Envelope: magic | flags u8 | key[32] | tag[32] | payload.
-	envelopeMagic     = "QAOT1"
-	envelopeFlagHMAC  = 1 << 0
-	envelopeKeyOff    = len(envelopeMagic) + 1
-	envelopeTagOff    = envelopeKeyOff + sha256.Size
-	envelopeHeaderLen = envelopeTagOff + sha256.Size
-
-	envelopeMACDomain = "QAOT1-mac"
-
-	minHMACKeyBytes = 32
-
-	// maxCacheArtifactBytes bounds the payload of one cache file (and so the
-	// memory one Get may allocate).
-	maxCacheArtifactBytes = 256 << 20
-	maxCacheFileBytes     = envelopeHeaderLen + maxCacheArtifactBytes
-)
+const requireCacheHMAC = wasmcache.RequireHMAC
 
 // Reasons a DirCache rejects an artifact. Errors passed to the error handler
 // wrap one of these, an fs error, or errCacheArtifact.
 var (
-	errCacheDirUnsafe  = errors.New("aot: cache directory is not private")
-	errCacheFileUnsafe = errors.New("aot: cache file is not private")
-	errCacheEnvelope   = errors.New("aot: malformed cache envelope")
-	errCacheAuth       = errors.New("aot: cache artifact failed authentication")
+	errCacheDirUnsafe  = wasmcache.ErrDirUnsafe
+	errCacheFileUnsafe = wasmcache.ErrFileUnsafe
+	errCacheEnvelope   = wasmcache.ErrEnvelope
+	errCacheAuth       = wasmcache.ErrAuth
 	errCacheArtifact   = errors.New("aot: cached artifact rejected")
 )
 
@@ -171,17 +152,17 @@ type cacheErrorReporter interface {
 
 type dirCache struct {
 	dir     string
-	hmacKey []byte // nil when not authenticating
+	store   *wasmcache.Dir
 	onError func(error)
 }
 
 // Get returns the validated payload of key's file. The returned slice is a
 // sub-slice of the single in-memory copy of the file that was validated.
 func (c *dirCache) Get(key CacheKey) ([]byte, bool) {
-	payload, err := c.get(key)
+	payload, err := c.store.Get(wasmcache.Key(key))
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			c.onError(err)
+			c.onError(fmt.Errorf("aot: cache: %w", err))
 		}
 
 		return nil, false
@@ -192,214 +173,15 @@ func (c *dirCache) Get(key CacheKey) ([]byte, bool) {
 
 // Put writes artifact under key atomically. Failures go to the error handler.
 func (c *dirCache) Put(key CacheKey, artifact []byte) {
-	if err := c.put(key, artifact); err != nil {
-		c.onError(err)
+	if err := c.store.Put(wasmcache.Key(key), artifact); err != nil {
+		c.onError(fmt.Errorf("aot: cache: %w", err))
 	}
 }
 
 func (c *dirCache) reportCacheError(err error) { c.onError(err) }
 
-func (c *dirCache) path(key CacheKey) string {
-	return filepath.Join(c.dir, hex.EncodeToString(key[:])+cacheFileExt)
-}
+func (c *dirCache) path(key CacheKey) string { return c.store.Path(wasmcache.Key(key)) }
 
-func (c *dirCache) get(key CacheKey) ([]byte, error) {
-	if err := checkCacheDir(c.dir); err != nil {
-		return nil, err
-	}
-
-	path := c.path(key)
-
-	f, err := openCacheFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("aot: cache: %w", err)
-	}
-	defer f.Close()
-
-	data, err := readCacheFile(f, path)
-	if err != nil {
-		return nil, err
-	}
-
-	payload, err := c.unseal(key, data)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, path)
-	}
-
-	return payload, nil
-}
-
-// readCacheFile validates the open file f and reads all of it.
-func readCacheFile(f *os.File, path string) ([]byte, error) {
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("aot: cache: %w", err)
-	}
-
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is not a regular file (%v)", errCacheFileUnsafe, path, fi.Mode().Type())
-	}
-
-	if err := checkCachePrivate(fi); err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", errCacheFileUnsafe, path, err)
-	}
-
-	size := fi.Size()
-	if size > int64(maxCacheFileBytes) {
-		return nil, fmt.Errorf("%w: %s is %d bytes, limit %d", errCacheFileUnsafe, path, size, maxCacheFileBytes)
-	}
-
-	if size <= int64(envelopeHeaderLen) {
-		return nil, fmt.Errorf("%w: %s is %d bytes", errCacheEnvelope, path, size)
-	}
-
-	// Read one byte more than the size Stat reported to notice a file that
-	// changes under us; either way only what was read is ever used.
-	buf := make([]byte, size+1)
-
-	n, err := io.ReadFull(f, buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("aot: cache: %w", err)
-	}
-
-	if int64(n) != size {
-		return nil, fmt.Errorf("%w: %s changed size while being read", errCacheFileUnsafe, path)
-	}
-
-	return buf[:n], nil
-}
-
-// unseal checks the envelope of data against key (and the HMAC key, if any)
-// and returns the payload, which aliases data.
-func (c *dirCache) unseal(key CacheKey, data []byte) ([]byte, error) {
-	if len(data) <= envelopeHeaderLen || string(data[:len(envelopeMagic)]) != envelopeMagic {
-		return nil, fmt.Errorf("%w: bad header", errCacheEnvelope)
-	}
-
-	flags := data[len(envelopeMagic)]
-	if flags&^envelopeFlagHMAC != 0 {
-		return nil, fmt.Errorf("%w: unknown flags %#02x", errCacheEnvelope, flags)
-	}
-
-	if !bytes.Equal(data[envelopeKeyOff:envelopeTagOff], key[:]) {
-		return nil, fmt.Errorf("%w: artifact belongs to a different key", errCacheEnvelope)
-	}
-
-	tag := data[envelopeTagOff:envelopeHeaderLen]
-	payload := data[envelopeHeaderLen:]
-
-	if flags&envelopeFlagHMAC == 0 && !isZeroTag(tag) {
-		return nil, fmt.Errorf("%w: tag present without flag", errCacheEnvelope)
-	}
-
-	if c.hmacKey != nil {
-		if flags&envelopeFlagHMAC == 0 {
-			return nil, fmt.Errorf("%w: artifact has no authentication tag", errCacheAuth)
-		}
-
-		if !hmac.Equal(tag, c.mac(key, payload)) {
-			return nil, fmt.Errorf("%w: authentication tag mismatch", errCacheAuth)
-		}
-	}
-
-	return payload, nil
-}
-
-// seal returns the envelope header for artifact under key.
-func (c *dirCache) seal(key CacheKey, artifact []byte) []byte {
-	header := make([]byte, envelopeHeaderLen)
-	copy(header, envelopeMagic)
-	copy(header[envelopeKeyOff:], key[:])
-
-	if c.hmacKey != nil {
-		header[len(envelopeMagic)] = envelopeFlagHMAC
-		copy(header[envelopeTagOff:], c.mac(key, artifact))
-	}
-
-	return header
-}
-
-// mac computes HMAC-SHA256(hmacKey, "QAOT1-mac" || key || u64le(len(payload)) || payload).
 func (c *dirCache) mac(key CacheKey, payload []byte) []byte {
-	var n [8]byte
-	binary.LittleEndian.PutUint64(n[:], uint64(len(payload)))
-
-	m := hmac.New(sha256.New, c.hmacKey)
-	m.Write([]byte(envelopeMACDomain))
-	m.Write(key[:])
-	m.Write(n[:])
-	m.Write(payload)
-
-	return m.Sum(nil)
-}
-
-func (c *dirCache) put(key CacheKey, artifact []byte) error {
-	if len(artifact) == 0 || len(artifact) > maxCacheArtifactBytes {
-		return fmt.Errorf("aot: cache: artifact of %d bytes not stored (limit %d)", len(artifact), maxCacheArtifactBytes)
-	}
-
-	if err := c.ensureDir(); err != nil {
-		return err
-	}
-
-	header := c.seal(key, artifact)
-
-	err := atomicfile.Write(c.path(key), 0o600, func(w io.Writer) error {
-		if _, err := w.Write(header); err != nil {
-			return err //nolint:wrapcheck // wrapped below
-		}
-
-		_, err := w.Write(artifact)
-
-		return err //nolint:wrapcheck // wrapped below
-	})
-	if err != nil {
-		return fmt.Errorf("aot: cache: write %s: %w", c.path(key), err)
-	}
-
-	return nil
-}
-
-// ensureDir recreates the cache directory if it was removed and checks it.
-func (c *dirCache) ensureDir() error {
-	if _, err := os.Lstat(c.dir); errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(c.dir, 0o700); err != nil {
-			return fmt.Errorf("aot: cache directory: %w", err)
-		}
-	}
-
-	return checkCacheDir(c.dir)
-}
-
-// checkCacheDir checks that dir itself (not following a final symbolic link)
-// is a directory private to the current user.
-func checkCacheDir(dir string) error {
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("aot: cache directory: %w", err)
-	}
-
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s is a symbolic link", errCacheDirUnsafe, dir)
-	}
-
-	if !fi.IsDir() {
-		return fmt.Errorf("%w: %s is not a directory", errCacheDirUnsafe, dir)
-	}
-
-	if err := checkCachePrivate(fi); err != nil {
-		return fmt.Errorf("%w: %s: %w", errCacheDirUnsafe, dir, err)
-	}
-
-	return nil
-}
-
-func isZeroTag(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-
-	return true
+	return c.store.MAC(wasmcache.Key(key), payload)
 }

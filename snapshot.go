@@ -210,7 +210,7 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 	r.builders = r.builders[:0]
 
 	if r.filesystem != nil {
-		r.filesystem.reset()
+		r.filesystem.Reset()
 	}
 
 	return r.restoreSnapshot(snap, false)

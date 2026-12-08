@@ -1,16 +1,16 @@
 package qngg
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"os"
-	"path/filepath"
+	"runtime"
 	"sync"
 	"weak"
 
-	"github.com/ironpark/qngg/internal/atomicfile"
+	"github.com/ironpark/qngg/internal/wasmcache"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -130,19 +130,31 @@ func getCompiledModule(
 		return engine, module, nil
 	}
 
-	var cacheFile string
+	var (
+		store    *wasmcache.Dir
+		cacheKey wasmcache.Key
+	)
 
 	if cacheDir != "" {
-		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		var err error
+
+		store, err = wasmcache.NewDir(wasmcache.Config{
+			Dir:   cacheDir,
+			Ext:   ".cwasm",
+			Magic: "QQJS1",
+		})
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 		}
 
-		cacheFile = filepath.Join(cacheDir, fmt.Sprintf(
-			"qngg-wasmtime-%s-%016x-%t.cwasm", wasmtime.Version, hash, interruptible,
-		))
+		if err := store.EnsureDir(); err != nil {
+			return nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+		}
+
+		cacheKey = qjsCacheKey(qjsBytes, interruptible)
 	}
 
-	module, err := loadOrCompileModule(engine, qjsBytes, cacheFile)
+	module, err := loadOrCompileModule(engine, qjsBytes, store, cacheKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -152,13 +164,48 @@ func getCompiledModule(
 	return engine, module, nil
 }
 
-// loadOrCompileModule deserializes the module from cacheFile when possible,
-// otherwise compiles it and, if cacheFile is set, stores the compilation.
-func loadOrCompileModule(engine *wasmtime.Engine, qjsBytes []byte, cacheFile string) (*wasmtime.Module, error) {
-	if cacheFile != "" {
-		// A missing, stale or incompatible file is simply recompiled below.
-		if module, err := wasmtime.NewModuleDeserializeFile(engine, cacheFile); err == nil {
-			return module, nil
+// qjsCacheKey derives a domain-separated SHA-256 key over the Wasmtime
+// version, host OS/architecture, engine flags, and QuickJS wasm bytes.
+func qjsCacheKey(qjsBytes []byte, interruptible bool) wasmcache.Key {
+	h := sha256.New()
+	writeField := func(b []byte) {
+		var n [8]byte
+		binary.LittleEndian.PutUint64(n[:], uint64(len(b)))
+		h.Write(n[:])
+		h.Write(b)
+	}
+
+	h.Write([]byte("qngg-qjs-cache-v1"))
+	writeField([]byte(wasmtime.Version))
+	writeField([]byte(runtime.GOOS))
+	writeField([]byte(runtime.GOARCH))
+
+	var flags [9]byte
+	if interruptible {
+		flags[0] = 1
+	}
+
+	binary.LittleEndian.PutUint64(flags[1:], uint64(maxWasmStack))
+	writeField(flags[:])
+	writeField(qjsBytes)
+
+	var key wasmcache.Key
+	h.Sum(key[:0])
+
+	return key
+}
+
+// loadOrCompileModule deserializes the module from store when possible,
+// otherwise compiles it and, if store is set, stores the sealed compilation.
+func loadOrCompileModule(
+	engine *wasmtime.Engine, qjsBytes []byte, store *wasmcache.Dir, cacheKey wasmcache.Key,
+) (*wasmtime.Module, error) {
+	if store != nil {
+		// A missing, stale, tampered, or incompatible file is recompiled below.
+		if payload, err := store.Get(cacheKey); err == nil {
+			if module, err := wasmtime.NewModuleDeserialize(engine, payload); err == nil {
+				return module, nil
+			}
 		}
 	}
 
@@ -167,31 +214,18 @@ func loadOrCompileModule(engine *wasmtime.Engine, qjsBytes []byte, cacheFile str
 		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
 	}
 
-	if cacheFile != "" {
-		if err := writeModuleCache(module, cacheFile); err != nil {
-			return nil, fmt.Errorf("failed to write compilation cache %s: %w", cacheFile, err)
+	if store != nil {
+		serialized, err := module.Serialize()
+		if err != nil {
+			return nil, fmt.Errorf("failed to serialize module: %w", err)
+		}
+
+		if err := store.Put(cacheKey, serialized); err != nil {
+			return nil, fmt.Errorf("failed to write compilation cache %s: %w", store.Path(cacheKey), err)
 		}
 	}
 
 	return module, nil
-}
-
-func writeModuleCache(module *wasmtime.Module, cacheFile string) error {
-	serialized, err := module.Serialize()
-	if err != nil {
-		return fmt.Errorf("failed to serialize module: %w", err)
-	}
-
-	err = atomicfile.Write(cacheFile, 0o644, func(w io.Writer) error {
-		_, err := bytes.NewReader(serialized).WriteTo(w)
-
-		return err //nolint:wrapcheck // wrapped below
-	})
-	if err != nil {
-		return fmt.Errorf("failed to write cache file: %w", err)
-	}
-
-	return nil
 }
 
 // instantiate creates the store, links WASI and the JS function proxy, and
@@ -458,7 +492,7 @@ func (r *Runtime) release() {
 	}
 
 	if r.filesystem != nil {
-		r.filesystem.close()
+		r.filesystem.Close()
 		r.filesystem = nil
 	}
 

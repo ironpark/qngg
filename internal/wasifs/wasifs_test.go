@@ -1,7 +1,8 @@
-package qngg
+package wasifs
 
 import (
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 )
 
 // wasmTestBackend accepts the absolute paths used by the WASI bridge while
-// keeping test files under an os.Root. Other adapter tests use os.Root directly.
+// keeping test files under an os.Root.
 type wasmTestBackend struct{ *os.Root }
 
 func relativeTestPath(name string) string {
@@ -21,27 +22,35 @@ func relativeTestPath(name string) string {
 	}
 	return name
 }
+
 func (s *wasmTestBackend) Open(name string) (*os.File, error) {
 	return s.Root.Open(relativeTestPath(name))
 }
+
 func (s *wasmTestBackend) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
 	return s.Root.OpenFile(relativeTestPath(name), flag, perm)
 }
+
 func (s *wasmTestBackend) Stat(name string) (os.FileInfo, error) {
 	return s.Root.Stat(relativeTestPath(name))
 }
+
 func (s *wasmTestBackend) Lstat(name string) (os.FileInfo, error) {
 	return s.Root.Lstat(relativeTestPath(name))
 }
 
 func TestWASIFilesystemMemory(t *testing.T) {
-	root := newTestRoot(t)
-	require.NoError(t, root.Mkdir("dir", 0o755))
-	rt, err := New(Config{FS: AdaptFS(&wasmTestBackend{Root: root})})
+	root, err := os.OpenRoot(t.TempDir())
 	require.NoError(t, err)
-	defer rt.Close()
+	t.Cleanup(func() { _ = root.Close() })
 
-	c := wasiFSCall{fs: rt.filesystem, mem: make([]byte, 128)}
+	require.NoError(t, root.Mkdir("dir", 0o755))
+
+	wasi, err := New(&wasmTestBackend{Root: root}, false, io.Discard, io.Discard)
+	require.NoError(t, err)
+	defer wasi.Close()
+
+	c := wasiFSCall{fs: wasi, mem: make([]byte, 128)}
 	copy(c.mem, "dir")
 	c.args = [10]uint64{3, 0, 0, 3, 2, wasiRead, 0, 0, 120}
 	require.EqualValues(t, 0, c.run("path_open"))
