@@ -3,12 +3,18 @@ package aot
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"runtime"
+	"slices"
 
+	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/ironpark/qngg/internal/wasmcache"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
 // CacheKey identifies one compiled artifact. It is a SHA-256 digest over the
@@ -184,4 +190,683 @@ func (c *dirCache) path(key CacheKey) string { return c.store.Path(wasmcache.Key
 
 func (c *dirCache) mac(key CacheKey, payload []byte) []byte {
 	return c.store.MAC(wasmcache.Key(key), payload)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Shared-memory Baseline AOT native-code caching
+// ─────────────────────────────────────────────────────────────────────────
+
+const (
+	baselineCacheKeyDomain = "qngg-aot-baseline-cache-v1"
+	baselineArtifactMagic  = "QBL1"
+
+	baselineFlagNeedMemory       byte = 1 << 0
+	baselineFlagNeedStackPointer byte = 1 << 1
+	baselineFuncFlagReducible    byte = 1 << 0
+
+	baselineImportMemory = "memory"
+	baselineImportSP     = "__stack_pointer"
+)
+
+// baselineKeyParams collects every dimension that affects the compiled
+// Baseline AOT Wasmtime artifact.
+type baselineKeyParams struct {
+	abiVersion    uint32
+	abiFieldCount uint32
+	abiHash       uint64
+	engineProfile string
+	compilerVer   string
+	manifestHash  [sha256.Size]byte
+	detached      bool
+	opt           baseline.Options
+	limits        CompileLimits
+	bcBytes       []byte
+}
+
+// baselineCacheMeta is the binding metadata framed alongside a serialized
+// Wasmtime native module inside a Cache artifact so cache hits skip
+// qjsbc.Decode, baseline.Compile, and Cranelift completely.
+type baselineCacheMeta struct {
+	TotalFuncs       uint32
+	NeedMemory       bool
+	NeedStackPointer bool
+	Imports          []string
+	Funcs            []baseline.CompiledFunc
+	Skipped          []baseline.SkippedFunc
+}
+
+func resolveBaselineCache(cache Cache, cacheDir string) (Cache, error) {
+	if cache != nil {
+		return cache, nil
+	}
+
+	if cacheDir == "" {
+		return nil, nil
+	}
+
+	return NewDirCache(cacheDir)
+}
+
+// baselineCacheKey derives a domain-separated SHA-256 key over the host,
+// Wasmtime engine profile, QJS_GetABIOffsets layout hash, baseline compiler
+// version and runtime import manifest, compile options, and QuickJS bytecode.
+func baselineCacheKey(p *baselineKeyParams) CacheKey {
+	bcHash := sha256.Sum256(p.bcBytes)
+
+	h := sha256.New()
+	h.Write([]byte(baselineCacheKeyDomain))
+	hashField(h, []byte(wasmtime.Version))
+	hashField(h, []byte(runtime.GOOS))
+	hashField(h, []byte(runtime.GOARCH))
+	hashField(h, []byte(p.engineProfile))
+	hashUint(h, uint64(p.abiVersion))
+	hashUint(h, uint64(p.abiFieldCount))
+	hashUint(h, p.abiHash)
+	hashField(h, []byte(p.compilerVer))
+	hashField(h, p.manifestHash[:])
+
+	var flags [2]byte
+	if p.detached {
+		flags[0] = 1
+	}
+
+	if p.opt.DisableInterrupts {
+		flags[1] |= 1 << 0
+	}
+
+	if p.opt.DisableStackCheck {
+		flags[1] |= 1 << 1
+	}
+
+	if p.opt.EnableArrayFastPath {
+		flags[1] |= 1 << 2
+	}
+
+	if p.opt.EnableICFastPath {
+		flags[1] |= 1 << 3
+	}
+
+	h.Write(flags[:])
+
+	if len(p.opt.SkipPreorder) > 0 {
+		skipIdx := make([]int, 0, len(p.opt.SkipPreorder))
+		for idx, skip := range p.opt.SkipPreorder {
+			if skip {
+				skipIdx = append(skipIdx, idx)
+			}
+		}
+
+		slices.Sort(skipIdx)
+		hashUint(h, uint64(len(skipIdx)))
+
+		for _, idx := range skipIdx {
+			hashUint(h, uint64(idx))
+		}
+	} else {
+		hashUint(h, 0)
+	}
+
+	hashUint(h, uint64(p.limits.MaxBytecodeBytes))
+	hashUint(h, uint64(p.limits.MaxAtoms))
+	hashUint(h, uint64(p.limits.MaxObjects))
+	hashUint(h, uint64(p.limits.MaxFunctions))
+	hashUint(h, uint64(p.limits.MaxInstructions))
+	hashUint(h, uint64(p.limits.MaxNesting))
+	hashField(h, bcHash[:])
+
+	var key CacheKey
+	h.Sum(key[:0])
+
+	return key
+}
+
+func encodeBaselineArtifact(meta *baselineCacheMeta, native []byte) []byte {
+	var buf []byte
+
+	buf = append(buf, baselineArtifactMagic...)
+
+	var flags byte
+	if meta.NeedMemory {
+		flags |= baselineFlagNeedMemory
+	}
+
+	if meta.NeedStackPointer {
+		flags |= baselineFlagNeedStackPointer
+	}
+
+	buf = append(buf, flags)
+	buf = binary.LittleEndian.AppendUint32(buf, meta.TotalFuncs)
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(meta.Imports)))
+	for _, imp := range meta.Imports {
+		buf = appendLenStr(buf, imp)
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(meta.Funcs)))
+	for _, f := range meta.Funcs {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(f.PreorderIndex))
+		buf = binary.LittleEndian.AppendUint32(buf, f.ICCount)
+
+		var fflags byte
+		if f.Reducible {
+			fflags |= baselineFuncFlagReducible
+		}
+
+		buf = append(buf, fflags)
+		buf = appendLenStr(buf, f.ExportName)
+		buf = appendLenStr(buf, f.Name)
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(meta.Skipped)))
+	for _, s := range meta.Skipped {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(s.PreorderIndex))
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(int32(s.PC)))
+		buf = appendLenStr(buf, s.Name)
+		buf = appendLenStr(buf, s.Reason)
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(native)))
+	buf = append(buf, native...)
+
+	return buf
+}
+
+func appendLenStr(dst []byte, s string) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s)))
+
+	return append(dst, s...)
+}
+
+type baselineArtifactReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *baselineArtifactReader) rem() int { return len(r.data) - r.pos }
+
+func (r *baselineArtifactReader) readByte() (byte, error) {
+	if r.rem() < 1 {
+		return 0, fmt.Errorf("%w: truncated baseline artifact", errCacheArtifact)
+	}
+
+	b := r.data[r.pos]
+	r.pos++
+
+	return b, nil
+}
+
+func (r *baselineArtifactReader) readU32() (uint32, error) {
+	if r.rem() < 4 {
+		return 0, fmt.Errorf("%w: truncated baseline artifact", errCacheArtifact)
+	}
+
+	v := binary.LittleEndian.Uint32(r.data[r.pos:])
+	r.pos += 4
+
+	return v, nil
+}
+
+func (r *baselineArtifactReader) readString() (string, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return "", err
+	}
+
+	if int(n) > r.rem() {
+		return "", fmt.Errorf("%w: truncated baseline metadata string", errCacheArtifact)
+	}
+
+	s := string(r.data[r.pos : r.pos+int(n)])
+	r.pos += int(n)
+
+	return s, nil
+}
+
+func decodeBaselineArtifact(data []byte) (baselineCacheMeta, []byte, error) {
+	if len(data) < len(baselineArtifactMagic)+1 || string(data[:len(baselineArtifactMagic)]) != baselineArtifactMagic {
+		return baselineCacheMeta{}, nil, fmt.Errorf("%w: bad baseline artifact magic", errCacheArtifact)
+	}
+
+	r := baselineArtifactReader{data: data, pos: len(baselineArtifactMagic)}
+
+	flags, err := r.readByte()
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	if flags&^(baselineFlagNeedMemory|baselineFlagNeedStackPointer) != 0 {
+		return baselineCacheMeta{}, nil, fmt.Errorf("%w: unknown baseline artifact flags %#02x", errCacheArtifact, flags)
+	}
+
+	totalFuncs, err := r.readU32()
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	imports, err := decodeBaselineImports(&r)
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	funcs, err := decodeBaselineFuncs(&r, totalFuncs)
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	skipped, err := decodeBaselineSkipped(&r, totalFuncs)
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	nativeLen, err := r.readU32()
+	if err != nil {
+		return baselineCacheMeta{}, nil, err
+	}
+
+	if nativeLen == 0 || int(nativeLen) != r.rem() {
+		return baselineCacheMeta{}, nil, fmt.Errorf("%w: baseline native length mismatch", errCacheArtifact)
+	}
+
+	meta := baselineCacheMeta{
+		TotalFuncs:       totalFuncs,
+		NeedMemory:       flags&baselineFlagNeedMemory != 0,
+		NeedStackPointer: flags&baselineFlagNeedStackPointer != 0,
+		Imports:          imports,
+		Funcs:            funcs,
+		Skipped:          skipped,
+	}
+
+	return meta, data[r.pos:], nil
+}
+
+func decodeBaselineImports(r *baselineArtifactReader) ([]string, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return nil, err
+	}
+
+	if int(n) > r.rem()/4 {
+		return nil, fmt.Errorf("%w: baseline import count %d exceeds payload", errCacheArtifact, n)
+	}
+
+	imports := make([]string, n)
+	for i := range n {
+		s, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		imports[i] = s
+	}
+
+	return imports, nil
+}
+
+func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]baseline.CompiledFunc, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return nil, err
+	}
+
+	if int(n) > r.rem()/17 {
+		return nil, fmt.Errorf("%w: baseline compiled func count %d exceeds payload", errCacheArtifact, n)
+	}
+
+	funcs := make([]baseline.CompiledFunc, n)
+	for i := range n {
+		preIdx, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+
+		if preIdx >= totalFuncs {
+			return nil, fmt.Errorf("%w: baseline preorder index %d >= %d", errCacheArtifact, preIdx, totalFuncs)
+		}
+
+		icCount, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+
+		fflags, err := r.readByte()
+		if err != nil {
+			return nil, err
+		}
+
+		if fflags&^baselineFuncFlagReducible != 0 {
+			return nil, fmt.Errorf("%w: unknown baseline func flags %#02x", errCacheArtifact, fflags)
+		}
+
+		exportName, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		name, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		funcs[i] = baseline.CompiledFunc{
+			PreorderIndex: int(preIdx),
+			ExportName:    exportName,
+			Name:          name,
+			ICCount:       icCount,
+			Reducible:     fflags&baselineFuncFlagReducible != 0,
+		}
+	}
+
+	return funcs, nil
+}
+
+func decodeBaselineSkipped(r *baselineArtifactReader, totalFuncs uint32) ([]baseline.SkippedFunc, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return nil, err
+	}
+
+	if int(n) > r.rem()/16 {
+		return nil, fmt.Errorf("%w: baseline skipped count %d exceeds payload", errCacheArtifact, n)
+	}
+
+	skipped := make([]baseline.SkippedFunc, n)
+	for i := range n {
+		preIdx, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+
+		if preIdx >= totalFuncs {
+			return nil, fmt.Errorf("%w: baseline skipped preorder index %d >= %d", errCacheArtifact, preIdx, totalFuncs)
+		}
+
+		pc, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+
+		name, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		reason, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		skipped[i] = baseline.SkippedFunc{
+			PreorderIndex: int(preIdx),
+			Name:          name,
+			PC:            int(int32(pc)),
+			Reason:        reason,
+		}
+	}
+
+	return skipped, nil
+}
+
+// checkBaselineModuleABI verifies that a freshly compiled or deserialized
+// baseline Wasmtime module imports only the declared qjs.wasm memory, stack
+// pointer, and qjs_rt_* functions, and exports exactly the declared JSAOTFunc
+// functions.
+func checkBaselineModuleABI(mod *wasmtime.Module, meta *baselineCacheMeta) error {
+	if err := checkBaselineImports(mod.Imports(), meta); err != nil {
+		return err
+	}
+
+	return checkBaselineExports(mod.Exports(), meta.Funcs)
+}
+
+func checkBaselineImports(imports []*wasmtime.ImportType, meta *baselineCacheMeta) error {
+	type expectedImport struct {
+		kind abiExportKind
+		seen bool
+	}
+
+	want := make(map[string]*expectedImport, len(meta.Imports)+2)
+	if meta.NeedMemory {
+		want[baselineImportMemory] = &expectedImport{kind: abiExportMemory}
+	}
+
+	if meta.NeedStackPointer {
+		want[baselineImportSP] = &expectedImport{kind: abiExportGlobal}
+	}
+
+	for _, name := range meta.Imports {
+		if _, dup := want[name]; dup {
+			return fmt.Errorf("%w: duplicate baseline import %q", errABIMismatch, name)
+		}
+
+		want[name] = &expectedImport{kind: abiExportFunc}
+	}
+
+	if len(imports) != len(want) {
+		return fmt.Errorf("%w: baseline module has %d imports, want %d", errABIMismatch, len(imports), len(want))
+	}
+
+	for _, imp := range imports {
+		namePtr := imp.Name()
+		if imp.Module() != aotbridge.QJSImportModule || namePtr == nil {
+			return fmt.Errorf("%w: unexpected baseline import module %q", errABIMismatch, imp.Module())
+		}
+
+		name := *namePtr
+
+		w, ok := want[name]
+		if !ok {
+			return fmt.Errorf("%w: unexpected baseline import %q.%q", errABIMismatch, imp.Module(), name)
+		}
+
+		if w.seen {
+			return fmt.Errorf("%w: duplicate baseline import %q", errABIMismatch, name)
+		}
+
+		w.seen = true
+
+		switch w.kind {
+		case abiExportMemory:
+			mt := imp.Type().MemoryType()
+			if mt == nil || mt.Is64() || mt.IsShared() {
+				return fmt.Errorf("%w: baseline import %q is not 32-bit unshared memory", errABIMismatch, name)
+			}
+		case abiExportGlobal:
+			if err := checkABIGlobal(imp.Type().GlobalType()); err != nil {
+				return fmt.Errorf("%w: baseline import %q: %w", errABIMismatch, name, err)
+			}
+		case abiExportFunc:
+			if imp.Type().FuncType() == nil {
+				return fmt.Errorf("%w: baseline import %q is not a function", errABIMismatch, name)
+			}
+		}
+	}
+
+	return nil
+}
+
+func checkBaselineExports(exports []*wasmtime.ExportType, funcs []baseline.CompiledFunc) error {
+	if len(exports) != len(funcs) {
+		return fmt.Errorf("%w: baseline module has %d exports, want %d", errABIMismatch, len(exports), len(funcs))
+	}
+
+	want := make(map[string]bool, len(funcs))
+	for _, f := range funcs {
+		if want[f.ExportName] {
+			return fmt.Errorf("%w: duplicate baseline export %q in metadata", errABIMismatch, f.ExportName)
+		}
+
+		want[f.ExportName] = true
+	}
+
+	seen := make(map[string]bool, len(funcs))
+
+	for _, exp := range exports {
+		name := exp.Name()
+		if !want[name] {
+			return fmt.Errorf("%w: unexpected baseline export %q", errABIMismatch, name)
+		}
+
+		if seen[name] {
+			return fmt.Errorf("%w: duplicate baseline export %q", errABIMismatch, name)
+		}
+
+		seen[name] = true
+
+		ft := exp.Type().FuncType()
+		if ft == nil {
+			return fmt.Errorf("%w: baseline export %q is not a function", errABIMismatch, name)
+		}
+
+		if !isJSAOTFuncType(ft) {
+			return fmt.Errorf("%w: baseline export %q has unexpected signature", errABIMismatch, name)
+		}
+	}
+
+	return nil
+}
+
+func isJSAOTFuncType(ft *wasmtime.FuncType) bool {
+	params := ft.Params()
+	results := ft.Results()
+
+	if len(params) != 6 || len(results) != 1 {
+		return false
+	}
+
+	return params[0].Kind() == wasmtime.KindI32 &&
+		params[1].Kind() == wasmtime.KindI64 &&
+		params[2].Kind() == wasmtime.KindI64 &&
+		params[3].Kind() == wasmtime.KindI32 &&
+		params[4].Kind() == wasmtime.KindI32 &&
+		params[5].Kind() == wasmtime.KindI32 &&
+		results[0].Kind() == wasmtime.KindI64
+}
+
+func loadCachedBaseline(eng *wasmtime.Engine, cache Cache, key CacheKey) (*wasmtime.Module, baselineCacheMeta, error) {
+	payload, ok := cache.Get(key)
+	if !ok {
+		return nil, baselineCacheMeta{}, errCacheMiss
+	}
+
+	meta, native, err := decodeBaselineArtifact(payload)
+	if err != nil {
+		return nil, baselineCacheMeta{}, err
+	}
+
+	mod, err := wasmtime.NewModuleDeserialize(eng, native)
+	if err != nil {
+		return nil, baselineCacheMeta{}, fmt.Errorf("%w: deserialize baseline: %w", errCacheArtifact, err)
+	}
+
+	if err := checkBaselineModuleABI(mod, &meta); err != nil {
+		mod.Close()
+
+		return nil, baselineCacheMeta{}, fmt.Errorf("%w: %w", errCacheArtifact, err)
+	}
+
+	return mod, meta, nil
+}
+
+func loadOrCompileBaseline(
+	host aotbridge.Host,
+	cache Cache,
+	abiOffsets aotbridge.ABIOffsets,
+	parsedABI *baseline.ABI,
+	engineProfile string,
+	bcBytes []byte,
+	opt baseline.Options,
+	limits CompileLimits,
+	detached bool,
+) (*wasmtime.Module, baselineCacheMeta, bool, error) {
+	var key CacheKey
+
+	if cache != nil {
+		key = baselineCacheKey(&baselineKeyParams{
+			abiVersion:    abiOffsets.Version,
+			abiFieldCount: abiOffsets.FieldCount,
+			abiHash:       abiOffsets.Hash,
+			engineProfile: engineProfile,
+			compilerVer:   baseline.CompilerVersion,
+			manifestHash:  baseline.RuntimeManifestHash(),
+			detached:      detached,
+			opt:           opt,
+			limits:        limits,
+			bcBytes:       bcBytes,
+		})
+
+		mod, meta, cacheErr := loadCachedBaseline(host.Engine(), cache, key)
+		if cacheErr == nil {
+			return mod, meta, true, nil
+		}
+
+		if !errors.Is(cacheErr, errCacheMiss) {
+			reportCacheError(cache, cacheErr)
+		}
+	}
+
+	var abi baseline.ABI
+	if parsedABI != nil {
+		abi = *parsedABI
+	} else {
+		var err error
+
+		abi, err = baseline.ParseABI(abiOffsets.Raw)
+		if err != nil {
+			return nil, baselineCacheMeta{}, false, fmt.Errorf("aot: baseline parse ABI: %w", err)
+		}
+	}
+
+	var (
+		file *qjsbc.File
+		err  error
+	)
+
+	if detached {
+		file, err = qjsbc.DecodeFunction(bcBytes, qjsbc.Limits(limits))
+	} else {
+		file, err = qjsbc.Decode(bcBytes, qjsbc.Limits(limits))
+	}
+
+	if err != nil {
+		return nil, baselineCacheMeta{}, false, decodeError(err)
+	}
+
+	out, err := baseline.Compile(file, abi, opt)
+	if err != nil {
+		return nil, baselineCacheMeta{}, false, &InternalError{Stage: baselineStage, Cause: err}
+	}
+
+	meta := baselineCacheMeta{
+		TotalFuncs:       uint32(len(file.Funcs())),
+		NeedMemory:       out.NeedMemory,
+		NeedStackPointer: out.NeedStackPointer,
+		Imports:          out.Imports,
+		Funcs:            out.Funcs,
+		Skipped:          out.Skipped,
+	}
+
+	if len(out.Funcs) == 0 {
+		return nil, meta, false, nil
+	}
+
+	mod, err := host.CompileModule(out.Wasm)
+	if err != nil {
+		return nil, baselineCacheMeta{}, false, &InternalError{Stage: wasmtimeStage, Cause: err}
+	}
+
+	if err := checkBaselineModuleABI(mod, &meta); err != nil {
+		mod.Close()
+
+		return nil, baselineCacheMeta{}, false, &InternalError{Stage: abiStage, Cause: err}
+	}
+
+	if cache != nil {
+		if native, serr := mod.Serialize(); serr != nil {
+			reportCacheError(cache, fmt.Errorf("aot: baseline cache: serialize: %w", serr))
+		} else {
+			cache.Put(key, encodeBaselineArtifact(&meta, native))
+		}
+	}
+
+	return mod, meta, false, nil
 }

@@ -418,4 +418,30 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 	if len(out.Skipped) != 0 {
 		t.Fatalf("SkipPreorder entries should not appear in Skipped, got %+v", out.Skipped)
 	}
+
+	// Verify CompilerVersion, RuntimeManifestHash, and deterministic Wasm output.
+	if CompilerVersion == "" {
+		t.Fatalf("CompilerVersion is empty")
+	}
+
+	h1 := RuntimeManifestHash()
+	h2 := RuntimeManifestHash()
+
+	if h1 == ([32]byte{}) || h1 != h2 {
+		t.Fatalf("RuntimeManifestHash unstable or zero: %x vs %x", h1, h2)
+	}
+
+	out1, err := Compile(file, DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	if err != nil {
+		t.Fatalf("Compile(1): %v", err)
+	}
+
+	out2, err := Compile(file, DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	if err != nil {
+		t.Fatalf("Compile(2): %v", err)
+	}
+
+	if string(out1.Wasm) != string(out2.Wasm) {
+		t.Fatalf("baseline.Compile is non-deterministic (%d vs %d bytes)", len(out1.Wasm), len(out2.Wasm))
+	}
 }

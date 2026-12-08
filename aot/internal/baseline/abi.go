@@ -12,9 +12,17 @@
 package baseline
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math"
+	"sync"
 )
+
+// CompilerVersion identifies the baseline Wasm code generator revision for
+// native-code cache keys. Bump whenever emitted Wasm semantics or ABI
+// assumptions change.
+const CompilerVersion = "baseline-v2.1"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -677,4 +685,58 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtIteratorGetValueDone: {name: "qjs_rt_iterator_get_value_done", sig: sigValILI},
 	rtIteratorClose:        {name: "qjs_rt_iterator_close", sig: sigIntILI},
 	rtIteratorCall:         {name: "qjs_rt_iterator_call", sig: sigValILLII},
+}
+
+var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {
+	h := sha256.New()
+	writeBytes := func(b []byte) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeSig := func(sig FuncSig) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(sig.Params)))
+		h.Write(lenBuf[:])
+
+		for _, p := range sig.Params {
+			h.Write([]byte{byte(p)})
+		}
+
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(sig.Results)))
+		h.Write(lenBuf[:])
+
+		for _, r := range sig.Results {
+			h.Write([]byte{byte(r)})
+		}
+	}
+
+	writeBytes([]byte("qngg-baseline-manifest-v1"))
+	writeBytes([]byte(CompilerVersion))
+	writeBytes([]byte(ImportModule))
+	writeBytes([]byte(ImportMemory))
+	writeBytes([]byte(ImportStackPointer))
+	writeSig(AOTFuncSig())
+
+	var countBuf [8]byte
+	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(rtSpecs)))
+	h.Write(countBuf[:])
+
+	for _, spec := range rtSpecs {
+		writeBytes([]byte(spec.name))
+		writeSig(spec.sig)
+	}
+
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+
+	return sum
+})
+
+// RuntimeManifestHash returns a deterministic SHA-256 digest covering
+// CompilerVersion, the qjs import module/memory/stack-pointer names,
+// AOTFuncSig, and every ordered qjs_rt_* import name and Wasm signature.
+func RuntimeManifestHash() [sha256.Size]byte {
+	return runtimeManifestHashOnce()
 }

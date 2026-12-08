@@ -32,7 +32,9 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0 이후 maste
 - **Go–JS 상호운용**: 구조체, 맵, 슬라이스, 함수, 채널을 양방향으로 변환하거나, `ProxyValue`로 Go 값을 복사 없이 참조 전달할 수 있습니다.
 - **No cgo**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)와 [purego](https://github.com/ebitengine/purego)를 통해 런타임에 Wasmtime을 로드하므로 `CGO_ENABLED=0` 빌드와 C 툴체인 없는 크로스 컴파일을 지원합니다.
 - **빠른 기동 속도 및 스냅샷**: 새 런타임 생성이 1ms 미만이며, `Snapshot.New`로 사전 로드된 JS 힙을 ~0.20ms 만에 격리 복원하거나 `Runtime.Restore`로 기존 런타임을 **~31µs** 만에 제자리 리셋(초당 ~32,000회)할 수 있습니다.
-- **순수 Go AOT 컴파일(`aot` 패키지)**: 수치·`Float64Array` 연산 JavaScript 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 컴파일하고, Wasmtime Cranelift가 QuickJS와 비트 단위로 같은 결과를 내는 네이티브 코드로 실행합니다(내장 연산 벤치마크 기준 **15배~71배 가속**, `Math.sin` 등에 시간이 대부분 드는 코드는 약 3배, 외부 툴체인 불필요). 컴파일된 함수는 Go에서 호출하거나 런타임에 투명하게 바인딩할 수 있으며, 미지원 함수는 QuickJS에 남습니다.
+- **2단계 순수 Go AOT 컴파일(`aot` 패키지)**:
+  - **Tier 1 (Baseline + Shape IC)**: `aot.EvalBaseline*` 및 자동 핫 함수 티어업(`aot.EnableTierUp`)은 객체·배열·TypedArray·클로저·클래스·`try`/`catch`를 포함한 일반 동적 JS를 `qjs.wasm`의 선형 메모리와 `__indirect_function_table`에 직접 링크되는 Core WebAssembly로 컴파일합니다(~1.2 ns 디스패치, Go 경계 왕복 없음). Octane 2.0 코어 8종 전 항목에서 QuickJS-NG보다 빠르며(**기하평균 QuickJS-NG 대비 1.38배, `goja` 대비 4.28배**).
+  - **Tier 2 (언박싱 수치 / `Float64Array`)**: `aot.Compile` / `aot.Load`는 수치·`Float64Array` 커널을 QuickJS와 비트 일치하는 언박싱 Wasm으로 컴파일합니다(내장 연산 벤치마크 **15배~71배 가속**, `BindConfig{SharedMemory: true}` 사용 시 ~26 ns/호출 및 10k `Float64Array` **34배 가속**). 두 계층 모두 `CGO_ENABLED=0`·외부 툴체인 불필요이며 디스크 네이티브 코드 캐싱(`Cache` / `CacheDir`)을 지원합니다.
 
 플러그인 시스템, 사용자 정의 규칙·수식 엔진, 템플릿 처리, 신뢰할 수 없는 코드 실행 등에 적합합니다.
 
@@ -122,25 +124,25 @@ func main() {
 
 #### Octane 2.0 (코어 8종, 범용 동적 JS)
 
-객체·클로저·GC·정규식처럼 `aot`의 정적 수치·`Float64Array` 부분집합 밖에 있는 범용 JavaScript 성능을 비교하기 위해, `BenchmarkOctane`은 수정 없는 공식 [Octane 2.0](https://github.com/chromium/octane) 코어 8종을 실행합니다(Apple M5 Ultra, 8회 실행 중앙값):
+객체·클로저·GC·정규식·동적 디스패치가 섞인 범용 JavaScript 성능을 비교하기 위해, `BenchmarkOctane`은 수정 없는 공식 [Octane 2.0](https://github.com/chromium/octane) 코어 8종을 QuickJS-NG(`qngg`), Tier 1 공유 메모리 Baseline AOT + Shape IC(`qngg-aot`, `aot.EvalBaseline`), `goja`, `v8go`로 실행합니다(Apple M5 Ultra, `-benchtime=500ms -count=3` 중앙값):
 
-| 스위트 | QNGG | goja | v8go | QNGG vs. goja |
-| --- | --- | --- | --- | --- |
-| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7배** |
-| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4배** |
-| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0배** |
-| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0배** |
-| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8배** |
-| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5배** |
-| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6배** |
-| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5배** |
+| 스위트 | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Richards` | 2.65 ms | **1.39 ms** | 7.22 ms | **54.8 µs** | **1.91배** | **5.2배** |
+| `DeltaBlue` | 4.87 ms | **3.74 ms** | 11.3 ms | **31.5 µs** | **1.30배** | **3.0배** |
+| `Crypto` | 79.3 ms | **50.3 ms** | 397 ms | **1.06 ms** | **1.57배** | **7.9배** |
+| `RayTrace` | 30.4 ms | **26.0 ms** | 120 ms | **299 µs** | **1.17배** | **4.6배** |
+| `EarleyBoyer` | 87.3 ms | **72.1 ms** | 236 ms | **1.80 ms** | **1.21배** | **3.3배** |
+| `RegExp` | 143 ms | **136 ms** | 207 ms | **3.94 ms** | **1.04배** | **1.5배** |
+| `Splay` | 1.63 ms | **1.33 ms** | 3.89 ms | **115 µs** | **1.23배** | **2.9배** |
+| `NavierStokes` | 37.3 ms | **20.6 ms** | 278 ms | **1.86 ms** | **1.81배** | **13.5배** |
 
-Octane 2.0 8종 기하평균 기준 **QNGG가 `goja`보다 3.2배 빠릅니다**.
+Octane 2.0 8종 기하평균 기준 **QNGG(`aot` Baseline)는 QuickJS-NG보다 1.38배, `goja`보다 4.28배 빠릅니다**(인터프리터 단독 QNGG는 `goja`보다 3.11배).
 
 트레이드오프:
 - **v8go**: JIT 컴파일 덕분에 범용 동적 JavaScript(Octane 2.0)와 초월함수 속도가 압도적으로 빠르지만, cgo와 플랫폼별 사전 빌드 V8 바이너리가 필요하고 Go↔V8 경계 호출 비용이 큽니다.
-- **goja**: 순수 Go로 구현되어 런타임 생성과 값 전달 비용이 매우 적지만, Octane 2.0 기준 JavaScript 인터프리팅이 QNGG보다 약 3.2배 느리고 Go 힙을 공유해 스크립트별 메모리 제한을 둘 수 없습니다.
-- **QNGG**: cgo 없이 Octane 2.0 기준 `goja`보다 약 3.2배 빠르게 JavaScript를 실행하면서, 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단을 제공합니다. 지원되는 수치·`Float64Array` 커널에 **`aot`**를 적용하면 cgo 없이도 V8과 대등하거나 더 빠른 성능을 냅니다(`Factorial`, `Fib30`, `DisableInterruption` 시 `Sieve100k`). Wasm 경계 호출 한 번에 약 100 ns가 들기 때문에(`BenchmarkBoundaryCall`), 객체와 배열은 속성 하나씩이 아니라 한 번의 경계 호출로 일괄 직렬화합니다.
+- **goja**: 순수 Go로 구현되어 런타임 생성과 값 전달 비용이 매우 적지만, Octane 2.0 기준 인터프리팅이 QNGG보다 약 3.1배(QNGG `aot` Baseline 대비 약 4.3배) 느리고 Go 힙을 공유해 스크립트별 메모리 제한을 둘 수 없습니다.
+- **QNGG**: cgo 없이 Octane 2.0 기준 `goja`보다 인터프리터로 약 3.1배, 공유 메모리 **`aot` Baseline + Shape IC**로 **약 4.3배** 빠르게 JavaScript를 실행하면서 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단을 제공합니다. 수치·`Float64Array` 커널에 Tier 2 **`aot`**를 적용하면 cgo 없이도 V8과 대등하거나 더 빠르며(`Factorial`, `Fib30`, `DisableInterruption` 시 `Sieve100k`), `BindConfig{SharedMemory: true, TrustedBindings: true}`로 JS→AOT 호출 비용을 ~506–1,504 ns에서 **26–28 ns/호출**로 줄이고 제로카피 `Float64Array` 접근(10k 원소 커널 기준 QuickJS 대비 **34배 가속**)을 제공합니다. Go↔Wasm 경계 호출 한 번에 약 100 ns가 들기 때문에(`BenchmarkBoundaryCall`), 객체와 배열은 속성 하나씩이 아니라 한 번의 경계 호출로 일괄 직렬화합니다.
 
 **콜드 스타트와 디스크 캐싱**: 프로세스의 첫 런타임은 `qjs.wasm`을 네이티브 코드로 컴파일하며(위 머신 기준 약 0.9초), 이후 런타임은 메모리에서 이를 재사용합니다. `Config.CacheDir`을 설정하면 컴파일 결과를 디스크에 저장해 다음 프로세스의 첫 런타임 기동 시간을 약 0.6 ms로 줄일 수 있습니다. 재현 방법과 측정 기준은 [benchmarks/README.md](benchmarks/README.md)를 참고하세요(`v8go`는 cgo와 clang 21+ 필요).
 
@@ -152,7 +154,7 @@ Octane 2.0 8종 기하평균 기준 **QNGG가 `goja`보다 3.2배 빠릅니다**
 4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
 5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
 6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하세요. 신뢰할 수 없는 코드처럼 오래 걸리는 C 내장 함수 안에서도 데드라인을 지켜야 할 때만 `StrictInterruption: true`를 사용하세요.
-7. **수치·`Float64Array` 연산 핫스팟은 [`aot` 패키지](#aot-컴파일)로 AOT 컴파일**하면 동적 JS 함수는 QuickJS에 유지하면서 내장 벤치마크 기준 15배~71배(초월 `Math` 함수가 대부분인 코드는 약 3배) 빠른 네이티브 실행을 얻을 수 있습니다. Go에서 직접 호출하거나, 호출당 약 1 µs 이상 일하는 함수를 바인딩하세요. 바인딩된 호출에는 약 0.5 µs의 고정 비용이 있습니다.
+7. **2단계 [`aot` 패키지](#aot-컴파일)로 핫 JS를 가속하세요**: 범용 동적 JS에는 `aot.EvalBaseline`(`CacheDir` 설정 시 웜 로드 **17배 가속**) 또는 `aot.EnableTierUp`(콜드 스크립트 컴파일 비용 0)을 사용하고, 수치·`Float64Array` 핫스팟에는 `BindConfig{SharedMemory: true, TrustedBindings: true}`(26–28 ns/호출, 제로카피 `Float64Array`) 또는 Go `Func.CallFloat64` 직접 호출(15배~71배 가속)을 활용하세요.
 
 ## 목차
 
@@ -754,9 +756,33 @@ pool, err := qngg.NewPool(
 
 ### AOT 컴파일
 
-수학 커널, 가격·수식 엔진, 스코어링 규칙, 배열 처리처럼 CPU를 많이 쓰는 JavaScript 함수는 `github.com/ironpark/qngg/aot` 패키지로 가속할 수 있습니다. 지원되는 수치·`Float64Array` 부분집합을 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 컴파일하고, Wasmtime Cranelift가 네이티브 코드로 실행합니다(`CGO_ENABLED=0`, 외부 툴체인 불필요). 지원 범위 밖의 함수는 `mod.Skipped()`에 보고되며 QuickJS에서 그대로 실행됩니다.
+`github.com/ironpark/qngg/aot` 패키지는 QuickJS-NG 바이트코드를 순수 Go로 Core WebAssembly로 컴파일해 Wasmtime Cranelift로 실행하는 2단계 AOT 컴파일러를 제공합니다(`CGO_ENABLED=0`, 외부 툴체인 불필요):
+
+- **Tier 1 — 범용 Baseline + Shape IC (`EvalBaseline`, `EvalBaselineFile`, `EvalBaselineBytecode`, `EnableTierUp`)**: 객체·배열·TypedArray·클로저·클래스·`try`/`catch`를 포함한 일반 동적 JS를 `qjs.wasm`의 선형 메모리와 `__indirect_function_table`에 직접 링크되는 단일 Wasm 모듈로 컴파일합니다(~1.2 ns 디스패치, 인라인 `fast_array`/TypedArray 고속 경로, 2-way 다형 `JSShape` 인라인 캐시). `EnableTierUp`을 켜면 콜드 스크립트는 인터프리터에 두고 `Threshold` 이상 호출된 핫 함수만 자동 컴파일하며, `CacheDir` 또는 `Cache`로 재시작 간 네이티브 코드를 재사용할 수 있습니다(Octane `richards.js` 로드+실행 **17배 가속**).
+- **Tier 2 — 언박싱 수치·`Float64Array` (`Compile`, `Load`, `Bind`, `Instance`)**: 수치·`Float64Array` 커널을 QuickJS와 비트 일치하는 언박싱 `f64`/`i32` Wasm으로 컴파일합니다(**15배~71배 가속**). `BindConfig{SharedMemory: true, TrustedBindings: true}`를 켜면 `qjs.wasm` 공유 메모리로 직접 디스패치(~26–28 ns/호출, 제로카피 `Float64Array`, Go 프록시 없음 — `Runtime.Snapshot` 호환)합니다.
 
 ```go
+// Tier 1a: 일반 동적 JS 스크립트를 즉시 Baseline + Shape IC로 컴파일·실행 (디스크 캐시 포함)
+val, baseBind, err := aot.EvalBaseline(ctx, rt, "app.js", dynamicSrc, aot.BaselineConfig{
+	CacheDir: "/path/to/aot-cache",
+})
+if err != nil {
+	return err
+}
+defer val.Free()
+defer baseBind.Close()
+
+// Tier 1b: 또는 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (콜드 코드 컴파일 비용 0)
+tierCtrl, err := aot.EnableTierUp(rt, aot.TieredConfig{
+	Threshold: 50,
+	CacheDir:  "/path/to/aot-cache",
+})
+if err != nil {
+	return err
+}
+defer tierCtrl.Close()
+
+// Tier 2: 언박싱 수치·Float64Array 커널 (공유 메모리 제로카피 바인딩 또는 Go 직접 호출)
 const src = `
 function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
 function normalize(a) {
@@ -765,11 +791,14 @@ function normalize(a) {
 	for (let i = 0; i < a.length; i++) a[i] /= sum;
 	return sum;
 }
-function label(n) { return "n = " + n; } // 문자열은 컴파일되지 않으므로 QuickJS에 남음
+function label(n) { return "n = " + n; } // 문자열은 Tier 2 대상이 아니므로 QuickJS에 남음
 `
 
-// 방법 1: 컴파일·1회 평가 후 JavaScript 호출을 투명하게 가속
-mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
+// 방법 1: 컴파일·1회 평가 후 JavaScript 호출을 공유 메모리로 투명하게 가속
+mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{}, aot.BindConfig{
+	TrustedBindings: true,
+	SharedMemory:    true,
+})
 if err != nil {
 	return err
 }
@@ -797,9 +826,8 @@ w := []float64{1, 2, 5}
 res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w는 이제 [0.125 0.25 0.625]
 ```
 
-- **QuickJS와 비트 일치 시맨틱**: `NaN`, `-0`, `%`, `**`, TypedArray, 초월 `Math` 함수(`wasi-libc` 기반 `libm.wasm` 호출)까지 QuickJS-NG와 비트 단위로 동일한 결과를 계산합니다. 트랩이나 관찰 가능한 범위 밖 `undefined` 읽기 시 직접 호출은 `*TrapError`를 반환하고, 바인딩된 호출은 배열을 수정하지 않은 채 QuickJS로 투명하게 재실행합니다.
-- **가드 래퍼 및 폴백**: `aot.Load`는 숫자와 `Float64Array` 인자만 네이티브 코드로 보내고, 그 외 타입·생성자 호출·내장 객체 교체 시 원본 QuickJS 함수로 폴백하는 가드 래퍼를 설치합니다.
-- **상세 문서**: 전체 [컴파일 대상](docs/aot-reference.ko.md#컴파일-대상), [SkipCode](docs/aot-reference.ko.md#컴파일된-함수와-skipcode), [바인딩 및 Pool 활용](docs/aot-reference.ko.md#바인딩), [오류 타입과 리소스 한도](docs/aot-reference.ko.md#리소스-중단-동시성), [네이티브 코드 캐시](docs/aot-reference.ko.md#네이티브-코드-캐시)는 [docs/aot-reference.ko.md](docs/aot-reference.ko.md)를, 컴파일러 내부 아키텍처는 [docs/aot.md](docs/aot.md)(영문)를 참고하세요.
+- **QuickJS와 비트 일치 시맨틱**: `NaN`, `-0`, `%`, `**`, TypedArray, `Error.stack`, 초월 `Math` 함수(`wasi-libc` 기반 `libm.wasm` 호출)까지 QuickJS-NG와 비트 단위로 동일한 결과를 계산합니다. 트랩이나 관찰 가능한 범위 밖 `undefined` 읽기 시 직접 호출은 `*TrapError`를 반환하고, 바인딩된 호출은 배열을 수정하지 않은 채 QuickJS로 투명하게 폴백합니다.
+- **상세 문서**: Tier 2 상세 레퍼런스는 [docs/aot-reference.ko.md](docs/aot-reference.ko.md)를, 2단계 전체 아키텍처(Baseline + Shape IC, 자동 티어업, Tier 2 공유 메모리 브리지, 네이티브 코드 캐시 보안)는 [docs/aot.md](docs/aot.md)(영문)를 참고하세요.
 
 ---
 
@@ -825,6 +853,7 @@ type Config struct {
 	DisableBuildCache   bool      // 런타임마다 QuickJS 모듈을 새로 컴파일
 	LeakCheck           bool      // 값 생성 위치를 기록해 Close 시 누수 보고
 	Snapshot            *Snapshot // Runtime.Snapshot에서 초기화된 JS 상태 복원
+	MaxAOTTableSlots    int       // 공유 메모리 AOT용 동적 __indirect_function_table 슬롯 상한 (기본 16,384)
 }
 ```
 
@@ -845,11 +874,11 @@ qjs.wasm — wasi-sdk로 컴파일된 QuickJS-NG
   │  WASI: 선택적 CWD/FS 마운트, stdout/stderr, clocks
   └─ Go 함수 호출 및 참조 해제를 위한 Go 콜백
 
-aot 패키지 (선택)
-  │  QuickJS 바이트코드 → Core WebAssembly, 순수 Go
-  ▼
-컴파일된 모듈 + libm.wasm — aot.Instance당 독립 Store 및 Instance
-  └─ Go에서 가져오는 import 없음: WASI·호스트 호출 없음
+aot 패키지 (선택, 2단계 순수 Go QuickJS 바이트코드 → Core WebAssembly)
+  ├─ Tier 1 Baseline + Shape IC 및 Tier 2 SharedMemory:
+  │   Runtime의 Store에서 qjs.wasm 메모리·__indirect_function_table에 직접 링크 (~1.2 ns 디스패치)
+  └─ Tier 2 격리 모드 (aot.Instance):
+      컴파일된 모듈 + libm.wasm — aot.Instance당 독립 Store·Instance (WASI·호스트 호출 없음)
 ```
 
 각 `Runtime`은 고유한 선형 메모리를 가진 독립 WebAssembly 인스턴스에서 실행되므로 런타임 간 상태를 공유하지 않으며, 하나의 장애가 다른 런타임에 영향을 주지 않습니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간에 공유되며 `Config.CacheDir`로 디스크에 캐싱할 수 있습니다. `aot` 바이트코드→WebAssembly 컴파일러의 내부 아키텍처는 [docs/aot.md](docs/aot.md)를 참고하세요.

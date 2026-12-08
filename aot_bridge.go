@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -911,6 +912,13 @@ func (l aotLoader) DisableInterruption() bool { return l.rt.config.DisableInterr
 
 // InterruptFlagAddr returns the linear-memory address of QJSRuntime.interrupt_flag.
 func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
+
+// EngineProfile returns a deterministic string describing the runtime's
+// Wasmtime engine settings for baseline native-code cache keying.
+func (l aotLoader) EngineProfile() string {
+	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.StrictInterruption) +
+		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call"
+}
 
 func (l aotLoader) load(
 	ctx context.Context, in evalInput, evalFlags uint64,

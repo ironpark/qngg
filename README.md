@@ -32,7 +32,9 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **Go–JS interoperability**: convert structs, maps, slices, functions, and channels across the boundary, or pass Go values by reference with `ProxyValue`.
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
 - **Fast startup & snapshots**: a new runtime starts in well under a millisecond, `Snapshot.New` clones preloaded JavaScript heaps into isolated runtimes in ~0.20 ms, and `Runtime.Restore` resets an existing runtime in place in **~31 µs** (~32,000 isolated resets/sec).
-- **Pure-Go AOT compilation (`aot` package)**: compiles numeric and `Float64Array` JavaScript functions from QuickJS-NG bytecode into Core WebAssembly, which Wasmtime Cranelift runs as native code with results bit-identical to QuickJS (**15×–71× faster** on the bundled compute benchmarks, about 3× when the time goes to `Math.sin` and the like; no external toolchain). Call compiled functions from Go or bind them into a runtime transparently; unsupported functions stay on QuickJS.
+- **2-tier pure-Go AOT compilation (`aot` package)**:
+  - **Tier 1 (Baseline + Shape IC)**: `aot.EvalBaseline*` and automatic hot-function tier-up (`aot.EnableTierUp`) compile arbitrary dynamic JS (objects, arrays, TypedArrays, closures, classes, `try`/`catch`) into Core WebAssembly sharing `qjs.wasm`'s linear memory and `__indirect_function_table` (~1.2 ns dispatch, zero Go crossings), beating QuickJS-NG on all 8 Octane 2.0 suites (**1.38×** geomean vs. QuickJS-NG, **4.28×** geomean vs. `goja`).
+  - **Tier 2 (Unboxed Numeric / `Float64Array`)**: `aot.Compile` / `aot.Load` compiles numeric and `Float64Array` kernels to unboxed Wasm bit-identical to QuickJS (**15×–71× faster** on bundled compute benchmarks; **34×** faster on zero-copy 10k `Float64Array` kernels via `BindConfig{SharedMemory: true}` at ~26 ns/call). Both tiers run with `CGO_ENABLED=0`, require no external toolchain, and support persistent native-code caching (`Cache` / `CacheDir`).
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
 
@@ -122,25 +124,25 @@ Notes on `QNGG (aot)`:
 
 #### Octane 2.0 (Core 8, Dynamic JS)
 
-For general dynamic JavaScript (objects, closures, GC, RegExp — outside `aot`'s static numeric/`Float64Array` subset), `BenchmarkOctane` runs the unmodified [Octane 2.0](https://github.com/chromium/octane) core 8 suites (medians of 8 runs, Apple M5 Ultra):
+For general dynamic JavaScript (objects, closures, GC, RegExp, dynamic dispatch), `BenchmarkOctane` runs the unmodified [Octane 2.0](https://github.com/chromium/octane) core 8 suites comparing QuickJS-NG (`qngg`), Tier 1 shared-memory Baseline AOT + Shape IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` (Apple M5 Ultra, `-benchtime=500ms -count=3` medians):
 
-| Suite | QNGG | goja | v8go | QNGG vs. goja |
-| --- | --- | --- | --- | --- |
-| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7×** |
-| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4×** |
-| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0×** |
-| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0×** |
-| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8×** |
-| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5×** |
-| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6×** |
-| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5×** |
+| Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Richards` | 2.65 ms | **1.39 ms** | 7.22 ms | **54.8 µs** | **1.91×** | **5.2×** |
+| `DeltaBlue` | 4.87 ms | **3.74 ms** | 11.3 ms | **31.5 µs** | **1.30×** | **3.0×** |
+| `Crypto` | 79.3 ms | **50.3 ms** | 397 ms | **1.06 ms** | **1.57×** | **7.9×** |
+| `RayTrace` | 30.4 ms | **26.0 ms** | 120 ms | **299 µs** | **1.17×** | **4.6×** |
+| `EarleyBoyer` | 87.3 ms | **72.1 ms** | 236 ms | **1.80 ms** | **1.21×** | **3.3×** |
+| `RegExp` | 143 ms | **136 ms** | 207 ms | **3.94 ms** | **1.04×** | **1.5×** |
+| `Splay` | 1.63 ms | **1.33 ms** | 3.89 ms | **115 µs** | **1.23×** | **2.9×** |
+| `NavierStokes` | 37.3 ms | **20.6 ms** | 278 ms | **1.86 ms** | **1.81×** | **13.5×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG is 3.2× faster than `goja`**.
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.38× faster than QuickJS-NG and 4.28× faster than `goja`** (interpreter-only QNGG is 3.11× faster than `goja`).
 
 Trade-offs:
 - **v8go**: JIT-compiled and by far the fastest for general dynamic JavaScript (Octane 2.0) and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~3.2× slower than QNGG on Octane 2.0 and allocates on the Go heap (no per-script memory limit).
-- **QNGG**: runs general JavaScript ~3.2× faster than goja on Octane 2.0 without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For supported numeric and `Float64Array` kernels, **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`). One call across the Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
+- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~3.1× slower than QNGG (~4.3× slower than QNGG `aot` Baseline) on Octane 2.0 and allocates on the Go heap (no per-script memory limit).
+- **QNGG**: runs general JavaScript ~3.1× faster than goja interpreted — and **~4.3× faster** with shared-memory **`aot` Baseline + Shape IC** — without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For numeric and `Float64Array` kernels, Tier 2 **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`), and `BindConfig{SharedMemory: true, TrustedBindings: true}` cuts JS→AOT call overhead from ~506–1,504 ns to **26–28 ns/call** with zero-copy `Float64Array` access (**34×** faster than QuickJS on 10k-element kernels). One call across the Go↔Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
 
 **Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~0.9 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms. See [benchmarks/README.md](benchmarks/README.md) for reproduction commands and methodology (`v8go` requires cgo and clang 21+).
 
@@ -152,7 +154,7 @@ Trade-offs:
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
 5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
 6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`StrictInterruption: true`).
-7. **AOT-compile numeric and `Float64Array` hotspots** with the [`aot` package](#aot-compilation) for 15×–71× faster native execution in the bundled benchmarks (about 3× for code dominated by transcendental `Math` functions), leaving dynamic JS functions on QuickJS. Call them from Go, or bind functions that do at least about 1 µs of work per call: a bound call has a fixed cost of about 0.5 µs.
+7. **Accelerate hot JS with the 2-tier [`aot` package](#aot-compilation)**: use `aot.EvalBaseline` (with `CacheDir` for **17×** faster warm loads) or `aot.EnableTierUp` (zero compile cost for cold scripts) for general dynamic JS, and `aot.Load` with `BindConfig{SharedMemory: true, TrustedBindings: true}` (26–28 ns/call, zero-copy `Float64Array`) or direct Go `Func.CallFloat64` calls for numeric/`Float64Array` hotspots (15×–71× faster).
 
 ## Contents
 
@@ -755,9 +757,33 @@ Behavior and constraints:
 
 ### AOT Compilation
 
-For CPU-bound JavaScript functions (math kernels, pricing formulas, scoring rules, array processing), `github.com/ironpark/qngg/aot` compiles the supported numeric and `Float64Array` subset from QuickJS-NG bytecode into Core WebAssembly in pure Go, which Wasmtime Cranelift executes as native code (`CGO_ENABLED=0`, no external toolchain). Unsupported functions are reported in `mod.Skipped()` and stay on QuickJS.
+`github.com/ironpark/qngg/aot` provides a 2-tier pure-Go QuickJS-NG bytecode-to-WebAssembly compiler executed as native code via Wasmtime Cranelift (`CGO_ENABLED=0`, no external toolchain):
+
+- **Tier 1 — General-Purpose Baseline + Shape IC (`EvalBaseline`, `EvalBaselineFile`, `EvalBaselineBytecode`, `EnableTierUp`)**: compiles arbitrary dynamic JS (objects, arrays, TypedArrays, closures, classes, `try`/`catch`) into a single Wasm module sharing `qjs.wasm`'s linear memory and `__indirect_function_table` (~1.2 ns dispatch, inline `fast_array`/TypedArray fast paths, and 2-way polymorphic `JSShape` inline caches). Use `EnableTierUp` so cold scripts stay on the interpreter and hot functions auto-compile once they cross `Threshold` calls, and set `CacheDir` or `Cache` to reuse compiled native code across restarts (**17×** faster load+eval on Octane `richards.js`).
+- **Tier 2 — Unboxed Numeric & `Float64Array` (`Compile`, `Load`, `Bind`, `Instance`)**: compiles numeric and `Float64Array` kernels to unboxed `f64`/`i32` Wasm with bit-identical QuickJS semantics (**15×–71×** faster). Enable `BindConfig{SharedMemory: true, TrustedBindings: true}` to dispatch directly through `qjs.wasm`'s shared linear memory (~26–28 ns/call, zero-copy `Float64Array`, zero Go proxies — compatible with `Runtime.Snapshot`).
 
 ```go
+// Tier 1a: Eager Baseline + Shape IC for any dynamic JS script (with on-disk native cache).
+val, baseBind, err := aot.EvalBaseline(ctx, rt, "app.js", dynamicSrc, aot.BaselineConfig{
+	CacheDir: "/path/to/aot-cache",
+})
+if err != nil {
+	return err
+}
+defer val.Free()
+defer baseBind.Close()
+
+// Tier 1b: Or enable automatic hot-function tier-up on ordinary rt.Eval calls (0 compile cost for cold code).
+tierCtrl, err := aot.EnableTierUp(rt, aot.TieredConfig{
+	Threshold: 50,
+	CacheDir:  "/path/to/aot-cache",
+})
+if err != nil {
+	return err
+}
+defer tierCtrl.Close()
+
+// Tier 2: Unboxed numeric & Float64Array kernels (zero-copy shared-memory dispatch or direct Go calls).
 const src = `
 function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
 function normalize(a) {
@@ -766,11 +792,14 @@ function normalize(a) {
 	for (let i = 0; i < a.length; i++) a[i] /= sum;
 	return sum;
 }
-function label(n) { return "n = " + n; } // strings are not compiled: stays on QuickJS
+function label(n) { return "n = " + n; } // strings are not Tier 2: stays on QuickJS
 `
 
-// Option 1: Compile, evaluate once, and transparently accelerate JavaScript calls.
-mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{})
+// Option 1: Compile, evaluate once, and transparently accelerate JavaScript calls (in-place shared memory).
+mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{}, aot.BindConfig{
+	TrustedBindings: true,
+	SharedMemory:    true,
+})
 if err != nil {
 	return err
 }
@@ -798,9 +827,8 @@ w := []float64{1, 2, 5}
 res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w is now [0.125 0.25 0.625]
 ```
 
-- **Exact QuickJS semantics**: bit-identical to QuickJS-NG—including `NaN`, `-0`, `%`, `**`, typed arrays, and transcendental `Math` functions (which call QuickJS-NG's own `wasi-libc` compiled to `libm.wasm`). On traps or observable out-of-bounds `undefined`, direct calls return `*TrapError` and bound calls re-run transparently on QuickJS without mutating arrays.
-- **Guard wrappers & fallback**: `aot.Load` installs guard wrappers that dispatch numbers and `Float64Array`s to native code and fall back to QuickJS for any other argument type, constructor call, or monkey-patched builtin.
-- **Full details**: see [docs/aot-reference.md](docs/aot-reference.md) for the complete [supported subset](docs/aot-reference.md#what-gets-compiled), [skip codes](docs/aot-reference.md#compiled-functions-and-skip-codes), [binding & pool usage](docs/aot-reference.md#binding), [error types & resource limits](docs/aot-reference.md#resources-interruption-and-concurrency), and the [native-code cache](docs/aot-reference.md#native-code-cache), and [docs/aot.md](docs/aot.md) for compiler internals.
+- **Exact QuickJS semantics**: bit-identical to QuickJS-NG—including `NaN`, `-0`, `%`, `**`, typed arrays, `Error.stack`, and transcendental `Math` functions (which call QuickJS-NG's own `wasi-libc` compiled to `libm.wasm`). On traps or observable out-of-bounds `undefined`, direct calls return `*TrapError` and bound calls fall back transparently to QuickJS without mutating arrays.
+- **Full details**: see [docs/aot-reference.md](docs/aot-reference.md) for the Tier 2 reference and [docs/aot.md](docs/aot.md) for the full 2-tier architecture (Baseline + Shape IC, auto tier-up, Tier 2 shared-memory bridge, and native-code cache security).
 
 ---
 
@@ -826,6 +854,7 @@ type Config struct {
 	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
 	LeakCheck           bool      // Record value allocation sites and report leaks on Close
 	Snapshot            *Snapshot // Restore initialized JS state from a Runtime.Snapshot
+	MaxAOTTableSlots    int       // Max dynamic __indirect_function_table slots for shared-memory AOT (default 16,384)
 }
 ```
 
@@ -846,11 +875,11 @@ qjs.wasm: QuickJS-NG compiled with wasi-sdk
   │  WASI: optional CWD/FS mount, stdout/stderr, clocks
   └─ callbacks into Go for Go functions and reference release
 
-aot package (optional)
-  │  QuickJS bytecode → Core WebAssembly, in pure Go
-  ▼
-compiled module + libm.wasm, one Store and Instance per aot.Instance
-  └─ no imports from Go: no WASI, no host calls
+aot package (optional, 2-tier pure-Go QuickJS bytecode → Core WebAssembly)
+  ├─ Tier 1 Baseline + Shape IC & Tier 2 SharedMemory:
+  │   linked into Runtime's Store against qjs.wasm memory & __indirect_function_table (~1.2 ns dispatch)
+  └─ Tier 2 Isolated (aot.Instance):
+      compiled module + libm.wasm, one Store and Instance per aot.Instance (no WASI, no host calls)
 ```
 
 Each `Runtime` runs in an isolated WebAssembly instance with its own linear memory, so runtimes share no state and a fault in one cannot affect another. The compiled `qjs.wasm` module is shared across runtimes and can be cached on disk via `Config.CacheDir`. See [docs/aot.md](docs/aot.md) for the internal architecture of the `aot` bytecode-to-WebAssembly compiler.

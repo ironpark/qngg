@@ -51,7 +51,7 @@ All benchmarks live in [bench_test.go](bench_test.go) and [octane_test.go](octan
 | `BenchmarkCompute/Trig100k` | 100,000-iteration loop of `Math.sin`, `Math.cos`, `Math.pow`, and `Math.log` | same 6 variants |
 | `BenchmarkGoCall` | 10,000 calls from JavaScript into a Go `add(a, b)` callback | `qngg` (typed reflection), `qngg-function` (`qngg.Function`), `goja`, `v8go` |
 | `BenchmarkConvert` | Pass a nested Go `order` struct into JavaScript, transform it, and read back a `map[string]any` | `qngg`, `goja`, `v8go` (via JSON) |
-| `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `goja`, `v8go` |
+| `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `qngg-aot` (Baseline + Shape IC), `goja`, `v8go` |
 
 ## Latest Results
 
@@ -70,20 +70,28 @@ Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, 
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch — outside `aot`'s numeric/`Float64Array` subset), medians of 8 runs (`ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT + Shape IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
 
-| Suite | QNGG | goja | v8go | QNGG vs. goja |
-| --- | --- | --- | --- | --- |
-| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7×** |
-| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4×** |
-| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0×** |
-| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0×** |
-| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8×** |
-| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5×** |
-| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6×** |
-| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5×** |
+| Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Richards` | 2.65 ms | **1.39 ms** | 7.22 ms | **54.8 µs** | **1.91×** | **5.2×** |
+| `DeltaBlue` | 4.87 ms | **3.74 ms** | 11.3 ms | **31.5 µs** | **1.30×** | **3.0×** |
+| `Crypto` | 79.3 ms | **50.3 ms** | 397 ms | **1.06 ms** | **1.57×** | **7.9×** |
+| `RayTrace` | 30.4 ms | **26.0 ms** | 120 ms | **299 µs** | **1.17×** | **4.6×** |
+| `EarleyBoyer` | 87.3 ms | **72.1 ms** | 236 ms | **1.80 ms** | **1.21×** | **3.3×** |
+| `RegExp` | 143 ms | **136 ms** | 207 ms | **3.94 ms** | **1.04×** | **1.5×** |
+| `Splay` | 1.63 ms | **1.33 ms** | 3.89 ms | **115 µs** | **1.23×** | **2.9×** |
+| `NavierStokes` | 37.3 ms | **20.6 ms** | 278 ms | **1.86 ms** | **1.81×** | **13.5×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG is 3.2× faster than `goja`**.
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.38× faster than QuickJS-NG and 4.28× faster than `goja`** (interpreter-only QNGG is 3.11× faster than `goja`).
+
+### Tier 2 Shared-Memory Dispatch & Baseline Caching
+
+In the main module (`go test -run '^$' -bench 'BenchmarkBindCallOverhead|BenchmarkBindLargeFloat64Array|BenchmarkBaselineCacheHitVsCold' ./aot`, Apple M5 Ultra):
+
+- **Tier 2 JS→AOT call overhead (`BindConfig{SharedMemory: true, TrustedBindings: true}`)**: drops from **506–1,504 ns/call** (isolated Go-boundary `Trusted`) to **26.2–28.1 ns/call** (**19×–55×** lower overhead, faster than QuickJS even on 1-instruction functions like `add(a, b)` and `first(arr)`).
+- **Zero-copy 10,000-element `Float64Array` kernel (`BenchmarkBindLargeFloat64Array`)**: QuickJS `333.2 µs` | `TrustedCopy` `38.6 µs` | **`SharedZeroCopy` `9.78 µs`** (**3.95×** faster than staging-copy Tier 2, **34.1×** faster than QuickJS).
+- **Baseline disk cache (`BenchmarkBaselineCacheHitVsCold`, Octane `richards.js`)**: `ColdCompile` `23.5 ms` → **`WarmDirCache` `1.37 ms`** (**17.2×** faster load & eval).
 
 First-runtime startup (`BenchmarkQNGGFirstRuntime`):
 
@@ -114,8 +122,11 @@ go test -run '^$' -bench BenchmarkSnapshotRestore -count 6 .
 # AOT vs. QuickJS interpreter and 100k Float64Array slice transfer (DotProduct100k)
 go test -run '^$' -bench BenchmarkAOTVsInterpreter -benchtime 200ms -count 6 ./aot
 
-# Per-call overhead of aot.Load / Module.Bind guard wrappers (default vs. TrustedBindings)
-go test -run '^$' -bench BenchmarkBindCallOverhead -count 6 ./aot
+# Per-call overhead of aot.Load / Module.Bind (Default vs. Trusted vs. SharedMemory) & 10k Float64Array zero-copy
+go test -run '^$' -bench 'BenchmarkBindCallOverhead|BenchmarkBindLargeFloat64Array' -count 6 ./aot
+
+# Baseline AOT cold compile vs. warm DirCache load+eval (Octane richards.js)
+go test -run '^$' -bench BenchmarkBaselineCacheHitVsCold -count 6 ./aot
 
 # TypeScript transpilation and EvalFile
 go test -run '^$' -bench . -count 6 ./typescript

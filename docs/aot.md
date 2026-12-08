@@ -6,7 +6,10 @@ This document describes the internal architecture, invariants, ABI contracts, an
 
 ## 1. Design Goals and Core Invariants
 
-`aot` translates a statically typed subset of JavaScript functions from QuickJS-NG bytecode (`BC_VERSION 29`) into Core WebAssembly in pure Go, and executes them as native machine code through Wasmtime's Cranelift backend (`CGO_ENABLED=0`, no external toolchain).
+`aot` is a 2-tier, pure-Go bytecode-to-WebAssembly compiler that accelerates both **general dynamic JavaScript** (Tier 1 Baseline + Shape IC) and **statically typed numeric / `Float64Array` kernels** (Tier 2 Unboxed) directly from QuickJS-NG bytecode (`BC_VERSION 29`), executed as native machine code by Wasmtime's Cranelift backend (`CGO_ENABLED=0`, no external toolchain).
+
+- **Tier 1 — Shared-Memory Baseline + Shape IC (`aot/internal/baseline`, `aot.EvalBaseline*`, `aot.EnableTierUp`)**: compiles arbitrary normal JS functions (objects, closures, strings, arrays, TypedArrays, classes, `try`/`catch`) into a single Core WebAssembly module linked into the runtime's own `wasmtime.Store` against `qjs.wasm`'s linear memory and `__indirect_function_table` (`~1.2 ns` C `call_indirect` dispatch, zero Go crossings).
+- **Tier 2 — Unboxed Numeric & `Float64Array` (`aot/internal/unit`, `ir`, `wasmgen`, `aot.Compile`/`Load`/`Bind`)**: compiles pure numeric and `Float64Array` functions to unboxed `f64`/`i32` Wasm with no boxing or refcounting, callable directly from Go (`aot.Instance`) or transparently from JS via either isolated staging wrappers or in-place shared-memory `JSAOTFunc` guard shims (`BindConfig.SharedMemory`).
 
 Every subsystem is designed around four invariants:
 
@@ -36,19 +39,24 @@ flowchart LR
 ```
 
 ```text
+internal/aotbridge/       # Internal Go bridge to qngg.Runtime's store, __indirect_function_table, QJS_GetABIOffsets, QJS_BindAOTSlot, env.jsHostTierUp
 aot/
-  aot.go                  # Public Config, Module, Compile/CompileBytecode, engine pool
-  abi.go                  # Manifest-to-Wasmtime ABI verification and SHA-256 CacheKey derivation
-  instance.go             # Instance, Func, arena lifecycle, interval coalescing, epoch interruption
-  bind.go                 # Load, Module.Bind, JS guard wrappers, TypedArray staging, deopt fallback
-  cache.go                # Cache interface, DirCache, QAOT1 envelope, HMAC, atomic writes (platform files: cache_*.go)
+  aot.go                  # Public Config, Module, Compile/CompileBytecode, engine pool, per-engine libm cache
+  abi.go                  # Tier 2 Manifest-to-Wasmtime ABI verification and SHA-256 CacheKey derivation
+  instance.go             # Tier 2 Instance, Func, arena lifecycle, interval coalescing, epoch interruption
+  bind.go                 # Tier 2 Load, Module.Bind, JS guard wrappers, TypedArray staging, deopt fallback
+  bind_shared.go          # Tier 2 BindConfig.SharedMemory in-place JSAOTFunc dispatch + hybrid fallback
+  baseline.go             # Tier 1 EvalBaseline / EvalBaselineFile / EvalBaselineBytecode + BaselineBinding
+  tiered.go               # Automatic hot-function Baseline AOT tier-up (EnableTierUp, TieredController)
+  cache.go                # Cache interface, DirCache (QAOT1 via internal/wasmcache), Baseline QBL1 framing & ABI check
   errors.go               # Sentinels and typed errors (TrapError, BytecodeError, BindError, InternalError)
   internal/
-    qjsbc/                # Hardened BC_VERSION 29 container decoder and opcode normalizer
-    unit/                 # Root binding resolver, SSA builder driver, call-graph SCC fixed-point solver
-    ir/                   # Monomorphic SSA IR, dominators/loop forest, parallel-move sequencer, ir.Verify
+    qjsbc/                # Hardened BC_VERSION 29 container decoder (Decode + DecodeFunction) and opcode normalizer
+    baseline/             # Tier 1 shared-memory Baseline compiler: CFG/refcount verifier, inline fast_array/TypedArray, 2-way JSShape IC
+    unit/                 # Tier 2 root binding resolver, SSA builder driver, call-graph SCC fixed-point solver
+    ir/                   # Tier 2 monomorphic SSA IR, dominators/loop forest, parallel-move sequencer, ir.Verify
     irinterp/             # Pure-Go reference interpreter for ir.Module (differential test oracle)
-    wasmgen/              # Core WebAssembly emitter, Ramsey CFG structuring, $alloc arena, inline numerics
+    wasmgen/              # Tier 2 Core WebAssembly emitter (Emit + EmitShared in-place guard bridge)
     libm/                 # Embedded libm.wasm built from internal/qjswasm/libm.c with wasi-sdk 34
     jsmath/               # Pure-Go, FMA-disabled port of wasi-libc (musl/msun/ARM) math routines
     seamtest/             # Cross-stage differential pipeline tests (QuickJS <-> irinterp <-> Wasmtime)
@@ -244,3 +252,19 @@ Key test and fuzz harnesses:
 - **Seam and Oracle Suites (`aot/internal/seamtest`, `aot/oracle_test.go`, `aot/regression_test.go`)**: compare `Observation` snapshots—return `ValueKind`, canonicalized `NaN` + exact `math.Float64bits` (`+0` vs `-0` distinguished via `SameValue`), post-call byte snapshots of all array arguments, and thrown JS error classes—across QuickJS, `irinterp`, direct calls, and bound calls.
 - **Decoder & Mutation Fuzzing (`qjsbc` fuzz tests, `FuzzCompileMutated`)**: fuzzes raw wire bytes as well as structurally mutated `BC_VERSION 29` images with recomputed `bc_csum` headers to ensure untrusted bytecode never triggers panics, unbounded allocations, `*InternalError`, or Wasmtime validation failures.
 - **Grammar-Guided Differential Fuzzing (`aot/fuzz_test.go`, `aot/fuzzgen_test.go`)**: synthesizes typed and edge-case JS programs (nested loops, labeled breaks, ternary array merges, `g(a, (a = b))`, overlapping `Float64Array.subarray` views, loop-local allocations, boundary floats `±0`, `NaN`, `±Inf`, `0.49999999999999994`, `2^52 + 1`, `2^63`, `1e22`, and deliberate type mismatches/OOB accesses) and asserts bit-for-bit agreement across QuickJS, direct calls, and bound calls while enforcing a minimum AOT compilation yield so the fuzzer cannot degenerate into trivial skips.
+- **Baseline + Shape IC Differential Fuzzing (`aot/fuzz_baseline_test.go`)**: `FuzzBaselineDifferential` synthesizes dynamic JS across 12 adversarial scenarios—monomorphic/polymorphic/megamorphic shapes, prototype mutations (`Object.create`, `setPrototypeOf`, `proto_epoch`), `defineProperty` accessors/non-writable/frozen/sealed objects, `delete`, `Proxy`, dense/holey/sparse arrays, TypedArrays (`DataView` NaN aliasing, detached/immutable/resizable buffers), closures (`JSVarRef`), `try`/`catch`/`finally`, classes/`super`/`#private`, and `Error.stack` `line:col` parity—comparing plain QuickJS against `EvalBaseline` and `EnableTierUp` while asserting zero refcount/object/string leaks after `rt.GC()`.
+
+---
+
+## 11. Shared-Memory Baseline AOT, Shape IC, Auto Tier-Up, and Tier 2 Bridge (AOT v2)
+
+AOT v2 links compiled WebAssembly modules directly into the owning `qngg.Runtime`'s `wasmtime.Store` (`Linker.DefineInstance(store, "qjs", rt.instance)`), sharing `qjs.wasm`'s linear memory and exported growable `__indirect_function_table`:
+
+1. **Dynamic ABI Contract (`QJS_GetABIOffsets`)**: `internal/qjswasm/aot_rt.c` exports an 82-field layout table (probing bitfields at runtime, covering `JSValue` NaN-boxing constants, `JSObject`/`JSShape`/`JSProperty`/`JSVarRef`/`JSFunctionBytecode`/`JSContext`/`JSRuntime`/`JSStackFrame`/`JSTypedArray`/`JSArrayBuffer` offsets, `PropICSize = 32`, and class IDs) with a deterministic 64-bit FNV-1a layout hash. Go binds compiled `JSAOTFunc` slots into `__indirect_function_table` under `qngg.Config.MaxAOTTableSlots` (default `16,384`), and `Runtime.Snapshot` / `Runtime.Restore` cleanly unbind slots (`QJS_PrepareSnapshot`) and bump the table generation so restored runtimes never see stale funcrefs.
+2. **Tier 1 General-Purpose Baseline Compiler (`aot/internal/baseline`)**:
+   - Lowers normal JS bytecode functions (including nested closures, methods, constructors, ES modules, and top-level `await`) into a single Core Wasm module using `i64` NaN-boxed locals, inline `int32`/`float64` arithmetic and comparisons, a static `verifyRefcount` pass guaranteeing balanced `JS_DupValue`/`JS_FreeValue` ownership across every CFG join and exception unwind edge, and exact `sf->cur_pc` updates for `Error.stack` parity.
+   - **Inline Array & TypedArray Fast Paths (`array.go`)**: inlines dense `JS_CLASS_ARRAY` (`fast_array == 1`) and TypedArray loads/stores with inline `ref_count` fast paths (`ref_count > 1` decrement without C calls), falling back to `qjs_rt_*` on holes, sparse arrays, frozen/immutable buffers, or prototype setters.
+   - **2-Way Polymorphic `JSShape` Inline Cache (`ic.go`)**: each property access allocates a 32-byte 2-entry `QJSAOTPropIC` keyed by monotonic ABA-safe `JSShape.shape_id` and `JSRuntime.proto_epoch`, accelerating own data reads/writes and prototype method lookups (`get_field`, `put_field`, `get_field2`) in a few Wasm memory loads before falling back on megamorphic sites.
+3. **Automatic Hot-Function Tier-Up (`aot/tiered.go`)**: `aot.EnableTierUp(rt, cfg)` configures `JSRuntime.aot_tierup_threshold` (default `50`). Cold code stays on the QuickJS interpreter with zero compile cost; when a `JSFunctionBytecode.call_count` reaches threshold, `JS_CallInternal` invokes `env.jsHostTierUp` synchronously, Go decodes the detached bytecode subtree (`qjsbc.DecodeFunction`), compiles unbound functions (`SkipPreorder`), installs slots using `*wasmtime.Caller` without re-entering `qjs.wasm`, and immediately dispatches compiled Wasm. Once `MaxAOTTableSlots` is reached, callbacks short-circuit before decoding/compiling.
+4. **Tier 2 Shared-Memory Guard Bridge (`aot/bind_shared.go`, `wasmgen.EmitShared`)**: enabling `BindConfig{SharedMemory: true}` compiles eligible Tier 2 functions with in-place `JSAOTFunc` guard shims linked against `"qjs"."memory"` and same-store `"libm"`. The Wasm guard validates `!sf->is_constructor`, `argc`, NaN-box tags, and `Float64Array` backing buffers (`fast_array`, `!detached`, non-resizable `max_byte_length < 0`, `!immutable`), passing zero-copy `(ptr, count)` pointers straight into Tier 2 unboxed code and returning `JS_UNINITIALIZED` on guard decline or recoverable deopt bail so `JS_CallInternal` falls directly into the interpreter. Ineligible or untrusted-with-deps functions seamlessly stay on isolated `Instance` wrappers.
+5. **Baseline Native-Code Caching (`aot/cache.go`)**: `BaselineConfig.{Cache, CacheDir}` and `TieredConfig.{Cache, CacheDir}` cache serialized Wasmtime native modules framed with binding metadata (`QBL1`) through `internal/wasmcache` (`QAOT1` envelope + optional HMAC-SHA256). Cache keys hash `wasmtime.Version`, `GOOS`/`GOARCH`, runtime `EngineProfile` (`StrictInterruption` epoch mode, stack limit), `QJS_GetABIOffsets` hash, `baseline.CompilerVersion`, `baseline.RuntimeManifestHash()`, compile options (`SkipPreorder`, limits), and bytecode SHA-256. Cache hits bypass `qjsbc.Decode`, `baseline.Compile`, and Cranelift entirely while enforcing full post-deserialization `checkBaselineModuleABI` verification.

@@ -480,6 +480,10 @@ type Loader interface {
 	// InterruptFlagAddr returns the wasm linear-memory address of
 	// QJSRuntime.interrupt_flag for fast shared-memory loop interruption checks.
 	InterruptFlagAddr() uint32
+	// EngineProfile returns a deterministic identifier of the owning runtime's
+	// Wasmtime engine settings (epoch interruption, stack limit, Wasm features)
+	// for cache key derivation.
+	EngineProfile() string
 }
 
 // LoadedScript holds an un-evaluated QuickJS bytecode object

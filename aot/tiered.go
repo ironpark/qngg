@@ -6,7 +6,6 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
-	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -33,8 +32,15 @@ type TieredConfig struct {
 	DisableStackCheck bool
 
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
-	// compiled baseline modules.
+	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
+
+	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
+	// DirCache (backed by internal/wasmcache) at CacheDir to reuse compiled
+	// baseline modules across processes. On non-Unix platforms where POSIX
+	// ownership checks are unavailable, supply Cache with NewDirCache and
+	// WithHMACKey instead.
+	CacheDir string
 
 	// Limits bounds QuickJS bytecode decoding (zero fields select defaults).
 	Limits CompileLimits
@@ -57,6 +63,9 @@ type TieredStats struct {
 	// CapReached is the number of tier-up callbacks short-circuited or
 	// truncated because the runtime's MaxAOTTableSlots cap was exhausted.
 	CapReached int
+	// CacheHits is the number of hot-function tier-up compilations satisfied
+	// from Cache or CacheDir without running bytecode decode or Cranelift.
+	CacheHits int
 }
 
 // TieredController manages automatic hot-function Baseline AOT tier-up on a
@@ -75,16 +84,19 @@ type TieredStats struct {
 // compiled Wasmtime modules. Close is idempotent and safe after Runtime.Close,
 // Runtime.Snapshot, or Runtime.Restore.
 type TieredController struct {
-	host        aotbridge.Host
-	cfg         TieredConfig
-	abi         baseline.ABI
-	enableIC    bool
-	disableInts bool
-	gen         uint64
-	mods        []*wasmtime.Module
-	slots       []uint32
-	stats       TieredStats
-	closed      bool
+	host          aotbridge.Host
+	cfg           TieredConfig
+	cache         Cache
+	abiOffsets    aotbridge.ABIOffsets
+	abi           baseline.ABI
+	engineProfile string
+	enableIC      bool
+	disableInts   bool
+	gen           uint64
+	mods          []*wasmtime.Module
+	slots         []uint32
+	stats         TieredStats
+	closed        bool
 }
 
 // EnableTierUp enables automatic hot-function Baseline AOT tier-up on rt. At
@@ -110,6 +122,11 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		return nil, errors.New("aot: more than one TieredConfig")
 	}
 
+	cache, err := resolveBaselineCache(c.Cache, c.CacheDir)
+	if err != nil {
+		return nil, err
+	}
+
 	host, err := aotbridge.HostFor(rt)
 	if err != nil {
 		return nil, fmt.Errorf("aot: tier-up host: %w", err)
@@ -131,11 +148,14 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 	}
 
 	ctrl := &TieredController{
-		host:        host,
-		cfg:         c,
-		abi:         abi,
-		enableIC:    abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
-		disableInts: c.DisableInterrupts || host.Loader().DisableInterruption(),
+		host:          host,
+		cfg:           c,
+		cache:         cache,
+		abiOffsets:    abiOffsets,
+		abi:           abi,
+		engineProfile: host.Loader().EngineProfile(),
+		enableIC:      abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
+		disableInts:   c.DisableInterrupts || host.Loader().DisableInterruption(),
 	}
 
 	if err := host.Loader().SetTierUp(threshold, ctrl.handleTierUp); err != nil {
@@ -206,37 +226,43 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		return nil, nil
 	}
 
-	file, err := qjsbc.DecodeFunction(bcBytes, qjsbc.Limits(c.cfg.Limits))
-	if err != nil || len(file.Funcs()) != len(existingSlots) {
-		return nil, nil
-	}
-
-	out, err := baseline.Compile(file, c.abi, baseline.Options{
+	opt := baseline.Options{
 		DisableInterrupts:   c.disableInts,
 		DisableStackCheck:   c.cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
 		EnableICFastPath:    c.enableIC,
 		SkipPreorder:        skipPreorder,
-	})
+	}
+
+	mod, meta, hit, err := loadOrCompileBaseline(
+		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true,
+	)
 	if err != nil {
 		return nil, nil
 	}
 
-	c.stats.SkippedFunctions += len(out.Skipped)
-	if len(out.Funcs) == 0 {
+	if hit {
+		c.stats.CacheHits++
+	}
+
+	if int(meta.TotalFuncs) != len(existingSlots) {
+		if mod != nil {
+			mod.Close()
+		}
+
 		return nil, nil
 	}
 
-	toBind := out.Funcs
+	c.stats.SkippedFunctions += len(meta.Skipped)
+	if len(meta.Funcs) == 0 || mod == nil {
+		return nil, nil
+	}
+
+	toBind := meta.Funcs
 	if len(toBind) > avail {
 		c.stats.CapReached++
 		c.stats.SkippedFunctions += len(toBind) - avail
 		toBind = toBind[:avail]
-	}
-
-	mod, err := c.host.CompileModule(out.Wasm)
-	if err != nil {
-		return nil, nil
 	}
 
 	inst, err := c.host.Instantiate(mod)

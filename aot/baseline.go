@@ -8,7 +8,6 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
-	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -45,8 +44,15 @@ type BaselineConfig struct {
 	DisableStackCheck bool
 
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
-	// compiled baseline modules.
+	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
+
+	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
+	// DirCache (backed by internal/wasmcache) at CacheDir to reuse compiled
+	// baseline modules across processes. On non-Unix platforms where POSIX
+	// ownership checks are unavailable, supply Cache with NewDirCache and
+	// WithHMACKey instead.
+	CacheDir string
 
 	// Limits bounds QuickJS bytecode decoding (zero fields select defaults).
 	Limits CompileLimits
@@ -284,33 +290,32 @@ func compileAndBindBaseline(
 	bcBytes []byte,
 	cfg BaselineConfig,
 ) (*BaselineBinding, error) {
+	cache, err := resolveBaselineCache(cfg.Cache, cfg.CacheDir)
+	if err != nil {
+		return nil, err
+	}
+
 	abiOffsets, err := host.ABIOffsets()
 	if err != nil {
 		return nil, fmt.Errorf("aot: baseline ABI offsets: %w", err)
 	}
 
-	abi, err := baseline.ParseABI(abiOffsets.Raw)
-	if err != nil {
-		return nil, fmt.Errorf("aot: baseline parse ABI: %w", err)
-	}
-
-	file, err := qjsbc.Decode(bcBytes, qjsbc.Limits(cfg.Limits))
-	if err != nil {
-		return nil, decodeError(err)
-	}
-
-	out, err := baseline.Compile(file, abi, baseline.Options{
+	opt := baseline.Options{
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
 		EnableICFastPath:    abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
-	})
-	if err != nil {
-		return nil, &InternalError{Stage: baselineStage, Cause: err}
 	}
 
-	skips := make([]BaselineSkip, len(out.Skipped))
-	for i, s := range out.Skipped {
+	mod, meta, hit, err := loadOrCompileBaseline(
+		host, cache, abiOffsets, nil, host.Loader().EngineProfile(), bcBytes, opt, cfg.Limits, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	skips := make([]BaselineSkip, len(meta.Skipped))
+	for i, s := range meta.Skipped {
 		skips[i] = BaselineSkip{Name: s.Name, PC: s.PC, Reason: s.Reason}
 	}
 
@@ -319,62 +324,42 @@ func compileAndBindBaseline(
 		skips: skips,
 		stats: BaselineStats{
 			SkippedFunctions: len(skips),
+			CacheHit:         hit,
 		},
 	}
 
-	if len(out.Funcs) == 0 {
+	if len(meta.Funcs) == 0 || mod == nil {
 		return binding, nil
 	}
 
-	avail := host.Table().Available()
-	if avail == 0 {
-		for _, cf := range out.Funcs {
-			binding.skips = append(binding.skips, BaselineSkip{
-				Name:   cf.Name,
-				PC:     -1,
-				Reason: "table slot cap reached",
-			})
-		}
-
-		binding.stats.SkippedFunctions = len(binding.skips)
+	toBind := capBaselineFuncs(binding, meta.Funcs, host.Table().Available())
+	if len(toBind) == 0 {
+		mod.Close()
 
 		return binding, nil
-	}
-
-	toBind := out.Funcs
-	if len(toBind) > avail {
-		for _, cf := range toBind[avail:] {
-			binding.skips = append(binding.skips, BaselineSkip{
-				Name:   cf.Name,
-				PC:     -1,
-				Reason: "table slot cap reached",
-			})
-		}
-
-		toBind = toBind[:avail]
-		binding.stats.SkippedFunctions = len(binding.skips)
 	}
 
 	rootBC, err := loaded.RootBytecodePtr()
 	if err != nil {
+		mod.Close()
+
 		return nil, fmt.Errorf("aot: baseline root bytecode: %w", err)
 	}
 
 	bcPtrs, err := collectBytecodePreorder(host.Binder(), rootBC)
 	if err != nil {
+		mod.Close()
+
 		return nil, fmt.Errorf("aot: baseline walk bytecode tree: %w", err)
 	}
 
-	if len(bcPtrs) != len(file.Funcs()) {
+	if len(bcPtrs) != int(meta.TotalFuncs) {
+		mod.Close()
+
 		return nil, &InternalError{
 			Stage: baselineStage,
-			Cause: fmt.Errorf("bytecode tree has %d functions, decoded image has %d", len(bcPtrs), len(file.Funcs())),
+			Cause: fmt.Errorf("bytecode tree has %d functions, decoded image has %d", len(bcPtrs), meta.TotalFuncs),
 		}
-	}
-
-	mod, err := host.CompileModule(out.Wasm)
-	if err != nil {
-		return nil, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
 
 	inst, err := host.Instantiate(mod)
@@ -428,6 +413,24 @@ func compileAndBindBaseline(
 	binding.stats.ICSites = icSites
 
 	return binding, nil
+}
+
+func capBaselineFuncs(binding *BaselineBinding, funcs []baseline.CompiledFunc, avail int) []baseline.CompiledFunc {
+	if len(funcs) <= avail {
+		return funcs
+	}
+
+	for _, cf := range funcs[avail:] {
+		binding.skips = append(binding.skips, BaselineSkip{
+			Name:   cf.Name,
+			PC:     -1,
+			Reason: "table slot cap reached",
+		})
+	}
+
+	binding.stats.SkippedFunctions = len(binding.skips)
+
+	return funcs[:avail]
 }
 
 // collectBytecodePreorder walks rootBC and all nested JSFunctionBytecode
