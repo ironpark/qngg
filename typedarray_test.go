@@ -455,10 +455,9 @@ func TestTypedArrayInfoResizable(t *testing.T) {
 	}
 
 	t.Run("LengthTrackingByteLenAfterResize", func(t *testing.T) {
-		// JS_GetTypedArrayBuffer reports ta->length, which a resize never
-		// updates for length-tracking views (only p->u.array.count). The
-		// C helper must therefore derive their length from the buffer, or
-		// growing a buffer would hand compiled code a truncated array.
+		// Before quickjs-ng 947ffe4, JS_GetTypedArrayBuffer reported
+		// ta->length, which a resize never updates for length-tracking
+		// views: growing a buffer handed compiled code a truncated array.
 		if len(stale) > 0 {
 			t.Errorf("stale ByteLen of length-tracking views after resize:\n%v", stale)
 		}
@@ -706,4 +705,61 @@ func TestTypedArrayUseAfterFreeAndClose(t *testing.T) {
 
 		assert.NotPanics(t, v.Free)
 	})
+}
+
+// Bytes copies what JavaScript sees through a view of a resizable buffer,
+// including length-tracking views after the buffer grew or shrank.
+func TestTypedArrayBytesResizable(t *testing.T) {
+	rt := taRuntime(t)
+
+	views := taItems(t, rt, `
+		globalThis.rab = new ArrayBuffer(16, { maxByteLength: 64 });
+		new Uint8Array(rab).forEach((_, i, a) => { a[i] = i + 1; });
+		globalThis.views = [
+			new Uint8Array(rab),         // 0: length-tracking
+			new Uint8Array(rab, 8),      // 1: length-tracking, at offset 8
+			new Uint8Array(rab, 8, 4),   // 2: fixed length
+			new Float64Array(rab),       // 3: length-tracking
+			new DataView(rab, 4),        // 4: length-tracking DataView
+		];
+		views`)
+
+	for _, size := range []int{16, 48, 13, 6, 16} {
+		_ = taEval(t, rt, fmt.Sprintf(`rab.resize(%d); new Uint8Array(rab).forEach((_, i, a) => { a[i] = i + 1; })`, size))
+
+		// The bytes JavaScript sees, or [-1] when the view is out of bounds:
+		// when it does not fit in the buffer, or, length-tracking, when its
+		// offset does not.
+		want := taEvalAs[[][]int](t, rt, `views.map((v, i) => {
+			const off = [0, 8, 8, 0, 4][i], fixedLen = [0, 0, 4, 0, 0][i];
+			if (off + fixedLen > rab.byteLength) return [-1];
+			return Array.from(new Uint8Array(rab, off, v.byteLength));
+		})`)
+
+		for i, v := range views {
+			got, err := v.Bytes()
+			taNoException(t, rt)
+
+			if len(want[i]) == 1 && want[i][0] == -1 {
+				assert.Empty(t, got, "size %d, view %d: out of bounds", size, i)
+
+				continue
+			}
+
+			wantBytes := make([]byte, len(want[i]))
+			for k, b := range want[i] {
+				wantBytes[k] = byte(b)
+			}
+
+			if !assert.NoError(t, err, "size %d, view %d", size, i) {
+				continue
+			}
+
+			if len(wantBytes) == 0 {
+				assert.Empty(t, got, "size %d, view %d", size, i)
+			} else {
+				assert.Equal(t, wantBytes, got, "size %d, view %d", size, i)
+			}
+		}
+	}
 }

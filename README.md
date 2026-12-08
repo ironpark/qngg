@@ -19,7 +19,7 @@
   <strong>English</strong> | <a href="README.ko.md">한국어</a>
 </p>
 
-QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (v0.18.0) and [Wasmtime](https://wasmtime.dev/). It runs modern ES2023 JavaScript (and optional TypeScript) inside isolated WebAssembly instances with sub-millisecond startup, context-based interruption, and rich Go–JS interoperability.
+QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (master after v0.18.0) and [Wasmtime](https://wasmtime.dev/). It runs modern ES2023 JavaScript (and optional TypeScript) inside isolated WebAssembly instances with sub-millisecond startup, context-based interruption, and rich Go–JS interoperability.
 
 > Coming from `fastschema/qjs`? See [About This Fork](#about-this-fork) and the [migration guide](docs/migration.md).
 
@@ -1096,7 +1096,7 @@ If you prefer to trust neither prebuilt artifact, build with `-tags wasmtime_noe
 QNGG is a maintained fork of [fastschema/qjs](https://github.com/fastschema/qjs), which is no longer maintained. Key differences compared to upstream:
 
 - **Wasmtime instead of Wazero**: calls Wasmtime's C API through [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) (a purego port of `wasmtime-go`), preserving cgo-free builds.
-- **Latest QuickJS-NG**: tracks QuickJS-NG v0.18.0, built with wasi-sdk 34.
+- **Latest QuickJS-NG**: tracks QuickJS-NG master (6ec2310, after v0.18.0) for its memory-safety fixes, built with wasi-sdk 34.
 - **Modern Go**: requires Go 1.27 and uses `encoding/json/v2`.
 - **Sandboxed by default**: no filesystem, no output, and interruptible execution unless configured otherwise.
 - **Redesigned API**: one value ownership rule, `context.Context` on every call that executes JS, explicit errors instead of silent failures or panics, and `Value.As[T]()` for type conversions.
@@ -1133,7 +1133,7 @@ cd qngg
 # Install wasi-sdk 34 and binaryen 133 (verified against pinned SHA-256 digests)
 scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
 
-# Build qjs.wasm (QuickJS-NG v0.18.0). Use verify-wasm to confirm byte-for-byte
+# Build qjs.wasm (QuickJS-NG master 6ec2310). Use verify-wasm to confirm byte-for-byte
 # match with the committed module. On macOS, use `make build-linux` (Docker)
 # before committing C changes so the build matches CI.
 make build \

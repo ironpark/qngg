@@ -19,7 +19,7 @@
   <a href="README.md">English</a> | <strong>한국어</strong>
 </p>
 
-QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0)와 [Wasmtime](https://wasmtime.dev/)을 기반으로 만든 cgo 없는(cgo-free) 샌드박스 JavaScript 런타임입니다. 격리된 WebAssembly 인스턴스 안에서 최신 ES2023 JavaScript(및 선택적 TypeScript)를 실행하며, 1ms 미만의 빠른 시작 속도, `context.Context` 기반 실행 중단, 풍부한 Go–JS 상호운용을 제공합니다.
+QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0 이후 master)와 [Wasmtime](https://wasmtime.dev/)을 기반으로 만든 cgo 없는(cgo-free) 샌드박스 JavaScript 런타임입니다. 격리된 WebAssembly 인스턴스 안에서 최신 ES2023 JavaScript(및 선택적 TypeScript)를 실행하며, 1ms 미만의 빠른 시작 속도, `context.Context` 기반 실행 중단, 풍부한 Go–JS 상호운용을 제공합니다.
 
 > `fastschema/qjs`에서 마이그레이션 중이신가요? [포크 소개](#포크-소개)와 [마이그레이션 가이드](docs/migration.md)를 참고하세요.
 
@@ -1095,7 +1095,7 @@ QNGG는 `go build`가 직접 컴파일하지 않는 두 가지 바이너리(`qjs
 QNGG는 더 이상 유지보수되지 않는 [fastschema/qjs](https://github.com/fastschema/qjs)의 유지보수 포크입니다. 업스트림 대비 주요 차이점:
 
 - **Wazero 대신 Wasmtime**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)(`wasmtime-go`의 purego 포트)를 통해 Wasmtime C API를 호출하며 cgo 없는 빌드를 유지합니다.
-- **최신 QuickJS-NG**: wasi-sdk 34로 빌드한 QuickJS-NG v0.18.0을 추적합니다.
+- **최신 QuickJS-NG**: 메모리 안전성 수정을 위해 QuickJS-NG master(6ec2310, v0.18.0 이후)를 추적하며 wasi-sdk 34로 빌드합니다.
 - **최신 Go**: Go 1.27과 `encoding/json/v2`를 사용합니다.
 - **기본 샌드박스**: 별도 설정 없이는 파일시스템·출력이 차단되고 실행 중단이 활성화됩니다.
 - **재설계된 API**: 단일 값 소유권 규칙, JavaScript를 실행하는 모든 호출의 `context.Context` 필수화, 묵시적 실패·패닉 대신 명시적 에러 반환, `Value.As[T]()` 변환 API.
@@ -1132,7 +1132,7 @@ cd qngg
 # wasi-sdk 34와 binaryen 133 설치 (고정 SHA-256 다이제스트 검증)
 scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
 
-# qjs.wasm 빌드 (QuickJS-NG v0.18.0). 커밋된 모듈과 바이트 일치 확인은 verify-wasm 사용.
+# qjs.wasm 빌드 (QuickJS-NG master 6ec2310). 커밋된 모듈과 바이트 일치 확인은 verify-wasm 사용.
 # macOS에서 C 소스를 수정해 커밋할 때는 CI와 일치하도록 `make build-linux`(Docker)를 사용하세요.
 make build \
   WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" \

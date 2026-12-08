@@ -1,6 +1,6 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2473,8 +2473,27 @@
+@@ -2520,6 +2520,25 @@
  {
      rt->interrupt_handler = cb;
      rt->interrupt_opaque = opaque;
@@ -11,8 +11,8 @@
 +int *JS_GetInterruptCounter(JSContext *ctx)
 +{
 +    return &ctx->interrupt_counter;
- }
- 
++}
++
 +/* Whether val, the function bytecode of a script as JS_ReadObject returns
 +   it, was compiled with JS_EVAL_FLAG_ASYNC (top-level await). */
 +bool JS_IsAsyncFunctionBytecode(JSValueConst val)
@@ -23,12 +23,10 @@
 +        return false;
 +    b = JS_VALUE_GET_PTR(val);
 +    return b->func_kind == JS_FUNC_ASYNC;
-+}
-+
+ }
+ 
  void JS_SetCanBlock(JSRuntime *rt, bool can_block)
- {
-     rt->can_block = can_block;
-@@ -5249,7 +5268,7 @@
+@@ -5430,7 +5449,7 @@
          depth = max_int(depth, r2->depth);
      }
      if (len > JS_STRING_LEN_MAX) {
@@ -37,3 +35,15 @@
          goto fail;
      }
      r = js_malloc(ctx, sizeof(*r));
+@@ -21029,6 +21048,11 @@
+                         break;
+                     }
+                     pc += diff - 5;
++                    /* Jump threading can make this jump the back edge of a
++                       loop, as in eval("for(;;) var x = 0"): poll interrupts
++                       as the goto it replaced would have. */
++                    if (unlikely(js_poll_interrupts(ctx)))
++                        goto exception;
+                 } else {
+                 no_with:
+                     /* if not jumping, drop the object argument */

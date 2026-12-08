@@ -399,43 +399,11 @@ int QJS_GetTypedArrayInfo(JSContext *ctx, JSValueConst obj, uint32_t *out)
         JS_FreeValue(ctx, JS_GetException(ctx));
         return -1;
     }
-    if (elem == 0 || byte_offset > ab_len)
+    // JS_GetTypedArrayBuffer reports the current length, also of a view
+    // that tracks a resizable buffer (since quickjs-ng 947ffe4), and fails
+    // for one out of bounds; check anyway, since Go reads these bytes.
+    if (elem == 0 || byte_offset > ab_len || byte_len > ab_len - byte_offset)
         return -1;
-
-    // JS_GetTypedArrayBuffer reports the length a view had when it was
-    // created. That is exact for fixed-length views, but a view tracking a
-    // resizable buffer follows the buffer: its true length is the rest of
-    // the buffer, in whole elements. The two readings differ only when the
-    // view is length-tracking and the buffer was resized, or the view is
-    // fixed-length and ends before the buffer does. A fixed-length view
-    // longer than the rest of the buffer is out of bounds and was rejected
-    // above, so a longer recorded length means a tracking view that shrank.
-    // A shorter one is resolved by asking whether the element just past it
-    // exists, which reads the object's element count without running any
-    // JavaScript (obj is a TypedArray, not a Proxy).
-    size_t tracked = (ab_len - byte_offset) / elem * elem;
-    if (byte_len > tracked)
-    {
-        byte_len = tracked;
-    }
-    else if (byte_len < tracked)
-    {
-        JSAtom next = JS_NewAtomUInt32(ctx, (uint32_t)(byte_len / elem));
-        if (next == JS_ATOM_NULL)
-        {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            return -1;
-        }
-        int has = JS_GetOwnProperty(ctx, NULL, obj, next);
-        JS_FreeAtom(ctx, next);
-        if (has < 0)
-        {
-            JS_FreeValue(ctx, JS_GetException(ctx));
-            return -1;
-        }
-        if (has > 0)
-            byte_len = tracked;
-    }
     if (!data && byte_len != 0)
         return -1;
 

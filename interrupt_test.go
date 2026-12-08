@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -194,4 +195,44 @@ func TestInterrupt(t *testing.T) {
 
 		assert.Equal(t, int32(7), evalInt(t, rt, `3 + 4`))
 	})
+}
+
+// Loops whose back edge is the jump of a with or eval variable lookup
+// (OP_with_*), which the bytecode optimizer threads into the loop's goto,
+// must still be interrupted without StrictInterruption.
+func TestInterruptLoopsThroughScopeLookups(t *testing.T) {
+	loops := []string{
+		`(0, eval)('function f(){ eval("for(;;) var x = 0;") } f()')`,
+		`new Function('with({x:0}) for(;;) x = 0')()`,
+		`(0, eval)('with({x:0}) for(;;) x = 0')`,
+		`new Function('var o = {i:0}; with (o) { while (true) i++; }')()`,
+		`(0, eval)('function f(){ eval("var x"); for(;;) x; } f()')`,
+		`(0, eval)('function f(){ eval("var x"); for(;;) typeof x; } f()')`,
+	}
+
+	for _, strict := range []bool{false, true} {
+		for _, src := range loops {
+			t.Run(fmt.Sprintf("Strict=%v/%s", strict, src), func(t *testing.T) {
+				// Not closed if the loop never stops: it still runs.
+				rt := must(New(Config{StrictInterruption: strict}))
+
+				ctx, cancel := context.WithTimeout(context.Background(), timeoutForTest)
+				defer cancel()
+
+				done := make(chan error, 1)
+				go func() {
+					_, err := rt.Eval(ctx, "loop.js", src)
+					done <- err
+				}()
+
+				select {
+				case err := <-done:
+					assert.ErrorIs(t, err, ErrInterrupted)
+					assert.NoError(t, rt.Close())
+				case <-time.After(5 * time.Second):
+					t.Error("the deadline did not stop the loop")
+				}
+			})
+		}
+	}
 }

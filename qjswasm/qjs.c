@@ -8,6 +8,8 @@ JSContext *New_QJSContext(JSRuntime *rt)
 {
   JSContext *ctx;
   ctx = JS_NewContext(rt);
+  if (!ctx)
+    return NULL;
   js_init_module_std(ctx, "qjs:std");
   js_init_module_os(ctx, "qjs:os");
   js_init_module_bjson(ctx, "qjs:bjson");
