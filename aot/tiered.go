@@ -154,7 +154,7 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		abiOffsets:    abiOffsets,
 		abi:           abi,
 		engineProfile: host.Loader().EngineProfile(),
-		enableIC:      abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
+		enableIC:      canEnableBaselineIC(abiOffsets),
 		disableInts:   c.DisableInterrupts || host.Loader().DisableInterruption(),
 	}
 

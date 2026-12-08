@@ -515,7 +515,8 @@ func (c *funcCFG) scanReachableFeatures() {
 		}
 
 		switch ci.inst.Op {
-		case qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField, qjsbc.OpGetLength:
+		case qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField, qjsbc.OpGetLength,
+			qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpPutVar:
 			ci.icIndex = c.icCount
 			c.icCount++
 		}

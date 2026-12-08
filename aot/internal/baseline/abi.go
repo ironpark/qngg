@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change.
-const CompilerVersion = "baseline-v2.1"
+const CompilerVersion = "baseline-v2.2"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -30,6 +30,7 @@ const (
 	ImportModule       = "qjs"
 	ImportMemory       = "memory"
 	ImportStackPointer = "__stack_pointer"
+	ImportTable        = "__indirect_function_table"
 )
 
 // QuickJS-NG NaN-boxing tag constants (wasm32, JS_NAN_BOXING = 1).
@@ -154,6 +155,8 @@ type ABI struct {
 	MaskObjExtensible     uint32
 	OffObjIsExoticByte    uint32
 	MaskObjIsExotic       uint32
+	OffObjIsPrototypeByte uint32
+	MaskObjIsPrototype    uint32
 	OffObjArraySize       uint32
 	OffObjArrayValues     uint32
 	OffObjArrayPtr        uint32
@@ -165,35 +168,49 @@ type ABI struct {
 	OffObjFuncHomeObject  uint32
 
 	// Property, shape, var_ref, bytecode, context, runtime, typed array offsets.
-	SizeofJSProperty         uint32
-	OffPropValue             uint32
-	OffShapeProto            uint32
-	OffShapeID               uint32
-	OffVarRefPValue          uint32
-	OffVarRefValue           uint32
-	OffFuncBCByteCodeBuf     uint32
-	OffFuncBCByteCodeLen     uint32
-	OffFuncBCCPool           uint32
-	OffFuncBCAOTSlot         uint32
-	OffFuncBCAOTIC           uint32
-	OffCtxRuntime            uint32
-	OffCtxInterruptCounter   uint32
-	OffCtxGlobalObj          uint32
-	OffCtxStdArrayProtoByte  uint32
-	MaskCtxStdArrayProto     uint32
-	OffCtxClassProto         uint32
-	OffRTProtoEpoch          uint32
-	OffRTCurrentException    uint32
-	OffRTCurStackFrame       uint32
-	OffStackFrameCurPC       uint32
-	OffStackFrameIsCtorByte  uint32
-	MaskStackFrameIsCtor     uint32
-	OffTypedArrayBuffer      uint32
-	OffArrayBufferDetached   uint32
-	OffArrayBufferImmutable  uint32
-	OffArrayBufferMaxByteLen uint32
-	SizeofPropIC             uint32
-	RefcountNegOffset        uint32
+	SizeofJSProperty          uint32
+	OffPropValue              uint32
+	OffShapeProto             uint32
+	OffShapeID                uint32
+	OffVarRefPValue           uint32
+	OffVarRefValue            uint32
+	OffFuncBCByteCodeBuf      uint32
+	OffFuncBCByteCodeLen      uint32
+	OffFuncBCCPool            uint32
+	OffFuncBCRealm            uint32
+	OffFuncBCVarRefCount      uint32
+	OffFuncBCIsStrictByte     uint32
+	MaskFuncBCIsStrict        uint32
+	OffFuncBCAOTSlot          uint32
+	OffFuncBCAOTIC            uint32
+	OffCtxRuntime             uint32
+	OffCtxInterruptCounter    uint32
+	OffCtxGlobalObj           uint32
+	OffCtxGlobalVarObj        uint32
+	OffCtxStdArrayProtoByte   uint32
+	MaskCtxStdArrayProto      uint32
+	OffCtxClassProto          uint32
+	OffRTProtoEpoch           uint32
+	OffRTCurrentException     uint32
+	OffRTCurStackFrame        uint32
+	OffRTStackLimit           uint32
+	OffRTAOTNewTarget         uint32
+	SizeofStackFrame          uint32
+	OffStackFramePrevFrame    uint32
+	OffStackFrameCurFunc      uint32
+	OffStackFrameArgBuf       uint32
+	OffStackFrameArgCount     uint32
+	OffStackFrameCurPC        uint32
+	OffStackFrameIsStrictByte uint32
+	MaskStackFrameIsStrict    uint32
+	OffStackFrameIsCtorByte   uint32
+	MaskStackFrameIsCtor      uint32
+	OffTypedArrayBuffer       uint32
+	OffArrayBufferDetached    uint32
+	OffArrayBufferImmutable   uint32
+	OffArrayBufferMaxByteLen  uint32
+	SizeofPropIC              uint32
+	RefcountNegOffset         uint32
 
 	// QuickJS class IDs (for Phase 2 array / TypedArray fast paths).
 	ClassObject           uint32
@@ -217,76 +234,94 @@ type ABI struct {
 // tests that validate generated Wasm without a live qjs.wasm instance.
 func DefaultABI() ABI {
 	return ABI{
-		Version:                 1,
-		SizeofJSValue:           8,
-		TagFirst:                TagFirst,
-		TagSymbol:               TagSymbol,
-		TagString:               TagString,
-		TagStringRope:           TagStringRope,
-		TagObject:               TagObject,
-		TagInt:                  TagInt,
-		TagBool:                 TagBool,
-		TagNull:                 TagNull,
-		TagUndefined:            TagUndefined,
-		TagUninitialized:        TagUninitialized,
-		TagCatchOffset:          TagCatchOffset,
-		TagException:            TagException,
-		TagShortBigInt:          TagShortBigInt,
-		TagFloat64:              TagFloat64,
-		Float64TagAddend:        uint32(Float64TagAddend),
-		OffObjClassID:           10,
-		OffObjShape:             12,
-		OffObjProp:              16,
-		OffObjFastArrayByte:     8,
-		MaskObjFastArray:        1 << 4,
-		OffObjExtensibleByte:    8,
-		MaskObjExtensible:       1 << 1,
-		OffObjIsExoticByte:      8,
-		MaskObjIsExotic:         1 << 3,
-		OffObjArraySize:         24,
-		OffObjArrayValues:       28,
-		OffObjArrayPtr:          28,
-		OffObjArrayCount:        32,
-		OffObjArrayTypedArray:   24,
-		OffObjArrayBuffer:       24,
-		OffObjFuncBytecode:      24,
-		OffObjFuncVarRefs:       28,
-		OffObjFuncHomeObject:    32,
-		SizeofJSProperty:        8,
-		OffPropValue:            0,
-		OffShapeProto:           32,
-		OffShapeID:              36,
-		OffVarRefPValue:         12,
-		OffVarRefValue:          16,
-		OffFuncBCByteCodeBuf:    12,
-		OffFuncBCByteCodeLen:    16,
-		OffFuncBCCPool:          48,
-		OffCtxRuntime:           8,
-		OffCtxInterruptCounter:  200,
-		OffCtxGlobalObj:         160,
-		OffCtxStdArrayProtoByte: 20,
-		MaskCtxStdArrayProto:    1,
-		OffCtxClassProto:        44,
-		OffRTProtoEpoch:         48,
-		OffRTCurStackFrame:      40,
-		OffStackFrameCurPC:      20,
-		SizeofPropIC:            32,
-		RefcountNegOffset:       4,
-		ClassObject:             1,
-		ClassArray:              2,
-		ClassBytecodeFunction:   12,
-		ClassUint8CArray:        20,
-		ClassInt8Array:          21,
-		ClassUint8Array:         22,
-		ClassInt16Array:         23,
-		ClassUint16Array:        24,
-		ClassInt32Array:         25,
-		ClassUint32Array:        26,
-		ClassBigInt64Array:      27,
-		ClassBigUint64Array:     28,
-		ClassFloat16Array:       29,
-		ClassFloat32Array:       30,
-		ClassFloat64Array:       31,
+		Version:                   1,
+		SizeofJSValue:             8,
+		TagFirst:                  TagFirst,
+		TagSymbol:                 TagSymbol,
+		TagString:                 TagString,
+		TagStringRope:             TagStringRope,
+		TagObject:                 TagObject,
+		TagInt:                    TagInt,
+		TagBool:                   TagBool,
+		TagNull:                   TagNull,
+		TagUndefined:              TagUndefined,
+		TagUninitialized:          TagUninitialized,
+		TagCatchOffset:            TagCatchOffset,
+		TagException:              TagException,
+		TagShortBigInt:            TagShortBigInt,
+		TagFloat64:                TagFloat64,
+		Float64TagAddend:          uint32(Float64TagAddend),
+		OffObjClassID:             10,
+		OffObjShape:               12,
+		OffObjProp:                16,
+		OffObjFastArrayByte:       8,
+		MaskObjFastArray:          1 << 4,
+		OffObjExtensibleByte:      8,
+		MaskObjExtensible:         1 << 1,
+		OffObjIsExoticByte:        8,
+		MaskObjIsExotic:           1 << 3,
+		OffObjIsPrototypeByte:     8,
+		MaskObjIsPrototype:        1 << 0,
+		OffObjArraySize:           24,
+		OffObjArrayValues:         28,
+		OffObjArrayPtr:            28,
+		OffObjArrayCount:          32,
+		OffObjArrayTypedArray:     24,
+		OffObjArrayBuffer:         24,
+		OffObjFuncBytecode:        24,
+		OffObjFuncVarRefs:         28,
+		OffObjFuncHomeObject:      32,
+		SizeofJSProperty:          8,
+		OffPropValue:              0,
+		OffShapeProto:             32,
+		OffShapeID:                36,
+		OffVarRefPValue:           12,
+		OffVarRefValue:            16,
+		OffFuncBCByteCodeBuf:      12,
+		OffFuncBCByteCodeLen:      16,
+		OffFuncBCCPool:            48,
+		OffFuncBCRealm:            44,
+		OffFuncBCVarRefCount:      36,
+		OffFuncBCIsStrictByte:     8,
+		MaskFuncBCIsStrict:        1 << 0,
+		OffFuncBCAOTSlot:          76,
+		OffFuncBCAOTIC:            80,
+		OffCtxRuntime:             8,
+		OffCtxInterruptCounter:    200,
+		OffCtxGlobalObj:           160,
+		OffCtxGlobalVarObj:        168,
+		OffCtxStdArrayProtoByte:   20,
+		MaskCtxStdArrayProto:      1,
+		OffCtxClassProto:          44,
+		OffRTProtoEpoch:           48,
+		OffRTCurStackFrame:        40,
+		OffRTStackLimit:           16,
+		OffRTAOTNewTarget:         100,
+		SizeofStackFrame:          48,
+		OffStackFramePrevFrame:    0,
+		OffStackFrameCurFunc:      8,
+		OffStackFrameArgBuf:       16,
+		OffStackFrameArgCount:     34,
+		OffStackFrameCurPC:        28,
+		OffStackFrameIsStrictByte: 36,
+		MaskStackFrameIsStrict:    1,
+		SizeofPropIC:              64,
+		RefcountNegOffset:         4,
+		ClassObject:               1,
+		ClassArray:                2,
+		ClassBytecodeFunction:     12,
+		ClassUint8CArray:          20,
+		ClassInt8Array:            21,
+		ClassUint8Array:           22,
+		ClassInt16Array:           23,
+		ClassUint16Array:          24,
+		ClassInt32Array:           25,
+		ClassUint32Array:          26,
+		ClassBigInt64Array:        27,
+		ClassBigUint64Array:       28,
+		ClassFloat16Array:         29,
+		ClassFloat32Array:         30,
+		ClassFloat64Array:         31,
 	}
 }
 
@@ -388,6 +423,25 @@ func ParseABI(raw []uint32) (ABI, error) {
 		abi.OffStackFrameIsCtorByte = raw[79]
 		abi.MaskStackFrameIsCtor = raw[80]
 		abi.OffArrayBufferMaxByteLen = raw[81]
+	}
+
+	if len(raw) >= 98 {
+		abi.OffObjIsPrototypeByte = raw[82]
+		abi.MaskObjIsPrototype = raw[83]
+		abi.OffCtxGlobalVarObj = raw[84]
+		abi.OffRTStackLimit = raw[85]
+		abi.OffRTAOTNewTarget = raw[86]
+		abi.OffFuncBCRealm = raw[87]
+		abi.OffFuncBCVarRefCount = raw[88]
+		abi.OffFuncBCIsStrictByte = raw[89]
+		abi.MaskFuncBCIsStrict = raw[90]
+		abi.SizeofStackFrame = raw[91]
+		abi.OffStackFramePrevFrame = raw[92]
+		abi.OffStackFrameCurFunc = raw[93]
+		abi.OffStackFrameArgBuf = raw[94]
+		abi.OffStackFrameArgCount = raw[95]
+		abi.OffStackFrameIsStrictByte = raw[96]
+		abi.MaskStackFrameIsStrict = raw[97]
 	}
 
 	if err := abi.Validate(); err != nil {
@@ -500,7 +554,9 @@ const (
 	rtDelete
 	rtDeleteVar
 	rtGetVar
+	rtGetVarIC
 	rtPutVar
+	rtPutVarIC
 	rtDefineVar
 	rtDefineFunc
 	rtGetRefValue
@@ -542,6 +598,7 @@ const (
 	rtCloseLoc
 
 	// Calls.
+	rtOnCallException
 	rtCall
 	rtCall0
 	rtCall1
@@ -569,6 +626,7 @@ type rtFuncSpec struct {
 }
 
 var (
+	sigVoidI     = FuncSig{Params: []ValType{I32}}
 	sigVoidL     = FuncSig{Params: []ValType{I64}}
 	sigVoidIL    = FuncSig{Params: []ValType{I32, I64}}
 	sigVoidILL   = FuncSig{Params: []ValType{I32, I64, I64}}
@@ -584,6 +642,7 @@ var (
 	sigIntII     = FuncSig{Params: []ValType{I32, I32}, Results: []ValType{I32}}
 	sigIntIIL    = FuncSig{Params: []ValType{I32, I32, I64}, Results: []ValType{I32}}
 	sigIntIILI   = FuncSig{Params: []ValType{I32, I32, I64, I32}, Results: []ValType{I32}}
+	sigIntIILII  = FuncSig{Params: []ValType{I32, I32, I64, I32, I32}, Results: []ValType{I32}}
 	sigIntIIII   = FuncSig{Params: []ValType{I32, I32, I32, I32}, Results: []ValType{I32}}
 	sigIntIIIII  = FuncSig{Params: []ValType{I32, I32, I32, I32, I32}, Results: []ValType{I32}}
 	sigValI      = FuncSig{Params: []ValType{I32}, Results: []ValType{I64}}
@@ -633,7 +692,9 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtDelete:               {name: "qjs_rt_delete", sig: sigValILL},
 	rtDeleteVar:            {name: "qjs_rt_delete_var", sig: sigValII},
 	rtGetVar:               {name: "qjs_rt_get_var", sig: sigValIII},
+	rtGetVarIC:             {name: "qjs_rt_get_var_ic", sig: sigValIIII},
 	rtPutVar:               {name: "qjs_rt_put_var", sig: sigIntIILI},
+	rtPutVarIC:             {name: "qjs_rt_put_var_ic", sig: sigIntIILII},
 	rtDefineVar:            {name: "qjs_rt_define_var", sig: sigIntIIII},
 	rtDefineFunc:           {name: "qjs_rt_define_func", sig: sigIntIILI},
 	rtGetRefValue:          {name: "qjs_rt_get_ref_value", sig: sigValILL},
@@ -671,6 +732,7 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtFclosure:             {name: "qjs_rt_fclosure", sig: sigValII},
 	rtNewVarRef:            {name: "qjs_rt_new_var_ref", sig: sigIntIIL},
 	rtCloseLoc:             {name: "qjs_rt_close_loc", sig: sigIntII},
+	rtOnCallException:      {name: "qjs_rt_on_call_exception", sig: sigVoidI},
 	rtCall:                 {name: "qjs_rt_call", sig: sigValILLII},
 	rtCall0:                {name: "qjs_rt_call0", sig: sigValILL},
 	rtCall1:                {name: "qjs_rt_call1", sig: sigValILLL},
@@ -717,6 +779,7 @@ var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {
 	writeBytes([]byte(ImportModule))
 	writeBytes([]byte(ImportMemory))
 	writeBytes([]byte(ImportStackPointer))
+	writeBytes([]byte(ImportTable))
 	writeSig(AOTFuncSig())
 
 	var countBuf [8]byte

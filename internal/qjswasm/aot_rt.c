@@ -23,12 +23,18 @@ typedef JSValue (*JSAOTFunc)(
     void *ic_data);
 
 /*
- * Per-site 2-way polymorphic inline cache (32 bytes = 2 x 16-byte entries).
+ * Per-site 4-way polymorphic inline cache (64 bytes = 4 x 16-byte entries,
+ * fitting in a single cache line).
  * Entry layout:
  *   +0  shape_id    : 0 = empty, 0xFFFFFFFF = megamorphic, 1..0xFFFFFFFE = valid
+ *                     (or global_var_obj shape_id for global IC)
  *   +4  slot_offset : byte offset into holder->prop (prop_idx * sizeof(JSProperty))
- *   +8  proto_epoch : JSRuntime.proto_epoch at fill (0 for own data property)
- *   +12 holder_ptr  : 0 for own data property; JSObject* of prototype holder
+ *   +8  proto_epoch : JSRuntime.proto_epoch at fill (0 for own data overwrite;
+ *                     global_obj shape_id for global_obj IC)
+ *   +12 holder_ptr  : 0 for own data overwrite / global_obj IC;
+ *                     1 for global_var_obj IC;
+ *                     JSObject* of prototype holder for get_field proto IC;
+ *                     JSShape* of new shape for put_field transition IC
  */
 typedef struct QJSAOTPropICEntry {
     uint32_t shape_id;
@@ -37,8 +43,10 @@ typedef struct QJSAOTPropICEntry {
     uint32_t holder_ptr;
 } QJSAOTPropICEntry;
 
+#define QJS_AOT_IC_WAYS 4
+
 typedef struct QJSAOTPropIC {
-    QJSAOTPropICEntry e[2];
+    QJSAOTPropICEntry e[QJS_AOT_IC_WAYS];
 } QJSAOTPropIC;
 
 #define QJS_AOT_IC_MEGAMORPHIC 0xFFFFFFFFu
@@ -91,22 +99,17 @@ static void qjs_aot_ic_fill(QJSAOTPropIC *ic, uint32_t shape_id,
         return;
     if (ic->e[0].shape_id == QJS_AOT_IC_MEGAMORPHIC)
         return;
-    if (ic->e[0].shape_id == 0 || ic->e[0].shape_id == shape_id) {
-        ic->e[0].shape_id = shape_id;
-        ic->e[0].slot_offset = slot_offset;
-        ic->e[0].proto_epoch = proto_epoch;
-        ic->e[0].holder_ptr = holder_ptr;
-        return;
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++) {
+        if (ic->e[i].shape_id == 0 || ic->e[i].shape_id == shape_id) {
+            ic->e[i].shape_id = shape_id;
+            ic->e[i].slot_offset = slot_offset;
+            ic->e[i].proto_epoch = proto_epoch;
+            ic->e[i].holder_ptr = holder_ptr;
+            return;
+        }
     }
-    if (ic->e[1].shape_id == 0 || ic->e[1].shape_id == shape_id) {
-        ic->e[1].shape_id = shape_id;
-        ic->e[1].slot_offset = slot_offset;
-        ic->e[1].proto_epoch = proto_epoch;
-        ic->e[1].holder_ptr = holder_ptr;
-        return;
-    }
-    ic->e[0].shape_id = QJS_AOT_IC_MEGAMORPHIC;
-    ic->e[1].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++)
+        ic->e[i].shape_id = QJS_AOT_IC_MEGAMORPHIC;
 }
 
 static inline bool qjs_ic_obj_allows_atom(const JSObject *p, JSAtom atom)
@@ -115,9 +118,6 @@ static inline bool qjs_ic_obj_allows_atom(const JSObject *p, JSAtom atom)
         return true;
     return p->class_id == JS_CLASS_ARRAY && !__JS_AtomIsTaggedInt(atom);
 }
-
-/* Saved/restored on the C stack around each AOT dispatch for new.target / super(). */
-static JSValue aot_cur_new_target = JS_UNDEFINED;
 
 /* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect. */
 static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
@@ -156,13 +156,13 @@ static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
     sf.cur_gc_obj = NULL;
     rt->current_stack_frame = &sf;
 
-    prev_nt = aot_cur_new_target;
-    aot_cur_new_target = unsafe_unconst(new_target);
+    prev_nt = rt->aot_cur_new_target;
+    rt->aot_cur_new_target = unsafe_unconst(new_target);
 
     ret = ((JSAOTFunc)(uintptr_t)b->aot_slot)(
         ctx, func_obj, this_obj, argc, argv, b->aot_ic);
 
-    aot_cur_new_target = prev_nt;
+    rt->aot_cur_new_target = prev_nt;
 
     if (unlikely(JS_IsException(ret))) {
         if (needs_backtrace(rt->current_exception) ||
@@ -281,7 +281,25 @@ enum {
     QJS_ABI_SF_IS_CTOR_MASK        = 80,
     QJS_ABI_AB_OFF_MAX_BYTE_LEN    = 81,
 
-    QJS_ABI_NUM_FIELDS             = 82
+    /* Direct AOT->AOT call, Global IC, and Shape Transition IC fields */
+    QJS_ABI_OBJ_IS_PROTO_OFF       = 82,
+    QJS_ABI_OBJ_IS_PROTO_MASK      = 83,
+    QJS_ABI_CTX_OFF_GLOBAL_VAR_OBJ = 84,
+    QJS_ABI_RT_OFF_STACK_LIMIT     = 85,
+    QJS_ABI_RT_OFF_AOT_NEW_TARGET  = 86,
+    QJS_ABI_BC_OFF_REALM           = 87,
+    QJS_ABI_BC_OFF_VAR_REF_COUNT   = 88,
+    QJS_ABI_BC_IS_STRICT_OFF       = 89,
+    QJS_ABI_BC_IS_STRICT_MASK      = 90,
+    QJS_ABI_SIZEOF_STACK_FRAME     = 91,
+    QJS_ABI_SF_OFF_PREV_FRAME      = 92,
+    QJS_ABI_SF_OFF_CUR_FUNC        = 93,
+    QJS_ABI_SF_OFF_ARG_BUF         = 94,
+    QJS_ABI_SF_OFF_ARG_COUNT       = 95,
+    QJS_ABI_SF_IS_STRICT_OFF       = 96,
+    QJS_ABI_SF_IS_STRICT_MASK      = 97,
+
+    QJS_ABI_NUM_FIELDS             = 98
 };
 
 static void qjs_find_set_bit(const void *buf, size_t len,
@@ -320,11 +338,15 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     JSObject obj_probe;
     JSContext ctx_probe;
     JSStackFrame sf_probe;
+    JSFunctionBytecode bc_probe;
     uint32_t fast_array_off = 0, fast_array_mask = 0;
     uint32_t extensible_off = 0, extensible_mask = 0;
     uint32_t is_exotic_off = 0, is_exotic_mask = 0;
+    uint32_t is_proto_off = 0, is_proto_mask = 0;
     uint32_t std_arr_proto_off = 0, std_arr_proto_mask = 0;
     uint32_t sf_is_ctor_off = 0, sf_is_ctor_mask = 0;
+    uint32_t sf_is_strict_off = 0, sf_is_strict_mask = 0;
+    uint32_t bc_is_strict_off = 0, bc_is_strict_mask = 0;
 
     if (!out || cap == 0)
         return QJS_ABI_NUM_FIELDS;
@@ -341,6 +363,10 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     obj_probe.is_exotic = 1;
     qjs_find_set_bit(&obj_probe, sizeof(obj_probe), &is_exotic_off, &is_exotic_mask);
 
+    memset(&obj_probe, 0, sizeof(obj_probe));
+    obj_probe.is_prototype = 1;
+    qjs_find_set_bit(&obj_probe, sizeof(obj_probe), &is_proto_off, &is_proto_mask);
+
     memset(&ctx_probe, 0, sizeof(ctx_probe));
     ctx_probe.std_array_prototype = 1;
     qjs_find_set_bit(&ctx_probe, sizeof(ctx_probe), &std_arr_proto_off, &std_arr_proto_mask);
@@ -348,6 +374,14 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     memset(&sf_probe, 0, sizeof(sf_probe));
     sf_probe.is_constructor = true;
     qjs_find_set_bit(&sf_probe, sizeof(sf_probe), &sf_is_ctor_off, &sf_is_ctor_mask);
+
+    memset(&sf_probe, 0, sizeof(sf_probe));
+    sf_probe.is_strict_mode = true;
+    qjs_find_set_bit(&sf_probe, sizeof(sf_probe), &sf_is_strict_off, &sf_is_strict_mask);
+
+    memset(&bc_probe, 0, sizeof(bc_probe));
+    bc_probe.is_strict_mode = 1;
+    qjs_find_set_bit(&bc_probe, sizeof(bc_probe), &bc_is_strict_off, &bc_is_strict_mask);
 
     f[QJS_ABI_VERSION]                = QJS_ABI_CURRENT_VERSION;
     f[QJS_ABI_FIELD_COUNT]            = QJS_ABI_NUM_FIELDS;
@@ -442,6 +476,23 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_SF_IS_CTOR_OFF]         = sf_is_ctor_off;
     f[QJS_ABI_SF_IS_CTOR_MASK]        = sf_is_ctor_mask;
     f[QJS_ABI_AB_OFF_MAX_BYTE_LEN]    = (uint32_t)offsetof(JSArrayBuffer, max_byte_length);
+
+    f[QJS_ABI_OBJ_IS_PROTO_OFF]       = is_proto_off;
+    f[QJS_ABI_OBJ_IS_PROTO_MASK]      = is_proto_mask;
+    f[QJS_ABI_CTX_OFF_GLOBAL_VAR_OBJ] = (uint32_t)offsetof(JSContext, global_var_obj);
+    f[QJS_ABI_RT_OFF_STACK_LIMIT]     = (uint32_t)offsetof(JSRuntime, stack_limit);
+    f[QJS_ABI_RT_OFF_AOT_NEW_TARGET]  = (uint32_t)offsetof(JSRuntime, aot_cur_new_target);
+    f[QJS_ABI_BC_OFF_REALM]           = (uint32_t)offsetof(JSFunctionBytecode, realm);
+    f[QJS_ABI_BC_OFF_VAR_REF_COUNT]   = (uint32_t)offsetof(JSFunctionBytecode, var_ref_count);
+    f[QJS_ABI_BC_IS_STRICT_OFF]       = bc_is_strict_off;
+    f[QJS_ABI_BC_IS_STRICT_MASK]      = bc_is_strict_mask;
+    f[QJS_ABI_SIZEOF_STACK_FRAME]     = (uint32_t)sizeof(JSStackFrame);
+    f[QJS_ABI_SF_OFF_PREV_FRAME]      = (uint32_t)offsetof(JSStackFrame, prev_frame);
+    f[QJS_ABI_SF_OFF_CUR_FUNC]        = (uint32_t)offsetof(JSStackFrame, cur_func);
+    f[QJS_ABI_SF_OFF_ARG_BUF]         = (uint32_t)offsetof(JSStackFrame, arg_buf);
+    f[QJS_ABI_SF_OFF_ARG_COUNT]       = (uint32_t)offsetof(JSStackFrame, arg_count);
+    f[QJS_ABI_SF_IS_STRICT_OFF]       = sf_is_strict_off;
+    f[QJS_ABI_SF_IS_STRICT_MASK]      = sf_is_strict_mask;
 
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;
@@ -1204,7 +1255,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
     return JS_GetPropertyInternal(ctx, obj, atom, orig_obj, false);
 }
 
-/* Consumes obj and val. Populates 2-way polymorphic IC on own writable data hit. */
+/* Consumes obj and val. Populates 4-way polymorphic IC on own writable data hit. */
 QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                                            JSAtom atom, JSValue val,
                                            uint32_t ic)
@@ -1314,10 +1365,111 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,
     return JS_GetGlobalVar(ctx, atom, undef_ok ? false : true);
 }
 
+QJS_AOT_EXPORT JSValue qjs_rt_get_var_ic(JSContext *ctx, JSAtom atom,
+                                         int32_t undef_ok, uint32_t ic)
+{
+    JSObject *gv = JS_VALUE_GET_OBJ(ctx->global_var_obj);
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, gv, atom);
+    if (prs) {
+        if (unlikely(JS_IsUninitialized(pr->u.value)))
+            return JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+        if (ic && likely((prs->flags & JS_PROP_TMASK) == 0)) {
+            uint32_t gv_sid = gv->shape->shape_id;
+            if (gv_sid != 0 && gv_sid != QJS_AOT_IC_MEGAMORPHIC) {
+                QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+                slot->e[0].shape_id = gv_sid;
+                slot->e[0].slot_offset = (uint32_t)((uintptr_t)pr - (uintptr_t)gv->prop);
+                slot->e[0].proto_epoch = 0;
+                slot->e[0].holder_ptr = 1;
+            }
+        }
+        return js_dup(pr->u.value);
+    }
+
+    JSObject *g = JS_VALUE_GET_OBJ(ctx->global_obj);
+    prs = find_own_property(&pr, g, atom);
+    if (prs && likely((prs->flags & JS_PROP_TMASK) == 0)) {
+        if (ic && likely(!g->is_exotic)) {
+            uint32_t gv_sid = gv->shape->shape_id;
+            uint32_t g_sid = g->shape->shape_id;
+            if (gv_sid != 0 && g_sid != 0 &&
+                gv_sid != QJS_AOT_IC_MEGAMORPHIC &&
+                g_sid != QJS_AOT_IC_MEGAMORPHIC) {
+                QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+                slot->e[0].shape_id = gv_sid;
+                slot->e[0].slot_offset = (uint32_t)((uintptr_t)pr - (uintptr_t)g->prop);
+                slot->e[0].proto_epoch = g_sid;
+                slot->e[0].holder_ptr = 0;
+            }
+        }
+        return js_dup(pr->u.value);
+    }
+    return JS_GetPropertyInternal(ctx, ctx->global_obj, atom,
+                                  ctx->global_obj, undef_ok ? false : true);
+}
+
 /* Consumes val. */
 QJS_AOT_EXPORT int32_t qjs_rt_put_var(JSContext *ctx, JSAtom atom, JSValue val,
                                       int32_t is_init)
 {
+    int ret = JS_SetGlobalVar(ctx, atom, val, is_init ? 1 : 0);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consumes val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_var_ic(JSContext *ctx, JSAtom atom,
+                                         JSValue val, int32_t is_init,
+                                         uint32_t ic)
+{
+    if (likely(!is_init)) {
+        JSObject *gv = JS_VALUE_GET_OBJ(ctx->global_var_obj);
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, gv, atom);
+        if (prs) {
+            if (unlikely(JS_IsUninitialized(pr->u.value))) {
+                JS_FreeValue(ctx, val);
+                JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                return -1;
+            }
+            if (unlikely(!(prs->flags & JS_PROP_WRITABLE))) {
+                JS_FreeValue(ctx, val);
+                return JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, atom) < 0 ? -1 : 0;
+            }
+            if (ic && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH)) == 0)) {
+                uint32_t gv_sid = gv->shape->shape_id;
+                if (gv_sid != 0 && gv_sid != QJS_AOT_IC_MEGAMORPHIC) {
+                    QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+                    slot->e[0].shape_id = gv_sid;
+                    slot->e[0].slot_offset = (uint32_t)((uintptr_t)pr - (uintptr_t)gv->prop);
+                    slot->e[0].proto_epoch = 0;
+                    slot->e[0].holder_ptr = 1;
+                }
+            }
+            set_value(ctx, &pr->u.value, val);
+            return 0;
+        }
+        JSObject *g = JS_VALUE_GET_OBJ(ctx->global_obj);
+        prs = find_own_property(&pr, g, atom);
+        if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                         JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
+            if (ic && likely(!g->is_exotic)) {
+                uint32_t gv_sid = gv->shape->shape_id;
+                uint32_t g_sid = g->shape->shape_id;
+                if (gv_sid != 0 && g_sid != 0 &&
+                    gv_sid != QJS_AOT_IC_MEGAMORPHIC &&
+                    g_sid != QJS_AOT_IC_MEGAMORPHIC) {
+                    QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+                    slot->e[0].shape_id = gv_sid;
+                    slot->e[0].slot_offset = (uint32_t)((uintptr_t)pr - (uintptr_t)g->prop);
+                    slot->e[0].proto_epoch = g_sid;
+                    slot->e[0].holder_ptr = 0;
+                }
+            }
+            set_value(ctx, &pr->u.value, val);
+            return 0;
+        }
+    }
     int ret = JS_SetGlobalVar(ctx, atom, val, is_init ? 1 : 0);
     return ret < 0 ? -1 : 0;
 }
@@ -1496,7 +1648,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_special_object(JSContext *ctx, int32_t kind,
     case OP_SPECIAL_OBJECT_THIS_FUNC:
         return sf ? js_dup(sf->cur_func) : JS_UNDEFINED;
     case OP_SPECIAL_OBJECT_NEW_TARGET:
-        return js_dup(aot_cur_new_target);
+        return js_dup(ctx->rt->aot_cur_new_target);
     case OP_SPECIAL_OBJECT_HOME_OBJECT:
         {
             JSObject *p1 = p ? p->u.func.home_object : NULL;
@@ -1769,26 +1921,26 @@ QJS_AOT_EXPORT int32_t qjs_rt_add_brand(JSContext *ctx, JSValue obj,
     return ret < 0 ? -1 : 0;
 }
 
-/* Borrows func_obj and argv; uses aot_cur_new_target. */
+/* Borrows func_obj and argv; uses rt->aot_cur_new_target. */
 QJS_AOT_EXPORT JSValue qjs_rt_init_ctor(JSContext *ctx, JSValueConst func_obj,
                                         int32_t argc, JSValueConst *argv)
 {
-    if (JS_IsUndefined(aot_cur_new_target)) {
+    JSValue nt = ctx->rt->aot_cur_new_target;
+    if (JS_IsUndefined(nt)) {
         JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
         return JS_EXCEPTION;
     }
     JSValue super = JS_GetPrototype(ctx, func_obj);
     if (JS_IsException(super))
         return JS_EXCEPTION;
-    JSValue ret = JS_CallConstructor2(ctx, super, aot_cur_new_target, argc, argv);
+    JSValue ret = JS_CallConstructor2(ctx, super, nt, argc, argv);
     JS_FreeValue(ctx, super);
     return ret;
 }
 
 QJS_AOT_EXPORT JSValue qjs_rt_get_new_target(JSContext *ctx)
 {
-    (void)ctx;
-    return js_dup(aot_cur_new_target);
+    return js_dup(ctx->rt->aot_cur_new_target);
 }
 
 /* Closures / VarRefs */
@@ -1847,6 +1999,17 @@ QJS_AOT_EXPORT uint32_t qjs_rt_close_loc(JSContext *ctx, uint32_t var_ref_idx)
     }
     sf->var_refs[var_ref_idx] = vr;
     return (uint32_t)(uintptr_t)vr;
+}
+
+/* Cold exception helper for direct AOT->AOT call_indirect frames. */
+QJS_AOT_EXPORT void qjs_rt_on_call_exception(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    if (needs_backtrace(rt->current_exception) ||
+        JS_IsUndefined(ctx->error_back_trace)) {
+        build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
+                        NULL, 0, 0, 0);
+    }
 }
 
 /* Calls (all JSValue inputs and argv elements consumed) */

@@ -68,6 +68,7 @@ type abiExportKind uint8
 const (
 	abiExportMemory abiExportKind = iota + 1
 	abiExportGlobal
+	abiExportTable
 	abiExportFunc
 )
 

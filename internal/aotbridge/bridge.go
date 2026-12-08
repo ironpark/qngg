@@ -90,24 +90,26 @@ type ABIOffsets struct {
 	Float64TagAddend uint32
 
 	// JSObject layout and bitfields.
-	ObjClassID        uint32
-	ObjShape          uint32
-	ObjProp           uint32
-	ObjFastArrayOff   uint32
-	ObjFastArrayMask  uint32
-	ObjExtensibleOff  uint32
-	ObjExtensibleMask uint32
-	ObjIsExoticOff    uint32
-	ObjIsExoticMask   uint32
-	ObjArraySize      uint32
-	ObjArrayValues    uint32
-	ObjArrayPtr       uint32
-	ObjArrayCount     uint32
-	ObjTypedArray     uint32
-	ObjArrayBuffer    uint32
-	ObjFuncBytecode   uint32
-	ObjFuncVarRefs    uint32
-	ObjFuncHomeObject uint32
+	ObjClassID         uint32
+	ObjShape           uint32
+	ObjProp            uint32
+	ObjFastArrayOff    uint32
+	ObjFastArrayMask   uint32
+	ObjExtensibleOff   uint32
+	ObjExtensibleMask  uint32
+	ObjIsExoticOff     uint32
+	ObjIsExoticMask    uint32
+	ObjIsPrototypeOff  uint32
+	ObjIsPrototypeMask uint32
+	ObjArraySize       uint32
+	ObjArrayValues     uint32
+	ObjArrayPtr        uint32
+	ObjArrayCount      uint32
+	ObjTypedArray      uint32
+	ObjArrayBuffer     uint32
+	ObjFuncBytecode    uint32
+	ObjFuncVarRefs     uint32
+	ObjFuncHomeObject  uint32
 
 	// Property, shape, closure, bytecode, context, runtime, buffer, and IC layout.
 	PropertySize            uint32
@@ -119,18 +121,32 @@ type ABIOffsets struct {
 	BytecodeCPool           uint32
 	BytecodeBuf             uint32
 	BytecodeLen             uint32
+	BytecodeRealm           uint32
+	BytecodeVarRefCount     uint32
+	BytecodeIsStrictOff     uint32
+	BytecodeIsStrictMask    uint32
 	BytecodeAOTSlot         uint32
 	BytecodeAOTIC           uint32
 	CtxRuntime              uint32
 	CtxInterruptCounter     uint32
 	CtxGlobalObj            uint32
+	CtxGlobalVarObj         uint32
 	CtxStdArrayProtoOff     uint32
 	CtxStdArrayProtoMask    uint32
 	CtxClassProto           uint32
 	RuntimeProtoEpoch       uint32
 	RuntimeCurrentException uint32
 	RuntimeCurStackFrame    uint32
+	RuntimeStackLimit       uint32
+	RuntimeAOTNewTarget     uint32
+	StackFrameSize          uint32
+	StackFramePrevFrame     uint32
+	StackFrameCurFunc       uint32
+	StackFrameArgBuf        uint32
+	StackFrameArgCount      uint32
 	StackFrameCurPC         uint32
+	StackFrameIsStrictOff   uint32
+	StackFrameIsStrictMask  uint32
 	StackFrameIsCtorOff     uint32
 	StackFrameIsCtorMask    uint32
 	TypedArrayBuffer        uint32
@@ -300,6 +316,25 @@ func ParseABIOffsets(raw []uint32) (ABIOffsets, error) {
 		out.ArrayBufferMaxByteLen = raw[abiArrayBufferMaxByteLen]
 	}
 
+	if len(raw) > abiStackFrameIsStrictMask {
+		out.ObjIsPrototypeOff = raw[abiObjIsPrototypeOff]
+		out.ObjIsPrototypeMask = raw[abiObjIsPrototypeMask]
+		out.CtxGlobalVarObj = raw[abiCtxGlobalVarObj]
+		out.RuntimeStackLimit = raw[abiRuntimeStackLimit]
+		out.RuntimeAOTNewTarget = raw[abiRuntimeAOTNewTarget]
+		out.BytecodeRealm = raw[abiBytecodeRealm]
+		out.BytecodeVarRefCount = raw[abiBytecodeVarRefCount]
+		out.BytecodeIsStrictOff = raw[abiBytecodeIsStrictOff]
+		out.BytecodeIsStrictMask = raw[abiBytecodeIsStrictMask]
+		out.StackFrameSize = raw[abiStackFrameSize]
+		out.StackFramePrevFrame = raw[abiStackFramePrevFrame]
+		out.StackFrameCurFunc = raw[abiStackFrameCurFunc]
+		out.StackFrameArgBuf = raw[abiStackFrameArgBuf]
+		out.StackFrameArgCount = raw[abiStackFrameArgCount]
+		out.StackFrameIsStrictOff = raw[abiStackFrameIsStrictOff]
+		out.StackFrameIsStrictMask = raw[abiStackFrameIsStrictMask]
+	}
+
 	return out, nil
 }
 
@@ -384,12 +419,28 @@ const (
 
 	abiFieldCount
 
-	// Optional Phase 1+ / Phase 4+ trailing fields.
-	abiRuntimeCurStackFrame  = 77
-	abiStackFrameCurPC       = 78
-	abiStackFrameIsCtorOff   = 79
-	abiStackFrameIsCtorMask  = 80
-	abiArrayBufferMaxByteLen = 81
+	// Optional Phase 1+ / Phase 4+ / v2.2 trailing fields.
+	abiRuntimeCurStackFrame   = 77
+	abiStackFrameCurPC        = 78
+	abiStackFrameIsCtorOff    = 79
+	abiStackFrameIsCtorMask   = 80
+	abiArrayBufferMaxByteLen  = 81
+	abiObjIsPrototypeOff      = 82
+	abiObjIsPrototypeMask     = 83
+	abiCtxGlobalVarObj        = 84
+	abiRuntimeStackLimit      = 85
+	abiRuntimeAOTNewTarget    = 86
+	abiBytecodeRealm          = 87
+	abiBytecodeVarRefCount    = 88
+	abiBytecodeIsStrictOff    = 89
+	abiBytecodeIsStrictMask   = 90
+	abiStackFrameSize         = 91
+	abiStackFramePrevFrame    = 92
+	abiStackFrameCurFunc      = 93
+	abiStackFrameArgBuf       = 94
+	abiStackFrameArgCount     = 95
+	abiStackFrameIsStrictOff  = 96
+	abiStackFrameIsStrictMask = 97
 )
 
 // Host exposes a qngg.Runtime's shared-memory Wasmtime store, indirect

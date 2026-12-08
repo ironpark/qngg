@@ -1,0 +1,679 @@
+package baseline
+
+import "github.com/ironpark/qngg/aot/internal/qjsbc"
+
+// Direct AOT -> AOT call_indirect dispatch (bypassing qjs_rt_call* ->
+// JS_CallInternal -> qjs_aot_dispatch).
+//
+// Each shared module-internal helper ($call0..$call3, $callN) borrows all
+// JSValue operands and attempts an inline Wasm call_indirect through
+// qjs.__indirect_function_table with a minimal linear-memory JSStackFrame on
+// __stack_pointer. If the callee is not a direct-callable AOT bytecode
+// function (C builtin, interpreter function, var_ref_count > 0, cross-realm,
+// stack overflow, or Tier 2 shared-memory guard decline returning
+// JS_UNINITIALIZED), the helper returns JS_UNINITIALIZED so the caller falls
+// back cleanly to qjs_rt_call*.
+
+func (a *ABI) hasInlineStackCheck() bool {
+	return a.OffCtxRuntime != 0 && a.OffRTStackLimit != 0
+}
+
+func (a *ABI) hasDirectCall() bool {
+	return a.OffRTCurStackFrame != 0 &&
+		a.OffRTStackLimit != 0 &&
+		a.OffRTAOTNewTarget != 0 &&
+		a.OffObjFuncBytecode != 0 &&
+		a.OffFuncBCAOTSlot != 0 &&
+		a.OffFuncBCAOTIC != 0 &&
+		a.OffFuncBCRealm != 0 &&
+		a.OffFuncBCVarRefCount != 0 &&
+		a.OffFuncBCByteCodeBuf != 0 &&
+		a.MaskFuncBCIsStrict != 0 &&
+		a.SizeofStackFrame >= 32 &&
+		a.OffStackFrameCurFunc != 0 &&
+		a.OffStackFrameArgBuf != 0 &&
+		a.OffStackFrameArgCount != 0 &&
+		a.OffStackFrameCurPC != 0 &&
+		a.MaskStackFrameIsStrict != 0 &&
+		a.ClassBytecodeFunction != 0
+}
+
+func (fc *funcCompiler) directCallEnabled() bool {
+	return fc.abi.hasDirectCall()
+}
+
+func directCallHelperID(argc int) helperID {
+	switch argc {
+	case 0:
+		return helperCall0
+	case 1:
+		return helperCall1
+	case 2:
+		return helperCall2
+	case 3:
+		return helperCall3
+	default:
+		return helperCallN
+	}
+}
+
+// buildDirectCallFixedHelper builds a shared internal Wasm helper for 0..3
+// argument direct AOT->AOT calls:
+//
+//	(ctx i32, callerSF i32, callerRT i32, fn i64, thisV i64 [, a0..a{K-1} i64]) -> i64
+//
+// All JSValue parameters are borrowed. Returns JSUninitialized on decline.
+func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
+	abi := fc.abi
+
+	fc.mod.needMemory = true
+	fc.mod.needSP = true
+	fc.mod.needTable = true
+	fc.mod.useRT(rtOnCallException)
+
+	params := make([]ValType, 0, 5+argc)
+	params = append(params, I32, I32, I32, I64, I64)
+
+	for range argc {
+		params = append(params, I64)
+	}
+
+	const (
+		pCtx      uint32 = 0
+		pCallerSF uint32 = 1
+		pCallerRT uint32 = 2
+		pFn       uint32 = 3
+		pThis     uint32 = 4
+		pArgBase  uint32 = 5
+	)
+
+	base := pArgBase + uint32(argc)
+	lPtr := base + 0
+	lBC := base + 1
+	lSlot := base + 2
+	lSavedSP := base + 3
+	lNewSP := base + 4
+	lPrevNT := base + 5
+	lRet := base + 6
+
+	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI64, tI64}
+	c := &wasmCode{}
+
+	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
+	frameBytes := max((sfAligned+uint32(argc)*8+15)&^15, 96)
+
+	c.block(tVoid) // $decline (label 0)
+
+	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
+	emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
+
+	if argc > 0 {
+		c.localGet(lNewSP)
+		c.i32Const(int32(sfAligned))
+		c.op(opI32Add)
+		c.localSet(lPtr)
+
+		c.localGet(lNewSP)
+		c.localGet(lPtr)
+		c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+
+		c.localGet(lNewSP)
+		c.i32Const(int32(argc))
+		c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+
+		for i := range argc {
+			c.localGet(lPtr)
+			c.localGet(pArgBase + uint32(i))
+			c.mem(opI64Store, 3, uint32(i)*8)
+		}
+	}
+
+	emitDirectCallLinkAndInvoke(
+		c, abi, pCtx, pCallerSF, pCallerRT, pFn, pThis, lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet,
+		func() {
+			c.i32Const(int32(argc))
+
+			if argc > 0 {
+				c.localGet(lPtr)
+			} else {
+				c.i32Const(0)
+			}
+		})
+
+	c.end() // $decline
+	c.u64Const(JSUninitialized)
+
+	return wasmFunc{
+		sig:    FuncSig{Params: params, Results: []ValType{I64}},
+		locals: locals,
+		body:   c,
+	}
+}
+
+// buildDirectCallVarHelper builds a shared internal Wasm helper for >=4
+// argument direct AOT->AOT calls where argv is already laid out in memory:
+//
+//	(ctx i32, callerSF i32, callerRT i32, fn i64, thisV i64, argc i32, argvPtr i32) -> i64
+func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
+	abi := fc.abi
+
+	fc.mod.needMemory = true
+	fc.mod.needSP = true
+	fc.mod.needTable = true
+	fc.mod.useRT(rtOnCallException)
+
+	const (
+		pCtx      uint32 = 0
+		pCallerSF uint32 = 1
+		pCallerRT uint32 = 2
+		pFn       uint32 = 3
+		pThis     uint32 = 4
+		pArgc     uint32 = 5
+		pArgv     uint32 = 6
+
+		lPtr     uint32 = 7
+		lBC      uint32 = 8
+		lSlot    uint32 = 9
+		lSavedSP uint32 = 10
+		lNewSP   uint32 = 11
+		lPrevNT  uint32 = 12
+		lRet     uint32 = 13
+	)
+
+	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI64, tI64}
+	c := &wasmCode{}
+
+	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
+
+	c.block(tVoid) // $decline (label 0)
+
+	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
+	emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
+
+	c.localGet(lNewSP)
+	c.localGet(pArgv)
+	c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+
+	c.localGet(lNewSP)
+	c.localGet(pArgc)
+	c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+
+	emitDirectCallLinkAndInvoke(
+		c, abi, pCtx, pCallerSF, pCallerRT, pFn, pThis, lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet,
+		func() {
+			c.localGet(pArgc)
+			c.localGet(pArgv)
+		})
+
+	c.end() // $decline
+	c.u64Const(JSUninitialized)
+
+	return wasmFunc{
+		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64, I64, I32, I32}, Results: []ValType{I64}},
+		locals: locals,
+		body:   c,
+	}
+}
+
+func emitDirectCallGuards(
+	c *wasmCode,
+	abi *ABI,
+	pCtx, pCallerRT, pFn uint32,
+	lPtr, lBC, lSlot, lSavedSP, lNewSP uint32,
+	frameBytes uint32,
+) {
+	// 1. fn must be JS_TAG_OBJECT.
+	c.localGet(pFn)
+	c.u64Const(ObjectTagThreshold)
+	c.op(opI64LtU)
+	c.brIf(0)
+
+	// 2. fn->class_id == JS_CLASS_BYTECODE_FUNCTION.
+	c.localGet(pFn)
+	c.op(opI32WrapI64)
+	c.localTee(lPtr)
+	c.mem(opI32Load16U, 1, abi.OffObjClassID)
+	c.i32Const(int32(abi.ClassBytecodeFunction))
+	c.op(opI32Ne)
+	c.brIf(0)
+
+	// 3. b = fn->u.func.function_bytecode; slot = b->aot_slot != 0.
+	c.localGet(lPtr)
+	c.mem(opI32Load, 2, abi.OffObjFuncBytecode)
+	c.localTee(lBC)
+	c.mem(opI32Load, 2, abi.OffFuncBCAOTSlot)
+	c.localTee(lSlot)
+	c.op(opI32Eqz)
+	c.brIf(0)
+
+	// 4. b->var_ref_count == 0 && b->realm == ctx.
+	c.localGet(lBC)
+	c.mem(opI32Load16U, 1, abi.OffFuncBCVarRefCount)
+	c.localGet(lBC)
+	c.mem(opI32Load, 2, abi.OffFuncBCRealm)
+	c.localGet(pCtx)
+	c.op(opI32Ne)
+	c.op(opI32Or)
+	c.brIf(0)
+
+	// 5. Stack check: newSP = savedSP - frameBytes >= rt->stack_limit (and no underflow).
+	c.globalGet(0)
+	c.localTee(lSavedSP)
+	c.i32Const(int32(frameBytes))
+	c.op(opI32Sub)
+	c.localTee(lNewSP)
+	c.localGet(pCallerRT)
+	c.mem(opI32Load, 2, abi.OffRTStackLimit)
+	c.op(opI32LtU)
+	c.localGet(lNewSP)
+	c.localGet(lSavedSP)
+	c.op(opI32GeU)
+	c.op(opI32Or)
+	c.brIf(0)
+}
+
+func emitDirectCallSetupFrame(
+	c *wasmCode,
+	abi *ABI,
+	pCallerSF, pFn uint32,
+	lPtr, lBC, lNewSP uint32,
+) {
+	// Bump __stack_pointer to reserve sf (+ inline argv).
+	c.localGet(lNewSP)
+	c.globalSet(0)
+
+	// Zero JSStackFrame (48 bytes on wasm32 -> 6 i64.stores).
+	var off uint32
+	for ; off+8 <= abi.SizeofStackFrame; off += 8 {
+		c.localGet(lNewSP)
+		c.i64Const(0)
+		c.mem(opI64Store, 3, off)
+	}
+
+	if off+4 <= abi.SizeofStackFrame {
+		c.localGet(lNewSP)
+		c.i32Const(0)
+		c.mem(opI32Store, 2, off)
+	}
+
+	// sf->prev_frame = callerSF
+	c.localGet(lNewSP)
+	c.localGet(pCallerSF)
+	c.mem(opI32Store, 2, abi.OffStackFramePrevFrame)
+
+	// sf->cur_func = fn
+	c.localGet(lNewSP)
+	c.localGet(pFn)
+	c.mem(opI64Store, 3, abi.OffStackFrameCurFunc)
+
+	// sf->cur_pc = b->byte_code_buf + 1 (if non-null)
+	c.localGet(lBC)
+	c.mem(opI32Load, 2, abi.OffFuncBCByteCodeBuf)
+	c.localTee(lPtr)
+	c.ifOpen(tVoid)
+	c.localGet(lNewSP)
+	c.localGet(lPtr)
+	c.i32Const(1)
+	c.op(opI32Add)
+	c.mem(opI32Store, 2, abi.OffStackFrameCurPC)
+	c.end()
+
+	// sf->is_strict_mode = b->is_strict_mode (sf was zeroed, only write when set)
+	c.localGet(lBC)
+	c.mem(opI32Load8U, 0, abi.OffFuncBCIsStrictByte)
+	c.i32Const(int32(abi.MaskFuncBCIsStrict))
+	c.op(opI32And)
+	c.ifOpen(tVoid)
+	c.localGet(lNewSP)
+	c.i32Const(int32(abi.MaskStackFrameIsStrict))
+	c.mem(opI32Store8, 0, abi.OffStackFrameIsStrictByte)
+	c.end()
+}
+
+func emitDirectCallLinkAndInvoke(
+	c *wasmCode,
+	abi *ABI,
+	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,
+	lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet uint32,
+	pushArgcArgv func(),
+) {
+	// Link rt->current_stack_frame = &sf.
+	c.localGet(pCallerRT)
+	c.localGet(lNewSP)
+	c.mem(opI32Store, 2, abi.OffRTCurStackFrame)
+
+	// Save & clear rt->aot_cur_new_target (skip store when already undefined).
+	c.localGet(pCallerRT)
+	c.mem(opI64Load, 3, abi.OffRTAOTNewTarget)
+	c.localTee(lPrevNT)
+	c.u64Const(JSUndefined)
+	c.op(opI64Ne)
+	c.ifOpen(tVoid)
+	c.localGet(pCallerRT)
+	c.u64Const(JSUndefined)
+	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
+	c.end()
+
+	// call_indirect (type 0 = JSAOTFunc, table 0 = __indirect_function_table).
+	c.localGet(pCtx)
+	c.localGet(pFn)
+	c.localGet(pThis)
+	pushArgcArgv()
+	c.localGet(lBC)
+	c.mem(opI32Load, 2, abi.OffFuncBCAOTIC)
+	c.localGet(lSlot)
+	c.callIndirect(0, 0)
+	c.localSet(lRet)
+
+	// On exception, build backtrace while sf is still linked in rt->current_stack_frame.
+	c.localGet(lRet)
+	c.u64Const(JSException)
+	c.op(opI64Eq)
+	c.ifOpen(tVoid)
+	c.localGet(pCtx)
+	c.callRT(rtOnCallException)
+	c.end()
+
+	// Restore rt->aot_cur_new_target, rt->current_stack_frame, __stack_pointer.
+	c.localGet(lPrevNT)
+	c.u64Const(JSUndefined)
+	c.op(opI64Ne)
+	c.ifOpen(tVoid)
+	c.localGet(pCallerRT)
+	c.localGet(lPrevNT)
+	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
+	c.end()
+
+	c.localGet(pCallerRT)
+	c.localGet(pCallerSF)
+	c.mem(opI32Store, 2, abi.OffRTCurStackFrame)
+
+	c.localGet(lSavedSP)
+	c.globalSet(0)
+
+	c.localGet(lRet)
+	c.op(opReturn)
+}
+
+// borrowedCallInfo describes borrowed receiver (`this`) and/or arguments for
+// a call instruction so the direct AOT->AOT fast path skips dup/free RMWs.
+type borrowedCallInfo struct {
+	hasThis  bool
+	thisSrc  borrowedSource
+	argSrc   [3]borrowedSource // valid when argValid[j] is true (argc <= 3)
+	argValid [3]bool
+}
+
+// emitCallDirect emits OpCall / OpTailCall / OpCallMethod / OpTailCallMethod
+// using the direct AOT->AOT call_indirect fast path with fallback to qjs_rt_call*.
+func (fc *funcCompiler) emitCallDirect(
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	info := fc.activeCallBorrow
+	hid := directCallHelperID(argc)
+
+	if argc <= 3 {
+		fc.mod.useHelper(hid, func() wasmFunc { return fc.buildDirectCallFixedHelper(argc) })
+	} else {
+		fc.mod.useHelper(hid, fc.buildDirectCallVarHelper)
+	}
+
+	fc.emitUpdateCurPC()
+	fc.emitCallDirectInvoke(hid, funcSlot, thisSlot, hasThis, argc, argSlots, &info)
+
+	// Check if direct call declined (JSUninitialized -> fallback to qjs_rt_call*).
+	fc.c.u64Const(JSUninitialized)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+
+	fc.emitCallDirectSlowFallback(funcSlot, thisSlot, hasThis, argc, argSlots, &info)
+
+	fc.c.elseOp()
+
+	fc.emitCallDirectFastCleanup(funcSlot, thisSlot, hasThis, argc, argSlots, &info)
+
+	fc.popFrame()
+	fc.c.end()
+
+	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+}
+
+func (fc *funcCompiler) emitPushThisBorrowed(thisSlot uint32, hasThis bool, info *borrowedCallInfo) {
+	if !hasThis {
+		fc.c.u64Const(JSUndefined)
+
+		return
+	}
+
+	if !info.hasThis {
+		fc.c.localGet(thisSlot)
+
+		return
+	}
+
+	if !info.thisSrc.isThis || fc.fn.Strict {
+		fc.c.localGet(info.thisSrc.localReg)
+
+		return
+	}
+
+	// Sloppy `this` paired with OpGetField2: paramThisVal if already an
+	// object, else the boxed receiver materialized into thisSlot by OpGetField2.
+	fc.c.localGet(paramThisVal)
+	fc.c.localGet(thisSlot)
+	fc.c.localGet(paramThisVal)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.op(opSelect)
+}
+
+func (fc *funcCompiler) emitCallDirectInvoke(
+	hid helperID,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	if argc <= 3 {
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(fc.fnStackFrame)
+		fc.c.localGet(fc.fnRT)
+		fc.c.localGet(funcSlot)
+		fc.emitPushThisBorrowed(thisSlot, hasThis, info)
+
+		for i := range argc {
+			if info.argValid[i] {
+				fc.c.localGet(info.argSrc[i].localReg)
+			} else {
+				fc.c.localGet(argSlots[i])
+			}
+		}
+
+		fc.c.callHelper(hid)
+		fc.c.localTee(fc.tmpRes)
+
+		return
+	}
+
+	fc.emitAllocTempSP(argc)
+
+	for i := range argc {
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.localGet(argSlots[i])
+		fc.c.mem(opI64Store, 3, uint32(i)*8)
+	}
+
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(fc.fnStackFrame)
+	fc.c.localGet(fc.fnRT)
+	fc.c.localGet(funcSlot)
+	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
+	fc.c.i32Const(int32(argc))
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.callHelper(hid)
+	fc.c.localSet(fc.tmpRes)
+	fc.emitRestoreTempSP()
+	fc.c.localGet(fc.tmpRes)
+}
+
+func (fc *funcCompiler) emitCallDirectSlowFallback(
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	// Slow path: materialize any borrowed receiver/args into their owned slots
+	// before calling qjs_rt_call* (which consumes all inputs).
+	if hasThis && info.hasThis {
+		fc.emitMaterializeCallThis(thisSlot, info.thisSrc)
+	}
+
+	if argc <= 3 {
+		for i := range argc {
+			if info.argValid[i] {
+				fc.c.localGet(info.argSrc[i].localReg)
+				fc.c.localSet(argSlots[i])
+				fc.emitDupIfRC(argSlots[i])
+			}
+		}
+	}
+
+	fc.emitCallSlow(funcSlot, thisSlot, hasThis, argc, argSlots)
+}
+
+func (fc *funcCompiler) emitCallDirectFastCleanup(
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	// Fast path succeeded (normal return or JSException): inline-free every
+	// owned (non-borrowed) operand. funcSlot is guaranteed JS_TAG_OBJECT.
+	fc.emitFreeKnownRC(funcSlot, 0, false)
+
+	if hasThis {
+		if !info.hasThis {
+			fc.emitFreeIfRC(thisSlot)
+		} else if info.thisSrc.isThis && !fc.fn.Strict {
+			// No-op (JSUndefined) when paramThisVal was an object; frees boxed
+			// primitive materialized by OpGetField2 otherwise.
+			fc.emitFreeIfRC(thisSlot)
+		}
+	}
+
+	for i := range argc {
+		if i >= 3 || !info.argValid[i] {
+			fc.emitFreeIfRC(argSlots[i])
+		}
+	}
+}
+
+// emitMaterializeCallThis prepares an owned receiver in thisSlot before
+// entering qjs_rt_call* on a direct-call decline.
+func (fc *funcCompiler) emitMaterializeCallThis(thisSlot uint32, src borrowedSource) {
+	if !src.isThis || fc.fn.Strict {
+		fc.c.localGet(src.localReg)
+		fc.c.localSet(thisSlot)
+		fc.emitDupIfRC(thisSlot)
+
+		return
+	}
+
+	// Sloppy `this`: if paramThisVal was an object, OpGetField2 left thisSlot
+	// as JSUndefined so dup paramThisVal now; otherwise thisSlot already holds
+	// the owned boxed receiver from OpGetField2.
+	fc.c.localGet(paramThisVal)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(paramThisVal)
+	fc.c.localSet(thisSlot)
+	fc.emitDupIfRC(thisSlot)
+	fc.c.end()
+}
+
+// emitCallSlow invokes qjs_rt_call0..3 or qjs_rt_call (consuming all inputs)
+// and stores the result in fc.tmpRes without checking JSException yet.
+func (fc *funcCompiler) emitCallSlow(
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+) {
+	pushThis := func() {
+		if hasThis {
+			fc.c.localGet(thisSlot)
+		} else {
+			fc.c.u64Const(JSUndefined)
+		}
+	}
+
+	switch argc {
+	case 0:
+		fc.mod.useRT(rtCall0)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(funcSlot)
+		pushThis()
+		fc.c.callRT(rtCall0)
+		fc.c.localSet(fc.tmpRes)
+	case 1:
+		fc.mod.useRT(rtCall1)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(funcSlot)
+		pushThis()
+		fc.c.localGet(argSlots[0])
+		fc.c.callRT(rtCall1)
+		fc.c.localSet(fc.tmpRes)
+	case 2:
+		fc.mod.useRT(rtCall2)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(funcSlot)
+		pushThis()
+		fc.c.localGet(argSlots[0])
+		fc.c.localGet(argSlots[1])
+		fc.c.callRT(rtCall2)
+		fc.c.localSet(fc.tmpRes)
+	case 3:
+		fc.mod.useRT(rtCall3)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(funcSlot)
+		pushThis()
+		fc.c.localGet(argSlots[0])
+		fc.c.localGet(argSlots[1])
+		fc.c.localGet(argSlots[2])
+		fc.c.callRT(rtCall3)
+		fc.c.localSet(fc.tmpRes)
+	default:
+		fc.emitAllocTempSP(argc)
+
+		for i := range argc {
+			fc.c.localGet(fc.tmpPtr)
+			fc.c.localGet(argSlots[i])
+			fc.c.mem(opI64Store, 3, uint32(i)*8)
+		}
+
+		fc.mod.useRT(rtCall)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(funcSlot)
+		pushThis()
+		fc.c.i32Const(int32(argc))
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.callRT(rtCall)
+		fc.c.localSet(fc.tmpRes)
+		fc.emitRestoreTempSP()
+	}
+}
+
+func isDirectCallOp(op qjsbc.Op) bool {
+	return op == qjsbc.OpCall || op == qjsbc.OpTailCall ||
+		op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
+}

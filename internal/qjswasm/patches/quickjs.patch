@@ -1,16 +1,17 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -427,6 +427,9 @@
+@@ -427,6 +427,10 @@
      void *user_opaque;
      void *libc_opaque;
      JSRuntimeFinalizerState *finalizers;
++    JSValue aot_cur_new_target;
 +    uint32_t next_shape_id;
 +    uint32_t proto_epoch;
 +    uint16_t aot_tierup_threshold;
  };
  
  typedef struct JSStackFrame {
-@@ -888,6 +891,10 @@
+@@ -888,6 +892,10 @@
      int pc2line_len;
      uint8_t *pc2line_buf;
      char *source;
@@ -21,7 +22,7 @@
  } JSFunctionBytecode;
  
  typedef struct JSBoundFunction {
-@@ -1124,6 +1131,7 @@
+@@ -1124,6 +1132,7 @@
      int deleted_prop_count;
      JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
      JSObject *proto;
@@ -29,7 +30,7 @@
      uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
  };
  
-@@ -1282,6 +1290,12 @@
+@@ -1282,6 +1291,12 @@
  static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
@@ -42,7 +43,15 @@
  static JSValue JS_CallConstructorInternal(JSContext *ctx,
                                            JSValueConst func_obj,
                                            JSValueConst new_target,
-@@ -2520,6 +2531,25 @@
+@@ -2408,6 +2425,7 @@
+     JS_UpdateStackTop(rt);
+ 
+     rt->current_exception = JS_UNINITIALIZED;
++    rt->aot_cur_new_target = JS_UNDEFINED;
+ 
+     return rt;
+  fail:
+@@ -2520,6 +2538,25 @@
  {
      rt->interrupt_handler = cb;
      rt->interrupt_opaque = opaque;
@@ -68,7 +77,7 @@
  }
  
  void JS_SetCanBlock(JSRuntime *rt, bool can_block)
-@@ -5430,7 +5460,7 @@
+@@ -5430,7 +5467,7 @@
          depth = max_int(depth, r2->depth);
      }
      if (len > JS_STRING_LEN_MAX) {
@@ -77,7 +86,7 @@
          goto fail;
      }
      r = js_malloc(ctx, sizeof(*r));
-@@ -5895,8 +5925,10 @@
+@@ -5895,8 +5932,10 @@
      sh = get_shape_from_alloc(sh_alloc, hash_size);
      JS_REF_COUNT(sh) = 1;
      add_gc_object(rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
@@ -89,7 +98,7 @@
      sh->proto = proto;
      // prop_hash_end() depends on prop_hash_mask
      sh->prop_hash_mask = hash_size - 1;
-@@ -5907,6 +5939,7 @@
+@@ -5907,6 +5945,7 @@
      sh->deleted_prop_count = 0;
      sh->is_hashed = false;
      sh->prop_hash_seed = rt->prop_hash_seed;
@@ -97,7 +106,7 @@
      return sh;
  }
  
-@@ -5994,6 +6027,7 @@
+@@ -5994,6 +6033,7 @@
      JS_REF_COUNT(sh) = 1;
      add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
      sh->is_hashed = false;
@@ -105,7 +114,7 @@
      if (sh->proto) {
          js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
      }
-@@ -6232,6 +6266,7 @@
+@@ -6232,6 +6272,7 @@
      h = hash_atom(atom, hash_mask, sh->prop_hash_seed);
      pr->hash_next = prop_hash_end(sh)[-h - 1];
      prop_hash_end(sh)[-h - 1] = sh->prop_count;
@@ -113,7 +122,7 @@
      return 0;
  }
  
-@@ -10347,6 +10382,7 @@
+@@ -10347,6 +10388,7 @@
      JSShape *sh, *new_sh;
  
      if (unlikely(p->is_prototype)) {
@@ -121,7 +130,7 @@
          /* track addition of small integer properties to
             Array.prototype and Object.prototype */
          if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-@@ -11391,6 +11427,9 @@
+@@ -11391,6 +11433,9 @@
              sh->is_hashed = false;
          }
      }
@@ -131,7 +140,7 @@
      return 0;
  }
  
-@@ -18301,6 +18343,14 @@
+@@ -18301,6 +18354,14 @@
                           argv, flags);
      }
      b = p->u.func.function_bytecode;
@@ -146,7 +155,7 @@
  
      if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
          arg_allocated_size = b->arg_count;
-@@ -21029,6 +21079,11 @@
+@@ -21029,6 +21090,11 @@
                          break;
                      }
                      pc += diff - 5;
@@ -158,7 +167,7 @@
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
-@@ -37545,6 +37600,7 @@
+@@ -37545,6 +37611,7 @@
      JS_FreeAtomRT(rt, b->filename);
      js_free_rt(rt, b->pc2line_buf);
      js_free_rt(rt, b->source);
@@ -166,7 +175,7 @@
  
      remove_gc_object(&b->header);
      if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
-@@ -65390,3 +65446,5 @@
+@@ -65390,3 +65457,5 @@
  #undef malloc
  #undef free
  #undef realloc

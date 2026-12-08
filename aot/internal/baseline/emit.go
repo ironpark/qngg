@@ -24,25 +24,29 @@ const (
 	secCode     byte = 10
 
 	externFunc   byte = 0x00
+	externTable  byte = 0x01
 	externMemory byte = 0x02
 	externGlobal byte = 0x03
+
+	elemFuncRef byte = 0x70
 )
 
 // Core WebAssembly opcodes used by the baseline compiler.
 const (
-	opUnreachable byte = 0x00
-	opBlock       byte = 0x02
-	opLoop        byte = 0x03
-	opIf          byte = 0x04
-	opElse        byte = 0x05
-	opEnd         byte = 0x0b
-	opBr          byte = 0x0c
-	opBrIf        byte = 0x0d
-	opBrTable     byte = 0x0e
-	opReturn      byte = 0x0f
-	opCall        byte = 0x10
-	opDrop        byte = 0x1a
-	opSelect      byte = 0x1b
+	opUnreachable  byte = 0x00
+	opBlock        byte = 0x02
+	opLoop         byte = 0x03
+	opIf           byte = 0x04
+	opElse         byte = 0x05
+	opEnd          byte = 0x0b
+	opBr           byte = 0x0c
+	opBrIf         byte = 0x0d
+	opBrTable      byte = 0x0e
+	opReturn       byte = 0x0f
+	opCall         byte = 0x10
+	opCallIndirect byte = 0x11
+	opDrop         byte = 0x1a
+	opSelect       byte = 0x1b
 
 	opLocalGet  byte = 0x20
 	opLocalSet  byte = 0x21
@@ -157,6 +161,11 @@ const (
 	helperTAGet helperID = iota
 	helperTAPut
 	helperArrAppend
+	helperCall0
+	helperCall1
+	helperCall2
+	helperCall3
+	helperCallN
 	helperCount
 )
 
@@ -246,6 +255,12 @@ func (c *wasmCode) callHelper(h helperID) {
 	c.fixups = append(c.fixups, callFixup{at: len(c.b), helper: h, isHelper: true})
 }
 
+func (c *wasmCode) callIndirect(typeIdx, tableIdx uint32) {
+	c.op(opCallIndirect)
+	c.u32(typeIdx)
+	c.u32(tableIdx)
+}
+
 func (c *wasmCode) resolve(rtIndex, helperIndex []uint32) []byte {
 	out := make([]byte, 0, len(c.b)+3*len(c.fixups))
 	prev := 0
@@ -277,6 +292,7 @@ type wasmFunc struct {
 type wasmModule struct {
 	needMemory  bool
 	needSP      bool
+	needTable   bool
 	rtUsed      [rtImportCount]bool
 	helperUsed  [helperCount]bool
 	helperFuncs [helperCount]wasmFunc
@@ -367,6 +383,10 @@ func (m *wasmModule) encode() ([]byte, []string) {
 		importCount++
 	}
 
+	if m.needTable {
+		importCount++
+	}
+
 	if importCount > 0 {
 		out = appendSection(out, secImport, m.encodeImports(funcImports, importTypes, importCount))
 	}
@@ -392,6 +412,12 @@ func (m *wasmModule) encodeImports(funcImports []rtImport, importTypes []uint32,
 		sec = appendName(sec, ImportModule)
 		sec = appendName(sec, ImportStackPointer)
 		sec = append(sec, externGlobal, tI32, 0x01) // mutable i32
+	}
+
+	if m.needTable {
+		sec = appendName(sec, ImportModule)
+		sec = appendName(sec, ImportTable)
+		sec = append(sec, externTable, elemFuncRef, 0x00, 0x00) // funcref, min 0, no max
 	}
 
 	for i, rt := range funcImports {

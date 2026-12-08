@@ -278,6 +278,207 @@ func TestBaselineShapeICEdgeCases(t *testing.T) {
 				run();
 			`,
 		},
+		{
+			name: "FourWayPolymorphicAndMegamorphic",
+			src: `
+				function readV(o) { return o.v; }
+				function callM(o, x) { return o.m(x); }
+				function T1(v) { this.a = 1; this.v = v; }
+				T1.prototype.m = function(x) { return this.v + x; };
+				function T2(v) { this.b = 2; this.c = 3; this.v = v; }
+				T2.prototype.m = function(x) { return this.v * 2 + x; };
+				function T3(v) { this.d = 4; this.e = 5; this.f = 6; this.v = v; }
+				T3.prototype.m = function(x) { return this.v * 3 + x; };
+				function T4(v) { this.g = 7; this.v = v; }
+				T4.prototype.m = function(x) { return this.v * 4 + x; };
+				function T5(v) { this.h = 8; this.i = 9; this.v = v; }
+				T5.prototype.m = function(x) { return this.v * 5 + x; };
+
+				function run() {
+					const four = [new T1(1), new T2(2), new T3(3), new T4(4)];
+					let s4 = 0;
+					for (let i = 0; i < 40; i++) {
+						const o = four[i & 3];
+						s4 += readV(o) + callM(o, i);
+					}
+					// Transition to 5-way megamorphic and verify all 5 still agree.
+					const five = [...four, new T5(5)];
+					let s5 = 0;
+					for (let i = 0; i < 50; i++) {
+						const o = five[i % 5];
+						s5 += readV(o) + callM(o, i);
+					}
+					// Mutate T4.prototype.m after 4-way/mega warming.
+					T4.prototype.m = function(x) { return this.v * 10 + x; };
+					return [s4, s5, callM(four[3], 7), callM(five[4], 7)];
+				}
+				run();
+			`,
+		},
+		{
+			name:      "GlobalVariableICAndInvalidation",
+			nonStrict: true,
+			src: `
+				var gVar = 10;
+				let gLet = 20;
+				const gConst = 30;
+				globalThis.gProp = 40;
+
+				function readGlobals() {
+					return gVar + gLet + gConst + gProp + (typeof gMissing === "undefined" ? 1 : 0);
+				}
+				function writeGlobals(a, b, c) {
+					gVar = a;
+					gLet = b;
+					gProp = c;
+				}
+				function writeConst() {
+					gConst = 999;
+				}
+				function readTDZ() {
+					return laterLet;
+				}
+				function writeTDZ() {
+					laterLet = 1;
+				}
+
+				const out = [];
+				for (let i = 0; i < 10; i++) {
+					out.push(readGlobals());
+					writeGlobals(10 + i, 20 + i, 40 + i);
+				}
+
+				// Writing to lexical const must still throw TypeError.
+				try { writeConst(); out.push("no-throw"); } catch (e) { out.push(e.name); }
+
+				// TDZ on lexical global_var_obj must still throw ReferenceError.
+				try { readTDZ(); out.push("no-throw"); } catch (e) { out.push(e.name); }
+				try { writeTDZ(); out.push("no-throw"); } catch (e) { out.push(e.name); }
+				let laterLet = 77;
+				out.push(readTDZ());
+				writeTDZ();
+				out.push(readTDZ());
+
+				// Redefining globalThis.gProp as getter/setter must invalidate Global IC.
+				let backing = 500;
+				Object.defineProperty(globalThis, "gProp", {
+					configurable: true,
+					get() { return backing; },
+					set(v) { backing = v * 3; },
+				});
+				writeGlobals(1, 2, 7);
+				out.push(readGlobals(), backing);
+
+				// Deleting globalThis.gProp must invalidate Global IC.
+				delete globalThis.gProp;
+				let delErr = "none";
+				try { readGlobals(); } catch (e) { delErr = e.name; }
+				out.push(delErr);
+
+				// Non-writable globalThis property must invalidate Global PutVar IC.
+				Object.defineProperty(globalThis, "gRO", { value: 5, writable: true, configurable: true });
+				function setRO(v) { "use strict"; gRO = v; }
+				for (let i = 0; i < 5; i++) setRO(i + 1);
+				Object.defineProperty(globalThis, "gRO", { writable: false });
+				try { setRO(99); out.push("no-throw"); } catch (e) { out.push(e.name); }
+				out.push(gRO);
+
+				out;
+			`,
+		},
+		{
+			name:      "DirectAOTCallsBorrowedArgsNewTargetAndSloppyThis",
+			nonStrict: true,
+			src: `
+				function leaf0() { return 42; }
+				function leaf1(a) { return a + 1; }
+				function leaf2(a, b) { return a * 10 + b; }
+				function leaf3(a, b, c) { return a + b + c; }
+				function leaf5(a, b, c, d, e) { return a + b + c + d + e; }
+				function mutArg(a, b) { a = a + 100; b = { n: a }; return b.n; }
+				function getNT() { return typeof new.target; }
+
+				function Ctor(x) {
+					const own = new.target === Ctor;
+					// Normal AOT->AOT call from inside constructor MUST clear new.target
+					// and restore it upon return.
+					const inner = getNT();
+					const after = new.target === Ctor;
+					this.res = [own, inner, after, x];
+				}
+
+				function Box(v) { this.v = v; }
+				Box.prototype.add2 = function(a, b) { return this.v + a + b; };
+				Box.prototype.selfDelete = function() {
+					delete Box.prototype.selfDelete;
+					return this.v + 99;
+				};
+
+				// Duplicate borrowed arg and arg mutated in subsequent arg expression.
+				function dupAndMut(x) {
+					const o = { k: x };
+					const r1 = leaf2(x, x);
+					const r2 = leaf2(x, (x = x + 5));
+					const r3 = leaf3(o.k, o.k, x);
+					return [r1, r2, r3, x];
+				}
+
+				// Exact Error.stack across AOT->AOT direct calls.
+				function innerThrow() { throw new Error("deep-boom"); }
+				function midCall() { return innerThrow(); }
+				function outerCall() { return midCall(); }
+
+				// Sloppy primitive receiver identity between getter and method body.
+				let seenGetterThis = null;
+				Object.defineProperty(Number.prototype, "__directCallId", {
+					configurable: true,
+					get() {
+						seenGetterThis = this;
+						return function(a) { return [this === seenGetterThis, typeof this, Number(this) + a]; };
+					},
+				});
+				function callSloppyPrim(a) { return this.__directCallId(a); }
+
+				const b = new Box(10);
+				let sum = 0;
+				for (let i = 0; i < 20; i++) {
+					sum += leaf0() + leaf1(i) + leaf2(i, i + 1) + leaf3(i, 2, 3) + leaf5(1, 2, 3, 4, i);
+					sum += b.add2(i, i + 2) + mutArg(i, null);
+				}
+
+				const c = new Ctor(7);
+				const delRes = b.selfDelete();
+				const primRes = callSloppyPrim.call(5, 3);
+				delete Number.prototype.__directCallId;
+
+				let stackHasAll = false;
+				try {
+					outerCall();
+				} catch (e) {
+					const st = String(e.stack);
+					stackHasAll = st.indexOf("innerThrow") >= 0 &&
+						st.indexOf("midCall") >= 0 &&
+						st.indexOf("outerCall") >= 0;
+				}
+
+				// Deep direct AOT->AOT recursion must throw catchable RangeError.
+				function recurse(n) { return recurse(n + 1) + 1; }
+				let recErr = "none";
+				try { recurse(0); } catch (e) { recErr = e.name; }
+
+				// Calling a class constructor without new via direct call must throw TypeError.
+				class Cls { constructor(x) { this.x = x; } }
+				let clsErr = "none";
+				try { Cls(1); } catch (e) { clsErr = e.name; }
+
+				// Mapped arguments and rest params via direct AOT->AOT calls.
+				function mappedArgs(a) { arguments[0] = 99; return a + arguments.length; }
+				function restFn(a, ...rest) { return a + rest.length + (rest[0] || 0) + (rest[1] || 0); }
+				const argRes = [mappedArgs(1, 2), restFn(10, 20, 30), restFn(5)];
+
+				[sum, c.res, delRes, dupAndMut(3), primRes, stackHasAll, recErr, clsErr, argRes];
+			`,
+		},
 	}
 
 	for _, tc := range cases {

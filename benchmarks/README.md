@@ -70,28 +70,28 @@ Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, 
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT + Shape IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT with direct AOT→AOT calls + 4-way Shape/Global IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.65 ms | **1.39 ms** | 7.22 ms | **54.8 µs** | **1.91×** | **5.2×** |
-| `DeltaBlue` | 4.87 ms | **3.74 ms** | 11.3 ms | **31.5 µs** | **1.30×** | **3.0×** |
-| `Crypto` | 79.3 ms | **50.3 ms** | 397 ms | **1.06 ms** | **1.57×** | **7.9×** |
-| `RayTrace` | 30.4 ms | **26.0 ms** | 120 ms | **299 µs** | **1.17×** | **4.6×** |
-| `EarleyBoyer` | 87.3 ms | **72.1 ms** | 236 ms | **1.80 ms** | **1.21×** | **3.3×** |
-| `RegExp` | 143 ms | **136 ms** | 207 ms | **3.94 ms** | **1.04×** | **1.5×** |
-| `Splay` | 1.63 ms | **1.33 ms** | 3.89 ms | **115 µs** | **1.23×** | **2.9×** |
-| `NavierStokes` | 37.3 ms | **20.6 ms** | 278 ms | **1.86 ms** | **1.81×** | **13.5×** |
+| `Richards` | 2.61 ms | **1.01 ms** | 7.12 ms | **52.2 µs** | **2.58×** | **7.0×** |
+| `DeltaBlue` | 4.82 ms | **2.86 ms** | 11.3 ms | **30.6 µs** | **1.69×** | **4.0×** |
+| `Crypto` | 78.3 ms | **49.1 ms** | 381 ms | **1.05 ms** | **1.59×** | **7.8×** |
+| `RayTrace` | 29.8 ms | **25.3 ms** | 119 ms | **297 µs** | **1.18×** | **4.7×** |
+| `EarleyBoyer` | 81.7 ms | **63.2 ms** | 226 ms | **1.78 ms** | **1.29×** | **3.6×** |
+| `RegExp` | 155 ms | **133 ms** | 198 ms | **3.83 ms** | **1.17×** | **1.5×** |
+| `Splay` | 1.52 ms | **1.20 ms** | 3.60 ms | **116 µs** | **1.27×** | **3.0×** |
+| `NavierStokes` | 37.0 ms | **19.5 ms** | 271 ms | **1.85 ms** | **1.90×** | **13.9×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.38× faster than QuickJS-NG and 4.28× faster than `goja`** (interpreter-only QNGG is 3.11× faster than `goja`).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.53× faster than QuickJS-NG and 4.67× faster than `goja`** (interpreter-only QNGG is 3.06× faster than `goja`).
 
 ### Tier 2 Shared-Memory Dispatch & Baseline Caching
 
 In the main module (`go test -run '^$' -bench 'BenchmarkBindCallOverhead|BenchmarkBindLargeFloat64Array|BenchmarkBaselineCacheHitVsCold' ./aot`, Apple M5 Ultra):
 
-- **Tier 2 JS→AOT call overhead (`BindConfig{SharedMemory: true, TrustedBindings: true}`)**: drops from **506–1,504 ns/call** (isolated Go-boundary `Trusted`) to **26.2–28.1 ns/call** (**19×–55×** lower overhead, faster than QuickJS even on 1-instruction functions like `add(a, b)` and `first(arr)`).
-- **Zero-copy 10,000-element `Float64Array` kernel (`BenchmarkBindLargeFloat64Array`)**: QuickJS `333.2 µs` | `TrustedCopy` `38.6 µs` | **`SharedZeroCopy` `9.78 µs`** (**3.95×** faster than staging-copy Tier 2, **34.1×** faster than QuickJS).
-- **Baseline disk cache (`BenchmarkBaselineCacheHitVsCold`, Octane `richards.js`)**: `ColdCompile` `23.5 ms` → **`WarmDirCache` `1.37 ms`** (**17.2×** faster load & eval).
+- **Tier 2 JS→AOT call overhead (`BindConfig{SharedMemory: true, TrustedBindings: true}`)**: drops from **521–1,557 ns/call** (isolated Go-boundary `Trusted`) to **25.6–28.0 ns/call** (**20×–57×** lower overhead, faster than QuickJS even on 1-instruction functions like `add(a, b)` and `first(arr)`).
+- **Zero-copy 10,000-element `Float64Array` kernel (`BenchmarkBindLargeFloat64Array`)**: QuickJS `339 µs` | `TrustedCopy` `37.9 µs` | **`SharedZeroCopy` `10.2 µs`** (**3.7×** faster than staging-copy Tier 2, **33.3×** faster than QuickJS).
+- **Baseline disk cache (`BenchmarkBaselineCacheHitVsCold`, Octane `richards.js`)**: `ColdCompile` `33.3 ms` → **`WarmDirCache` `1.57 ms`** (**21.3×** faster load & eval).
 
 First-runtime startup (`BenchmarkQNGGFirstRuntime`):
 

@@ -304,7 +304,7 @@ func compileAndBindBaseline(
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
-		EnableICFastPath:    abiOffsets.ShapeID != 0 && abiOffsets.RuntimeProtoEpoch != 0 && abiOffsets.PropICSize == 32,
+		EnableICFastPath:    canEnableBaselineIC(abiOffsets),
 	}
 
 	mod, meta, hit, err := loadOrCompileBaseline(
@@ -478,4 +478,10 @@ func collectBytecodePreorder(binder aotbridge.Binder, rootBC uint32) ([]uint32, 
 	}
 
 	return ptrs, nil
+}
+
+func canEnableBaselineIC(abiOffsets aotbridge.ABIOffsets) bool {
+	return abiOffsets.ShapeID != 0 &&
+		abiOffsets.RuntimeProtoEpoch != 0 &&
+		abiOffsets.PropICSize == baseline.PropICSize
 }

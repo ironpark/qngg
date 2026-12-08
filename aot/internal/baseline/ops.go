@@ -531,36 +531,9 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 	case qjsbc.OpPutArrayEl:
 		fc.emitPutArrayEl(ci)
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
-		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetVar)
-		fc.c.localGet(paramCtx)
-		fc.emitLoadAtom(ci)
-
-		if in.Op == qjsbc.OpGetVarUndef {
-			fc.c.i32Const(1)
-		} else {
-			fc.c.i32Const(0)
-		}
-
-		fc.c.callRT(rtGetVar)
-		fc.c.localTee(fc.tmpRes)
-		fc.c.localSet(s[d])
-		fc.emitCheckException(fc.tmpRes, d, ci.catches)
+		fc.emitGetVar(ci, in.Op == qjsbc.OpGetVarUndef)
 	case qjsbc.OpPutVar, qjsbc.OpPutVarInit:
-		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtPutVar)
-		fc.c.localGet(paramCtx)
-		fc.emitLoadAtom(ci)
-		fc.c.localGet(s[d-1])
-
-		if in.Op == qjsbc.OpPutVarInit {
-			fc.c.i32Const(1)
-		} else {
-			fc.c.i32Const(0)
-		}
-
-		fc.c.callRT(rtPutVar)
-		fc.emitCheckStatus(d-1, ci.catches)
+		fc.emitPutVar(ci, in.Op == qjsbc.OpPutVarInit)
 	case qjsbc.OpDefineVar, qjsbc.OpCheckDefineVar:
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtDefineVar)
@@ -1106,71 +1079,14 @@ func (fc *funcCompiler) emitCallHelper(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-	pushThis := func() {
-		if hasThis {
-			fc.c.localGet(thisSlot)
-		} else {
-			fc.c.u64Const(JSUndefined)
-		}
+	if fc.directCallEnabled() {
+		fc.emitCallDirect(funcSlot, thisSlot, hasThis, argc, argSlots, unwindDepth, catches)
+
+		return
 	}
 
 	fc.emitUpdateCurPC()
-
-	switch argc {
-	case 0:
-		fc.mod.useRT(rtCall0)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(funcSlot)
-		pushThis()
-		fc.c.callRT(rtCall0)
-		fc.c.localSet(fc.tmpRes)
-	case 1:
-		fc.mod.useRT(rtCall1)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(funcSlot)
-		pushThis()
-		fc.c.localGet(argSlots[0])
-		fc.c.callRT(rtCall1)
-		fc.c.localSet(fc.tmpRes)
-	case 2:
-		fc.mod.useRT(rtCall2)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(funcSlot)
-		pushThis()
-		fc.c.localGet(argSlots[0])
-		fc.c.localGet(argSlots[1])
-		fc.c.callRT(rtCall2)
-		fc.c.localSet(fc.tmpRes)
-	case 3:
-		fc.mod.useRT(rtCall3)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(funcSlot)
-		pushThis()
-		fc.c.localGet(argSlots[0])
-		fc.c.localGet(argSlots[1])
-		fc.c.localGet(argSlots[2])
-		fc.c.callRT(rtCall3)
-		fc.c.localSet(fc.tmpRes)
-	default:
-		fc.emitAllocTempSP(argc)
-
-		for i := range argc {
-			fc.c.localGet(fc.tmpPtr)
-			fc.c.localGet(argSlots[i])
-			fc.c.mem(opI64Store, 3, uint32(i)*8)
-		}
-
-		fc.mod.useRT(rtCall)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(funcSlot)
-		pushThis()
-		fc.c.i32Const(int32(argc))
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtCall)
-		fc.c.localSet(fc.tmpRes)
-		fc.emitRestoreTempSP()
-	}
-
+	fc.emitCallSlow(funcSlot, thisSlot, hasThis, argc, argSlots)
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
 }
 

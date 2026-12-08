@@ -202,10 +202,12 @@ const (
 
 	baselineFlagNeedMemory       byte = 1 << 0
 	baselineFlagNeedStackPointer byte = 1 << 1
+	baselineFlagNeedTable        byte = 1 << 2
 	baselineFuncFlagReducible    byte = 1 << 0
 
 	baselineImportMemory = "memory"
 	baselineImportSP     = "__stack_pointer"
+	baselineImportTable  = "__indirect_function_table"
 )
 
 // baselineKeyParams collects every dimension that affects the compiled
@@ -230,6 +232,7 @@ type baselineCacheMeta struct {
 	TotalFuncs       uint32
 	NeedMemory       bool
 	NeedStackPointer bool
+	NeedTable        bool
 	Imports          []string
 	Funcs            []baseline.CompiledFunc
 	Skipped          []baseline.SkippedFunc
@@ -334,6 +337,10 @@ func encodeBaselineArtifact(meta *baselineCacheMeta, native []byte) []byte {
 		flags |= baselineFlagNeedStackPointer
 	}
 
+	if meta.NeedTable {
+		flags |= baselineFlagNeedTable
+	}
+
 	buf = append(buf, flags)
 	buf = binary.LittleEndian.AppendUint32(buf, meta.TotalFuncs)
 
@@ -434,7 +441,7 @@ func decodeBaselineArtifact(data []byte) (baselineCacheMeta, []byte, error) {
 		return baselineCacheMeta{}, nil, err
 	}
 
-	if flags&^(baselineFlagNeedMemory|baselineFlagNeedStackPointer) != 0 {
+	if flags&^(baselineFlagNeedMemory|baselineFlagNeedStackPointer|baselineFlagNeedTable) != 0 {
 		return baselineCacheMeta{}, nil, fmt.Errorf("%w: unknown baseline artifact flags %#02x", errCacheArtifact, flags)
 	}
 
@@ -471,6 +478,7 @@ func decodeBaselineArtifact(data []byte) (baselineCacheMeta, []byte, error) {
 		TotalFuncs:       totalFuncs,
 		NeedMemory:       flags&baselineFlagNeedMemory != 0,
 		NeedStackPointer: flags&baselineFlagNeedStackPointer != 0,
+		NeedTable:        flags&baselineFlagNeedTable != 0,
 		Imports:          imports,
 		Funcs:            funcs,
 		Skipped:          skipped,
@@ -624,13 +632,17 @@ func checkBaselineImports(imports []*wasmtime.ImportType, meta *baselineCacheMet
 		seen bool
 	}
 
-	want := make(map[string]*expectedImport, len(meta.Imports)+2)
+	want := make(map[string]*expectedImport, len(meta.Imports)+3)
 	if meta.NeedMemory {
 		want[baselineImportMemory] = &expectedImport{kind: abiExportMemory}
 	}
 
 	if meta.NeedStackPointer {
 		want[baselineImportSP] = &expectedImport{kind: abiExportGlobal}
+	}
+
+	if meta.NeedTable {
+		want[baselineImportTable] = &expectedImport{kind: abiExportTable}
 	}
 
 	for _, name := range meta.Imports {
@@ -664,20 +676,33 @@ func checkBaselineImports(imports []*wasmtime.ImportType, meta *baselineCacheMet
 
 		w.seen = true
 
-		switch w.kind {
-		case abiExportMemory:
-			mt := imp.Type().MemoryType()
-			if mt == nil || mt.Is64() || mt.IsShared() {
-				return fmt.Errorf("%w: baseline import %q is not 32-bit unshared memory", errABIMismatch, name)
-			}
-		case abiExportGlobal:
-			if err := checkABIGlobal(imp.Type().GlobalType()); err != nil {
-				return fmt.Errorf("%w: baseline import %q: %w", errABIMismatch, name, err)
-			}
-		case abiExportFunc:
-			if imp.Type().FuncType() == nil {
-				return fmt.Errorf("%w: baseline import %q is not a function", errABIMismatch, name)
-			}
+		if err := checkBaselineImportKind(imp, name, w.kind); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func checkBaselineImportKind(imp *wasmtime.ImportType, name string, kind abiExportKind) error {
+	switch kind {
+	case abiExportMemory:
+		mt := imp.Type().MemoryType()
+		if mt == nil || mt.Is64() || mt.IsShared() {
+			return fmt.Errorf("%w: baseline import %q is not 32-bit unshared memory", errABIMismatch, name)
+		}
+	case abiExportGlobal:
+		if err := checkABIGlobal(imp.Type().GlobalType()); err != nil {
+			return fmt.Errorf("%w: baseline import %q: %w", errABIMismatch, name, err)
+		}
+	case abiExportTable:
+		tt := imp.Type().TableType()
+		if tt == nil || tt.Element().Kind() != wasmtime.KindFuncref {
+			return fmt.Errorf("%w: baseline import %q is not a funcref table", errABIMismatch, name)
+		}
+	case abiExportFunc:
+		if imp.Type().FuncType() == nil {
+			return fmt.Errorf("%w: baseline import %q is not a function", errABIMismatch, name)
 		}
 	}
 
@@ -840,6 +865,7 @@ func loadOrCompileBaseline(
 		TotalFuncs:       uint32(len(file.Funcs())),
 		NeedMemory:       out.NeedMemory,
 		NeedStackPointer: out.NeedStackPointer,
+		NeedTable:        out.NeedTable,
 		Imports:          out.Imports,
 		Funcs:            out.Funcs,
 		Skipped:          out.Skipped,

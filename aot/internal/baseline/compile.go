@@ -60,6 +60,7 @@ type Output struct {
 	Imports          []string // ordered qjs_rt_* export names imported from "qjs"
 	NeedMemory       bool
 	NeedStackPointer bool
+	NeedTable        bool
 }
 
 // Compile translates all supported functions of file into a single Core
@@ -143,6 +144,7 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 		out.Wasm, out.Imports = mod.encode()
 		out.NeedMemory = mod.needMemory
 		out.NeedStackPointer = mod.needSP
+		out.NeedTable = mod.needTable
 	}
 
 	return out, nil
@@ -191,12 +193,13 @@ type funcCompiler struct {
 	locals []byte
 
 	// Storage mapping for formal args, locals, operand stack, and captured var_refs.
-	argLocal  []uint32
-	varLocal  []uint32
-	stackSlot []uint32
-	capVR     []uint32
-	argVarRef map[int]int // argIdx -> var_ref_idx (iff captured)
-	locVarRef map[int]int // varIdx -> var_ref_idx (iff captured)
+	argLocal    []uint32
+	argReadOnly []bool // true for non-captured formal args never written in the function
+	varLocal    []uint32
+	stackSlot   []uint32
+	capVR       []uint32
+	argVarRef   map[int]int // argIdx -> var_ref_idx (iff captured)
+	locVarRef   map[int]int // varIdx -> var_ref_idx (iff captured)
 
 	// Cached prologue pointers.
 	needBytecode   bool
@@ -217,9 +220,10 @@ type funcCompiler struct {
 
 	// Active borrowed-object source for the instruction currently being emitted
 	// (eliminates redundant dup/free RMW bounces on non-captured locals/args/this).
-	hasBorrowedObj bool
-	borrowedIsThis bool
-	borrowedObj    uint32
+	hasBorrowedObj   bool
+	borrowedIsThis   bool
+	borrowedObj      uint32
+	activeCallBorrow borrowedCallInfo
 
 	// Control and epilogue locals.
 	retVal   uint32
@@ -305,6 +309,19 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.mod.needMemory = true
 	}
 
+	if !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() {
+		fc.needRT = true
+		fc.mod.needSP = true
+		fc.mod.needMemory = true
+	}
+
+	fc.argReadOnly = make([]bool, fn.ArgCount)
+	for i := range fn.ArgCount {
+		if _, isCap := fc.argVarRef[i]; !isCap {
+			fc.argReadOnly[i] = true
+		}
+	}
+
 	for i := range fc.cfg.insts {
 		ci := &fc.cfg.insts[i]
 		if ci.depth < 0 {
@@ -339,6 +356,22 @@ func (fc *funcCompiler) scanInstPrologueNeeds(ci *cfgInst) {
 
 	if fc.icFastEnabled(ci) {
 		fc.needRT = true
+	}
+
+	if isDirectCallOp(in.Op) && fc.directCallEnabled() {
+		fc.needRT = true
+		fc.needStackFrame = true
+	}
+
+	switch in.Op {
+	case qjsbc.OpPutArg, qjsbc.OpSetArg:
+		if idx := int(in.A); idx >= 0 && idx < len(fc.argReadOnly) {
+			fc.argReadOnly[idx] = false
+		}
+	case qjsbc.OpMakeArgRef:
+		if idx := int(in.B); idx >= 0 && idx < len(fc.argReadOnly) {
+			fc.argReadOnly[idx] = false
+		}
 	}
 }
 
@@ -417,14 +450,39 @@ func (fc *funcCompiler) assignLocals() {
 }
 
 func (fc *funcCompiler) emitPrologue() {
+	if fc.needRT {
+		fc.mod.needMemory = true
+		fc.c.localGet(paramCtx)
+		fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
+		fc.c.localSet(fc.fnRT)
+	}
+
 	if !fc.opt.DisableStackCheck {
 		fc.mod.useRT(rtCheckStack)
-		fc.c.localGet(paramCtx)
-		fc.c.callRT(rtCheckStack)
-		fc.c.ifOpen(tVoid)
-		fc.c.u64Const(JSException)
-		fc.c.op(opReturn)
-		fc.c.end()
+
+		if fc.abi.hasInlineStackCheck() {
+			fc.mod.needSP = true
+			fc.mod.needMemory = true
+			fc.c.globalGet(0)
+			fc.c.localGet(fc.fnRT)
+			fc.c.mem(opI32Load, 2, fc.abi.OffRTStackLimit)
+			fc.c.op(opI32LtU)
+			fc.c.ifOpen(tVoid)
+			fc.c.localGet(paramCtx)
+			fc.c.callRT(rtCheckStack)
+			fc.c.ifOpen(tVoid)
+			fc.c.u64Const(JSException)
+			fc.c.op(opReturn)
+			fc.c.end()
+			fc.c.end()
+		} else {
+			fc.c.localGet(paramCtx)
+			fc.c.callRT(rtCheckStack)
+			fc.c.ifOpen(tVoid)
+			fc.c.u64Const(JSException)
+			fc.c.op(opReturn)
+			fc.c.end()
+		}
 	}
 
 	if fc.needBytecode {
@@ -457,13 +515,6 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.localSet(fc.outerVarRefs)
 	}
 
-	if fc.needRT {
-		fc.mod.needMemory = true
-		fc.c.localGet(paramCtx)
-		fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
-		fc.c.localSet(fc.fnRT)
-	}
-
 	if fc.needStackFrame {
 		fc.mod.needMemory = true
 		fc.c.localGet(fc.fnRT)
@@ -471,10 +522,10 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.localSet(fc.fnStackFrame)
 	}
 
-	// Initialize non-captured vars and args to JS_UNDEFINED first so that any
-	// early OOM while allocating captured JSVarRefs can safely free all non-captured slots.
+	// Initialize owned non-captured vars and args to JS_UNDEFINED first so that any
+	// early OOM while allocating captured JSVarRefs can safely free them.
 	for i := range fc.fn.ArgCount {
-		if _, isCap := fc.argVarRef[i]; !isCap {
+		if _, isCap := fc.argVarRef[i]; !isCap && !fc.argReadOnly[i] {
 			fc.c.u64Const(JSUndefined)
 			fc.c.localSet(fc.argLocal[i])
 		}
@@ -487,7 +538,9 @@ func (fc *funcCompiler) emitPrologue() {
 		}
 	}
 
-	// Populate arguments from argv[0..argc-1] (borrowing argv, duping RC values).
+	// Populate arguments from argv[0..argc-1]. Read-only non-captured formal
+	// args borrow caller-owned argv[i] directly (zero dup on entry, zero free
+	// on exit/unwind); mutable/captured args dup RC values.
 	for i := range fc.fn.ArgCount {
 		fc.mod.needMemory = true
 		fc.c.i32Const(int32(i))
@@ -496,8 +549,12 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.ifOpen(tI64)
 		fc.c.localGet(paramArgv)
 		fc.c.mem(opI64Load, 3, uint32(i)*8)
-		fc.c.localTee(fc.tmpA)
-		fc.emitDupIfRC(fc.tmpA)
+
+		if !fc.argReadOnly[i] {
+			fc.c.localTee(fc.tmpA)
+			fc.emitDupIfRC(fc.tmpA)
+		}
+
 		fc.c.elseOp()
 		fc.c.u64Const(JSUndefined)
 		fc.c.end()
@@ -533,7 +590,7 @@ func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
 	fc.c.ifOpen(tVoid)
 
 	for j := range initArgs {
-		if _, isCap := fc.argVarRef[j]; !isCap {
+		if _, isCap := fc.argVarRef[j]; !isCap && !fc.argReadOnly[j] {
 			fc.emitFreeIfRC(fc.argLocal[j])
 		}
 	}
@@ -618,7 +675,7 @@ func (fc *funcCompiler) emitFreeVarsAndArgs() {
 	}
 
 	for i := range fc.fn.ArgCount {
-		if _, isCap := fc.argVarRef[i]; !isCap {
+		if _, isCap := fc.argVarRef[i]; !isCap && !fc.argReadOnly[i] {
 			fc.emitFreeIfRC(fc.argLocal[i])
 		}
 	}
@@ -721,12 +778,13 @@ type borrowedSource struct {
 // emitBlockBody emits all instructions and the outgoing transfer of block b.
 func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 	var (
-		skipPush     map[int]bool
-		borrowedObjs map[int]borrowedSource
+		skipPush      map[int]bool
+		borrowedObjs  map[int]borrowedSource
+		borrowedCalls map[int]borrowedCallInfo
 	)
 
-	if fc.opt.EnableArrayFastPath || (fc.opt.EnableICFastPath && fc.abi.hasPropIC()) {
-		skipPush, borrowedObjs = fc.analyzeBorrowedObjs(b)
+	if fc.opt.EnableArrayFastPath || (fc.opt.EnableICFastPath && fc.abi.hasPropIC()) || fc.directCallEnabled() {
+		skipPush, borrowedObjs, borrowedCalls = fc.analyzeBorrowedObjs(b)
 	}
 
 	for i := b.start; i < b.end; i++ {
@@ -778,6 +836,14 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			continue
 		}
 
+		if cinfo, ok := borrowedCalls[i]; ok {
+			fc.activeCallBorrow = cinfo
+			fc.emitInst(ci)
+			fc.activeCallBorrow = borrowedCallInfo{}
+
+			continue
+		}
+
 		fc.emitInst(ci)
 	}
 
@@ -791,15 +857,29 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 }
 
 // analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg/OpPushThis
-// loads inside block b whose value is consumed exclusively as the target object
-// of a later array or property IC op (including chained `x[i] = ...` and
-// `this.x = ...` via OpInsert3/OpInsert2) without intervening writes to that
-// local or accesses to its stack slot.
-func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) (map[int]bool, map[int]borrowedSource) {
+// loads inside block b whose value is consumed exclusively as:
+//   - the target object of a downstream array or property IC op (including
+//     chained `x[i] = ...` and `this.x = ...`),
+//   - the receiver of a fused OpGetField2 + OpCallMethod/OpTailCallMethod, or
+//   - an argument of a direct AOT->AOT OpCall/OpCallMethod (argc <= 3),
+//
+// without intervening writes to that local or accesses to its stack slot.
+func (fc *funcCompiler) analyzeBorrowedObjs(
+	b *cfgBlock,
+) (map[int]bool, map[int]borrowedSource, map[int]borrowedCallInfo) {
 	var (
-		skipPush     map[int]bool
-		borrowedObjs map[int]borrowedSource
+		skipPush      map[int]bool
+		borrowedObjs  map[int]borrowedSource
+		borrowedCalls map[int]borrowedCallInfo
 	)
+
+	ensureMaps := func() {
+		if skipPush == nil {
+			skipPush = make(map[int]bool)
+			borrowedObjs = make(map[int]borrowedSource)
+			borrowedCalls = make(map[int]borrowedCallInfo)
+		}
+	}
 
 	for i := b.start; i < b.end-1; i++ {
 		ci := &fc.cfg.insts[i]
@@ -809,21 +889,127 @@ func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) (map[int]bool, map[int]
 			continue
 		}
 
-		consumer, matched := fc.findBorrowedConsumer(b, i, ci.depth, isArg, isThis, idx)
-		if !matched {
+		src := borrowedSource{localReg: localReg, isThis: isThis}
+
+		if consumer, matched := fc.findBorrowedConsumer(b, i, ci.depth, isArg, isThis, idx); matched {
+			ensureMaps()
+
+			skipPush[i] = true
+			borrowedObjs[consumer] = src
+
 			continue
 		}
 
-		if skipPush == nil {
-			skipPush = make(map[int]bool)
-			borrowedObjs = make(map[int]borrowedSource)
+		if gf2Idx, callIdx, matched := fc.findBorrowedMethodCall(b, i, ci.depth, isArg, isThis, idx); matched {
+			ensureMaps()
+
+			skipPush[i] = true
+			borrowedObjs[gf2Idx] = src
+
+			info := borrowedCalls[callIdx]
+			info.hasThis = true
+			info.thisSrc = src
+			borrowedCalls[callIdx] = info
+
+			continue
 		}
 
-		skipPush[i] = true
-		borrowedObjs[consumer] = borrowedSource{localReg: localReg, isThis: isThis}
+		if !isThis {
+			if callIdx, argIdx, matched := fc.findBorrowedCallArg(b, i, ci.depth, isArg, idx); matched {
+				ensureMaps()
+
+				skipPush[i] = true
+
+				info := borrowedCalls[callIdx]
+				info.argValid[argIdx] = true
+				info.argSrc[argIdx] = src
+				borrowedCalls[callIdx] = info
+			}
+		}
 	}
 
-	return skipPush, borrowedObjs
+	return skipPush, borrowedObjs, borrowedCalls
+}
+
+// findBorrowedMethodCall matches a borrowable receiver pushed at start (slotD)
+// consumed by OpGetField2 at gf2Idx and then OpCallMethod/OpTailCallMethod at
+// callIdx within the same basic block.
+func (fc *funcCompiler) findBorrowedMethodCall(
+	b *cfgBlock,
+	start, slotD int,
+	isArg, isThis bool,
+	idx int,
+) (int, int, bool) {
+	if !fc.directCallEnabled() {
+		return -1, -1, false
+	}
+
+	gf2Idx := -1
+
+	for k := start + 1; k < b.end; k++ {
+		ck := &fc.cfg.insts[k]
+
+		if gf2Idx < 0 {
+			if ck.inst.Op == qjsbc.OpGetField2 && ck.depth-slotD == 1 && fc.icFastEnabled(ck) {
+				gf2Idx = k
+
+				continue
+			}
+		} else if ck.inst.Op == qjsbc.OpCallMethod || ck.inst.Op == qjsbc.OpTailCallMethod {
+			if ck.depth-int(ck.inst.A)-2 == slotD {
+				return gf2Idx, k, true
+			}
+		}
+
+		if (!isThis && isWriteToLocal(ck.inst, isArg, idx)) || isUnsafeBorrowBarrier(ck.inst.Op) {
+			return -1, -1, false
+		}
+
+		pop, _, err := opStackDelta(ck.inst, ck.depth, ck.catches)
+		if err != nil || ck.depth-pop <= slotD {
+			return -1, -1, false
+		}
+	}
+
+	return -1, -1, false
+}
+
+// findBorrowedCallArg matches a non-captured OpGetLoc/OpGetArg pushed at start
+// (slotD) passed directly as argument argIdx (0..2) to a direct call at callIdx.
+func (fc *funcCompiler) findBorrowedCallArg(
+	b *cfgBlock,
+	start, slotD int,
+	isArg bool,
+	idx int,
+) (int, int, bool) {
+	if !fc.directCallEnabled() {
+		return -1, -1, false
+	}
+
+	for k := start + 1; k < b.end; k++ {
+		ck := &fc.cfg.insts[k]
+
+		if isDirectCallOp(ck.inst.Op) {
+			argc := int(ck.inst.A)
+			if argc > 0 && argc <= 3 {
+				argIdx := slotD - (ck.depth - argc)
+				if argIdx >= 0 && argIdx < argc {
+					return k, argIdx, true
+				}
+			}
+		}
+
+		if isWriteToLocal(ck.inst, isArg, idx) || isUnsafeBorrowBarrier(ck.inst.Op) {
+			return -1, -1, false
+		}
+
+		pop, _, err := opStackDelta(ck.inst, ck.depth, ck.catches)
+		if err != nil || ck.depth-pop <= slotD {
+			return -1, -1, false
+		}
+	}
+
+	return -1, -1, false
 }
 
 func (fc *funcCompiler) borrowableLoad(in qjsbc.Inst) (isArg, isThis bool, idx int, localReg uint32, ok bool) {
