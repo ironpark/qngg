@@ -13,10 +13,12 @@ package benchmarks
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/dop251/goja"
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
 	v8 "github.com/tommie/v8go"
 )
 
@@ -26,6 +28,39 @@ const (
 	// recursive factorial.
 	computeJS = `function f(n) { return n <= 1 ? 1 : n * f(n - 1) }
 function run() { let s = 0; for (let i = 0; i < 100000; i++) s += f(10); return s }`
+
+	sieveJS = `function sieve(n) {
+	const a = new Uint8Array(n + 1);
+	let count = 0;
+	for (let i = 2; i <= n; i++) {
+		if (a[i] === 0) {
+			count++;
+			for (let j = i * i; j <= n; j += i) a[j] = 1;
+		}
+	}
+	return count;
+}`
+
+	fibJS = `function fib(n) {
+	if (n <= 1) return n;
+	return fib(n - 1) + fib(n - 2);
+}`
+
+	floatMathJS = `function floatLoop(n) {
+	let s = 0;
+	for (let i = 1; i <= n; i++) {
+		s += Math.sqrt(i) + Math.floor(Math.abs(i * 0.75 - 100)) + (i % 7);
+	}
+	return Math.trunc(s);
+}`
+
+	trigJS = `function trig(n) {
+	let s = 0;
+	for (let i = 1; i <= n; i++) {
+		s += Math.sin(i * 0.001) * Math.cos(i * 0.002) + Math.pow(i * 0.001, 1.5) + Math.log(i);
+	}
+	return s;
+}`
 
 	// goCallJS defines run, which calls the Go function add 10,000 times.
 	goCallJS = `function run() { let s = 0; for (let i = 0; i < 10000; i++) s = add(s, 1); return s }`
@@ -56,10 +91,7 @@ var sampleOrder = order{
 	Items: []item{{"A-1", 9.5, 2}, {"B-2", 20, 1}, {"C-3", 1.25, 8}, {"D-4", 3, 3}},
 }
 
-const (
-	computeResult = 362880000000
-	goCallResult  = 10000
-)
+const goCallResult = 10000
 
 func check(b *testing.B, got, want int64) {
 	b.Helper()
@@ -180,56 +212,159 @@ func BenchmarkQNGGFirstRuntime(b *testing.B) {
 
 // Compute: CPU-bound JavaScript, with the runtime already set up.
 
-func BenchmarkCompute(b *testing.B) {
-	b.Run("qngg", func(b *testing.B) { benchQNGGCompute(b, qngg.Config{}) })
-	b.Run("qngg-nointerrupt", func(b *testing.B) {
-		benchQNGGCompute(b, qngg.Config{DisableInterruption: true})
-	})
-
-	b.Run("goja", func(b *testing.B) {
-		vm := goja.New()
-		run := gojaFunc(b, vm, computeJS)
-
-		for b.Loop() {
-			v, err := run(goja.Undefined())
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			check(b, v.ToInteger(), computeResult)
-		}
-	})
-
-	b.Run("v8go", func(b *testing.B) {
-		v8ctx, run := v8Func(b, nil, computeJS)
-
-		for b.Loop() {
-			v, err := run.Call(v8ctx.Global())
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			check(b, v.Integer(), computeResult)
-			v.Release()
-		}
-	})
+type computeWorkload struct {
+	name   string
+	src    string
+	fnName string
+	args   []float64
+	approx bool // true when engines' libm transcendentals may differ in the last ULPs
 }
 
-func benchQNGGCompute(b *testing.B, config qngg.Config) {
-	rt, run := qnggFunc(b, config, nil, computeJS)
-	ctx := context.Background()
+var computeWorkloads = []computeWorkload{
+	{name: "Factorial", src: computeJS, fnName: "run"},
+	{name: "Sieve100k", src: sieveJS, fnName: "sieve", args: []float64{100000}},
+	{name: "Fib30", src: fibJS, fnName: "fib", args: []float64{30}},
+	{name: "FloatMath100k", src: floatMathJS, fnName: "floatLoop", args: []float64{100000}},
+	{name: "Trig100k", src: trigJS, fnName: "trig", args: []float64{100000}, approx: true},
+}
 
-	for b.Loop() {
-		v, err := run.Call(ctx, nil)
-		if err != nil {
-			b.Fatal(err)
+func checkFloat(b *testing.B, got, want float64, approx bool) {
+	b.Helper()
+
+	if approx {
+		if math.IsNaN(got) || math.Abs(got-want) > 1e-6 {
+			b.Fatalf("got %v, want %v", got, want)
 		}
 
-		check(b, v.Int64(), computeResult)
-		v.Free()
+		return
 	}
 
-	_ = rt
+	if got != want {
+		b.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func BenchmarkCompute(b *testing.B) {
+	ctx := context.Background()
+
+	for _, w := range computeWorkloads {
+		b.Run(w.name, func(b *testing.B) {
+			anyArgs := make([]any, len(w.args))
+			for i, a := range w.args {
+				anyArgs[i] = a
+			}
+
+			// Compute the QuickJS reference result once; AOT must match it bit-for-bit.
+			refRT, refFn := qnggFuncNamed(b, qngg.Config{}, nil, w.src, w.fnName)
+			want, err := refFn.CallAs[float64](ctx, nil, anyArgs...)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			b.Run("qngg", func(b *testing.B) {
+				for b.Loop() {
+					got, err := refFn.CallAs[float64](ctx, nil, anyArgs...)
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					checkFloat(b, got, want, false)
+				}
+			})
+
+			b.Run("qngg-nointerrupt", func(b *testing.B) {
+				_, fn := qnggFuncNamed(b, qngg.Config{DisableInterruption: true}, nil, w.src, w.fnName)
+
+				for b.Loop() {
+					got, err := fn.CallAs[float64](ctx, nil, anyArgs...)
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					checkFloat(b, got, want, false)
+				}
+			})
+
+			for _, noInt := range []bool{false, true} {
+				label := "qngg-aot"
+				if noInt {
+					label = "qngg-aot-nointerrupt"
+				}
+
+				b.Run(label, func(b *testing.B) {
+					mod, err := aot.Compile(refRT, w.name+".js", w.src, aot.Config{DisableInterruption: noInt})
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Cleanup(func() { _ = mod.Close() })
+
+					in, err := mod.Instantiate()
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Cleanup(func() { _ = in.Close() })
+
+					fn, err := in.Func(w.fnName)
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					for b.Loop() {
+						got, err := fn.CallFloat64(ctx, w.args...)
+						if err != nil {
+							b.Fatal(err)
+						}
+
+						checkFloat(b, got, want, false)
+					}
+				})
+			}
+
+			b.Run("goja", func(b *testing.B) {
+				vm := goja.New()
+				fn := gojaFuncNamed(b, vm, w.src, w.fnName)
+
+				gojaArgs := make([]goja.Value, len(w.args))
+				for i, a := range w.args {
+					gojaArgs[i] = vm.ToValue(a)
+				}
+
+				for b.Loop() {
+					v, err := fn(goja.Undefined(), gojaArgs...)
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					checkFloat(b, v.ToFloat(), want, w.approx)
+				}
+			})
+
+			b.Run("v8go", func(b *testing.B) {
+				v8ctx, fn := v8FuncNamed(b, nil, w.src, w.fnName)
+				iso := v8ctx.Isolate()
+
+				v8Args := make([]v8.Valuer, len(w.args))
+				for i, a := range w.args {
+					v, err := v8.NewValue(iso, a)
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Cleanup(v.Release)
+					v8Args[i] = v
+				}
+
+				for b.Loop() {
+					v, err := fn.Call(v8ctx.Global(), v8Args...)
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					checkFloat(b, v.Number(), want, w.approx)
+					v.Release()
+				}
+			})
+		})
+	}
 }
 
 // Go calls: JavaScript calling a Go function in a loop, the cost of
@@ -399,6 +534,14 @@ func BenchmarkConvert(b *testing.B) {
 func qnggFunc(b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error, src string) (*qngg.Runtime, *qngg.Value) {
 	b.Helper()
 
+	return qnggFuncNamed(b, config, setup, src, "run")
+}
+
+func qnggFuncNamed(
+	b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error, src, fnName string,
+) (*qngg.Runtime, *qngg.Value) {
+	b.Helper()
+
 	rt, err := qngg.New(config)
 	if err != nil {
 		b.Fatal(err)
@@ -412,7 +555,7 @@ func qnggFunc(b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error,
 		}
 	}
 
-	run, err := rt.Eval(context.Background(), "bench.js", src+"\nrun")
+	run, err := rt.Eval(context.Background(), "bench.js", src+"\n"+fnName)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -426,14 +569,20 @@ func qnggFunc(b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error,
 func gojaFunc(b *testing.B, vm *goja.Runtime, src string) goja.Callable {
 	b.Helper()
 
-	v, err := vm.RunString(src + "\nrun")
+	return gojaFuncNamed(b, vm, src, "run")
+}
+
+func gojaFuncNamed(b *testing.B, vm *goja.Runtime, src, fnName string) goja.Callable {
+	b.Helper()
+
+	v, err := vm.RunString(src + "\n" + fnName)
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	run, ok := goja.AssertFunction(v)
 	if !ok {
-		b.Fatal("run is not a function")
+		b.Fatalf("%s is not a function", fnName)
 	}
 
 	return run
@@ -443,6 +592,14 @@ func gojaFunc(b *testing.B, vm *goja.Runtime, src string) goja.Callable {
 // that src defines in it.
 func v8Func(
 	b *testing.B, setup func(*v8.Isolate, *v8.ObjectTemplate) error, src string,
+) (*v8.Context, *v8.Function) {
+	b.Helper()
+
+	return v8FuncNamed(b, setup, src, "run")
+}
+
+func v8FuncNamed(
+	b *testing.B, setup func(*v8.Isolate, *v8.ObjectTemplate) error, src, fnName string,
 ) (*v8.Context, *v8.Function) {
 	b.Helper()
 
@@ -461,7 +618,7 @@ func v8Func(
 		iso.Dispose()
 	})
 
-	v, err := v8ctx.RunScript(src+"\nrun", "bench.js")
+	v, err := v8ctx.RunScript(src+"\n"+fnName, "bench.js")
 	if err != nil {
 		b.Fatal(err)
 	}

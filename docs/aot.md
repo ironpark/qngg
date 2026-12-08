@@ -1,6 +1,6 @@
 # AOT Compiler Architecture and Internals
 
-This document describes the internal architecture, invariants, ABI contracts, and security boundaries of the `github.com/ironpark/qngg/aot` package. For user-facing API examples, configuration options, and benchmarks, see the [AOT Compilation](../README.md#aot-compilation) section in the main README.
+This document describes the internal architecture, invariants, ABI contracts, and security boundaries of the `github.com/ironpark/qngg/aot` package. For user-facing API examples, see [AOT Compilation](../README.md#aot-compilation) and [Performance](../README.md#performance) in the main README; for every option, error, and limit, see [aot-reference.md](aot-reference.md).
 
 ---
 

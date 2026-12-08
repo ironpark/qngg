@@ -23,6 +23,10 @@ func BenchmarkEvalFactorial(b *testing.B) { benchEvalFactorial(b, Config{}) }
 
 func BenchmarkEvalFactorialNoInterrupt(b *testing.B) { benchEvalFactorial(b, noInterrupt) }
 
+func BenchmarkEvalFactorialStrict(b *testing.B) {
+	benchEvalFactorial(b, Config{StrictInterruption: true})
+}
+
 func benchEvalFactorial(b *testing.B, config Config) {
 	rt, _ := New(config)
 	defer rt.Close()
@@ -71,6 +75,20 @@ func benchValueProperties(b *testing.B, config Config) {
 			v.Free()
 		}
 		o.Free()
+	}
+}
+
+// BenchmarkBoundaryCall measures one call from Go into qjs.wasm: converting
+// a string to a number is a single call that does little work.
+func BenchmarkBoundaryCall(b *testing.B) {
+	rt, _ := New(Config{})
+	defer rt.Close()
+	s := rt.NewString("42")
+	defer s.Free()
+	for b.Loop() {
+		if s.Int32() != 42 {
+			b.Fatal("Int32 != 42")
+		}
 	}
 }
 
