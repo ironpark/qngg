@@ -133,8 +133,7 @@ func ExampleTrapError() {
 	// new Float64Array(-1) throws a RangeError in JavaScript.
 	_, err = inst.Call(context.Background(), "zeros", aot.Float64s(a), aot.Num(-1))
 
-	var trap *aot.TrapError
-	if errors.As(err, &trap) {
+	if trap, ok := errors.AsType[*aot.TrapError](err); ok {
 		fmt.Println(trap.Func, "trapped:", trap.Kind, a)
 	}
 

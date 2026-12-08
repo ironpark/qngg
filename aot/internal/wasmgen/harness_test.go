@@ -541,8 +541,7 @@ func sameArrays(a, b [][]float64) bool {
 // time (the epoch deadline) or stack is a resource limit, anything else a
 // trap the generated code must never raise.
 func trapKind(err error) outcomeKind {
-	var trap *wasmtime.Trap
-	if errors.As(err, &trap) {
+	if trap, ok := errors.AsType[*wasmtime.Trap](err); ok {
 		if c := trap.Code(); c != nil && (*c == wasmtime.Interrupt || *c == wasmtime.StackOverflow) {
 			return outLimit
 		}

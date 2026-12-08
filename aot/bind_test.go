@@ -1721,10 +1721,8 @@ func TestBindConcurrentRuntimes(t *testing.T) {
 	errs := make(chan error, workers)
 
 	for w := range workers {
-		wg.Add(1)
 
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 
 			errs <- func() error {
 				for round := range rounds {
@@ -1778,7 +1776,7 @@ func TestBindConcurrentRuntimes(t *testing.T) {
 
 				return nil
 			}()
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -1860,10 +1858,8 @@ func TestBindPool(t *testing.T) {
 			var wg sync.WaitGroup
 
 			for w := range workers {
-				wg.Add(1)
 
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 
 					for range rounds {
 						err := pool.Do(ctx, func(ctx context.Context, rt *qngg.Runtime) error {
@@ -1897,7 +1893,7 @@ func TestBindPool(t *testing.T) {
 						})
 						assert.NoError(t, err)
 					}
-				}()
+				})
 			}
 
 			wg.Wait()
@@ -2117,7 +2113,7 @@ globalThis.sweep = function (vals, bits, types) {
 		}
 
 		names := make([]string, 0, fns)
-		for _, line := range strings.Split(sweepSrc, "\n") {
+		for line := range strings.SplitSeq(sweepSrc, "\n") {
 			if rest, ok := strings.CutPrefix(line, "function "); ok {
 				names = append(names, rest[:strings.Index(rest, "(")])
 			}

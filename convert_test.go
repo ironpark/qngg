@@ -338,14 +338,14 @@ func TestCreateGoBindFuncType(t *testing.T) {
 
 	t.Run("invalid_samples", func(t *testing.T) {
 		t.Run("non_function", func(t *testing.T) {
-			_, err := createGoBindFuncType(reflect.TypeOf("not a function"))
+			_, err := createGoBindFuncType(reflect.TypeFor[string]())
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "expected GO type")
 			assert.Contains(t, err.Error(), "function")
 		})
 
 		t.Run("integer", func(t *testing.T) {
-			_, err := createGoBindFuncType(reflect.TypeOf(42))
+			_, err := createGoBindFuncType(reflect.TypeFor[int]())
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "expected GO type")
 			assert.Contains(t, err.Error(), "function")

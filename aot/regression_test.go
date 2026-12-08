@@ -50,7 +50,8 @@ func nums(xs ...float64) func() []Arg {
 	}
 }
 
-func pin(x float64) *float64 { return &x }
+//go:fix inline
+func pin(x float64) *float64 { return new(x) }
 
 func numCalls(sets ...[]float64) []regCall {
 	out := make([]regCall, len(sets))
@@ -204,13 +205,13 @@ var regressionTable = []regCase{
 
 	// P0-5: mixed-type operand stack shuffles (a[i]++, a[i] += x).
 	{id: "P0-5", name: "prefix update of an element", src: srcStackOps, fn: "inc", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(1)} }, num: pin(3.5)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(1)} }, num: new(3.5)},
 	}},
 	{id: "P0-5", name: "postfix update of an element", src: srcStackOps, fn: "post", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(0)} }, num: pin(3.5)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(0)} }, num: new(3.5)},
 	}},
 	{id: "P0-5", name: "compound assignment to an element", src: srcStackOps, fn: "addTo", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(1), Num(10)} }, num: pin(12.5)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1.5, 2.5}), Num(1), Num(10)} }, num: new(12.5)},
 	}},
 
 	// P0-6: only real, unconditional constants are folded.
@@ -368,7 +369,7 @@ var regressionTable = []regCase{
 	// P3-2: tail calls run in constant stack (QuickJS has no tail calls,
 	// so it cannot be the oracle at this depth).
 	{id: "P3-2", name: "deep self tail recursion", src: srcTail, fn: "count", noOracle: true,
-		calls: []regCall{{args: nums(1e6, 0), num: pin(1e6)}}},
+		calls: []regCall{{args: nums(1e6, 0), num: new(1e6)}}},
 	{id: "P3-2", name: "shallow tail recursion", src: srcTail, fn: "count", calls: numCalls([]float64{50, 1})},
 
 	// NEW-1: out-of-bounds reads.

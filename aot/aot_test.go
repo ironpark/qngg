@@ -207,8 +207,7 @@ func TestLateCancelDoesNotWakeOtherInstances(t *testing.T) {
 	}
 
 	// The long call has its own cancellable context, so it is interruptible.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	var (
 		wg   sync.WaitGroup
@@ -250,8 +249,7 @@ func TestNonComparableContext(t *testing.T) {
 	in := instantiate(t, mod)
 	add := mustFunc(t, in, "add")
 
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	parent := t.Context()
 
 	for _, ctx := range []context.Context{
 		sliceCtx{Context: context.Background(), tags: []string{"a"}},
@@ -772,8 +770,7 @@ func TestNumericCallsDoNotAllocate(t *testing.T) {
 		ctxs := []context.Context{context.Background()}
 
 		if cfg.DisableInterruption {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx := t.Context()
 
 			ctxs = append(ctxs, ctx)
 		}

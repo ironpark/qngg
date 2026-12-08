@@ -1,6 +1,7 @@
 package ir_test
 
 import (
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -11,9 +12,7 @@ import (
 // runParallel applies moves as a parallel copy.
 func runParallel(mem map[int]int, moves []ir.Move) map[int]int {
 	out := make(map[int]int, len(mem))
-	for k, v := range mem {
-		out[k] = v
-	}
+	maps.Copy(out, mem)
 
 	for _, m := range moves {
 		out[m.Dst] = mem[m.Src]
@@ -25,9 +24,7 @@ func runParallel(mem map[int]int, moves []ir.Move) map[int]int {
 // runSequential applies moves one after another.
 func runSequential(mem map[int]int, moves []ir.Move) map[int]int {
 	out := make(map[int]int, len(mem))
-	for k, v := range mem {
-		out[k] = v
-	}
+	maps.Copy(out, mem)
 
 	for _, m := range moves {
 		out[m.Dst] = out[m.Src]
