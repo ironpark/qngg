@@ -60,7 +60,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 test:
-	./test.sh
+	./scripts/test.sh
 
 lint:
 	golangci-lint run
