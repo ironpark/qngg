@@ -29,6 +29,16 @@ func (fc *funcCompiler) emitICPtr(ci *cfgInst) {
 }
 
 func (fc *funcCompiler) emitGetField(ci *cfgInst, keepObj bool, forcedAtom uint32) {
+	if forcedAtom == AtomLength && !keepObj && fc.opt.EnableArrayFastPath {
+		fc.emitGetLengthFast(ci)
+
+		return
+	}
+
+	fc.emitGetFieldSlow(ci, keepObj, forcedAtom)
+}
+
+func (fc *funcCompiler) emitGetFieldSlow(ci *cfgInst, keepObj bool, forcedAtom uint32) {
 	objSlot := fc.stackSlot[ci.depth-1]
 
 	// qjs_rt_get_field_ic(ctx, obj, atom, ic) borrows obj.

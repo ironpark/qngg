@@ -299,8 +299,9 @@ func compileAndBindBaseline(
 	}
 
 	out, err := baseline.Compile(file, abi, baseline.Options{
-		DisableInterrupts: cfg.DisableInterrupts,
-		DisableStackCheck: cfg.DisableStackCheck,
+		DisableInterrupts:   cfg.DisableInterrupts,
+		DisableStackCheck:   cfg.DisableStackCheck,
+		EnableArrayFastPath: true,
 	})
 	if err != nil {
 		return nil, &InternalError{Stage: baselineStage, Cause: err}

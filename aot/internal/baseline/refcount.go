@@ -24,27 +24,88 @@ type rcContract struct {
 	canThrow bool
 }
 
-// emitDupIfRC emits: if uint64(val) >= RefCountThreshold { call qjs_rt_dup_value(val) }.
-// valLocal must be an i64 local holding the JSValue.
+// emitDupIfRC increments the refcount of valLocal iff JS_VALUE_HAS_REF_COUNT(val).
+// When abi.RefcountNegOffset != 0, increments JSMallocBlockHeader.ref_count inline
+// in shared linear memory with zero C calls; otherwise calls qjs_rt_dup_value.
 func (fc *funcCompiler) emitDupIfRC(valLocal uint32) {
-	fc.mod.useRT(rtDupValue)
 	fc.c.localGet(valLocal)
 	fc.c.u64Const(RefCountThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
-	fc.c.localGet(valLocal)
-	fc.c.callRT(rtDupValue)
+
+	if fc.abi.RefcountNegOffset != 0 {
+		fc.mod.needMemory = true
+		fc.c.localGet(valLocal)
+		fc.c.op(opI32WrapI64)
+		fc.c.i32Const(int32(fc.abi.RefcountNegOffset))
+		fc.c.op(opI32Sub)
+		fc.c.localTee(fc.rcPtr)
+		fc.c.localGet(fc.rcPtr)
+		fc.c.mem(opI32Load, 2, 0)
+		fc.c.i32Const(1)
+		fc.c.op(opI32Add)
+		fc.c.mem(opI32Store, 2, 0)
+	} else {
+		fc.mod.useRT(rtDupValue)
+		fc.c.localGet(valLocal)
+		fc.c.callRT(rtDupValue)
+	}
+
 	fc.c.end()
 }
 
-// emitFreeIfRC emits: if uint64(val) >= RefCountThreshold { call qjs_rt_free_value(ctx, val) }.
-// valLocal must be an i64 local holding the owned JSValue.
+// emitFreeIfRC releases one owned reference to valLocal iff JS_VALUE_HAS_REF_COUNT(val).
+// When abi.RefcountNegOffset != 0, decrements JSMallocBlockHeader.ref_count inline
+// when ref_count > 1 and calls qjs_rt_free_value only on the final reference (rc <= 1).
 func (fc *funcCompiler) emitFreeIfRC(valLocal uint32) {
-	fc.mod.useRT(rtFreeValue)
 	fc.c.localGet(valLocal)
 	fc.c.u64Const(RefCountThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownRC(valLocal, 0, false)
+	fc.c.end()
+}
+
+// emitFreeKnownObj releases an owned JS_TAG_OBJECT value whose unwrapped
+// linear-memory pointer is already held in objPtrLocal.
+func (fc *funcCompiler) emitFreeKnownObj(objLocal, objPtrLocal uint32) {
+	fc.emitFreeKnownRC(objLocal, objPtrLocal, true)
+}
+
+func (fc *funcCompiler) emitFreeKnownRC(valLocal, ptrLocal uint32, hasPtr bool) {
+	fc.mod.useRT(rtFreeValue)
+
+	if fc.abi.RefcountNegOffset == 0 {
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(valLocal)
+		fc.c.callRT(rtFreeValue)
+
+		return
+	}
+
+	fc.mod.needMemory = true
+
+	if hasPtr {
+		fc.c.localGet(ptrLocal)
+	} else {
+		fc.c.localGet(valLocal)
+		fc.c.op(opI32WrapI64)
+	}
+
+	fc.c.i32Const(int32(fc.abi.RefcountNegOffset))
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcPtr)
+	fc.c.mem(opI32Load, 2, 0)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcCnt)
+	fc.c.i32Const(0)
+	fc.c.op(opI32GtS)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(fc.rcPtr)
+	fc.c.localGet(fc.rcCnt)
+	fc.c.mem(opI32Store, 2, 0)
+	fc.c.elseOp()
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(valLocal)
 	fc.c.callRT(rtFreeValue)

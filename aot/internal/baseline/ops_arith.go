@@ -81,19 +81,23 @@ func (fc *funcCompiler) emitIsNumber(v uint32) {
 	fc.c.op(opI32Or)
 }
 
-// emitUnboxNumberToF64 converts v (known to be int32 or float64) into an f64
-// stored in dstF64.
-func (fc *funcCompiler) emitUnboxNumberToF64(v, dstF64 uint32) {
-	fc.emitIsInt(v)
+// emitUnboxNumberToF64OrSlow unboxes v (checking float64 first, then int32)
+// into dstF64, branching to slowDepth if v is neither int32 nor float64.
+func (fc *funcCompiler) emitUnboxNumberToF64OrSlow(v, dstF64 uint32, slowDepth uint32) {
+	fc.emitIsFloat64(v)
 	fc.c.ifOpen(tF64)
-	fc.c.localGet(v)
-	fc.c.op(opI32WrapI64)
-	fc.c.op(opF64ConvertI32S)
-	fc.c.elseOp()
 	fc.c.localGet(v)
 	fc.c.u64Const(Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
+	fc.c.elseOp()
+	fc.c.localGet(v)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64GeU)
+	fc.c.brIf(slowDepth + 1) // inside else -> +1 to reach target block
+	fc.c.localGet(v)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opF64ConvertI32S)
 	fc.c.end()
 	fc.c.localSet(dstF64)
 }
@@ -224,13 +228,13 @@ func (fc *funcCompiler) emitAddSub(ci *cfgInst, isAdd bool) {
 
 	fc.c.elseOp()
 
-	fc.emitIsNumber(a)
-	fc.emitIsNumber(b)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(a, fc.tmpF0)
-	fc.emitUnboxNumberToF64(b, fc.tmpF1)
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+
+	fc.emitUnboxNumberToF64OrSlow(a, fc.tmpF0, 0)
+	fc.emitUnboxNumberToF64OrSlow(b, fc.tmpF1, 0)
 	fc.c.localGet(fc.tmpF0)
 	fc.c.localGet(fc.tmpF1)
 
@@ -243,8 +247,10 @@ func (fc *funcCompiler) emitAddSub(ci *cfgInst, isAdd bool) {
 	fc.c.localSet(fc.tmpF0)
 	fc.emitBoxF64ToJSValue(fc.tmpF0)
 	fc.c.localSet(a)
+	fc.c.br(1) // -> $done
 
-	fc.c.elseOp()
+	fc.popFrame()
+	fc.c.end() // $slow
 
 	fc.emitUpdateCurPC()
 
@@ -268,7 +274,7 @@ func (fc *funcCompiler) emitAddSub(ci *cfgInst, isAdd bool) {
 	fc.emitCheckException(fc.tmpRes, ci.depth-2, ci.catches)
 
 	fc.popFrame()
-	fc.c.end()
+	fc.c.end() // $done
 	fc.popFrame()
 	fc.c.end()
 }
@@ -309,23 +315,24 @@ func (fc *funcCompiler) emitMul(ci *cfgInst) {
 
 	fc.c.elseOp()
 
-	fc.emitIsNumber(a)
-	fc.emitIsNumber(b)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(a, fc.tmpF0)
-	fc.emitUnboxNumberToF64(b, fc.tmpF1)
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.emitUnboxNumberToF64OrSlow(a, fc.tmpF0, 0)
+	fc.emitUnboxNumberToF64OrSlow(b, fc.tmpF1, 0)
 	fc.c.localGet(fc.tmpF0)
 	fc.c.localGet(fc.tmpF1)
 	fc.c.op(opF64Mul)
 	fc.c.localSet(fc.tmpF0)
 	fc.emitBoxF64ToJSValue(fc.tmpF0)
 	fc.c.localSet(a)
-	fc.c.elseOp()
+	fc.c.br(1) // -> $done
+	fc.popFrame()
+	fc.c.end() // $slow
 	fc.emitBinarySlow(ci, rtBinaryArith, int32(qjsbc.OpMul))
 	fc.popFrame()
-	fc.c.end()
+	fc.c.end() // $done
 	fc.popFrame()
 	fc.c.end()
 }
@@ -334,23 +341,24 @@ func (fc *funcCompiler) emitDiv(ci *cfgInst) {
 	a := fc.stackSlot[ci.depth-2]
 	b := fc.stackSlot[ci.depth-1]
 
-	fc.emitIsNumber(a)
-	fc.emitIsNumber(b)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(a, fc.tmpF0)
-	fc.emitUnboxNumberToF64(b, fc.tmpF1)
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.emitUnboxNumberToF64OrSlow(a, fc.tmpF0, 0)
+	fc.emitUnboxNumberToF64OrSlow(b, fc.tmpF1, 0)
 	fc.c.localGet(fc.tmpF0)
 	fc.c.localGet(fc.tmpF1)
 	fc.c.op(opF64Div)
 	fc.c.localSet(fc.tmpF0)
 	fc.emitBoxNumberF64(fc.tmpF0)
 	fc.c.localSet(a)
-	fc.c.elseOp()
+	fc.c.br(1) // -> $done
+	fc.popFrame()
+	fc.c.end() // $slow
 	fc.emitBinarySlow(ci, rtBinaryArith, int32(qjsbc.OpDiv))
 	fc.popFrame()
-	fc.c.end()
+	fc.c.end() // $done
 }
 
 func (fc *funcCompiler) emitMod(ci *cfgInst) {
@@ -389,6 +397,8 @@ func (fc *funcCompiler) emitMod(ci *cfgInst) {
 	fc.c.end()
 }
 
+const bitFastF64Limit = 4503599627370496.0 // 2^52: exact integer truncation to int64 -> mod 2^32
+
 func (fc *funcCompiler) emitBitOp(ci *cfgInst) {
 	a := fc.stackSlot[ci.depth-2]
 	b := fc.stackSlot[ci.depth-1]
@@ -402,7 +412,46 @@ func (fc *funcCompiler) emitBitOp(ci *cfgInst) {
 	fc.c.op(opI32WrapI64)
 	fc.c.localGet(b)
 	fc.c.op(opI32WrapI64)
+	fc.emitBitOpI32(op)
+	fc.c.localSet(a)
 
+	fc.c.elseOp()
+
+	// Fast path 2: both operands are numbers (e.g. `x | 0` on float64 in advect/crypto)
+	// with finite magnitude < 2^52, where ToInt32(d) == i32.wrap_i64(i64.trunc_sat_f64_s(d)).
+	fc.c.block(tVoid) // $bit_done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $bit_slow
+	fc.pushFrame(ctrlBlock, -1)
+
+	fc.emitIsNumber(a)
+	fc.emitIsNumber(b)
+	fc.c.op(opI32And)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0) // -> $bit_slow
+
+	fc.emitNumberToInt32OrSlow(a, fc.tmpI0)
+	fc.emitNumberToInt32OrSlow(b, fc.tmpI1)
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.localGet(fc.tmpI1)
+	fc.emitBitOpI32(op)
+	fc.c.localSet(a)
+	fc.c.br(1) // -> $bit_done
+
+	fc.popFrame()
+	fc.c.end() // $bit_slow
+
+	fc.emitBinarySlow(ci, rtBinaryBit, int32(op))
+
+	fc.popFrame()
+	fc.c.end() // $bit_done
+
+	fc.popFrame()
+	fc.c.end()
+}
+
+func (fc *funcCompiler) emitBitOpI32(op qjsbc.Op) {
 	switch op {
 	case qjsbc.OpShl:
 		fc.c.op(opI32Shl)
@@ -434,27 +483,111 @@ func (fc *funcCompiler) emitBitOp(ci *cfgInst) {
 		fc.c.op(opI32Xor)
 		fc.c.op(opI64ExtendI32U)
 	}
+}
 
-	fc.c.localSet(a)
+// emitNumberToInt32OrSlow converts a known number (JS_TAG_INT or JS_TAG_FLOAT64)
+// to JS ToInt32 in dstI32, branching to label 0 ($slow) if float64 is NaN, Inf,
+// or |d| >= 2^52.
+func (fc *funcCompiler) emitNumberToInt32OrSlow(valSlot, dstI32 uint32) {
+	fc.emitIsInt(valSlot)
+	fc.c.ifOpen(tI32)
+	fc.c.localGet(valSlot)
+	fc.c.op(opI32WrapI64)
 	fc.c.elseOp()
-	fc.emitBinarySlow(ci, rtBinaryBit, int32(op))
-	fc.popFrame()
+	fc.c.localGet(valSlot)
+	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.op(opI64Add)
+	fc.c.op(opF64ReinterpretI64)
+	fc.c.localTee(fc.tmpF0)
+	fc.c.op(opF64Abs)
+	fc.c.f64Const(bitFastF64Limit)
+	fc.c.op(opF64Lt)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(1) // inside else -> label 1 is outer $bit_slow
+	fc.c.localGet(fc.tmpF0)
+	fc.c.fc(fcI64TruncSatF64S)
+	fc.c.op(opI32WrapI64)
 	fc.c.end()
+	fc.c.localSet(dstI32)
 }
 
 func (fc *funcCompiler) emitRelCmp(ci *cfgInst) {
+	a := fc.stackSlot[ci.depth-2]
+	fc.emitCmpBoolI32(ci)
+	fc.emitBoxBool()
+	fc.c.localSet(a)
+}
+
+func (fc *funcCompiler) emitEqCmp(ci *cfgInst) {
+	a := fc.stackSlot[ci.depth-2]
+	fc.emitCmpBoolI32(ci)
+	fc.emitBoxBool()
+	fc.c.localSet(a)
+}
+
+// emitCmpBoolI32 evaluates a relational or equality comparison consuming
+// stackSlot[depth-2] and stackSlot[depth-1] and leaves an i32 (0 or 1) on the
+// Wasm stack. Used both by standalone comparisons and fused cmp+branch exits.
+func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	a := fc.stackSlot[ci.depth-2]
 	b := fc.stackSlot[ci.depth-1]
 	op := ci.inst.Op
 
 	fc.emitBothIntCheck(a, b)
-	fc.c.ifOpen(tVoid)
+	fc.c.ifOpen(tI32)
 	fc.pushFrame(ctrlIf, -1)
+
+	switch op {
+	case qjsbc.OpEq, qjsbc.OpStrictEq:
+		fc.c.localGet(a)
+		fc.c.localGet(b)
+		fc.c.op(opI64Eq)
+	case qjsbc.OpNeq, qjsbc.OpStrictNeq:
+		fc.c.localGet(a)
+		fc.c.localGet(b)
+		fc.c.op(opI64Ne)
+	default:
+		fc.c.localGet(a)
+		fc.c.op(opI32WrapI64)
+		fc.c.localGet(b)
+		fc.c.op(opI32WrapI64)
+		fc.emitIntRelOp(op)
+	}
+
+	fc.c.elseOp()
+
+	fc.c.block(tI32) // $cmp_done (returns i32)
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $cmp_slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.emitUnboxNumberToF64OrSlow(a, fc.tmpF0, 0)
+	fc.emitUnboxNumberToF64OrSlow(b, fc.tmpF1, 0)
+	fc.c.localGet(fc.tmpF0)
+	fc.c.localGet(fc.tmpF1)
+	fc.emitFloatCmpOp(op)
+	fc.c.br(1) // -> $cmp_done with i32 result
+	fc.popFrame()
+	fc.c.end() // $cmp_slow
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtCmp)
+	fc.c.localGet(paramCtx)
+	fc.c.i32Const(int32(op))
 	fc.c.localGet(a)
-	fc.c.op(opI32WrapI64)
 	fc.c.localGet(b)
+	fc.c.callRT(rtCmp)
+	fc.c.localSet(fc.tmpRes)
+	fc.emitCheckException(fc.tmpRes, ci.depth-2, ci.catches)
+	fc.c.localGet(fc.tmpRes)
 	fc.c.op(opI32WrapI64)
 
+	fc.popFrame()
+	fc.c.end() // $cmp_done
+	fc.popFrame()
+	fc.c.end()
+}
+
+func (fc *funcCompiler) emitIntRelOp(op qjsbc.Op) {
 	switch op {
 	case qjsbc.OpLt:
 		fc.c.op(opI32LtS)
@@ -465,22 +598,9 @@ func (fc *funcCompiler) emitRelCmp(ci *cfgInst) {
 	case qjsbc.OpGte:
 		fc.c.op(opI32GeS)
 	}
+}
 
-	fc.emitBoxBool()
-	fc.c.localSet(a)
-
-	fc.c.elseOp()
-
-	fc.emitIsNumber(a)
-	fc.emitIsNumber(b)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(a, fc.tmpF0)
-	fc.emitUnboxNumberToF64(b, fc.tmpF1)
-	fc.c.localGet(fc.tmpF0)
-	fc.c.localGet(fc.tmpF1)
-
+func (fc *funcCompiler) emitFloatCmpOp(op qjsbc.Op) {
 	switch op {
 	case qjsbc.OpLt:
 		fc.c.op(opF64Lt)
@@ -490,65 +610,11 @@ func (fc *funcCompiler) emitRelCmp(ci *cfgInst) {
 		fc.c.op(opF64Gt)
 	case qjsbc.OpGte:
 		fc.c.op(opF64Ge)
-	}
-
-	fc.emitBoxBool()
-	fc.c.localSet(a)
-	fc.c.elseOp()
-	fc.emitBinarySlow(ci, rtCmp, int32(op))
-	fc.popFrame()
-	fc.c.end()
-	fc.popFrame()
-	fc.c.end()
-}
-
-func (fc *funcCompiler) emitEqCmp(ci *cfgInst) {
-	a := fc.stackSlot[ci.depth-2]
-	b := fc.stackSlot[ci.depth-1]
-	op := ci.inst.Op
-	isNe := op == qjsbc.OpNeq || op == qjsbc.OpStrictNeq
-
-	fc.emitBothIntCheck(a, b)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.c.localGet(a)
-	fc.c.localGet(b)
-
-	if isNe {
-		fc.c.op(opI64Ne)
-	} else {
-		fc.c.op(opI64Eq)
-	}
-
-	fc.emitBoxBool()
-	fc.c.localSet(a)
-
-	fc.c.elseOp()
-
-	fc.emitIsNumber(a)
-	fc.emitIsNumber(b)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(a, fc.tmpF0)
-	fc.emitUnboxNumberToF64(b, fc.tmpF1)
-	fc.c.localGet(fc.tmpF0)
-	fc.c.localGet(fc.tmpF1)
-
-	if isNe {
-		fc.c.op(opF64Ne)
-	} else {
+	case qjsbc.OpEq, qjsbc.OpStrictEq:
 		fc.c.op(opF64Eq)
+	case qjsbc.OpNeq, qjsbc.OpStrictNeq:
+		fc.c.op(opF64Ne)
 	}
-
-	fc.emitBoxBool()
-	fc.c.localSet(a)
-	fc.c.elseOp()
-	fc.emitBinarySlow(ci, rtCmp, int32(op))
-	fc.popFrame()
-	fc.c.end()
-	fc.popFrame()
-	fc.c.end()
 }
 
 func (fc *funcCompiler) emitBinarySlow(ci *cfgInst, helper rtImport, opCode int32) {
@@ -814,13 +880,12 @@ func (fc *funcCompiler) emitAddLoc(ci *cfgInst, idx int) {
 	}
 
 	fc.c.elseOp()
-	fc.emitIsNumber(fc.tmpA)
-	fc.emitIsNumber(rhs)
-	fc.c.op(opI32And)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-	fc.emitUnboxNumberToF64(fc.tmpA, fc.tmpF0)
-	fc.emitUnboxNumberToF64(rhs, fc.tmpF1)
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.emitUnboxNumberToF64OrSlow(fc.tmpA, fc.tmpF0, 0)
+	fc.emitUnboxNumberToF64OrSlow(rhs, fc.tmpF1, 0)
 	fc.c.localGet(fc.tmpF0)
 	fc.c.localGet(fc.tmpF1)
 	fc.c.op(opF64Add)
@@ -838,7 +903,9 @@ func (fc *funcCompiler) emitAddLoc(ci *cfgInst, idx int) {
 		fc.c.localSet(fc.varLocal[idx])
 	}
 
-	fc.c.elseOp()
+	fc.c.br(1) // -> $done
+	fc.popFrame()
+	fc.c.end() // $slow
 	// Dup local before qjs_rt_add (which consumes both operands).
 	fc.emitUpdateCurPC()
 	fc.emitDupIfRC(fc.tmpA)
@@ -851,7 +918,7 @@ func (fc *funcCompiler) emitAddLoc(ci *cfgInst, idx int) {
 	fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
 	fc.emitStoreVar(idx, fc.tmpRes)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.end() // $done
 	fc.popFrame()
 	fc.c.end()
 }
@@ -869,7 +936,25 @@ func (fc *funcCompiler) emitBitNot(ci *cfgInst) {
 	fc.c.op(opI64ExtendI32U)
 	fc.c.localSet(s)
 	fc.c.elseOp()
+	fc.c.block(tVoid) // $not_done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $not_slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.emitIsFloat64(s)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0) // -> $not_slow
+	fc.emitNumberToInt32OrSlow(s, fc.tmpI0)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(-1)
+	fc.c.op(opI32Xor)
+	fc.c.op(opI64ExtendI32U)
+	fc.c.localSet(s)
+	fc.c.br(1) // -> $not_done
+	fc.popFrame()
+	fc.c.end() // $not_slow
 	fc.emitUnarySlow(ci, qjsbc.OpNot)
+	fc.popFrame()
+	fc.c.end() // $not_done
 	fc.popFrame()
 	fc.c.end()
 }

@@ -78,6 +78,17 @@ func TestNaNBoxingConstants(t *testing.T) {
 			t.Fatalf("non-float value %#x falsely matched Float64 tag check", v)
 		}
 	}
+
+	// Verify ObjectTagThreshold matches JS_TAG_OBJECT (-1) and rejects every other tag and float64.
+	if rcValues[4] < ObjectTagThreshold {
+		t.Fatalf("JS_TAG_OBJECT value %#x below ObjectTagThreshold %#x", rcValues[4], ObjectTagThreshold)
+	}
+
+	for _, v := range append(nonRCValues, rcValues[0], rcValues[1], rcValues[2], rcValues[3]) {
+		if v >= ObjectTagThreshold {
+			t.Fatalf("non-object value %#x >= ObjectTagThreshold %#x", v, ObjectTagThreshold)
+		}
+	}
 }
 
 func TestVerifyRefcountRejectsMalformedCFG(t *testing.T) {

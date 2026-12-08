@@ -206,6 +206,11 @@ type funcCompiler struct {
 	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
 	curPC int
 
+	// Active borrowed-object local for the instruction currently being emitted
+	// (eliminates redundant dup/free RMW bounces on non-captured array locals).
+	hasBorrowedObj bool
+	borrowedObj    uint32
+
 	// Control and epilogue locals.
 	retVal   uint32
 	errDepth uint32
@@ -220,6 +225,8 @@ type funcCompiler struct {
 	tmpI1   uint32
 	tmpPtr  uint32
 	savedSP uint32
+	rcPtr   uint32
+	rcCnt   uint32
 	tmpF0   uint32
 	tmpF1   uint32
 
@@ -380,6 +387,8 @@ func (fc *funcCompiler) assignLocals() {
 	fc.tmpI1 = fc.allocLocal(tI32)
 	fc.tmpPtr = fc.allocLocal(tI32)
 	fc.savedSP = fc.allocLocal(tI32)
+	fc.rcPtr = fc.allocLocal(tI32)
+	fc.rcCnt = fc.allocLocal(tI32)
 	fc.tmpF0 = fc.allocLocal(tF64)
 	fc.tmpF1 = fc.allocLocal(tF64)
 }
@@ -675,9 +684,29 @@ func (fc *funcCompiler) emitDispatcher() {
 
 // emitBlockBody emits all instructions and the outgoing transfer of block b.
 func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
+	var (
+		skipPush     map[int]bool
+		borrowedObjs map[int]uint32
+	)
+
+	if fc.opt.EnableArrayFastPath {
+		skipPush, borrowedObjs = fc.analyzeBorrowedObjs(b)
+	}
+
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]
 		fc.curPC = ci.inst.PC
+
+		// Fuse binary comparison + conditional branch at block exit to avoid
+		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
+		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) {
+			nextCI := &fc.cfg.insts[i+1]
+			if nextCI.inst.Op == qjsbc.OpIfFalse || nextCI.inst.Op == qjsbc.OpIfTrue {
+				fc.emitFusedCmpBranch(b, ci, nextCI, structured)
+
+				return
+			}
+		}
 
 		if i == b.end-1 {
 			switch ci.inst.Op {
@@ -692,6 +721,25 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			}
 		}
 
+		if skipPush[i] {
+			// Leave non-RC JSUndefined in stackSlot[depth] so any intermediate
+			// exception unwind is a safe no-op while the target array op borrows
+			// the non-captured local directly.
+			fc.c.u64Const(JSUndefined)
+			fc.c.localSet(fc.stackSlot[ci.depth])
+
+			continue
+		}
+
+		if localReg, ok := borrowedObjs[i]; ok {
+			fc.hasBorrowedObj = true
+			fc.borrowedObj = localReg
+			fc.emitInst(ci)
+			fc.hasBorrowedObj = false
+
+			continue
+		}
+
 		fc.emitInst(ci)
 	}
 
@@ -702,6 +750,144 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			fc.emitTransfer(b, b.succs[0], last.afterDepth, b.succs[0].entryCatches, structured)
 		}
 	}
+}
+
+// analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg loads inside
+// block b whose value is consumed exclusively as the target object of a later
+// OpGetLength, OpGetArrayEl, or OpPutArrayEl (including chained `x[i] = ...`
+// via OpInsert3 + OpPutArrayEl) without intervening writes to that local or
+// accesses to its stack slot.
+func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) (map[int]bool, map[int]uint32) {
+	var (
+		skipPush     map[int]bool
+		borrowedObjs map[int]uint32
+	)
+
+	for i := b.start; i < b.end-1; i++ {
+		ci := &fc.cfg.insts[i]
+
+		isArg, idx, localReg, ok := fc.nonCapturedLoad(ci.inst)
+		if !ok {
+			continue
+		}
+
+		consumer, matched := fc.findBorrowedArrayConsumer(b, i, ci.depth, isArg, idx)
+		if !matched {
+			continue
+		}
+
+		if skipPush == nil {
+			skipPush = make(map[int]bool)
+			borrowedObjs = make(map[int]uint32)
+		}
+
+		skipPush[i] = true
+		borrowedObjs[consumer] = localReg
+	}
+
+	return skipPush, borrowedObjs
+}
+
+func (fc *funcCompiler) nonCapturedLoad(in qjsbc.Inst) (isArg bool, idx int, localReg uint32, ok bool) {
+	switch in.Op {
+	case qjsbc.OpGetLoc:
+		idx = int(in.A)
+		if _, isCap := fc.locVarRef[idx]; !isCap {
+			return false, idx, fc.varLocal[idx], true
+		}
+	case qjsbc.OpGetArg:
+		idx = int(in.A)
+		if _, isCap := fc.argVarRef[idx]; !isCap {
+			return true, idx, fc.argLocal[idx], true
+		}
+	}
+
+	return false, 0, 0, false
+}
+
+func (fc *funcCompiler) findBorrowedArrayConsumer(b *cfgBlock, start, slotD int, isArg bool, idx int) (int, bool) {
+	for k := start + 1; k < b.end; k++ {
+		ck := &fc.cfg.insts[k]
+		op := ck.inst.Op
+
+		switch {
+		case op == qjsbc.OpGetLength && ck.depth == slotD+1:
+			return k, true
+		case op == qjsbc.OpGetArrayEl && ck.depth == slotD+2:
+			return k, true
+		case op == qjsbc.OpPutArrayEl && ck.depth == slotD+3:
+			return k, true
+		case op == qjsbc.OpInsert3 && ck.depth == slotD+3 &&
+			k+1 < b.end && fc.cfg.insts[k+1].inst.Op == qjsbc.OpPutArrayEl &&
+			fc.cfg.insts[k+1].depth == slotD+4:
+			return k + 1, true
+		}
+
+		if isWriteToLocal(ck.inst, isArg, idx) || isUnsafeBorrowBarrier(op) {
+			return -1, false
+		}
+
+		pop, _, err := opStackDelta(ck.inst, ck.depth, ck.catches)
+		if err != nil || ck.depth-pop <= slotD {
+			return -1, false
+		}
+	}
+
+	return -1, false
+}
+
+func isWriteToLocal(in qjsbc.Inst, isArg bool, idx int) bool {
+	if int(in.A) != idx {
+		return false
+	}
+
+	if isArg {
+		return in.Op == qjsbc.OpPutArg || in.Op == qjsbc.OpSetArg
+	}
+
+	switch in.Op {
+	case qjsbc.OpPutLoc, qjsbc.OpSetLoc, qjsbc.OpPutLocCheck, qjsbc.OpPutLocCheckInit,
+		qjsbc.OpIncLoc, qjsbc.OpDecLoc, qjsbc.OpAddLoc, qjsbc.OpSetLocUninitialized:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnsafeBorrowBarrier(op qjsbc.Op) bool {
+	switch op {
+	case qjsbc.OpCatch, qjsbc.OpNipCatch, qjsbc.OpForOfStart, qjsbc.OpForOfNext,
+		qjsbc.OpIteratorClose, qjsbc.OpIteratorNext, qjsbc.OpIteratorCall,
+		qjsbc.OpCopyDataProperties, qjsbc.OpGoto, qjsbc.OpIfFalse, qjsbc.OpIfTrue:
+		return true
+	default:
+		return isTerminatorOp(op)
+	}
+}
+
+func isFusableCmpOp(op qjsbc.Op) bool {
+	switch op {
+	case qjsbc.OpLt, qjsbc.OpLte, qjsbc.OpGt, qjsbc.OpGte,
+		qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq:
+		return true
+	default:
+		return false
+	}
+}
+
+// emitFusedCmpBranch lowers a trailing comparison + conditional branch without
+// boxing and unboxing the intermediate boolean JSValue.
+func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpCI, brCI *cfgInst, structured bool) {
+	fc.curPC = cmpCI.inst.PC
+	fc.emitCmpBoolI32(cmpCI)
+
+	fc.curPC = brCI.inst.PC
+
+	if brCI.inst.Op == qjsbc.OpIfFalse {
+		fc.c.op(opI32Eqz)
+	}
+
+	fc.emitBranchOnI32(b, brCI, structured)
 }
 
 // emitTransfer emits an unconditional edge from b to target, inserting a
@@ -732,9 +918,6 @@ func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []c
 // emitCondBranch lowers OpIfTrue / OpIfFalse with inline truthiness fast path
 // and backedge interrupt check on any backward edge.
 func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool) {
-	taken := b.succs[0]
-	fall := b.succs[1]
-
 	// Pop condition into tmpA and compute boolean (0 or 1) onto Wasm stack.
 	condSlot := fc.stackSlot[ci.depth-1]
 	fc.emitToBoolConsuming(condSlot)
@@ -742,6 +925,13 @@ func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool
 	if ci.inst.Op == qjsbc.OpIfFalse {
 		fc.c.op(opI32Eqz)
 	}
+
+	fc.emitBranchOnI32(b, ci, structured)
+}
+
+func (fc *funcCompiler) emitBranchOnI32(b *cfgBlock, ci *cfgInst, structured bool) {
+	taken := b.succs[0]
+	fall := b.succs[1]
 
 	// Check if taken is a bare br with no backedge interrupt check.
 	if structured && taken.id > b.id && (taken.fwdPreds >= 2 || taken.isCatchEntry) {

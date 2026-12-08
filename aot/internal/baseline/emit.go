@@ -121,6 +121,7 @@ const (
 	opI64ShrS byte = 0x87
 	opI64ShrU byte = 0x88
 
+	opF64Abs byte = 0x99
 	opF64Neg byte = 0x9a
 	opF64Add byte = 0xa0
 	opF64Sub byte = 0xa1
@@ -145,12 +146,27 @@ const (
 const (
 	fcI32TruncSatF64S uint32 = 2
 	fcI32TruncSatF64U uint32 = 3
+	fcI64TruncSatF64S uint32 = 6
 )
 
-// callFixup records a deferred rtImport call index in a wasmCode buffer.
+// helperID identifies an internal non-exported Wasm helper function emitted
+// once per compiled module (shared by all functions in the module).
+type helperID uint8
+
+const (
+	helperTAGet helperID = iota
+	helperTAPut
+	helperArrAppend
+	helperCount
+)
+
+// callFixup records a deferred rtImport or internal helper call index in a
+// wasmCode buffer.
 type callFixup struct {
-	at int
-	rt rtImport
+	at       int
+	rt       rtImport
+	helper   helperID
+	isHelper bool
 }
 
 // wasmCode is a function body instruction stream under construction.
@@ -225,36 +241,59 @@ func (c *wasmCode) callRT(rt rtImport) {
 	c.fixups = append(c.fixups, callFixup{at: len(c.b), rt: rt})
 }
 
-func (c *wasmCode) resolve(rtIndex []uint32) []byte {
+func (c *wasmCode) callHelper(h helperID) {
+	c.op(opCall)
+	c.fixups = append(c.fixups, callFixup{at: len(c.b), helper: h, isHelper: true})
+}
+
+func (c *wasmCode) resolve(rtIndex, helperIndex []uint32) []byte {
 	out := make([]byte, 0, len(c.b)+3*len(c.fixups))
 	prev := 0
 
 	for _, fx := range c.fixups {
 		out = append(out, c.b[prev:fx.at]...)
-		out = appendULEB(out, uint64(rtIndex[fx.rt]))
+
+		if fx.isHelper {
+			out = appendULEB(out, uint64(helperIndex[fx.helper]))
+		} else {
+			out = appendULEB(out, uint64(rtIndex[fx.rt]))
+		}
+
 		prev = fx.at
 	}
 
 	return append(out, c.b[prev:]...)
 }
 
-// wasmFunc is one compiled baseline function in a module.
+// wasmFunc is one compiled baseline function or internal helper in a module.
 type wasmFunc struct {
 	name   string
+	sig    FuncSig // non-empty only for internal helpers; exported funcs use AOTFuncSig
 	locals []byte
 	body   *wasmCode
 }
 
 // wasmModule assembles a complete shared-memory baseline Wasm binary.
 type wasmModule struct {
-	needMemory bool
-	needSP     bool
-	rtUsed     [rtImportCount]bool
-	funcs      []wasmFunc
+	needMemory  bool
+	needSP      bool
+	rtUsed      [rtImportCount]bool
+	helperUsed  [helperCount]bool
+	helperFuncs [helperCount]wasmFunc
+	funcs       []wasmFunc
 }
 
 func (m *wasmModule) useRT(rt rtImport) {
 	m.rtUsed[rt] = true
+}
+
+func (m *wasmModule) useHelper(h helperID, build func() wasmFunc) {
+	if m.helperUsed[h] {
+		return
+	}
+
+	m.helperUsed[h] = true
+	m.helperFuncs[h] = build()
 }
 
 // encode emits the complete Core WebAssembly binary and the ordered list of
@@ -264,6 +303,7 @@ func (m *wasmModule) encode() ([]byte, []string) {
 		types       []FuncSig
 		funcImports []rtImport
 		rtIndex     = make([]uint32, rtImportCount)
+		helperIndex = make([]uint32, helperCount)
 	)
 
 	internType := func(sig FuncSig) uint32 {
@@ -296,6 +336,25 @@ func (m *wasmModule) encode() ([]byte, []string) {
 		importNames = append(importNames, rtSpecs[rt].name)
 	}
 
+	allFuncs := make([]wasmFunc, 0, len(m.funcs)+int(helperCount))
+	funcTypeIdxs := make([]uint32, 0, len(m.funcs)+int(helperCount))
+
+	for _, f := range m.funcs {
+		allFuncs = append(allFuncs, f)
+		funcTypeIdxs = append(funcTypeIdxs, aotTypeIdx)
+	}
+
+	for h := range helperCount {
+		if !m.helperUsed[h] {
+			continue
+		}
+
+		helperIndex[h] = uint32(len(funcImports) + len(allFuncs))
+		hf := m.helperFuncs[h]
+		allFuncs = append(allFuncs, hf)
+		funcTypeIdxs = append(funcTypeIdxs, internType(hf.sig))
+	}
+
 	out := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
 	out = appendSection(out, secType, encodeTypes(types))
 
@@ -312,9 +371,9 @@ func (m *wasmModule) encode() ([]byte, []string) {
 		out = appendSection(out, secImport, m.encodeImports(funcImports, importTypes, importCount))
 	}
 
-	out = appendSection(out, secFunction, encodeFuncTypes(len(m.funcs), aotTypeIdx))
+	out = appendSection(out, secFunction, encodeFuncTypeList(funcTypeIdxs))
 	out = appendSection(out, secExport, m.encodeExports(uint32(len(funcImports))))
-	out = appendSection(out, secCode, m.encodeCode(rtIndex))
+	out = appendSection(out, secCode, encodeCodeList(allFuncs, rtIndex, helperIndex))
 
 	return out, importNames
 }
@@ -357,10 +416,10 @@ func (m *wasmModule) encodeExports(nFuncImports uint32) []byte {
 	return sec
 }
 
-func (m *wasmModule) encodeCode(rtIndex []uint32) []byte {
-	sec := appendULEB(nil, uint64(len(m.funcs)))
+func encodeCodeList(funcs []wasmFunc, rtIndex, helperIndex []uint32) []byte {
+	sec := appendULEB(nil, uint64(len(funcs)))
 
-	for _, f := range m.funcs {
+	for _, f := range funcs {
 		decls := compressLocals(f.locals)
 		body := appendULEB(nil, uint64(len(decls)))
 
@@ -369,7 +428,7 @@ func (m *wasmModule) encodeCode(rtIndex []uint32) []byte {
 			body = append(body, r.typ)
 		}
 
-		body = append(body, f.body.resolve(rtIndex)...)
+		body = append(body, f.body.resolve(rtIndex, helperIndex)...)
 		body = append(body, opEnd)
 
 		sec = appendULEB(sec, uint64(len(body)))
@@ -421,11 +480,11 @@ func encodeTypes(types []FuncSig) []byte {
 	return sec
 }
 
-func encodeFuncTypes(n int, typeIdx uint32) []byte {
-	sec := appendULEB(nil, uint64(n))
+func encodeFuncTypeList(typeIdxs []uint32) []byte {
+	sec := appendULEB(nil, uint64(len(typeIdxs)))
 
-	for range n {
-		sec = appendULEB(sec, uint64(typeIdx))
+	for _, idx := range typeIdxs {
+		sec = appendULEB(sec, uint64(idx))
 	}
 
 	return sec

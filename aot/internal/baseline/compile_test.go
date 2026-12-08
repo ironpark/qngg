@@ -23,7 +23,7 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 		t.Fatalf("qjsbc.Decode(%s): %v", name, err)
 	}
 
-	out, err := Compile(file, DefaultABI())
+	out, err := Compile(file, DefaultABI(), Options{EnableArrayFastPath: true})
 	if err != nil {
 		t.Fatalf("baseline.Compile(%s): %v", name, err)
 	}

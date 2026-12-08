@@ -68,6 +68,10 @@ const (
 	// (0xfffffff7_00000000, since JS_TAG_FIRST = -9 = 0xfffffff7).
 	RefCountThreshold uint64 = 0xfffffff700000000
 
+	// ObjectTagThreshold is the unsigned 64-bit lower bound for JS_TAG_OBJECT (-1):
+	// JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT iff uint64(v) >= ObjectTagThreshold.
+	ObjectTagThreshold uint64 = 0xffffffff00000000
+
 	// Float64AddShift and Float64Threshold implement JS_TAG_IS_FLOAT64(v) in
 	// two i64 instructions: uint64(v + Float64AddShift) >= Float64Threshold.
 	Float64AddShift  uint64 = uint64(uint32(-TagFirst)) << 32
@@ -255,6 +259,7 @@ func DefaultABI() ABI {
 		OffRTCurStackFrame:      40,
 		OffStackFrameCurPC:      20,
 		SizeofPropIC:            16,
+		RefcountNegOffset:       4,
 		ClassObject:             1,
 		ClassArray:              2,
 		ClassBytecodeFunction:   12,
