@@ -14,8 +14,8 @@
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
 +static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
-+                                JSValueConst this_obj, int argc,
-+                                JSValueConst *argv, int flags);
++                                JSValueConst this_obj, JSValueConst new_target,
++                                int argc, JSValueConst *argv, int flags);
  static JSValue JS_CallConstructorInternal(JSContext *ctx,
                                            JSValueConst func_obj,
                                            JSValueConst new_target,
@@ -59,7 +59,7 @@
      }
      b = p->u.func.function_bytecode;
 +    if (unlikely(b->aot_slot != 0))
-+        return qjs_aot_dispatch(b, func_obj, this_obj, argc, argv, flags);
++        return qjs_aot_dispatch(b, func_obj, this_obj, new_target, argc, argv, flags);
  
      if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
          arg_allocated_size = b->arg_count;

@@ -100,6 +100,7 @@ const (
 	xBindAOTSlot
 	xUnbindAOT
 	xUnbindAllAOT
+	xUnbindAOTSlots
 	xCountActiveAOT
 	xGetFunctionBytecode
 	xBindAOTByPtr
@@ -202,6 +203,7 @@ var exportNames = [numExports]string{
 	xBindAOTSlot:           "QJS_BindAOTSlot",
 	xUnbindAOT:             "QJS_UnbindAOT",
 	xUnbindAllAOT:          "QJS_UnbindAllAOT",
+	xUnbindAOTSlots:        "QJS_UnbindSlots",
 	xCountActiveAOT:        "QJS_CountActiveAOT",
 	xGetFunctionBytecode:   "QJS_GetFunctionBytecode",
 	xBindAOTByPtr:          "QJS_BindAOTByPtr",

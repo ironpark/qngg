@@ -2,9 +2,12 @@ package qngg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
 
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -247,6 +250,9 @@ func (h aotHost) Binder() aotbridge.Binder { return aotBinder(h) }
 // Memory returns direct access to qjs.wasm's shared linear memory.
 func (h aotHost) Memory() aotbridge.Memory { return aotMemory(h) }
 
+// Loader returns the runtime's un-evaluated script/module loader.
+func (h aotHost) Loader() aotbridge.Loader { return aotLoader(h) }
+
 // aotTable implements aotbridge.Table for a *Runtime.
 type aotTable struct {
 	rt *Runtime
@@ -476,6 +482,42 @@ func (b aotBinder) UnbindAll() (_ int, err error) {
 	return n, nil
 }
 
+// UnbindSlots safely unbinds all live bytecode functions whose aot_slot is in
+// slots without dereferencing previously freed JSFunctionBytecode pointers.
+func (b aotBinder) UnbindSlots(slots []uint32) (_ int, err error) {
+	if len(slots) == 0 {
+		return 0, nil
+	}
+
+	r := b.rt
+	if err := r.interruptErr(); err != nil {
+		return 0, err
+	}
+
+	if !r.hasExport(xUnbindAOTSlots) {
+		return 0, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	sorted := slices.Clone(slots)
+	slices.Sort(sorted)
+
+	byteLen := uint32(len(sorted)) * 4
+
+	buf := r.alloc(byteLen)
+	defer r.drop(buf)
+
+	view := r.view(buf.ptr, byteLen)
+	for i, s := range sorted {
+		binary.LittleEndian.PutUint32(view[4*i:], s)
+	}
+
+	n := int(int32(r.call(xUnbindAOTSlots, r.jsCtx, uint64(buf.ptr), uint64(len(sorted)))))
+
+	return n, nil
+}
+
 // ActiveCount returns the number of live bytecode functions with aot_slot != 0.
 func (b aotBinder) ActiveCount() (_ int, err error) {
 	r := b.rt
@@ -647,4 +689,158 @@ func mapBindResult(rc int32) error {
 	default:
 		return fmt.Errorf("qngg: unexpected AOT bind result %d", rc)
 	}
+}
+
+// aotLoader implements aotbridge.Loader for a *Runtime.
+type aotLoader struct {
+	rt *Runtime
+}
+
+// CompileAndLoad compiles src without evaluating it.
+func (l aotLoader) CompileAndLoad(
+	ctx context.Context, name, src string, flags aotbridge.ScriptFlags,
+) (aotbridge.LoadedScript, error) {
+	return l.load(ctx, evalInput{name: name, source: &src}, scriptEvalFlags(flags))
+}
+
+// CompileAndLoadFile loads and compiles the file at path without evaluating it.
+func (l aotLoader) CompileAndLoadFile(
+	ctx context.Context, path string, flags aotbridge.ScriptFlags,
+) (aotbridge.LoadedScript, error) {
+	return l.load(ctx, evalInput{name: filepath.ToSlash(path)}, scriptEvalFlags(flags))
+}
+
+// LoadBytecode reads serialized QuickJS bytecode without evaluating it.
+func (l aotLoader) LoadBytecode(ctx context.Context, bytecode []byte) (aotbridge.LoadedScript, error) {
+	if len(bytecode) == 0 {
+		return nil, errors.New("bytecode is empty")
+	}
+
+	return l.load(ctx, evalInput{name: bytecodeName, bytecode: bytecode}, jsEvalFlagCompileOnly)
+}
+
+func (l aotLoader) load(
+	ctx context.Context, in evalInput, evalFlags uint64,
+) (aotbridge.LoadedScript, error) {
+	r := l.rt
+
+	var raw uint64
+
+	err := r.withEvalOptions(ctx, in, evalFlags, func(opts uint64) error {
+		val := r.call(xEval, r.jsCtx, opts)
+		if tagOf(val) == tagException {
+			return r.takeException()
+		}
+
+		raw = val
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &aotLoadedScript{rt: r, raw: raw}, nil
+}
+
+func scriptEvalFlags(flags aotbridge.ScriptFlags) uint64 {
+	evalFlags := uint64(jsEvalFlagCompileOnly)
+
+	if flags&aotbridge.ScriptModule != 0 {
+		return evalFlags | jsEvalTypeModule | jsEvalFlagStrict
+	}
+
+	evalFlags |= jsEvalTypeGlobal
+	if flags&aotbridge.ScriptStrict != 0 {
+		evalFlags |= jsEvalFlagStrict
+	}
+
+	if flags&aotbridge.ScriptTopLevelAwait != 0 {
+		evalFlags |= jsEvalFlagAsync
+	}
+
+	return evalFlags
+}
+
+// aotLoadedScript implements aotbridge.LoadedScript for a compiled but
+// un-evaluated JS_TAG_FUNCTION_BYTECODE or JS_TAG_MODULE value.
+type aotLoadedScript struct {
+	rt       *Runtime
+	raw      uint64
+	consumed bool
+}
+
+// Bytecode serializes the loaded script into QuickJS-NG bytecode bytes.
+func (s *aotLoadedScript) Bytecode() (bytecode []byte, err error) {
+	if s.consumed || s.raw == 0 {
+		return nil, errors.New("qngg: loaded script already evaluated or freed")
+	}
+
+	r := s.rt
+	if err := r.interruptErr(); err != nil {
+		return nil, err
+	}
+
+	if !r.hasExport(xWriteBytecode) {
+		return nil, aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	res := r.call(xWriteBytecode, r.jsCtx, s.raw)
+	if res == outFailed {
+		return nil, r.takeException()
+	}
+
+	ptr, size := uint32(res>>32), uint32(res)
+	bytecode = bytes.Clone(r.view(ptr, size))
+	r.call(xJSFree, r.jsCtx, uint64(ptr))
+
+	return bytecode, nil
+}
+
+// RootBytecodePtr returns the root JSFunctionBytecode* pointer for this script.
+func (s *aotLoadedScript) RootBytecodePtr() (uint32, error) {
+	if s.consumed || s.raw == 0 {
+		return 0, errors.New("qngg: loaded script already evaluated or freed")
+	}
+
+	return aotBinder{rt: s.rt}.RawBytecodePtr(s.raw)
+}
+
+// Eval evaluates the loaded script, consuming this handle, and returns the
+// completion *Value.
+func (s *aotLoadedScript) Eval(ctx context.Context) (val any, err error) {
+	if s.consumed || s.raw == 0 {
+		return nil, errors.New("qngg: loaded script already evaluated or freed")
+	}
+
+	r := s.rt
+	if !r.hasExport(xEvalLoaded) {
+		return nil, aotbridge.ErrNotSupported
+	}
+
+	if err := r.enter(ctx); err != nil {
+		return nil, err
+	}
+	defer r.exit()
+	defer recoverInterrupt(r, &err)
+
+	raw := s.raw
+	s.raw = 0
+	s.consumed = true
+
+	return r.result(r.call(xEvalLoaded, r.jsCtx, raw))
+}
+
+// Free releases the un-evaluated script handle if Eval has not been called.
+func (s *aotLoadedScript) Free() {
+	if s == nil || s.consumed || s.raw == 0 {
+		return
+	}
+
+	raw := s.raw
+	s.raw = 0
+	s.consumed = true
+	s.rt.freeValue(raw)
 }

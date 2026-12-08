@@ -209,7 +209,7 @@ func (in *Instance) build() error {
 	fail := func(err error) error {
 		store.Close()
 
-		return &InternalError{Stage: "instantiate", Cause: err}
+		return &InternalError{Stage: instantiateStage, Cause: err}
 	}
 
 	// The functions the module imports come from an instance of libm.wasm

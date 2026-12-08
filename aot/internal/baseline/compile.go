@@ -1,0 +1,953 @@
+package baseline
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+)
+
+// Fixed parameter indices matching JSAOTFunc:
+// (ctx i32, funcObj i64, thisVal i64, argc i32, argv i32, icData i32) -> i64.
+const (
+	paramCtx     uint32 = 0
+	paramFuncObj uint32 = 1
+	paramThisVal uint32 = 2
+	paramArgc    uint32 = 3
+	paramArgv    uint32 = 4
+	paramICData  uint32 = 5
+	numParams    uint32 = 6
+)
+
+// Options configures baseline compilation.
+type Options struct {
+	// DisableInterrupts omits loop-backedge interrupt_counter checks.
+	DisableInterrupts bool
+	// DisableStackCheck omits the prologue qjs_rt_check_stack call.
+	DisableStackCheck bool
+	// EnableArrayFastPath enables Phase 2 inline fast-array and TypedArray codegen.
+	EnableArrayFastPath bool
+	// EnableICFastPath enables Phase 3 inline property IC guards.
+	EnableICFastPath bool
+}
+
+// CompiledFunc describes one function compiled into the output Wasm module.
+type CompiledFunc struct {
+	PreorderIndex int    // index into qjsbc.File.Funcs()
+	ExportName    string // Wasm export name ("f0", "f1", ...)
+	Name          string // debug name from atom table
+	ICCount       uint32 // number of QJSAOTPropIC slots needed in b->aot_ic
+	Reducible     bool   // true if emitted via structured CFG, false if br_table fallback
+}
+
+// SkippedFunc records one function left on the QuickJS interpreter.
+type SkippedFunc struct {
+	PreorderIndex int
+	Name          string
+	PC            int
+	Reason        string
+}
+
+// Output is the compiled single-module result for a whole script or ES module.
+type Output struct {
+	Wasm             []byte
+	Funcs            []CompiledFunc
+	Skipped          []SkippedFunc
+	Imports          []string // ordered qjs_rt_* export names imported from "qjs"
+	NeedMemory       bool
+	NeedStackPointer bool
+}
+
+// Compile translates all supported functions of file into a single Core
+// WebAssembly module linked against "qjs". Unsupported functions (generators,
+// async, direct eval, with, using, etc.) are reported in Output.Skipped and
+// stay on QuickJS's bytecode interpreter.
+func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
+	if file == nil {
+		return nil, errors.New("baseline: nil bytecode file")
+	}
+
+	if err := abi.Validate(); err != nil {
+		return nil, err
+	}
+
+	var opt Options
+
+	if len(opts) > 1 {
+		return nil, errors.New("baseline: at most one Options value allowed")
+	}
+
+	if len(opts) == 1 {
+		opt = opts[0]
+	}
+
+	mod := &wasmModule{}
+	out := &Output{}
+
+	for preIdx, fn := range file.Funcs() {
+		name := funcDebugName(file, fn, preIdx)
+
+		if reason, pc := unsupportedReason(fn); reason != "" {
+			out.Skipped = append(out.Skipped, SkippedFunc{
+				PreorderIndex: preIdx,
+				Name:          name,
+				PC:            pc,
+				Reason:        reason,
+			})
+
+			continue
+		}
+
+		cfg, err := buildCFG(fn)
+		if err != nil {
+			out.Skipped = append(out.Skipped, SkippedFunc{
+				PreorderIndex: preIdx,
+				Name:          name,
+				PC:            -1,
+				Reason:        err.Error(),
+			})
+
+			continue
+		}
+
+		if err := VerifyRefcount(cfg); err != nil {
+			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
+		}
+
+		exportName := fmt.Sprintf("f%d", len(mod.funcs))
+
+		wf, err := compileFunc(mod, cfg, &abi, opt, exportName)
+		if err != nil {
+			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
+		}
+
+		mod.funcs = append(mod.funcs, wf)
+		out.Funcs = append(out.Funcs, CompiledFunc{
+			PreorderIndex: preIdx,
+			ExportName:    exportName,
+			Name:          name,
+			ICCount:       uint32(cfg.icCount),
+			Reducible:     cfg.reducible,
+		})
+	}
+
+	if len(mod.funcs) > 0 {
+		out.Wasm, out.Imports = mod.encode()
+		out.NeedMemory = mod.needMemory
+		out.NeedStackPointer = mod.needSP
+	}
+
+	return out, nil
+}
+
+func funcDebugName(file *qjsbc.File, fn *qjsbc.Func, idx int) string {
+	if fn.Name != qjsbc.AtomNull {
+		if s := file.AtomString(fn.Name); s != "" {
+			return s
+		}
+	}
+
+	if idx == 0 {
+		return "<root>"
+	}
+
+	return fmt.Sprintf("<anon#%d>", idx)
+}
+
+// ctrlFrame represents one enclosing Wasm structured control construct.
+type ctrlFrame struct {
+	kind  ctrlKind
+	block int
+}
+
+type ctrlKind uint8
+
+const (
+	ctrlReturn ctrlKind = iota + 1
+	ctrlUnwind
+	ctrlDispatchLoop
+	ctrlBlock
+	ctrlLoop
+	ctrlIf
+)
+
+// funcCompiler lowers one verified funcCFG to a wasmFunc.
+type funcCompiler struct {
+	mod *wasmModule
+	cfg *funcCFG
+	fn  *qjsbc.Func
+	abi *ABI
+	opt Options
+	c   *wasmCode
+
+	locals []byte
+
+	// Storage mapping for formal args, locals, operand stack, and captured var_refs.
+	argLocal  []uint32
+	varLocal  []uint32
+	stackSlot []uint32
+	capVR     []uint32
+	argVarRef map[int]int // argIdx -> var_ref_idx (iff captured)
+	locVarRef map[int]int // varIdx -> var_ref_idx (iff captured)
+
+	// Cached prologue pointers.
+	needBytecode   bool
+	needCPool      bool
+	needBCBuf      bool
+	needOuterVRs   bool
+	needStackFrame bool
+	fnBytecode     uint32
+	fnCPool        uint32
+	fnBCBuf        uint32
+	outerVarRefs   uint32
+	fnStackFrame   uint32
+
+	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
+	curPC int
+
+	// Control and epilogue locals.
+	retVal   uint32
+	errDepth uint32
+	dispPC   uint32
+
+	// Scratch locals.
+	tmpA    uint32
+	tmpB    uint32
+	tmpOld  uint32
+	tmpRes  uint32
+	tmpI0   uint32
+	tmpI1   uint32
+	tmpPtr  uint32
+	savedSP uint32
+	tmpF0   uint32
+	tmpF1   uint32
+
+	frames []ctrlFrame
+}
+
+func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportName string) (wasmFunc, error) {
+	fc := &funcCompiler{
+		mod:       mod,
+		cfg:       cfg,
+		fn:        cfg.fn,
+		abi:       abi,
+		opt:       opt,
+		c:         &wasmCode{},
+		argVarRef: make(map[int]int),
+		locVarRef: make(map[int]int),
+	}
+
+	fc.analyzePrologueNeeds()
+	fc.assignLocals()
+
+	if len(fc.locals)+int(numParams) > maxBaselineLocals {
+		return wasmFunc{}, fmt.Errorf("allocated %d locals exceeding %d", len(fc.locals)+int(numParams), maxBaselineLocals)
+	}
+
+	fc.emitPrologue()
+	fc.emitBodyAndEpilogue()
+
+	return wasmFunc{
+		name:   exportName,
+		locals: fc.locals,
+		body:   fc.c,
+	}, nil
+}
+
+func (fc *funcCompiler) allocLocal(typ byte) uint32 {
+	idx := numParams + uint32(len(fc.locals))
+	fc.locals = append(fc.locals, typ)
+
+	return idx
+}
+
+func (fc *funcCompiler) analyzePrologueNeeds() {
+	fn := fc.fn
+
+	if len(fn.VarDefs) == fn.ArgCount+fn.VarCount && fn.VarRefCount > 0 {
+		for i := range fn.ArgCount {
+			if vd := fn.VarDefs[i]; vd.IsCaptured {
+				fc.argVarRef[i] = vd.VarRefIdx
+			}
+		}
+
+		for i := range fn.VarCount {
+			if vd := fn.VarDefs[fn.ArgCount+i]; vd.IsCaptured {
+				fc.locVarRef[i] = vd.VarRefIdx
+			}
+		}
+	}
+
+	if len(fn.ClosureVars) > 0 {
+		fc.needOuterVRs = true
+	}
+
+	if fc.cfg.needSP {
+		fc.mod.needSP = true
+		fc.mod.needMemory = true
+	}
+
+	for i := range fc.cfg.insts {
+		ci := &fc.cfg.insts[i]
+		if ci.depth < 0 {
+			continue
+		}
+
+		in := ci.inst
+		if in.Op == qjsbc.OpPushConst {
+			k := fn.CPool[in.A].Kind
+			if k == qjsbc.ConstString || k == qjsbc.ConstFunc || k == qjsbc.ConstOther {
+				fc.needCPool = true
+				fc.needBytecode = true
+			}
+		}
+
+		if in.Atom >= qjsbc.FirstLocalAtom && in.Atom&qjsbc.AtomTagInt == 0 {
+			fc.needBCBuf = true
+			fc.needBytecode = true
+		}
+
+		if fc.abi.OffRTCurStackFrame != 0 && opRCContract(ci).canThrow {
+			fc.needStackFrame = true
+			fc.needBCBuf = true
+			fc.needBytecode = true
+		}
+	}
+}
+
+func (fc *funcCompiler) assignLocals() {
+	fn := fc.fn
+
+	fc.argLocal = make([]uint32, fn.ArgCount)
+	for i := range fn.ArgCount {
+		if _, isCap := fc.argVarRef[i]; !isCap {
+			fc.argLocal[i] = fc.allocLocal(tI64)
+		}
+	}
+
+	fc.varLocal = make([]uint32, fn.VarCount)
+	for i := range fn.VarCount {
+		if _, isCap := fc.locVarRef[i]; !isCap {
+			fc.varLocal[i] = fc.allocLocal(tI64)
+		}
+	}
+
+	fc.stackSlot = make([]uint32, fc.cfg.maxStack)
+	for i := range fc.cfg.maxStack {
+		fc.stackSlot[i] = fc.allocLocal(tI64)
+	}
+
+	if fn.VarRefCount > 0 {
+		fc.capVR = make([]uint32, fn.VarRefCount)
+		for i := range fn.VarRefCount {
+			fc.capVR[i] = fc.allocLocal(tI32)
+		}
+	}
+
+	if fc.needBytecode {
+		fc.fnBytecode = fc.allocLocal(tI32)
+	}
+
+	if fc.needCPool {
+		fc.fnCPool = fc.allocLocal(tI32)
+	}
+
+	if fc.needBCBuf {
+		fc.fnBCBuf = fc.allocLocal(tI32)
+	}
+
+	if fc.needOuterVRs {
+		fc.outerVarRefs = fc.allocLocal(tI32)
+	}
+
+	if fc.needStackFrame {
+		fc.fnStackFrame = fc.allocLocal(tI32)
+	}
+
+	fc.retVal = fc.allocLocal(tI64)
+	fc.errDepth = fc.allocLocal(tI32)
+
+	if !fc.cfg.reducible {
+		fc.dispPC = fc.allocLocal(tI32)
+	}
+
+	fc.tmpA = fc.allocLocal(tI64)
+	fc.tmpB = fc.allocLocal(tI64)
+	fc.tmpOld = fc.allocLocal(tI64)
+	fc.tmpRes = fc.allocLocal(tI64)
+	fc.tmpI0 = fc.allocLocal(tI32)
+	fc.tmpI1 = fc.allocLocal(tI32)
+	fc.tmpPtr = fc.allocLocal(tI32)
+	fc.savedSP = fc.allocLocal(tI32)
+	fc.tmpF0 = fc.allocLocal(tF64)
+	fc.tmpF1 = fc.allocLocal(tF64)
+}
+
+func (fc *funcCompiler) emitPrologue() {
+	if !fc.opt.DisableStackCheck {
+		fc.mod.useRT(rtCheckStack)
+		fc.c.localGet(paramCtx)
+		fc.c.callRT(rtCheckStack)
+		fc.c.ifOpen(tVoid)
+		fc.c.u64Const(JSException)
+		fc.c.op(opReturn)
+		fc.c.end()
+	}
+
+	if fc.needBytecode {
+		fc.mod.needMemory = true
+		fc.c.localGet(paramFuncObj)
+		fc.c.op(opI32WrapI64)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
+		fc.c.localSet(fc.fnBytecode)
+	}
+
+	if fc.needCPool {
+		fc.mod.needMemory = true
+		fc.c.localGet(fc.fnBytecode)
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
+		fc.c.localSet(fc.fnCPool)
+	}
+
+	if fc.needBCBuf {
+		fc.mod.needMemory = true
+		fc.c.localGet(fc.fnBytecode)
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
+		fc.c.localSet(fc.fnBCBuf)
+	}
+
+	if fc.needOuterVRs {
+		fc.mod.needMemory = true
+		fc.c.localGet(paramFuncObj)
+		fc.c.op(opI32WrapI64)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
+		fc.c.localSet(fc.outerVarRefs)
+	}
+
+	if fc.needStackFrame {
+		fc.mod.needMemory = true
+		fc.c.localGet(paramCtx)
+		fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
+		fc.c.localSet(fc.fnStackFrame)
+	}
+
+	// Initialize non-captured vars and args to JS_UNDEFINED first so that any
+	// early OOM while allocating captured JSVarRefs can safely free all non-captured slots.
+	for i := range fc.fn.ArgCount {
+		if _, isCap := fc.argVarRef[i]; !isCap {
+			fc.c.u64Const(JSUndefined)
+			fc.c.localSet(fc.argLocal[i])
+		}
+	}
+
+	for i := range fc.fn.VarCount {
+		if _, isCap := fc.locVarRef[i]; !isCap {
+			fc.c.u64Const(JSUndefined)
+			fc.c.localSet(fc.varLocal[i])
+		}
+	}
+
+	// Populate arguments from argv[0..argc-1] (borrowing argv, duping RC values).
+	for i := range fc.fn.ArgCount {
+		fc.mod.needMemory = true
+		fc.c.i32Const(int32(i))
+		fc.c.localGet(paramArgc)
+		fc.c.op(opI32LtS)
+		fc.c.ifOpen(tI64)
+		fc.c.localGet(paramArgv)
+		fc.c.mem(opI64Load, 3, uint32(i)*8)
+		fc.c.localTee(fc.tmpA)
+		fc.emitDupIfRC(fc.tmpA)
+		fc.c.elseOp()
+		fc.c.u64Const(JSUndefined)
+		fc.c.end()
+
+		if vrIdx, isCap := fc.argVarRef[i]; isCap {
+			fc.emitInitCapturedVR(vrIdx, i)
+		} else {
+			fc.c.localSet(fc.argLocal[i])
+		}
+	}
+
+	// Allocate detached JSVarRefs for captured locals (initialized to JS_UNDEFINED).
+	for i := range fc.fn.VarCount {
+		if vrIdx, isCap := fc.locVarRef[i]; isCap {
+			fc.c.u64Const(JSUndefined)
+			fc.emitInitCapturedVR(vrIdx, fc.fn.ArgCount)
+		}
+	}
+}
+
+// emitInitCapturedVR consumes the i64 initial value on the Wasm stack,
+// allocates a detached JSVarRef in sf->var_refs[vrIdx], and frees already
+// initialized non-captured args on OOM before returning JS_EXCEPTION.
+func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
+	fc.c.localSet(fc.tmpA)
+	fc.mod.useRT(rtNewVarRef)
+	fc.c.localGet(paramCtx)
+	fc.c.i32Const(int32(vrIdx))
+	fc.c.localGet(fc.tmpA)
+	fc.c.callRT(rtNewVarRef)
+	fc.c.localTee(fc.capVR[vrIdx])
+	fc.c.op(opI32Eqz)
+	fc.c.ifOpen(tVoid)
+
+	for j := range initArgs {
+		if _, isCap := fc.argVarRef[j]; !isCap {
+			fc.emitFreeIfRC(fc.argLocal[j])
+		}
+	}
+
+	fc.c.u64Const(JSException)
+	fc.c.op(opReturn)
+	fc.c.end()
+}
+
+func (fc *funcCompiler) emitBodyAndEpilogue() {
+	fc.c.block(tVoid)
+	fc.pushFrame(ctrlReturn, -1)
+
+	fc.c.block(tVoid)
+	fc.pushFrame(ctrlUnwind, -1)
+
+	if fc.cfg.reducible {
+		fc.emitStructuredTree(0)
+	} else {
+		fc.emitDispatcher()
+	}
+
+	// Fallback if control reaches end of body without explicit terminator.
+	fc.c.u64Const(JSUndefined)
+	fc.c.localSet(fc.retVal)
+	fc.c.i32Const(0)
+	fc.c.localSet(fc.errDepth)
+	fc.c.br(fc.frameDepth(ctrlReturn, -1))
+
+	fc.popFrame()
+	fc.c.end() // $unwind_fn
+
+	fc.emitStackWaterfall()
+	fc.emitFreeVarsAndArgs()
+	fc.c.u64Const(JSException)
+	fc.c.op(opReturn)
+
+	fc.popFrame()
+	fc.c.end() // $return_epilogue
+
+	fc.emitStackWaterfall()
+	fc.emitFreeVarsAndArgs()
+	fc.c.localGet(fc.retVal)
+}
+
+// emitStackWaterfall frees stackSlot[errDepth-1 .. 0] once per epilogue with
+// zero hot-path overhead.
+func (fc *funcCompiler) emitStackWaterfall() {
+	maxS := fc.cfg.maxStack
+	if maxS == 0 {
+		return
+	}
+
+	// Nest maxS+1 blocks: block d0 { block d1 { ... block dN { br_table } ... } free(s0) }
+	// Branching to label (maxS - k) jumps to the end of block dk, falling through
+	// to free stackSlot[k-1], stackSlot[k-2], ..., stackSlot[0].
+	for range maxS + 1 {
+		fc.c.block(tVoid)
+	}
+
+	targets := make([]uint32, maxS+1)
+	for k := 0; k <= maxS; k++ {
+		targets[k] = uint32(maxS - k)
+	}
+
+	fc.c.localGet(fc.errDepth)
+	fc.c.brTable(targets, targets[0])
+
+	for k := maxS; k >= 1; k-- {
+		fc.c.end()
+		fc.emitFreeIfRC(fc.stackSlot[k-1])
+	}
+
+	fc.c.end()
+}
+
+func (fc *funcCompiler) emitFreeVarsAndArgs() {
+	for i := range fc.fn.VarCount {
+		if _, isCap := fc.locVarRef[i]; !isCap {
+			fc.emitFreeIfRC(fc.varLocal[i])
+		}
+	}
+
+	for i := range fc.fn.ArgCount {
+		if _, isCap := fc.argVarRef[i]; !isCap {
+			fc.emitFreeIfRC(fc.argLocal[i])
+		}
+	}
+}
+
+func (fc *funcCompiler) pushFrame(kind ctrlKind, block int) {
+	fc.frames = append(fc.frames, ctrlFrame{kind: kind, block: block})
+}
+
+func (fc *funcCompiler) popFrame() {
+	fc.frames = fc.frames[:len(fc.frames)-1]
+}
+
+func (fc *funcCompiler) frameDepth(kind ctrlKind, block int) uint32 {
+	for i, fr := range slices.Backward(fc.frames) {
+		if fr.kind == kind && fr.block == block {
+			return uint32(len(fc.frames) - 1 - i)
+		}
+	}
+
+	panic(fmt.Sprintf("baseline: internal error: missing enclosing frame kind=%d block=%d", kind, block))
+}
+
+// emitStructuredTree lowers a reducible CFG using Ramsey's Beyond Relooper.
+func (fc *funcCompiler) emitStructuredTree(x int) {
+	b := fc.cfg.blocks[x]
+	if !b.header {
+		fc.emitStructuredNodeWithin(x, b.mergeKids)
+
+		return
+	}
+
+	fc.c.loop(tVoid)
+	fc.pushFrame(ctrlLoop, x)
+
+	fc.emitStructuredNodeWithin(x, b.mergeKids)
+
+	fc.popFrame()
+	fc.c.end()
+}
+
+func (fc *funcCompiler) emitStructuredNodeWithin(x int, ys []int) {
+	if len(ys) > 0 {
+		y := ys[0]
+
+		fc.c.block(tVoid)
+		fc.pushFrame(ctrlBlock, y)
+
+		fc.emitStructuredNodeWithin(x, ys[1:])
+
+		fc.popFrame()
+		fc.c.end()
+
+		fc.emitStructuredTree(y)
+
+		return
+	}
+
+	fc.emitBlockBody(fc.cfg.blocks[x], true)
+}
+
+// emitDispatcher lowers an irreducible CFG (or backward catch edge) using a
+// single dispatch loop with a br_table over basic block IDs.
+func (fc *funcCompiler) emitDispatcher() {
+	n := len(fc.cfg.blocks)
+	fc.c.i32Const(0)
+	fc.c.localSet(fc.dispPC)
+
+	fc.c.loop(tVoid)
+	fc.pushFrame(ctrlDispatchLoop, -1)
+
+	for range n {
+		fc.c.block(tVoid)
+	}
+
+	targets := make([]uint32, n)
+	for i := range n {
+		targets[i] = uint32(i)
+	}
+
+	fc.c.localGet(fc.dispPC)
+	fc.c.brTable(targets, 0)
+
+	for i := range n {
+		fc.c.end()
+		fc.emitBlockBody(fc.cfg.blocks[i], false)
+	}
+
+	fc.popFrame()
+	fc.c.end()
+}
+
+// emitBlockBody emits all instructions and the outgoing transfer of block b.
+func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
+	for i := b.start; i < b.end; i++ {
+		ci := &fc.cfg.insts[i]
+		fc.curPC = ci.inst.PC
+
+		if i == b.end-1 {
+			switch ci.inst.Op {
+			case qjsbc.OpGoto:
+				fc.emitTransfer(b, b.succs[0], ci.afterDepth, ci.catches, structured)
+
+				return
+			case qjsbc.OpIfFalse, qjsbc.OpIfTrue:
+				fc.emitCondBranch(b, ci, structured)
+
+				return
+			}
+		}
+
+		fc.emitInst(ci)
+	}
+
+	// Implicit fallthrough to b.succs[0] if not terminated.
+	if len(b.succs) == 1 {
+		last := &fc.cfg.insts[b.end-1]
+		if !isTerminatorOp(last.inst.Op) {
+			fc.emitTransfer(b, b.succs[0], last.afterDepth, b.succs[0].entryCatches, structured)
+		}
+	}
+}
+
+// emitTransfer emits an unconditional edge from b to target, inserting a
+// loop-backedge interrupt poll whenever target.id <= b.id.
+func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []catchFrame, structured bool) {
+	if target.id <= b.id {
+		fc.emitInterruptCheck(depth, catches)
+	}
+
+	if !structured {
+		fc.c.i32Const(int32(target.id))
+		fc.c.localSet(fc.dispPC)
+		fc.c.br(fc.frameDepth(ctrlDispatchLoop, -1))
+
+		return
+	}
+
+	switch {
+	case target.id <= b.id:
+		fc.c.br(fc.frameDepth(ctrlLoop, target.id))
+	case target.fwdPreds >= 2 || target.isCatchEntry:
+		fc.c.br(fc.frameDepth(ctrlBlock, target.id))
+	default:
+		fc.emitStructuredTree(target.id)
+	}
+}
+
+// emitCondBranch lowers OpIfTrue / OpIfFalse with inline truthiness fast path
+// and backedge interrupt check on any backward edge.
+func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool) {
+	taken := b.succs[0]
+	fall := b.succs[1]
+
+	// Pop condition into tmpA and compute boolean (0 or 1) onto Wasm stack.
+	condSlot := fc.stackSlot[ci.depth-1]
+	fc.emitToBoolConsuming(condSlot)
+
+	if ci.inst.Op == qjsbc.OpIfFalse {
+		fc.c.op(opI32Eqz)
+	}
+
+	// Check if taken is a bare br with no backedge interrupt check.
+	if structured && taken.id > b.id && (taken.fwdPreds >= 2 || taken.isCatchEntry) {
+		fc.c.brIf(fc.frameDepth(ctrlBlock, taken.id))
+		fc.emitTransfer(b, fall, ci.afterDepth, ci.catches, structured)
+
+		return
+	}
+
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitTransfer(b, taken, ci.afterDepth, ci.catches, structured)
+	fc.popFrame()
+	fc.c.end()
+
+	fc.emitTransfer(b, fall, ci.afterDepth, ci.catches, structured)
+}
+
+// emitInterruptCheck emits the inline *ctx->interrupt_counter decrement and
+// slow qjs_rt_poll_interrupt call on loop backedges.
+func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
+	if fc.opt.DisableInterrupts {
+		return
+	}
+
+	fc.mod.needMemory = true
+	fc.mod.useRT(rtPollInterrupt)
+
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(paramCtx)
+	fc.c.mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(0)
+	fc.c.op(opI32LeS)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitUpdateCurPC()
+	fc.c.localGet(paramCtx)
+	fc.c.callRT(rtPollInterrupt)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitOnException(depth, catches)
+	fc.popFrame()
+	fc.c.end()
+	fc.popFrame()
+	fc.c.end()
+}
+
+// emitUpdateCurPC writes b->byte_code_buf + fc.curPC + 1 to sf->cur_pc so that
+// Error.stack backtraces report exact line:col matching QuickJS's interpreter.
+// Only emitted right before JS calls and slow-path helpers (zero fast-path cost).
+func (fc *funcCompiler) emitUpdateCurPC() {
+	if !fc.needStackFrame || fc.curPC < 0 {
+		return
+	}
+
+	fc.mod.needMemory = true
+	fc.c.localGet(fc.fnStackFrame)
+	fc.c.localGet(fc.fnBCBuf)
+	fc.c.i32Const(int32(fc.curPC + 1))
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Store, 2, fc.abi.OffStackFrameCurPC)
+}
+
+// emitOnException unwinds live stack slots [0..unwindDepth) through any active
+// iterator-close markers and delivers a catchable exception to the innermost
+// catch handler, or exits via $unwind_fn for uncaught/uncatchable errors.
+func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
+	if len(catches) == 0 {
+		fc.c.i32Const(int32(unwindDepth))
+		fc.c.localSet(fc.errDepth)
+		fc.c.br(fc.frameDepth(ctrlUnwind, -1))
+
+		return
+	}
+
+	curDepth := unwindDepth
+
+	for _, fr := range slices.Backward(catches) {
+		// Free operand stack temporaries strictly above fr.slot.
+		for s := curDepth - 1; s > fr.slot; s-- {
+			fc.emitFreeIfRC(fc.stackSlot[s])
+		}
+
+		if fr.isIter {
+			// Close for..of iterator with throw flag (1): free next, close+free iter.
+			fc.emitFreeIfRC(fc.stackSlot[fr.slot-1])
+			fc.mod.useRT(rtIteratorClose)
+			fc.c.localGet(paramCtx)
+			fc.c.localGet(fc.stackSlot[fr.slot-2])
+			fc.c.i32Const(1)
+			fc.c.callRT(rtIteratorClose)
+			fc.c.op(opDrop)
+
+			curDepth = fr.slot - 2
+
+			continue
+		}
+
+		// Real catch handler: attempt to catch exception (returns JS_EXCEPTION if uncatchable).
+		fc.mod.useRT(rtCatchException)
+		fc.c.localGet(paramCtx)
+		fc.c.callRT(rtCatchException)
+		fc.c.localTee(fc.tmpRes)
+		fc.c.u64Const(JSException)
+		fc.c.op(opI64Eq)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+		// Uncatchable exception (interrupt/OOM/stack overflow): unwind remaining slots below fr.slot.
+		fc.c.i32Const(int32(fr.slot))
+		fc.c.localSet(fc.errDepth)
+		fc.c.br(fc.frameDepth(ctrlUnwind, -1))
+		fc.popFrame()
+		fc.c.end()
+
+		// Catchable exception: place caught value in stackSlot[fr.slot] and jump to handler.
+		fc.c.localGet(fc.tmpRes)
+		fc.c.localSet(fc.stackSlot[fr.slot])
+
+		if fc.cfg.reducible {
+			fc.c.br(fc.frameDepth(ctrlBlock, fr.targetBlk))
+		} else {
+			fc.c.i32Const(int32(fr.targetBlk))
+			fc.c.localSet(fc.dispPC)
+			fc.c.br(fc.frameDepth(ctrlDispatchLoop, -1))
+		}
+
+		return
+	}
+
+	// Only iterator frames existed; unwind remaining stack below the outermost iterator.
+	fc.c.i32Const(int32(curDepth))
+	fc.c.localSet(fc.errDepth)
+	fc.c.br(fc.frameDepth(ctrlUnwind, -1))
+}
+
+// emitCheckException checks if resLocal == JS_EXCEPTION and triggers
+// emitOnException(unwindDepth, catches).
+func (fc *funcCompiler) emitCheckException(resLocal uint32, unwindDepth int, catches []catchFrame) {
+	fc.c.localGet(resLocal)
+	fc.c.u64Const(JSException)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitOnException(unwindDepth, catches)
+	fc.popFrame()
+	fc.c.end()
+}
+
+// emitCheckStatus checks if the i32 status on top of the Wasm stack is < 0
+// and triggers emitOnException(unwindDepth, catches).
+func (fc *funcCompiler) emitCheckStatus(unwindDepth int, catches []catchFrame) {
+	fc.c.i32Const(0)
+	fc.c.op(opI32LtS)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitOnException(unwindDepth, catches)
+	fc.popFrame()
+	fc.c.end()
+}
+
+// emitLoadAtom pushes the live runtime JSAtom (i32) for ci onto the Wasm stack.
+// Predefined and integer atoms are emitted as constants; file-local atoms are
+// loaded directly from b->byte_code_buf + ci.inst.PC + 1 so generated Wasm
+// stays runtime-independent and cacheable.
+func (fc *funcCompiler) emitLoadAtom(ci *cfgInst) {
+	a := ci.inst.Atom
+	if a < qjsbc.FirstLocalAtom || a&qjsbc.AtomTagInt != 0 {
+		fc.c.i32Const(int32(uint32(a)))
+
+		return
+	}
+
+	fc.mod.needMemory = true
+	fc.c.localGet(fc.fnBCBuf)
+	fc.c.mem(opI32Load, 0, uint32(ci.inst.PC+1))
+}
+
+// emitAllocTempSP allocates nSlots * 8 bytes (16-byte aligned) on QuickJS's
+// linear-memory C stack (__stack_pointer), saving the previous SP in fc.savedSP
+// and storing the buffer base address in fc.tmpPtr.
+func (fc *funcCompiler) emitAllocTempSP(nSlots int) {
+	fc.mod.needSP = true
+	fc.mod.needMemory = true
+
+	bytes := ((nSlots*8 + 15) &^ 15)
+	if bytes == 0 {
+		bytes = 16
+	}
+
+	fc.c.globalGet(0) // imported __stack_pointer is global 0
+	fc.c.localTee(fc.savedSP)
+	fc.c.i32Const(int32(bytes))
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.globalSet(0)
+}
+
+// emitRestoreTempSP restores __stack_pointer from fc.savedSP immediately after
+// a runtime call returns (before any exception branch).
+func (fc *funcCompiler) emitRestoreTempSP() {
+	fc.c.localGet(fc.savedSP)
+	fc.c.globalSet(0)
+}

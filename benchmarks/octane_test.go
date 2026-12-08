@@ -7,6 +7,7 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
 )
 
 // Official Octane 2.0 core benchmark scripts from https://github.com/chromium/octane
@@ -103,6 +104,51 @@ func BenchmarkOctane(b *testing.B) {
 					b.Fatal(err)
 				}
 				v.Free()
+
+				run, err := rt.Get("run")
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(run.Free)
+
+				tearDown, err := rt.Get("tearDown")
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() {
+					v, err := tearDown.Call(ctx, nil)
+					if err != nil {
+						b.Errorf("tearDown: %v", err)
+					} else {
+						v.Free()
+					}
+					tearDown.Free()
+				})
+
+				for b.Loop() {
+					v, err := run.Call(ctx, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					v.Free()
+				}
+			})
+
+			b.Run("qngg-aot", func(b *testing.B) {
+				rt, err := qngg.New(qngg.Config{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() { rt.Close() })
+
+				v, binding, err := aot.EvalBaseline(ctx, rt, suite.name+".js", src, aot.BaselineConfig{
+					NonStrict: true,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				v.Free()
+				b.Cleanup(func() { _ = binding.Close() })
 
 				run, err := rt.Get("run")
 				if err != nil {

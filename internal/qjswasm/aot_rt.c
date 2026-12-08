@@ -25,28 +25,39 @@ typedef JSValue (*JSAOTFunc)(
 /* Fixed 16-byte per-site inline cache slot (populated in Phase 3). */
 #define QJS_AOT_PROP_IC_SIZE 16u
 
+/* Saved/restored on the C stack around each AOT dispatch for new.target / super(). */
+static JSValue aot_cur_new_target = JS_UNDEFINED;
+
 /* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect. */
 static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
-                                JSValueConst this_obj, int argc,
-                                JSValueConst *argv, int flags)
+                                JSValueConst this_obj, JSValueConst new_target,
+                                int argc, JSValueConst *argv, int flags)
 {
     JSContext *ctx = b->realm;
     JSRuntime *rt = ctx->rt;
     JSStackFrame sf;
-    JSValue ret;
+    JSValue prev_nt, ret;
+    JSVarRef **vr = NULL;
+    uint16_t vr_count = b->var_ref_count;
+    size_t alloca_size = sizeof(JSVarRef *) * vr_count;
 
-    if (js_check_stack_overflow(rt, 0))
+    if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(ctx);
+
+    if (unlikely(vr_count > 0)) {
+        vr = (JSVarRef **)alloca(alloca_size);
+        memset(vr, 0, alloca_size);
+    }
 
     sf.prev_frame = rt->current_stack_frame;
     sf.cur_func = unsafe_unconst(func_obj);
     sf.arg_buf = (JSValue *)argv;
     sf.var_buf = NULL;
-    sf.var_refs = NULL;
+    sf.var_refs = vr;
     sf.cur_pc = (b->byte_code_buf && b->byte_code_len > 0)
                     ? b->byte_code_buf + 1
                     : NULL;
-    sf.var_ref_count = 0;
+    sf.var_ref_count = vr_count;
     sf.arg_count = (uint16_t)argc;
     sf.is_strict_mode = b->is_strict_mode;
     sf.is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
@@ -54,14 +65,25 @@ static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
     sf.cur_gc_obj = NULL;
     rt->current_stack_frame = &sf;
 
+    prev_nt = aot_cur_new_target;
+    aot_cur_new_target = unsafe_unconst(new_target);
+
     ret = ((JSAOTFunc)(uintptr_t)b->aot_slot)(
         ctx, func_obj, this_obj, argc, argv, b->aot_ic);
+
+    aot_cur_new_target = prev_nt;
 
     if (unlikely(JS_IsException(ret))) {
         if (needs_backtrace(rt->current_exception) ||
             JS_IsUndefined(ctx->error_back_trace)) {
             build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                             NULL, 0, 0, 0);
+        }
+    }
+    if (unlikely(vr_count > 0)) {
+        for (uint16_t i = 0; i < vr_count; i++) {
+            if (vr[i])
+                free_var_ref(rt, vr[i]);
         }
     }
     rt->current_stack_frame = sf.prev_frame;
@@ -159,7 +181,11 @@ enum {
     QJS_ABI_CLASS_FLOAT32_ARRAY    = 75,
     QJS_ABI_CLASS_FLOAT64_ARRAY    = 76,
 
-    QJS_ABI_NUM_FIELDS             = 77
+    /* Phase 1 stack-frame PC tracking for exact Error.stack line:col */
+    QJS_ABI_RT_OFF_CUR_STACK_FRAME = 77,
+    QJS_ABI_SF_OFF_CUR_PC          = 78,
+
+    QJS_ABI_NUM_FIELDS             = 79
 };
 
 static void qjs_find_set_bit(const void *buf, size_t len,
@@ -308,6 +334,9 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_CLASS_FLOAT32_ARRAY]    = (uint32_t)JS_CLASS_FLOAT32_ARRAY;
     f[QJS_ABI_CLASS_FLOAT64_ARRAY]    = (uint32_t)JS_CLASS_FLOAT64_ARRAY;
 
+    f[QJS_ABI_RT_OFF_CUR_STACK_FRAME] = (uint32_t)offsetof(JSRuntime, current_stack_frame);
+    f[QJS_ABI_SF_OFF_CUR_PC]          = (uint32_t)offsetof(JSStackFrame, cur_pc);
+
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;
     f[QJS_ABI_HASH_HI] = (uint32_t)(h >> 32);
@@ -406,6 +435,71 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
         }
     }
     return count;
+}
+
+static bool qjs_slot_in_list(uint32_t target, const uint32_t *slots,
+                             uint32_t count, bool sorted)
+{
+    if (sorted) {
+        uint32_t lo = 0, hi = count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            uint32_t v = slots[mid];
+            if (v == target)
+                return true;
+            if (v < target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (slots[i] == target)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Safely unbinds every live JSFunctionBytecode whose aot_slot matches any
+ * element in slots[0..count-1], avoiding raw JSFunctionBytecode* dereferences
+ * after GC.
+ */
+QJS_AOT_EXPORT uint32_t QJS_UnbindSlots(JSContext *ctx, const uint32_t *slots,
+                                        uint32_t count)
+{
+    if (!slots || count == 0)
+        return 0;
+
+    bool sorted = true;
+    for (uint32_t i = 1; i < count; i++) {
+        if (slots[i] < slots[i - 1]) {
+            sorted = false;
+            break;
+        }
+    }
+
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el;
+    uint32_t unbound = 0;
+
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            JSFunctionBytecode *b = (JSFunctionBytecode *)p;
+            if (b->aot_slot != 0 &&
+                qjs_slot_in_list(b->aot_slot, slots, count, sorted)) {
+                b->aot_slot = 0;
+                if (b->aot_ic) {
+                    js_free_rt(rt, b->aot_ic);
+                    b->aot_ic = NULL;
+                }
+                unbound++;
+            }
+        }
+    }
+    return unbound;
 }
 
 QJS_AOT_EXPORT uint32_t QJS_CountActiveAOT(JSContext *ctx)
@@ -547,4 +641,1114 @@ QJS_AOT_EXPORT JSValue qjs_rt_catch_exception(JSContext *ctx)
     JS_FreeValueRT(rt, ctx->error_back_trace);
     ctx->error_back_trace = JS_UNDEFINED;
     return exc;
+}
+
+/* --- Phase 1 qjs_rt_* slow-path exports --- */
+
+/* Errors */
+
+QJS_AOT_EXPORT JSValue qjs_rt_throw_error(JSContext *ctx, uint32_t atom,
+                                          int32_t code)
+{
+    switch (code) {
+    case JS_THROW_VAR_RO:
+        JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, (JSAtom)atom);
+        break;
+    case JS_THROW_VAR_REDECL:
+        JS_ThrowSyntaxErrorVarRedeclaration(ctx, (JSAtom)atom);
+        break;
+    case JS_THROW_VAR_UNINITIALIZED:
+        JS_ThrowReferenceErrorUninitialized(ctx, (JSAtom)atom);
+        break;
+    case JS_THROW_ERROR_DELETE_SUPER:
+        JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
+        break;
+    case JS_THROW_ERROR_ITERATOR_THROW:
+        JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+        break;
+    case 5:
+    case 6:
+        {
+            JSStackFrame *sf = ctx->rt->current_stack_frame;
+            JSFunctionBytecode *b = sf ? JS_GetFunctionBytecode(sf->cur_func) : NULL;
+            if (b) {
+                JS_ThrowReferenceErrorUninitialized2(ctx, b, (int)atom, code == 6);
+            } else {
+                JS_ThrowReferenceErrorUninitialized(ctx, JS_ATOM_NULL);
+            }
+        }
+        break;
+    case 7:
+        JS_ThrowReferenceError(ctx, "'this' can be initialized only once");
+        break;
+    case 8:
+        JS_ThrowTypeError(ctx, "derived class constructor must return an object or undefined");
+        break;
+    case 9:
+        JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+        break;
+    case 10:
+        JS_ThrowTypeError(ctx, "value has no property");
+        break;
+    case 11:
+        JS_ThrowTypeErrorNotAnObject(ctx);
+        break;
+    default:
+        JS_ThrowInternalError(ctx, "invalid throw var type %d", code);
+        break;
+    }
+    return JS_EXCEPTION;
+}
+
+/* Arithmetic / Bitwise / Comparison / Coercion (all JSValue inputs consumed) */
+
+QJS_AOT_EXPORT JSValue qjs_rt_binary_arith(JSContext *ctx, int32_t op,
+                                           JSValue a, JSValue b)
+{
+    switch (op) {
+    case OP_sub:
+    case OP_mul:
+    case OP_div:
+    case OP_mod:
+    case OP_pow:
+        {
+            JSValue sp[2] = { a, b };
+            if (js_binary_arith_slow(ctx, sp + 2, (OPCodeEnum)op) < 0)
+                return JS_EXCEPTION;
+            return sp[0];
+        }
+    default:
+        JS_FreeValue(ctx, a);
+        JS_FreeValue(ctx, b);
+        return JS_ThrowInternalError(ctx, "invalid binary arith op %d", op);
+    }
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_binary_bit(JSContext *ctx, int32_t op,
+                                         JSValue a, JSValue b)
+{
+    JSValue sp[2] = { a, b };
+    int ret;
+    switch (op) {
+    case OP_shr:
+        ret = js_shr_slow(ctx, sp + 2);
+        break;
+    case OP_shl:
+    case OP_sar:
+    case OP_and:
+    case OP_or:
+    case OP_xor:
+        ret = js_binary_logic_slow(ctx, sp + 2, (OPCodeEnum)op);
+        break;
+    default:
+        JS_FreeValue(ctx, a);
+        JS_FreeValue(ctx, b);
+        return JS_ThrowInternalError(ctx, "invalid binary bit op %d", op);
+    }
+    if (ret < 0)
+        return JS_EXCEPTION;
+    return sp[0];
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_unary(JSContext *ctx, int32_t op, JSValue a)
+{
+    JSValue sp[1] = { a };
+    int ret;
+    switch (op) {
+    case OP_not:
+        ret = js_not_slow(ctx, sp + 1);
+        break;
+    case OP_neg:
+    case OP_plus:
+    case OP_inc:
+    case OP_dec:
+        ret = js_unary_arith_slow(ctx, sp + 1, (OPCodeEnum)op);
+        break;
+    default:
+        JS_FreeValue(ctx, a);
+        return JS_ThrowInternalError(ctx, "invalid unary op %d", op);
+    }
+    if (ret < 0)
+        return JS_EXCEPTION;
+    return sp[0];
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_post_inc(JSContext *ctx, int32_t op, JSValue a,
+                                       uint32_t out_old)
+{
+    if (unlikely(op != OP_post_inc && op != OP_post_dec)) {
+        JS_FreeValue(ctx, a);
+        return JS_ThrowInternalError(ctx, "invalid post_inc op %d", op);
+    }
+    JSValue sp[2] = { a, JS_UNDEFINED };
+    if (js_post_inc_slow(ctx, sp + 1, (OPCodeEnum)op) < 0) {
+        JS_FreeValue(ctx, sp[0]);
+        return JS_EXCEPTION;
+    }
+    *(JSValue *)(uintptr_t)out_old = sp[0];
+    return sp[1];
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_cmp(JSContext *ctx, int32_t op,
+                                  JSValue a, JSValue b)
+{
+    JSValue sp[2] = { a, b };
+    int ret;
+    switch (op) {
+    case OP_lt:
+    case OP_lte:
+    case OP_gt:
+    case OP_gte:
+        ret = js_relational_slow(ctx, sp + 2, (OPCodeEnum)op);
+        return ret < 0 ? JS_EXCEPTION : sp[0];
+    case OP_eq:
+        ret = js_eq_slow(ctx, sp + 2, false);
+        return ret < 0 ? JS_EXCEPTION : sp[0];
+    case OP_neq:
+        ret = js_eq_slow(ctx, sp + 2, true);
+        return ret < 0 ? JS_EXCEPTION : sp[0];
+    case OP_strict_eq:
+        js_strict_eq_slow(ctx, sp + 2, false);
+        return sp[0];
+    case OP_strict_neq:
+        js_strict_eq_slow(ctx, sp + 2, true);
+        return sp[0];
+    case OP_in:
+        ret = js_operator_in(ctx, sp + 2);
+        if (ret < 0) {
+            JS_FreeValue(ctx, a);
+            JS_FreeValue(ctx, b);
+            return JS_EXCEPTION;
+        }
+        return sp[0];
+    case OP_private_in:
+        ret = js_operator_private_in(ctx, sp + 2);
+        if (ret < 0) {
+            JS_FreeValue(ctx, a);
+            JS_FreeValue(ctx, b);
+            return JS_EXCEPTION;
+        }
+        return sp[0];
+    case OP_instanceof:
+        ret = js_operator_instanceof(ctx, sp + 2);
+        if (ret < 0) {
+            JS_FreeValue(ctx, a);
+            JS_FreeValue(ctx, b);
+            return JS_EXCEPTION;
+        }
+        return sp[0];
+    default:
+        JS_FreeValue(ctx, a);
+        JS_FreeValue(ctx, b);
+        return JS_ThrowInternalError(ctx, "invalid cmp op %d", op);
+    }
+}
+
+QJS_AOT_EXPORT int32_t qjs_rt_to_bool(JSContext *ctx, JSValue v)
+{
+    return JS_ToBoolFree(ctx, v) ? 1 : 0;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_typeof(JSContext *ctx, JSValue v)
+{
+    JSAtom atom = js_operator_typeof(ctx, v);
+    JS_FreeValue(ctx, v);
+    return JS_AtomToString(ctx, atom);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_typeof_is(JSContext *ctx, JSValue v,
+                                        int32_t is_func)
+{
+    JSAtom atom = js_operator_typeof(ctx, v);
+    JS_FreeValue(ctx, v);
+    JSAtom target = is_func ? JS_ATOM_function : JS_ATOM_undefined;
+    return js_bool(atom == target);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_to_object(JSContext *ctx, JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+        return v;
+    JSValue ret = JS_ToObject(ctx, v);
+    JS_FreeValue(ctx, v);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_to_propkey(JSContext *ctx, JSValue v)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_INT:
+    case JS_TAG_STRING:
+    case JS_TAG_SYMBOL:
+        return v;
+    default:
+        {
+            JSValue ret = JS_ToPropertyKey(ctx, v);
+            JS_FreeValue(ctx, v);
+            return ret;
+        }
+    }
+}
+
+/* Fields / Arrays / Globals / Refs */
+
+/* Borrows obj. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
+                                           JSAtom atom, uint32_t ic)
+{
+    (void)ic;
+    JSValueConst orig_obj = obj;
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        for (;;) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    break;
+                return js_dup(pr->u.value);
+            }
+            if (unlikely(p->is_exotic)) {
+                obj = JS_MKPTR(JS_TAG_OBJECT, p);
+                break;
+            }
+            p = p->shape->proto;
+            if (!p)
+                return JS_UNDEFINED;
+        }
+    }
+    return JS_GetPropertyInternal(ctx, obj, atom, orig_obj, false);
+}
+
+/* Consumes obj and val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
+                                           JSAtom atom, JSValue val,
+                                           uint32_t ic)
+{
+    (void)ic;
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, atom);
+        if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                         JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
+            set_value(ctx, &pr->u.value, val);
+            JS_FreeValue(ctx, obj);
+            return 0;
+        }
+    }
+    int ret = JS_SetPropertyInternal2(ctx, obj, atom, val, obj,
+                                      JS_PROP_THROW_STRICT);
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj, consumes key. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_array_el(JSContext *ctx, JSValueConst obj,
+                                           JSValue key)
+{
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
+               JS_VALUE_GET_TAG(key) == JS_TAG_INT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        uint32_t idx = (uint32_t)JS_VALUE_GET_INT(key);
+        JSValue val;
+        if (likely(p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count))
+            return js_dup(p->u.array.u.values[idx]);
+        if (js_get_fast_array_element(ctx, p, idx, &val))
+            return val;
+    }
+    return JS_GetPropertyValue(ctx, obj, key);
+}
+
+/* Consumes obj, key, val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_array_el(JSContext *ctx, JSValue obj,
+                                           JSValue key, JSValue val)
+{
+    if (likely(JS_VALUE_GET_TAG(key) == JS_TAG_INT &&
+               JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        uint32_t idx = (uint32_t)JS_VALUE_GET_INT(key);
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (likely(p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count)) {
+            set_value(ctx, &p->u.array.u.values[idx], val);
+            JS_FreeValue(ctx, obj);
+            return 0;
+        }
+    }
+    int ret = JS_SetPropertyValue(ctx, obj, key, val, JS_PROP_THROW_STRICT);
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj, consumes val. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_field(JSContext *ctx, JSValueConst obj,
+                                           JSAtom atom, JSValue val)
+{
+    int ret = JS_DefinePropertyValue(ctx, obj, atom, val,
+                                     JS_PROP_C_W_E | JS_PROP_THROW);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj and key, consumes val. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_array_el(JSContext *ctx, JSValueConst obj,
+                                              JSValueConst key, JSValue val)
+{
+    int ret = JS_DefinePropertyValueValue(ctx, obj, js_dup(key), val,
+                                          JS_PROP_C_W_E | JS_PROP_THROW);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consumes obj and prop. */
+QJS_AOT_EXPORT JSValue qjs_rt_delete(JSContext *ctx, JSValue obj, JSValue prop)
+{
+    JSValue sp[2] = { obj, prop };
+    if (js_operator_delete(ctx, sp + 2) < 0) {
+        JS_FreeValue(ctx, obj);
+        JS_FreeValue(ctx, prop);
+        return JS_EXCEPTION;
+    }
+    return sp[0];
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_delete_var(JSContext *ctx, JSAtom atom)
+{
+    int ret = JS_DeleteGlobalVar(ctx, atom);
+    if (unlikely(ret < 0))
+        return JS_EXCEPTION;
+    return js_bool(ret);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,
+                                      int32_t undef_ok)
+{
+    return JS_GetGlobalVar(ctx, atom, undef_ok ? false : true);
+}
+
+/* Consumes val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_var(JSContext *ctx, JSAtom atom, JSValue val,
+                                      int32_t is_init)
+{
+    int ret = JS_SetGlobalVar(ctx, atom, val, is_init ? 1 : 0);
+    return ret < 0 ? -1 : 0;
+}
+
+QJS_AOT_EXPORT int32_t qjs_rt_define_var(JSContext *ctx, JSAtom atom,
+                                         int32_t flags, int32_t check_only)
+{
+    int ret = check_only ? JS_CheckDefineGlobalVar(ctx, atom, flags)
+                         : JS_DefineGlobalVar(ctx, atom, flags);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consumes val. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_func(JSContext *ctx, JSAtom atom,
+                                          JSValue val, int32_t flags)
+{
+    int ret = JS_DefineGlobalFunction(ctx, atom, val, flags);
+    JS_FreeValue(ctx, val);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj and prop. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_ref_value(JSContext *ctx, JSValueConst obj,
+                                            JSValueConst prop)
+{
+    if (unlikely(JS_IsUndefined(obj))) {
+        JSAtom atom = JS_ValueToAtom(ctx, prop);
+        if (atom != JS_ATOM_NULL) {
+            JS_ThrowReferenceErrorNotDefined(ctx, atom);
+            JS_FreeAtom(ctx, atom);
+        }
+        return JS_EXCEPTION;
+    }
+    return JS_GetPropertyValue(ctx, obj, js_dup(prop));
+}
+
+/* Consumes obj, prop, val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_ref_value(JSContext *ctx, JSValue obj,
+                                            JSValue prop, JSValue val)
+{
+    int flags = JS_PROP_THROW_STRICT;
+    if (unlikely(JS_IsUndefined(obj))) {
+        if (is_strict_mode(ctx)) {
+            JSAtom atom = JS_ValueToAtom(ctx, prop);
+            if (atom != JS_ATOM_NULL) {
+                JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                JS_FreeAtom(ctx, atom);
+            }
+            JS_FreeValue(ctx, prop);
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+        obj = js_dup(ctx->global_obj);
+    } else if (is_strict_mode(ctx)) {
+        flags |= JS_PROP_NO_ADD;
+    }
+    int ret = JS_SetPropertyValue(ctx, obj, prop, val, flags);
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_make_var_ref(JSContext *ctx, JSAtom atom,
+                                           uint32_t out_prop)
+{
+    JSValue sp[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    if (JS_GetGlobalVarRef(ctx, atom, sp) < 0)
+        return JS_EXCEPTION;
+    *(JSValue *)(uintptr_t)out_prop = sp[1];
+    return sp[0];
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_make_local_ref(JSContext *ctx, int32_t kind,
+                                             JSAtom atom, int32_t idx,
+                                             uint32_t out_prop)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    if (unlikely(!sf))
+        return JS_ThrowInternalError(ctx, "missing stack frame for local ref");
+    JSObject *fn_obj = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSVarRef *var_ref;
+
+    JSValue obj = JS_NewObjectProto(ctx, JS_NULL);
+    if (unlikely(JS_IsException(obj)))
+        return JS_EXCEPTION;
+
+    if (kind == 2) {
+        var_ref = fn_obj->u.func.var_refs[idx];
+        JS_REF_COUNT_INC(var_ref);
+    } else {
+        var_ref = get_var_ref(ctx, sf, idx, kind == 1);
+        if (unlikely(!var_ref)) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+    }
+
+    JSProperty *pr = add_property(ctx, JS_VALUE_GET_OBJ(obj), atom,
+                                  JS_PROP_WRITABLE | JS_PROP_VARREF);
+    if (unlikely(!pr)) {
+        free_var_ref(rt, var_ref);
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    pr->u.var_ref = var_ref;
+
+    JSValue prop = JS_AtomToValue(ctx, atom);
+    if (unlikely(JS_IsException(prop))) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    *(JSValue *)(uintptr_t)out_prop = prop;
+    return obj;
+}
+
+/* Objects / Classes / Literals */
+
+QJS_AOT_EXPORT JSValue qjs_rt_new_object(JSContext *ctx)
+{
+    return JS_NewObject(ctx);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_new_array(JSContext *ctx)
+{
+    return JS_NewArray(ctx);
+}
+
+/* Consumes argv[0..argc-1] on both ok and error. */
+QJS_AOT_EXPORT JSValue qjs_rt_array_from(JSContext *ctx, int32_t argc,
+                                         const JSValue *argv)
+{
+    return JS_NewArrayFrom(ctx, argc, argv);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_atom_to_value(JSContext *ctx, JSAtom atom)
+{
+    return JS_AtomToValue(ctx, atom);
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_private_symbol(JSContext *ctx, JSAtom atom)
+{
+    return JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE);
+}
+
+/* Borrows this_val. */
+QJS_AOT_EXPORT JSValue qjs_rt_push_this(JSContext *ctx, JSValueConst this_val)
+{
+    if (!is_strict_mode(ctx)) {
+        uint32_t tag = JS_VALUE_GET_TAG(this_val);
+        if (likely(tag == JS_TAG_OBJECT))
+            return js_dup(this_val);
+        if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED)
+            return js_dup(ctx->global_obj);
+        return JS_ToObject(ctx, this_val);
+    }
+    return js_dup(this_val);
+}
+
+/* Borrows argv. */
+QJS_AOT_EXPORT JSValue qjs_rt_special_object(JSContext *ctx, int32_t kind,
+                                             int32_t argc,
+                                             JSValueConst *argv)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p = sf ? JS_VALUE_GET_OBJ(sf->cur_func) : NULL;
+    JSFunctionBytecode *b = p ? p->u.func.function_bytecode : NULL;
+
+    switch (kind) {
+    case OP_SPECIAL_OBJECT_ARGUMENTS:
+        return js_build_arguments(ctx, argc, argv);
+    case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
+        if (unlikely(!sf || !b))
+            return JS_ThrowInternalError(ctx, "missing frame for mapped arguments");
+        return js_build_mapped_arguments(ctx, argc, argv, sf,
+                                         min_int(argc, b->arg_count));
+    case OP_SPECIAL_OBJECT_THIS_FUNC:
+        return sf ? js_dup(sf->cur_func) : JS_UNDEFINED;
+    case OP_SPECIAL_OBJECT_NEW_TARGET:
+        return js_dup(aot_cur_new_target);
+    case OP_SPECIAL_OBJECT_HOME_OBJECT:
+        {
+            JSObject *p1 = p ? p->u.func.home_object : NULL;
+            if (unlikely(!p1))
+                return JS_UNDEFINED;
+            return js_dup(JS_MKPTR(JS_TAG_OBJECT, p1));
+        }
+    case OP_SPECIAL_OBJECT_VAR_OBJECT:
+        return JS_NewObjectProto(ctx, JS_NULL);
+    case OP_SPECIAL_OBJECT_IMPORT_META:
+        return js_import_meta(ctx);
+    case OP_SPECIAL_OBJECT_NULL_PROTO:
+        return JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
+    default:
+        return JS_ThrowInternalError(ctx, "invalid special_object kind %d", kind);
+    }
+}
+
+/* Borrows argv. */
+QJS_AOT_EXPORT JSValue qjs_rt_rest(JSContext *ctx, int32_t first,
+                                   int32_t argc, JSValueConst *argv)
+{
+    int i = min_int(first, argc);
+    int n = argc - i;
+    return js_create_array(ctx, n, n > 0 ? &argv[i] : NULL);
+}
+
+/* Consumes pat and bc. */
+QJS_AOT_EXPORT JSValue qjs_rt_regexp(JSContext *ctx, JSValue pat, JSValue bc)
+{
+    return js_regexp_constructor_internal(ctx, JS_UNDEFINED, pat, bc);
+}
+
+/* Borrows obj. */
+QJS_AOT_EXPORT int32_t qjs_rt_set_name(JSContext *ctx, JSValueConst obj,
+                                       JSAtom atom)
+{
+    int ret = JS_DefineObjectName(ctx, obj, atom, JS_PROP_CONFIGURABLE);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows key and obj. */
+QJS_AOT_EXPORT int32_t qjs_rt_set_name_computed(JSContext *ctx,
+                                                JSValueConst key,
+                                                JSValueConst obj)
+{
+    int ret = JS_DefineObjectNameComputed(ctx, obj, key, JS_PROP_CONFIGURABLE);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj, consumes proto. */
+QJS_AOT_EXPORT int32_t qjs_rt_set_proto(JSContext *ctx, JSValueConst obj,
+                                        JSValue proto)
+{
+    int ret = 0;
+    if (JS_IsObject(proto) || JS_IsNull(proto))
+        ret = JS_SetPrototypeInternal(ctx, obj, proto, true);
+    JS_FreeValue(ctx, proto);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows home and fn. */
+QJS_AOT_EXPORT void qjs_rt_set_home_object(JSContext *ctx, JSValueConst home,
+                                           JSValueConst fn)
+{
+    js_method_set_home_object(ctx, unsafe_unconst(fn), unsafe_unconst(home));
+}
+
+static int32_t qjs_rt_define_method_impl(JSContext *ctx, JSValueConst obj,
+                                         JSAtom atom, JSValue fn,
+                                         int32_t op_flags)
+{
+    int flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE |
+                JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
+    if (op_flags & OP_DEFINE_METHOD_ENUMERABLE)
+        flags |= JS_PROP_ENUMERABLE;
+    op_flags &= 3;
+
+    JSValue value = JS_UNDEFINED;
+    JSValue getter = JS_UNDEFINED;
+    JSValue setter = JS_UNDEFINED;
+    if (op_flags == OP_DEFINE_METHOD_METHOD) {
+        value = fn;
+        flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
+    } else if (op_flags == OP_DEFINE_METHOD_GETTER) {
+        getter = fn;
+        flags |= JS_PROP_HAS_GET;
+    } else {
+        setter = fn;
+        flags |= JS_PROP_HAS_SET;
+    }
+
+    int ret = js_method_set_properties(ctx, fn, atom, flags, unsafe_unconst(obj));
+    if (ret >= 0) {
+        ret = JS_DefineProperty(ctx, obj, atom, value, getter, setter, flags);
+    }
+    JS_FreeValue(ctx, fn);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj, consumes fn. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_method(JSContext *ctx, JSValueConst obj,
+                                            JSAtom atom, JSValue fn,
+                                            int32_t op_flags)
+{
+    return qjs_rt_define_method_impl(ctx, obj, atom, fn, op_flags);
+}
+
+/* Borrows obj, consumes key and fn. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_method_computed(JSContext *ctx,
+                                                     JSValueConst obj,
+                                                     JSValue key, JSValue fn,
+                                                     int32_t op_flags)
+{
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    JS_FreeValue(ctx, key);
+    if (unlikely(atom == JS_ATOM_NULL)) {
+        JS_FreeValue(ctx, fn);
+        return -1;
+    }
+    int32_t ret = qjs_rt_define_method_impl(ctx, obj, atom, fn, op_flags);
+    JS_FreeAtom(ctx, atom);
+    return ret;
+}
+
+/* sp_buf = [arr, pos, enumobj]; updates sp_buf[1], consumes sp_buf[2] on ok & err. */
+QJS_AOT_EXPORT int32_t qjs_rt_append(JSContext *ctx, JSValue *sp_buf)
+{
+    int ret = js_append_enumerate(ctx, sp_buf + 3);
+    JS_FreeValue(ctx, sp_buf[2]);
+    sp_buf[2] = JS_UNDEFINED;
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows target, src, excl. */
+QJS_AOT_EXPORT int32_t qjs_rt_copy_data_properties(JSContext *ctx,
+                                                   JSValueConst target,
+                                                   JSValueConst src,
+                                                   JSValueConst excl)
+{
+    int ret = JS_CopyDataProperties(ctx, unsafe_unconst(target),
+                                    unsafe_unconst(src),
+                                    unsafe_unconst(excl), false);
+    return ret < 0 ? -1 : 0;
+}
+
+/*
+ * sp_buf = [name?, parent, bfunc]; runs js_op_define_class at
+ * sp_buf + (is_computed ? 3 : 2), leaving [name?, ctor, proto].
+ * On error parent & bfunc are freed, name is untouched.
+ */
+QJS_AOT_EXPORT int32_t qjs_rt_define_class(JSContext *ctx, JSValue *sp_buf,
+                                           JSAtom atom, int32_t flags,
+                                           int32_t is_computed)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p = sf ? JS_VALUE_GET_OBJ(sf->cur_func) : NULL;
+    JSVarRef **cur_var_refs = p ? p->u.func.var_refs : NULL;
+    JSValue *sp = sp_buf + (is_computed ? 3 : 2);
+    int ret = js_op_define_class(ctx, sp, atom, flags, cur_var_refs, sf,
+                                 is_computed != 0);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consumes val. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_super(JSContext *ctx, JSValue val)
+{
+    JSValue proto = JS_GetPrototype(ctx, val);
+    JS_FreeValue(ctx, val);
+    return proto;
+}
+
+/* Consumes this_v, obj, key. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_super_value(JSContext *ctx, JSValue this_v,
+                                              JSValue obj, JSValue key)
+{
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    JSValue val = JS_EXCEPTION;
+    if (likely(atom != JS_ATOM_NULL)) {
+        val = JS_GetPropertyInternal(ctx, obj, atom, this_v, false);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_FreeValue(ctx, key);
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, this_v);
+    return val;
+}
+
+/* Consumes this_v, obj, key, val. */
+QJS_AOT_EXPORT int32_t qjs_rt_put_super_value(JSContext *ctx, JSValue this_v,
+                                              JSValue obj, JSValue key,
+                                              JSValue val)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT) {
+        JS_ThrowTypeErrorNotAnObject(ctx);
+        JS_FreeValue(ctx, this_v);
+        JS_FreeValue(ctx, obj);
+        JS_FreeValue(ctx, key);
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    if (unlikely(atom == JS_ATOM_NULL)) {
+        JS_FreeValue(ctx, this_v);
+        JS_FreeValue(ctx, obj);
+        JS_FreeValue(ctx, key);
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    int ret = JS_SetPropertyInternal2(ctx, obj, atom, val, this_v,
+                                      JS_PROP_THROW_STRICT);
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, this_v);
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, key);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Consumes obj and sym. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_private_field(JSContext *ctx, JSValue obj,
+                                                JSValue sym)
+{
+    JSValue val = JS_GetPrivateField(ctx, obj, sym);
+    JS_FreeValue(ctx, sym);
+    JS_FreeValue(ctx, obj);
+    return val;
+}
+
+/* Consumes obj, val, sym (note arg order: obj, val, sym). */
+QJS_AOT_EXPORT int32_t qjs_rt_put_private_field(JSContext *ctx, JSValue obj,
+                                                JSValue val, JSValue sym)
+{
+    int ret = JS_SetPrivateField(ctx, obj, sym, val);
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, sym);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj, consumes sym and val. */
+QJS_AOT_EXPORT int32_t qjs_rt_define_private_field(JSContext *ctx,
+                                                   JSValueConst obj,
+                                                   JSValue sym, JSValue val)
+{
+    int ret = JS_DefinePrivateField(ctx, obj, sym, val);
+    JS_FreeValue(ctx, sym);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows obj and brand; returns 0 ok or -1 throwing TypeError. */
+QJS_AOT_EXPORT int32_t qjs_rt_check_brand(JSContext *ctx, JSValueConst obj,
+                                          JSValueConst brand)
+{
+    int ret = JS_CheckBrand(ctx, obj, brand);
+    if (ret < 0)
+        return -1;
+    if (!ret) {
+        JS_ThrowTypeError(ctx, "invalid brand on object");
+        return -1;
+    }
+    return 0;
+}
+
+/* Consumes obj and brand. */
+QJS_AOT_EXPORT int32_t qjs_rt_add_brand(JSContext *ctx, JSValue obj,
+                                        JSValue brand)
+{
+    int ret = JS_AddBrand(ctx, obj, brand);
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, brand);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows func_obj and argv; uses aot_cur_new_target. */
+QJS_AOT_EXPORT JSValue qjs_rt_init_ctor(JSContext *ctx, JSValueConst func_obj,
+                                        int32_t argc, JSValueConst *argv)
+{
+    if (JS_IsUndefined(aot_cur_new_target)) {
+        JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+        return JS_EXCEPTION;
+    }
+    JSValue super = JS_GetPrototype(ctx, func_obj);
+    if (JS_IsException(super))
+        return JS_EXCEPTION;
+    JSValue ret = JS_CallConstructor2(ctx, super, aot_cur_new_target, argc, argv);
+    JS_FreeValue(ctx, super);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_get_new_target(JSContext *ctx)
+{
+    (void)ctx;
+    return js_dup(aot_cur_new_target);
+}
+
+/* Closures / VarRefs */
+
+QJS_AOT_EXPORT JSValue qjs_rt_fclosure(JSContext *ctx, uint32_t cpool_idx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    if (unlikely(!sf))
+        return JS_ThrowInternalError(ctx, "missing stack frame for fclosure");
+    JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    if (unlikely(!b || cpool_idx >= (uint32_t)b->cpool_count))
+        return JS_ThrowInternalError(ctx, "fclosure cpool index out of bounds");
+    JSValue bfunc = js_dup(b->cpool[cpool_idx]);
+    return js_closure(ctx, bfunc, p->u.func.var_refs, sf);
+}
+
+/* Consumes init_val; stores detached JSVarRef in sf->var_refs[var_ref_idx]. */
+QJS_AOT_EXPORT uint32_t qjs_rt_new_var_ref(JSContext *ctx, uint32_t var_ref_idx,
+                                           JSValue init_val)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    if (unlikely(!sf || !sf->var_refs || var_ref_idx >= sf->var_ref_count)) {
+        JS_FreeValue(ctx, init_val);
+        JS_ThrowInternalError(ctx, "invalid var_ref_idx %u", var_ref_idx);
+        return 0;
+    }
+    JSVarRef *vr = js_create_var_ref(ctx, true);
+    if (unlikely(!vr)) {
+        JS_FreeValue(ctx, init_val);
+        return 0;
+    }
+    vr->value = init_val;
+    if (unlikely(sf->var_refs[var_ref_idx] != NULL))
+        free_var_ref(ctx->rt, sf->var_refs[var_ref_idx]);
+    sf->var_refs[var_ref_idx] = vr;
+    return (uint32_t)(uintptr_t)vr;
+}
+
+/* Clones old->value into fresh detached JSVarRef and releases old from frame. */
+QJS_AOT_EXPORT uint32_t qjs_rt_close_loc(JSContext *ctx, uint32_t var_ref_idx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    if (unlikely(!sf || !sf->var_refs || var_ref_idx >= sf->var_ref_count)) {
+        JS_ThrowInternalError(ctx, "invalid var_ref_idx %u", var_ref_idx);
+        return 0;
+    }
+    JSVarRef *old = sf->var_refs[var_ref_idx];
+    JSVarRef *vr = js_create_var_ref(ctx, true);
+    if (unlikely(!vr))
+        return 0;
+    if (old) {
+        vr->value = js_dup(old->value);
+        free_var_ref(rt, old);
+    }
+    sf->var_refs[var_ref_idx] = vr;
+    return (uint32_t)(uintptr_t)vr;
+}
+
+/* Calls (all JSValue inputs and argv elements consumed) */
+
+QJS_AOT_EXPORT JSValue qjs_rt_call0(JSContext *ctx, JSValue fn, JSValue this_v)
+{
+    JSValue ret = JS_CallInternal(ctx, fn, this_v, JS_UNDEFINED, 0, NULL, 0);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, this_v);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_call1(JSContext *ctx, JSValue fn, JSValue this_v,
+                                    JSValue a0)
+{
+    JSValue argv[1] = { a0 };
+    JSValue ret = JS_CallInternal(ctx, fn, this_v, JS_UNDEFINED, 1,
+                                  (JSValueConst *)argv, 0);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, this_v);
+    JS_FreeValue(ctx, argv[0]);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_call2(JSContext *ctx, JSValue fn, JSValue this_v,
+                                    JSValue a0, JSValue a1)
+{
+    JSValue argv[2] = { a0, a1 };
+    JSValue ret = JS_CallInternal(ctx, fn, this_v, JS_UNDEFINED, 2,
+                                  (JSValueConst *)argv, 0);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, this_v);
+    JS_FreeValue(ctx, argv[0]);
+    JS_FreeValue(ctx, argv[1]);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_call3(JSContext *ctx, JSValue fn, JSValue this_v,
+                                    JSValue a0, JSValue a1, JSValue a2)
+{
+    JSValue argv[3] = { a0, a1, a2 };
+    JSValue ret = JS_CallInternal(ctx, fn, this_v, JS_UNDEFINED, 3,
+                                  (JSValueConst *)argv, 0);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, this_v);
+    JS_FreeValue(ctx, argv[0]);
+    JS_FreeValue(ctx, argv[1]);
+    JS_FreeValue(ctx, argv[2]);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_call_ctor(JSContext *ctx, JSValue fn,
+                                        JSValue new_target, int32_t argc,
+                                        JSValue *argv)
+{
+    JSValue ret = JS_CallConstructorInternal(ctx, fn, new_target, argc,
+                                             (JSValueConst *)argv, 0);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, new_target);
+    for (int32_t i = 0; i < argc; i++)
+        JS_FreeValue(ctx, argv[i]);
+    return ret;
+}
+
+QJS_AOT_EXPORT JSValue qjs_rt_apply(JSContext *ctx, JSValue fn, JSValue this_v,
+                                    JSValue args_obj, int32_t magic)
+{
+    JSValueConst args[2] = { this_v, args_obj };
+    JSValue ret = js_function_apply(ctx, fn, 2, args, magic);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, this_v);
+    JS_FreeValue(ctx, args_obj);
+    return ret;
+}
+
+/* Iterators */
+
+/* Consumes obj. */
+QJS_AOT_EXPORT JSValue qjs_rt_for_in_start(JSContext *ctx, JSValue obj)
+{
+    return build_for_in_iterator(ctx, obj);
+}
+
+/* Borrows iter; writes JS_TRUE/JS_FALSE to *out_done. */
+QJS_AOT_EXPORT JSValue qjs_rt_for_in_next(JSContext *ctx, JSValueConst iter,
+                                          uint32_t out_done)
+{
+    JSValue sp[3] = { unsafe_unconst(iter), JS_UNDEFINED, JS_UNDEFINED };
+    if (js_for_in_next(ctx, sp + 1) < 0)
+        return JS_EXCEPTION;
+    *(JSValue *)(uintptr_t)out_done = sp[2];
+    return sp[1];
+}
+
+/* Consumes iterable; writes owned next method to *out_next. */
+QJS_AOT_EXPORT JSValue qjs_rt_for_of_start(JSContext *ctx, JSValue iterable,
+                                           uint32_t out_next)
+{
+    JSValue iter = JS_GetIterator(ctx, iterable, false);
+    JS_FreeValue(ctx, iterable);
+    if (JS_IsException(iter))
+        return JS_EXCEPTION;
+    JSValue next = JS_GetProperty(ctx, iter, JS_ATOM_next);
+    if (JS_IsException(next)) {
+        JS_FreeValue(ctx, iter);
+        return JS_EXCEPTION;
+    }
+    *(JSValue *)(uintptr_t)out_next = next;
+    return iter;
+}
+
+/* sp_buf = [iter, next, catch_off]; updates sp_buf[0] even on error. */
+QJS_AOT_EXPORT JSValue qjs_rt_for_of_next(JSContext *ctx, JSValue *sp_buf,
+                                          uint32_t out_done)
+{
+    JSValue value = JS_UNDEFINED;
+    int done = 1;
+
+    if (likely(!JS_IsUndefined(sp_buf[0]))) {
+        value = JS_IteratorNext(ctx, sp_buf[0], sp_buf[1], 0, NULL, &done);
+        if (JS_IsException(value))
+            done = -1;
+        if (done) {
+            JS_FreeValue(ctx, sp_buf[0]);
+            sp_buf[0] = JS_UNDEFINED;
+            if (done < 0)
+                return JS_EXCEPTION;
+            JS_FreeValue(ctx, value);
+            value = JS_UNDEFINED;
+        }
+    }
+    *(JSValue *)(uintptr_t)out_done = js_bool(done);
+    return value;
+}
+
+/* Consumes res; writes js_bool(done) to *out_done. */
+QJS_AOT_EXPORT JSValue qjs_rt_iterator_get_value_done(JSContext *ctx,
+                                                      JSValue res,
+                                                      uint32_t out_done)
+{
+    if (!JS_IsObject(res)) {
+        JS_FreeValue(ctx, res);
+        JS_ThrowTypeError(ctx, "iterator must return an object");
+        return JS_EXCEPTION;
+    }
+    int done = 0;
+    JSValue value = JS_IteratorGetCompleteValue(ctx, res, &done);
+    JS_FreeValue(ctx, res);
+    if (JS_IsException(value))
+        return JS_EXCEPTION;
+    *(JSValue *)(uintptr_t)out_done = js_bool(done);
+    return value;
+}
+
+/* Consumes iter. */
+QJS_AOT_EXPORT int32_t qjs_rt_iterator_close(JSContext *ctx, JSValue iter,
+                                             int32_t is_throw)
+{
+    int ret = 0;
+    if (!JS_IsUndefined(iter)) {
+        if (!(is_throw && JS_IsUncatchableError(ctx->rt->current_exception))) {
+            ret = JS_IteratorClose(ctx, iter, is_throw != 0);
+        }
+    }
+    JS_FreeValue(ctx, iter);
+    return ret < 0 ? -1 : 0;
+}
+
+/* Borrows iter, consumes val; writes js_bool(ret_flag) to *out_ret. */
+QJS_AOT_EXPORT JSValue qjs_rt_iterator_call(JSContext *ctx, JSValueConst iter,
+                                            JSValue val, int32_t flags,
+                                            uint32_t out_ret)
+{
+    JSValue method = JS_GetProperty(ctx, iter, (flags & 1) ? JS_ATOM_throw
+                                                           : JS_ATOM_return);
+    if (JS_IsException(method)) {
+        JS_FreeValue(ctx, val);
+        return JS_EXCEPTION;
+    }
+    if (JS_IsUndefined(method) || JS_IsNull(method)) {
+        *(JSValue *)(uintptr_t)out_ret = JS_TRUE;
+        return val;
+    }
+    JSValue ret;
+    if (flags & 2) {
+        ret = JS_CallFree(ctx, method, iter, 0, NULL);
+    } else {
+        JSValueConst arg = val;
+        ret = JS_CallFree(ctx, method, iter, 1, &arg);
+    }
+    JS_FreeValue(ctx, val);
+    if (JS_IsException(ret))
+        return JS_EXCEPTION;
+    *(JSValue *)(uintptr_t)out_ret = JS_FALSE;
+    return ret;
 }

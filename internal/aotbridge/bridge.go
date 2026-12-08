@@ -5,6 +5,7 @@
 package aotbridge
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -128,6 +129,8 @@ type ABIOffsets struct {
 	CtxClassProto           uint32
 	RuntimeProtoEpoch       uint32
 	RuntimeCurrentException uint32
+	RuntimeCurStackFrame    uint32
+	StackFrameCurPC         uint32
 	TypedArrayBuffer        uint32
 	ArrayBufferDetached     uint32
 	ArrayBufferImmutable    uint32
@@ -199,7 +202,7 @@ func ParseABIOffsets(raw []uint32) (ABIOffsets, error) {
 		return ABIOffsets{}, fmt.Errorf("%w: hash %#016x != computed %#016x", ErrABIMismatch, hash, want)
 	}
 
-	return ABIOffsets{
+	out := ABIOffsets{
 		Version:    version,
 		FieldCount: fieldCount,
 		Hash:       hash,
@@ -281,7 +284,14 @@ func ParseABIOffsets(raw []uint32) (ABIOffsets, error) {
 		ClassFloat16Array:     raw[abiClassFloat16Array],
 		ClassFloat32Array:     raw[abiClassFloat32Array],
 		ClassFloat64Array:     raw[abiClassFloat64Array],
-	}, nil
+	}
+
+	if len(raw) > abiStackFrameCurPC {
+		out.RuntimeCurStackFrame = raw[abiRuntimeCurStackFrame]
+		out.StackFrameCurPC = raw[abiStackFrameCurPC]
+	}
+
+	return out, nil
 }
 
 // QJS_GetABIOffsets field indices (aligned with internal/qjswasm/aot_rt.c).
@@ -364,6 +374,10 @@ const (
 	abiClassFloat64Array
 
 	abiFieldCount
+
+	// Optional Phase 1+ trailing fields (present when len(raw) >= 79).
+	abiRuntimeCurStackFrame = 77
+	abiStackFrameCurPC      = 78
 )
 
 // Host exposes a qngg.Runtime's shared-memory Wasmtime store, indirect
@@ -397,6 +411,50 @@ type Host interface {
 	Binder() Binder
 	// Memory returns direct access to qjs.wasm's shared linear memory.
 	Memory() Memory
+	// Loader compiles/reads QuickJS scripts without evaluating them yet so
+	// compiled AOT slots can be bound across the entire function tree before
+	// evaluation.
+	Loader() Loader
+}
+
+// ScriptFlags selects compilation and evaluation semantics for Loader methods.
+type ScriptFlags uint32
+
+// Script compilation flags.
+const (
+	// ScriptStrict compiles a global script in strict mode.
+	ScriptStrict ScriptFlags = 1 << iota
+	// ScriptModule compiles and evaluates the input as an ES module.
+	ScriptModule
+	// ScriptTopLevelAwait allows top-level await in a global script.
+	ScriptTopLevelAwait
+)
+
+// Loader compiles or reads QuickJS scripts and modules into un-evaluated
+// LoadedScript handles so AOT slots can be bound before execution.
+type Loader interface {
+	// CompileAndLoad compiles src under name without running it.
+	CompileAndLoad(ctx context.Context, name, src string, flags ScriptFlags) (LoadedScript, error)
+	// CompileAndLoadFile loads and compiles the file at path without running it.
+	CompileAndLoadFile(ctx context.Context, path string, flags ScriptFlags) (LoadedScript, error)
+	// LoadBytecode reads serialized QuickJS bytecode without running it.
+	LoadBytecode(ctx context.Context, bytecode []byte) (LoadedScript, error)
+}
+
+// LoadedScript holds an un-evaluated QuickJS bytecode object
+// (JS_TAG_FUNCTION_BYTECODE or JS_TAG_MODULE). Call either Eval (which
+// consumes the handle) or Free.
+type LoadedScript interface {
+	// Bytecode serializes the loaded script into QuickJS-NG bytecode bytes.
+	Bytecode() ([]byte, error)
+	// RootBytecodePtr returns the root JSFunctionBytecode* pointer for walking
+	// nested constant-pool functions and binding AOT slots before Eval.
+	RootBytecodePtr() (uint32, error)
+	// Eval evaluates the script in its owning runtime (consuming this handle)
+	// and returns the completion *qngg.Value.
+	Eval(ctx context.Context) (any, error)
+	// Free releases the un-evaluated script handle if Eval has not been called.
+	Free()
 }
 
 // Table manages dynamic slot allocation in qjs.wasm's exported
@@ -445,6 +503,10 @@ type Binder interface {
 	// UnbindAll zeroes aot_slot and frees aot_ic on every live
 	// JSFunctionBytecode in the runtime, returning the number unbound.
 	UnbindAll() (int, error)
+	// UnbindSlots safely walks live JSFunctionBytecode objects and zeroes
+	// aot_slot / frees aot_ic for every bytecode bound to one of slots,
+	// avoiding use-after-free on bytecodes already collected by QuickJS.
+	UnbindSlots(slots []uint32) (int, error)
 	// ActiveCount returns the number of live JSFunctionBytecode objects that
 	// currently have a non-zero aot_slot.
 	ActiveCount() (int, error)

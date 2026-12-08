@@ -26,8 +26,11 @@ func TestAOTBridgeABIOffsets(t *testing.T) {
 
 	assert.Equal(t, uint32(aotbridge.ABIVersion), abi1.Version)
 	assert.Equal(t, uint32(len(abi1.Raw)), abi1.FieldCount)
+	assert.GreaterOrEqual(t, abi1.FieldCount, uint32(79))
 	assert.NotZero(t, abi1.Hash)
 	assert.Equal(t, aotbridge.ComputeABIHash(abi1.Raw), abi1.Hash)
+	assert.NotZero(t, abi1.RuntimeCurStackFrame)
+	assert.NotZero(t, abi1.StackFrameCurPC)
 
 	assert.Equal(t, uint32(8), abi1.JSValueSize)
 	assert.Equal(t, int32(-9), abi1.TagFirst)
@@ -298,6 +301,185 @@ func TestAOTBridgeBytecodeTreeAndMemory(t *testing.T) {
 	gotInterp, err := rt.EvalAs[int64](ctx, "call_outer_interp.js", `outer(32)`)
 	require.NoError(t, err)
 	assert.Equal(t, int64(542), gotInterp)
+}
+
+func TestAOTBridgeLoader(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("SloppyScriptAndPreEvalBind", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		host, err := aotbridge.HostFor(rt)
+		require.NoError(t, err)
+
+		// Implicit global assignment works only in non-strict (sloppy) mode.
+		src := `
+			function add(a, b) { return a + b + 1000; }
+			implicitGlobal = add(10, 32);
+			implicitGlobal;
+		`
+		loaded, err := host.Loader().CompileAndLoad(ctx, "sloppy.js", src, 0)
+		require.NoError(t, err)
+		defer loaded.Free()
+
+		bcBytes, err := loaded.Bytecode()
+		require.NoError(t, err)
+		require.NotEmpty(t, bcBytes)
+
+		rootBC, err := loaded.RootBytecodePtr()
+		require.NoError(t, err)
+		require.NotZero(t, rootBC)
+
+		// Find nested `add` in root's cpool and bind our PoC Wasm `add` BEFORE Eval.
+		cpoolCount, err := host.Binder().BytecodeCpoolCount(rootBC)
+		require.NoError(t, err)
+
+		var addBC uint32
+		for i := range cpoolCount {
+			entry, err := host.Binder().BytecodeCpool(rootBC, i)
+			require.NoError(t, err)
+
+			childBC, err := host.Binder().RawBytecodePtr(entry)
+			require.NoError(t, err)
+			if childBC != 0 {
+				addBC = childBC
+				break
+			}
+		}
+		require.NotZero(t, addBC)
+
+		mod, err := host.CompileModule(buildPhase0PoCModule())
+		require.NoError(t, err)
+		defer mod.Close()
+
+		inst, err := host.Instantiate(mod)
+		require.NoError(t, err)
+
+		addWasm := inst.GetFunc(host.Store(), "add")
+		require.NotNil(t, addWasm)
+
+		slots, gen, err := host.Table().InstallFuncs([]*wasmtime.Func{addWasm})
+		require.NoError(t, err)
+		defer host.Table().FreeSlots(slots, gen)
+
+		require.NoError(t, host.Binder().BindBytecodePtr(addBC, slots[0], 0))
+
+		resAny, err := loaded.Eval(ctx)
+		require.NoError(t, err)
+
+		res := resAny.(*qngg.Value)
+		defer res.Free()
+		assert.Equal(t, int64(42), res.Int64(), "nested add should run AOT during top-level eval")
+
+		// Reloading serialized bytecode works too.
+		reloaded, err := host.Loader().LoadBytecode(ctx, bcBytes)
+		require.NoError(t, err)
+		defer reloaded.Free()
+
+		res2Any, err := reloaded.Eval(ctx)
+		require.NoError(t, err)
+
+		res2 := res2Any.(*qngg.Value)
+		defer res2.Free()
+		assert.Equal(t, int64(1042), res2.Int64())
+	})
+
+	t.Run("ModuleAndFreeWithoutEval", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		host, err := aotbridge.HostFor(rt)
+		require.NoError(t, err)
+
+		loaded, err := host.Loader().CompileAndLoad(ctx, "mod.js", `export default 7 * 6;`, aotbridge.ScriptModule)
+		require.NoError(t, err)
+		defer loaded.Free()
+
+		rootBC, err := loaded.RootBytecodePtr()
+		require.NoError(t, err)
+		require.NotZero(t, rootBC)
+
+		resAny, err := loaded.Eval(ctx)
+		require.NoError(t, err)
+
+		res := resAny.(*qngg.Value)
+		defer res.Free()
+		assert.Equal(t, int64(42), res.Int64())
+
+		// Unused handle frees cleanly without leaking.
+		unused, err := host.Loader().CompileAndLoad(ctx, "unused.js", `1 + 2`, aotbridge.ScriptStrict)
+		require.NoError(t, err)
+		unused.Free()
+		unused.Free() // idempotent
+	})
+
+	t.Run("UnbindSlotsSelectiveAndGCRootSafe", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, err := rt.Eval(ctx, "fns.js", `
+			function f1(a, b) { return a + b + 100; }
+			function f2(a, b) { return a + b + 200; }
+			var ephemeral = function(a, b) { return a + b + 300; };
+		`)
+		require.NoError(t, err)
+		v.Free()
+
+		host, err := aotbridge.HostFor(rt)
+		require.NoError(t, err)
+
+		mod, err := host.CompileModule(buildPhase0PoCModule())
+		require.NoError(t, err)
+		defer mod.Close()
+
+		inst, err := host.Instantiate(mod)
+		require.NoError(t, err)
+
+		addWasm := inst.GetFunc(host.Store(), "add")
+		require.NotNil(t, addWasm)
+
+		slots, gen, err := host.Table().InstallFuncs([]*wasmtime.Func{addWasm, addWasm, addWasm})
+		require.NoError(t, err)
+		defer host.Table().FreeSlots(slots, gen)
+
+		for i, name := range []string{"f1", "f2", "ephemeral"} {
+			fn, err := rt.Get(name)
+			require.NoError(t, err)
+			require.NoError(t, host.Binder().BindValue(fn, slots[i], 1))
+			fn.Free()
+		}
+
+		// Drop ephemeral and collect it before UnbindSlots runs.
+		dropV, err := rt.Eval(ctx, "drop.js", `ephemeral = null;`)
+		require.NoError(t, err)
+		dropV.Free()
+		rt.GC()
+
+		// Unbind f1 + ephemeral's slots; f2 must remain bound!
+		unbound, err := host.Binder().UnbindSlots([]uint32{slots[0], slots[2]})
+		require.NoError(t, err)
+		assert.Equal(t, 1, unbound, "only live f1 should be unbound; collected ephemeral skipped safely")
+
+		got1, err := rt.EvalAs[int64](ctx, "check1.js", `f1(1, 2)`)
+		require.NoError(t, err)
+		assert.Equal(t, int64(103), got1)
+
+		got2, err := rt.EvalAs[int64](ctx, "check2.js", `f2(1, 2)`)
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), got2, "f2 must remain AOT-bound")
+	})
 }
 
 func TestAOTBridgeTableCap(t *testing.T) {

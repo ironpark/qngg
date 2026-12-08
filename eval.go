@@ -15,6 +15,8 @@ const (
 	jsEvalFlagStrict      = 1 << 3
 	jsEvalFlagCompileOnly = 1 << 5
 	jsEvalFlagAsync       = 1 << 7
+
+	bytecodeName = "<bytecode>"
 )
 
 // EvalOption configures how code is evaluated or compiled.
@@ -95,7 +97,7 @@ func (r *Runtime) EvalBytecode(ctx context.Context, bytecode []byte, opts ...Eva
 		return nil, errors.New("bytecode is empty")
 	}
 
-	return r.eval(ctx, evalInput{name: "<bytecode>", bytecode: bytecode}, newEvalConfig(opts))
+	return r.eval(ctx, evalInput{name: bytecodeName, bytecode: bytecode}, newEvalConfig(opts))
 }
 
 // Compile compiles src, like Eval would, into bytecode for EvalBytecode or
@@ -130,7 +132,7 @@ func (r *Runtime) LoadModuleBytecode(ctx context.Context, bytecode []byte) error
 		return errors.New("bytecode is empty")
 	}
 
-	return r.load(ctx, evalInput{name: "<bytecode>", bytecode: bytecode})
+	return r.load(ctx, evalInput{name: bytecodeName, bytecode: bytecode})
 }
 
 func (r *Runtime) eval(ctx context.Context, in evalInput, config evalConfig) (result *Value, err error) {
