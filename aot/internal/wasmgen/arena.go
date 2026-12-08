@@ -15,8 +15,7 @@ import "github.com/ironpark/qngg/aot/internal/ir"
 //
 // Only the header phis can carry an array across a reset; a use outside
 // the loop always sees an array of the final iteration, above the last
-// reset. Rejecting those uses too follows the design (§3.3(3)) and is
-// conservative.
+// reset. Rejecting those uses too is conservative (see docs/aot.md).
 
 // loopResets reports whether loop l may restore $heap at every iteration:
 // it allocates (directly or through a call), and no array it allocates

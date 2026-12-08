@@ -22,9 +22,8 @@ type regCall struct {
 	num *float64
 }
 
-// regCase is one row of the regression table: a reproduction from the
-// design review (docs/aot-design-review.md), identified by its ID in
-// section 6 of the remediation plan.
+// regCase is one row of the regression table covering soundness, resource,
+// and QuickJS semantic edge cases (see docs/aot.md).
 type regCase struct {
 	id   string
 	name string

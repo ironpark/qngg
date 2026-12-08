@@ -21,7 +21,7 @@
 
 QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0 이후 master)와 [Wasmtime](https://wasmtime.dev/)을 기반으로 만든 cgo 없는(cgo-free) 샌드박스 JavaScript 런타임입니다. 격리된 WebAssembly 인스턴스 안에서 최신 ES2023 JavaScript(및 선택적 TypeScript)를 실행하며, 1ms 미만의 빠른 시작 속도, `context.Context` 기반 실행 중단, 풍부한 Go–JS 상호운용을 제공합니다.
 
-> `fastschema/qjs`에서 마이그레이션 중이신가요? [포크 소개](#포크-소개)와 [마이그레이션 가이드](docs/migration.md)를 참고하세요.
+> `fastschema/qjs`에서 마이그레이션 중이신가요? 주요 차이점과 마이그레이션 가이드는 [FORK.md](FORK.md)를 참고하세요.
 
 ## 주요 특징
 
@@ -84,7 +84,6 @@ func main() {
 - [API 레퍼런스](#api-레퍼런스) — [핵심 타입](#핵심-타입), [주요 메서드](#주요-메서드), [설정 옵션](#설정-옵션)
 - [성능](#성능) — [goja 및 v8go와의 비교](#goja-및-v8go와의-비교), [최적화 팁](#최적화-팁)
 - [아키텍처와 보안](#아키텍처와-보안) — [아키텍처](#아키텍처), [보안](#보안), [Wasmtime 네이티브 라이브러리](#wasmtime-네이티브-라이브러리), [바이너리 검증](#바이너리-검증)
-- [포크 소개](#포크-소개)
 - [소스에서 빌드하기](#소스에서-빌드하기)
 - [라이선스](#라이선스) & [감사의 말](#감사의-말)
 
@@ -671,7 +670,7 @@ pool, err := qngg.NewPool(
 
 ### AOT 컴파일
 
-수학 커널, 가격·수식 엔진, 스코어링 규칙, 신호·배열 처리처럼 CPU를 많이 쓰는 JavaScript 함수는 `github.com/ironpark/qngg/aot` 패키지로 컴파일할 수 있습니다. 이 패키지는 지원 범위에 속하는 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 컴파일하고, Wasmtime의 Cranelift 컴파일러가 이를 네이티브 코드로 변환합니다. 외부 툴체인은 필요 없습니다(`CGO_ENABLED=0` 호환). 지원 범위 밖의 함수는 모두 보고되며 QuickJS에서 그대로 실행됩니다. 컴파일된 함수는 Go에서 직접 호출하거나, `Runtime`에 바인딩해 JavaScript가 투명하게 호출하도록 할 수 있습니다.
+수학 커널, 가격·수식 엔진, 스코어링 규칙, 신호·배열 처리처럼 CPU를 많이 쓰는 JavaScript 함수는 `github.com/ironpark/qngg/aot` 패키지로 컴파일할 수 있습니다. 이 패키지는 지원 범위에 속하는 함수를 QuickJS-NG 바이트코드에서 Core WebAssembly로 순수 Go로 컴파일하고, Wasmtime의 Cranelift 컴파일러가 이를 네이티브 코드로 변환합니다. 외부 툴체인은 필요 없습니다(`CGO_ENABLED=0` 호환). 지원 범위 밖의 함수는 모두 보고되며 QuickJS에서 그대로 실행됩니다. 컴파일된 함수는 Go에서 직접 호출하거나, `Runtime`에 바인딩해 JavaScript가 투명하게 호출하도록 할 수 있습니다. 컴파일러 파이프라인, SSA IR, ABI 구조, 캐시 보안 설계에 대한 상세 설명은 [docs/aot.md](docs/aot.md)를 참고하세요.
 
 아래 예제는 다음 스크립트를 사용합니다:
 
@@ -1050,7 +1049,7 @@ qjs.wasm — wasi-sdk로 컴파일된 QuickJS-NG
   └─ Go 함수 호출 및 참조 해제를 위한 Go 콜백
 ```
 
-각 `Runtime`은 고유한 선형 메모리를 가진 독립 WebAssembly 인스턴스에서 실행되므로 런타임 간 상태를 공유하지 않으며, 하나의 장애가 다른 런타임에 영향을 주지 않습니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간에 공유되며 `Config.CacheDir`로 디스크에 캐싱할 수 있습니다.
+각 `Runtime`은 고유한 선형 메모리를 가진 독립 WebAssembly 인스턴스에서 실행되므로 런타임 간 상태를 공유하지 않으며, 하나의 장애가 다른 런타임에 영향을 주지 않습니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간에 공유되며 `Config.CacheDir`로 디스크에 캐싱할 수 있습니다. `aot` 바이트코드→WebAssembly 컴파일러의 내부 아키텍처는 [docs/aot.md](docs/aot.md)를 참고하세요.
 
 ### 보안
 
@@ -1088,29 +1087,6 @@ QNGG는 `go build`가 직접 컴파일하지 않는 두 가지 바이너리(`qjs
 - **공식 Wasmtime 라이브러리**: 내장 라이브러리는 `go.sum`과 Go 체크섬 DB로 고정된 `wasmtime-pure-go` 모듈에서 제공합니다. `scripts/verify-wasmtime.sh`(`gh` CLI와 `zstd` 필요)를 실행하면 `go.mod`가 요구하는 버전의 공식 Wasmtime 릴리즈 아카이브를 다운로드해 GitHub 공식 SHA-256 다이제스트와 대조하고, 내장 라이브러리와 바이트 단위로 비교합니다.
 
 두 사전 빌드 아티팩트 모두 신뢰하지 않으려면 `-tags wasmtime_noembed`로 빌드하고 직접 빌드·감사한 Wasmtime 라이브러리를 `WASMTIME_PURE_GO_LIB`로 지정하세요.
-
----
-
-## 포크 소개
-
-QNGG는 더 이상 유지보수되지 않는 [fastschema/qjs](https://github.com/fastschema/qjs)의 유지보수 포크입니다. 업스트림 대비 주요 차이점:
-
-- **Wazero 대신 Wasmtime**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)(`wasmtime-go`의 purego 포트)를 통해 Wasmtime C API를 호출하며 cgo 없는 빌드를 유지합니다.
-- **최신 QuickJS-NG**: 메모리 안전성 수정을 위해 QuickJS-NG master(6ec2310, v0.18.0 이후)를 추적하며 wasi-sdk 34로 빌드합니다.
-- **최신 Go**: Go 1.27과 `encoding/json/v2`를 사용합니다.
-- **기본 샌드박스**: 별도 설정 없이는 파일시스템·출력이 차단되고 실행 중단이 활성화됩니다.
-- **재설계된 API**: 단일 값 소유권 규칙, JavaScript를 실행하는 모든 호출의 `context.Context` 필수화, 묵시적 실패·패닉 대신 명시적 에러 반환, `Value.As[T]()` 변환 API.
-- **메모리 안전성 수정**: 업스트림의 문자열·속성명·eval 버퍼 누수, 해제되지 않던 Go 함수·ProxyValue, `JSONStringify`의 use-after-free, `Await`의 double free, 객체 변환 시 힙 손상 등을 수정했습니다.
-- **Wasm 경계 오버헤드 절감**: Go 함수를 네이티브 QuickJS 클로저로 구현하고, 타입 판별·속성 접근을 단일 호출로 통합했으며, `malloc` 대신 런타임별 스크래치 영역과 구조체 레이아웃 캐시를 사용합니다.
-
-| `go test -bench .` (Apple M1 Ultra) | fastschema/qjs (Wazero) | QNGG |
-| --- | --- | --- |
-| `RuntimeNew` | 17 ms | **0.40 ms** |
-| `EvalFactorial` | 97 ms | **52 ms** (`DisableInterruption` 시 39 ms) |
-| `GoFunctionCall` | 168 ms | **4.8 ms** |
-| `ValueProperties` | 503 µs | **88 µs** |
-
-`fastschema/qjs`에서의 단계별 이전 방법은 [마이그레이션 가이드](docs/migration.md)를 참고하세요.
 
 ---
 
@@ -1158,7 +1134,7 @@ MIT License — [LICENSE](LICENSE) 파일을 참고하세요.
 ## 감사의 말
 
 다음 오픈소스 프로젝트 위에 세워졌습니다:
-- **[fastschema/qjs](https://github.com/fastschema/qjs)** — QNGG의 기반이 된 업스트림 프로젝트
+- **[fastschema/qjs](https://github.com/fastschema/qjs)** — QNGG의 기반이 된 업스트림 프로젝트 ([FORK.md](FORK.md) 참고)
 - **[QuickJS](https://bellard.org/quickjs/)** (Fabrice Bellard) — 우아한 경량 JavaScript 엔진
 - **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** — 유지보수되는 QuickJS 포크
 - **[Wasmtime](https://wasmtime.dev/)** — 빠르고 안전한 WebAssembly 런타임

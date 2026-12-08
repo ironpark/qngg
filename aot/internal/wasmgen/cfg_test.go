@@ -448,7 +448,7 @@ func TestRecursion(t *testing.T) {
 
 // TestTailCallLowering: a tail call is return_call only when the callee
 // does not allocate, directly or through calls and tail calls of its own
-// (design §3.3); otherwise it is call + return.
+// (see docs/aot.md); otherwise it is call + return.
 func TestTailCallLowering(t *testing.T) {
 	t.Parallel()
 

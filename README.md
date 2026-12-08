@@ -21,7 +21,7 @@
 
 QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (master after v0.18.0) and [Wasmtime](https://wasmtime.dev/). It runs modern ES2023 JavaScript (and optional TypeScript) inside isolated WebAssembly instances with sub-millisecond startup, context-based interruption, and rich Go–JS interoperability.
 
-> Coming from `fastschema/qjs`? See [About This Fork](#about-this-fork) and the [migration guide](docs/migration.md).
+> Coming from `fastschema/qjs`? See [FORK.md](FORK.md) for key differences and the migration guide.
 
 ## Features
 
@@ -84,7 +84,6 @@ func main() {
 - [API Reference](#api-reference) — [Core Types](#core-types), [Key Methods](#key-methods), [Configuration](#configuration)
 - [Performance](#performance) — [Compared with goja and v8go](#compared-with-goja-and-v8go), [Optimization Tips](#optimization-tips)
 - [Architecture and Security](#architecture-and-security) — [Architecture](#architecture), [Security](#security), [Wasmtime Native Library](#wasmtime-native-library), [Verifying the Binaries](#verifying-the-binaries)
-- [About This Fork](#about-this-fork)
 - [Building from Source](#building-from-source)
 - [License](#license) & [Acknowledgments](#acknowledgments)
 
@@ -672,7 +671,7 @@ Behavior and constraints:
 
 ### AOT Compilation
 
-For CPU-bound JavaScript functions such as math kernels, pricing formulas, scoring rules, and signal or array processing, the `github.com/ironpark/qngg/aot` package compiles the supported subset of functions from QuickJS-NG bytecode into Core WebAssembly in pure Go. Wasmtime's Cranelift compiler then turns that into native code, with no external toolchain (`CGO_ENABLED=0` compatible). Every function outside the subset is reported and stays on QuickJS. You can call compiled functions directly from Go, or bind them into a `Runtime` so that JavaScript calls them transparently.
+For CPU-bound JavaScript functions such as math kernels, pricing formulas, scoring rules, and signal or array processing, the `github.com/ironpark/qngg/aot` package compiles the supported subset of functions from QuickJS-NG bytecode into Core WebAssembly in pure Go. Wasmtime's Cranelift compiler then turns that into native code, with no external toolchain (`CGO_ENABLED=0` compatible). Every function outside the subset is reported and stays on QuickJS. You can call compiled functions directly from Go, or bind them into a `Runtime` so that JavaScript calls them transparently. For compiler internals, SSA IR, ABI layout, and cache security design, see [docs/aot.md](docs/aot.md).
 
 The examples below use this script:
 
@@ -1051,7 +1050,7 @@ qjs.wasm: QuickJS-NG compiled with wasi-sdk
   └─ callbacks into Go for Go functions and reference release
 ```
 
-Each `Runtime` runs in an isolated WebAssembly instance with its own linear memory, so runtimes share no state and a fault in one cannot affect another. The compiled `qjs.wasm` module is shared across runtimes and can be cached on disk via `Config.CacheDir`.
+Each `Runtime` runs in an isolated WebAssembly instance with its own linear memory, so runtimes share no state and a fault in one cannot affect another. The compiled `qjs.wasm` module is shared across runtimes and can be cached on disk via `Config.CacheDir`. See [docs/aot.md](docs/aot.md) for the internal architecture of the `aot` bytecode-to-WebAssembly compiler.
 
 ### Security
 
@@ -1089,29 +1088,6 @@ QNGG ships two prebuilt binaries that `go build` does not compile: `qjs.wasm` (Q
 - **Official Wasmtime libraries**: the embedded libraries come from `wasmtime-pure-go` (pinned by `go.sum` and the Go checksum database). Run `scripts/verify-wasmtime.sh` (requires `gh` and `zstd`) to download the official Wasmtime release archives for the version in `go.mod`, verify their GitHub-published SHA-256 digests, and compare the libraries byte for byte against the embedded ones.
 
 If you prefer to trust neither prebuilt artifact, build with `-tags wasmtime_noembed` and point `WASMTIME_PURE_GO_LIB` at a Wasmtime library you built or audited yourself.
-
----
-
-## About This Fork
-
-QNGG is a maintained fork of [fastschema/qjs](https://github.com/fastschema/qjs), which is no longer maintained. Key differences compared to upstream:
-
-- **Wasmtime instead of Wazero**: calls Wasmtime's C API through [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) (a purego port of `wasmtime-go`), preserving cgo-free builds.
-- **Latest QuickJS-NG**: tracks QuickJS-NG master (6ec2310, after v0.18.0) for its memory-safety fixes, built with wasi-sdk 34.
-- **Modern Go**: requires Go 1.27 and uses `encoding/json/v2`.
-- **Sandboxed by default**: no filesystem, no output, and interruptible execution unless configured otherwise.
-- **Redesigned API**: one value ownership rule, `context.Context` on every call that executes JS, explicit errors instead of silent failures or panics, and `Value.As[T]()` for type conversions.
-- **Memory safety fixes**: fixes upstream leaks (strings, property names, eval buffers, Go functions, and ProxyValues that were never released), a use-after-free in `JSONStringify`, a double free in `Await`, and heap corruption during object conversion.
-- **Lower Wasm boundary overhead**: Go functions are native QuickJS closures, type checks and property lookups take a single call, temporary buffers use a per-runtime scratch area instead of `malloc`, and struct layouts are cached per type.
-
-| `go test -bench .` (Apple M1 Ultra) | fastschema/qjs (Wazero) | QNGG |
-| --- | --- | --- |
-| `RuntimeNew` | 17 ms | **0.40 ms** |
-| `EvalFactorial` | 97 ms | **52 ms** (39 ms with `DisableInterruption`) |
-| `GoFunctionCall` | 168 ms | **4.8 ms** |
-| `ValueProperties` | 503 µs | **88 µs** |
-
-See the [migration guide](docs/migration.md) for a step-by-step mapping from `fastschema/qjs`.
 
 ---
 
@@ -1160,7 +1136,7 @@ Third-party components retain their own licenses:
 ## Acknowledgments
 
 Built on the shoulders of giants:
-- **[fastschema/qjs](https://github.com/fastschema/qjs)** — the project QNGG is forked from.
+- **[fastschema/qjs](https://github.com/fastschema/qjs)** — the project QNGG is forked from (see [FORK.md](FORK.md)).
 - **[QuickJS](https://bellard.org/quickjs/)** by Fabrice Bellard — the JavaScript engine.
 - **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** — the maintained QuickJS fork.
 - **[Wasmtime](https://wasmtime.dev/)** — fast, secure WebAssembly runtime.

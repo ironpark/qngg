@@ -6,9 +6,8 @@ import (
 	"github.com/ironpark/qngg/aot/internal/ir"
 )
 
-// TestReviewReproductions turns every reproduction of the design review
-// (docs/aot-design-review.md) that concerns the middle end into a case with
-// its exact compile outcome and, when compiled, a differential run.
+// TestReviewReproductions covers middle-end soundness and semantic edge cases
+// with their exact compile outcome and, when compiled, a differential run.
 func TestReviewReproductions(t *testing.T) {
 	t.Parallel()
 
