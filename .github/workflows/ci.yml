@@ -33,8 +33,16 @@ jobs:
           submodules: true
       - name: Install wasi-sdk and binaryen
         run: scripts/install-wasm-toolchain.sh "$RUNNER_TEMP/toolchain"
-      - name: Rebuild qjs.wasm and compare it with the committed one
+      - name: Rebuild the wasm modules and compare them with the committed ones
         run: make verify-wasm WASI_SDK="$RUNNER_TEMP/toolchain/wasi-sdk" WASM_OPT="$RUNNER_TEMP/toolchain/binaryen/bin/wasm-opt"
+      - name: Upload the rebuilt modules
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rebuilt-wasm
+          path: |
+            qjs.wasm
+            aot/internal/libm/libm.wasm
 
   # The Wasmtime libraries embedded by wasmtime-pure-go must be those of the
   # official Wasmtime release.
