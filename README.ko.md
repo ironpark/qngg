@@ -120,10 +120,27 @@ func main() {
 - **QuickJS 대비 속도 향상**: `Factorial`, `Sieve100k`, `Fib30`, `FloatMath100k`에서 **15배~71배**, `Trig100k`에서 **2.7배~3.1배** 빠릅니다(`Trig100k`는 QuickJS와 비트 일치를 위해 `wasi-libc` 기반 `libm.wasm`을 호출하는 시간이 대부분을 차지합니다). 중단 검사 비용은 `FloatMath100k`나 `Sieve100k`처럼 촘촘한 루프에서 가장 큽니다.
 - **Go 슬라이스 전달**: 원소 100,000개짜리 Go 슬라이스 두 개를 `dot(a, b)`에 넘기는 호출(`go test -run '^$' -bench BenchmarkAOTVsInterpreter/DotProduct100k ./aot`, `Func.Call`, 중단 검사 없음)은 복사를 포함해 호출당 93.5 µs가 걸립니다.
 
+#### Octane 2.0 (코어 8종, 범용 동적 JS)
+
+객체·클로저·GC·정규식처럼 `aot`의 정적 수치·`Float64Array` 부분집합 밖에 있는 범용 JavaScript 성능을 비교하기 위해, `BenchmarkOctane`은 수정 없는 공식 [Octane 2.0](https://github.com/chromium/octane) 코어 8종을 실행합니다(Apple M5 Ultra, 8회 실행 중앙값):
+
+| 스위트 | QNGG | goja | v8go | QNGG vs. goja |
+| --- | --- | --- | --- | --- |
+| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7배** |
+| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4배** |
+| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0배** |
+| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0배** |
+| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8배** |
+| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5배** |
+| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6배** |
+| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5배** |
+
+Octane 2.0 8종 기하평균 기준 **QNGG가 `goja`보다 3.2배 빠릅니다**.
+
 트레이드오프:
-- **v8go**: JIT 컴파일 덕분에 범용 동적 JavaScript 연산과 초월함수 속도가 가장 빠르지만, cgo와 플랫폼별 사전 빌드 V8 바이너리가 필요하고 Go↔V8 경계 호출 비용이 큽니다.
-- **goja**: 순수 Go로 구현되어 런타임 생성과 값 전달 비용이 매우 적지만, JavaScript 인터프리팅이 QNGG보다 약 2~4배 느리고 Go 힙을 공유해 스크립트별 메모리 제한을 둘 수 없습니다.
-- **QNGG**: cgo 없이 goja보다 약 2~4배 빠르게 JavaScript를 실행하면서, 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단을 제공합니다. 지원되는 수치·`Float64Array` 커널에 **`aot`**를 적용하면 cgo 없이도 V8과 대등하거나 더 빠른 성능을 냅니다(`Factorial`, `Fib30`, `DisableInterruption` 시 `Sieve100k`). Wasm 경계 호출 한 번에 약 100 ns가 들기 때문에(`BenchmarkBoundaryCall`), 객체와 배열은 속성 하나씩이 아니라 한 번의 경계 호출로 일괄 직렬화합니다.
+- **v8go**: JIT 컴파일 덕분에 범용 동적 JavaScript(Octane 2.0)와 초월함수 속도가 압도적으로 빠르지만, cgo와 플랫폼별 사전 빌드 V8 바이너리가 필요하고 Go↔V8 경계 호출 비용이 큽니다.
+- **goja**: 순수 Go로 구현되어 런타임 생성과 값 전달 비용이 매우 적지만, Octane 2.0 기준 JavaScript 인터프리팅이 QNGG보다 약 3.2배 느리고 Go 힙을 공유해 스크립트별 메모리 제한을 둘 수 없습니다.
+- **QNGG**: cgo 없이 Octane 2.0 기준 `goja`보다 약 3.2배 빠르게 JavaScript를 실행하면서, 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단을 제공합니다. 지원되는 수치·`Float64Array` 커널에 **`aot`**를 적용하면 cgo 없이도 V8과 대등하거나 더 빠른 성능을 냅니다(`Factorial`, `Fib30`, `DisableInterruption` 시 `Sieve100k`). Wasm 경계 호출 한 번에 약 100 ns가 들기 때문에(`BenchmarkBoundaryCall`), 객체와 배열은 속성 하나씩이 아니라 한 번의 경계 호출로 일괄 직렬화합니다.
 
 **콜드 스타트와 디스크 캐싱**: 프로세스의 첫 런타임은 `qjs.wasm`을 네이티브 코드로 컴파일하며(위 머신 기준 약 0.9초), 이후 런타임은 메모리에서 이를 재사용합니다. `Config.CacheDir`을 설정하면 컴파일 결과를 디스크에 저장해 다음 프로세스의 첫 런타임 기동 시간을 약 0.6 ms로 줄일 수 있습니다. 재현 방법과 측정 기준은 [benchmarks/README.md](benchmarks/README.md)를 참고하세요(`v8go`는 cgo와 clang 21+ 필요).
 

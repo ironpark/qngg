@@ -28,16 +28,17 @@ CGO_CXXFLAGS=-nostdinc++ go test -bench . -count 8 | tee results.txt
 benchstat results.txt
 ```
 
-To run a single category or workload (for example, only the compute benchmarks):
+To run a single category or workload (for example, only the compute benchmarks or Octane 2.0):
 
 ```bash
 CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkCompute$' -count 8
 CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkCompute/Sieve100k' -count 8
+CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkOctane$' -count 8
 ```
 
 ## Workloads
 
-All benchmarks live in [bench_test.go](bench_test.go):
+All benchmarks live in [bench_test.go](bench_test.go) and [octane_test.go](octane_test.go):
 
 | Benchmark | What It Measures | Variants |
 | --- | --- | --- |
@@ -50,6 +51,7 @@ All benchmarks live in [bench_test.go](bench_test.go):
 | `BenchmarkCompute/Trig100k` | 100,000-iteration loop of `Math.sin`, `Math.cos`, `Math.pow`, and `Math.log` | same 6 variants |
 | `BenchmarkGoCall` | 10,000 calls from JavaScript into a Go `add(a, b)` callback | `qngg` (typed reflection), `qngg-function` (`qngg.Function`), `goja`, `v8go` |
 | `BenchmarkConvert` | Pass a nested Go `order` struct into JavaScript, transform it, and read back a `map[string]any` | `qngg`, `goja`, `v8go` (via JSON) |
+| `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `goja`, `v8go` |
 
 ## Latest Results
 
@@ -66,6 +68,23 @@ Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, 
 | Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 7.56 ms | 0.23 ms (0.11 ms) | 27.1 ms | **0.07 ms** |
 | Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`) | 11.3 ms | 4.18 ms (3.64 ms) | 42.5 ms | **1.58 ms** |
 
+### Octane 2.0 (Core 8, Dynamic JS)
+
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch — outside `aot`'s numeric/`Float64Array` subset), medians of 8 runs (`ms` or `µs` per full suite iteration):
+
+| Suite | QNGG | goja | v8go | QNGG vs. goja |
+| --- | --- | --- | --- | --- |
+| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7×** |
+| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4×** |
+| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0×** |
+| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0×** |
+| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8×** |
+| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5×** |
+| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6×** |
+| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5×** |
+
+Geometric mean across all 8 Octane 2.0 suites: **QNGG is 3.2× faster than `goja`**.
+
 First-runtime startup (`BenchmarkQNGGFirstRuntime`):
 
 | Mode | Median |
@@ -78,6 +97,7 @@ First-runtime startup (`BenchmarkQNGGFirstRuntime`):
 - **Exactness checks**: every compute benchmark computes the reference result on QuickJS first. `qngg-aot` is asserted bit-identical (`got == want`) on all five workloads including `Trig100k` (because `aot` calls QuickJS-NG's own `wasi-libc` via `libm.wasm`). `goja` and `v8go` are checked for exact equality on integer/exact workloads and within `1e-6` on `Trig100k`, where V8/Go `libm` implementations differ in the last ULPs.
 - **Interruption**: QNGG's default QuickJS interrupt handler adds virtually zero compute overhead (`qngg` vs. `qngg-nointerrupt` are within noise). `aot` uses Wasmtime epoch interruption by default; the parenthesized numbers show `aot.Config{DisableInterruption: true}`, where the biggest difference appears in tight loops (`FloatMath100k`, `Sieve100k`).
 - **`v8go` conversions**: `v8go` has no reflection-based Go struct/map converter, so `BenchmarkConvert/v8go` marshals/unmarshals through JSON (`encoding/json` + `v8.JSONParse` / `v8.JSONStringify`), which is the idiomatic `v8go` pattern.
+- **Octane 2.0 scripts**: [octane/](octane) contains unmodified upstream scripts from [chromium/octane](https://github.com/chromium/octane) (see [octane/LICENSE](octane/LICENSE)). Each suite runs `BenchmarkSuite.ResetRNG()` and `Setup()` before timing, one full iteration of the suite's benchmark function(s) per `b.Loop()`, and `TearDown()` in cleanup to verify invariants. Because QNGG's `rt.Eval` enforces strict mode while Octane relies on classic sloppy script semantics (implicit globals and legacy octal escapes in `earley-boyer.js`), `BenchmarkOctane/*/qngg` loads the script via indirect `globalThis.eval` so all three engines execute identical non-strict code.
 - **Memory metrics**: Go's `-benchmem` counts only Go heap allocations and does not include V8's C++ heap or QNGG/AOT WebAssembly linear memory.
 
 ## Other Benchmarks in This Repository

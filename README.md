@@ -120,10 +120,27 @@ Notes on `QNGG (aot)`:
 - **Speedup vs. QuickJS**: **15×–71×** faster on `Factorial`, `Sieve100k`, `Fib30`, and `FloatMath100k`, and **2.7×–3.1×** faster on `Trig100k` (where most time is spent inside `libm.wasm`, running QuickJS-NG's own `wasi-libc` for bit-identical results). Interruption checks cost most in tight loops such as `FloatMath100k` and `Sieve100k`.
 - **Go slice interop**: passing two 100,000-element Go slices to `dot(a, b)` (`go test -run '^$' -bench BenchmarkAOTVsInterpreter/DotProduct100k ./aot`, `Func.Call`, no interruption checks) takes 93.5 µs per call, copies included.
 
+#### Octane 2.0 (Core 8, Dynamic JS)
+
+For general dynamic JavaScript (objects, closures, GC, RegExp — outside `aot`'s static numeric/`Float64Array` subset), `BenchmarkOctane` runs the unmodified [Octane 2.0](https://github.com/chromium/octane) core 8 suites (medians of 8 runs, Apple M5 Ultra):
+
+| Suite | QNGG | goja | v8go | QNGG vs. goja |
+| --- | --- | --- | --- | --- |
+| `Richards` | 2.60 ms | 7.11 ms | **52.5 µs** | **2.7×** |
+| `DeltaBlue` | 4.62 ms | 11.2 ms | **30.3 µs** | **2.4×** |
+| `Crypto` | 76.6 ms | 386 ms | **1.03 ms** | **5.0×** |
+| `RayTrace` | 29.6 ms | 119 ms | **0.29 ms** | **4.0×** |
+| `EarleyBoyer` | 81.1 ms | 230 ms | **1.76 ms** | **2.8×** |
+| `RegExp` | 135 ms | 201 ms | **3.73 ms** | **1.5×** |
+| `Splay` | 1.40 ms | 3.61 ms | **0.11 ms** | **2.6×** |
+| `NavierStokes` | 36.6 ms | 276 ms | **1.84 ms** | **7.5×** |
+
+Geometric mean across all 8 Octane 2.0 suites: **QNGG is 3.2× faster than `goja`**.
+
 Trade-offs:
-- **v8go**: JIT-compiled and fastest for general dynamic JavaScript and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~2–4× slower than QNGG and allocates on the Go heap (no per-script memory limit).
-- **QNGG**: runs general JavaScript ~2–4× faster than goja without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For supported numeric and `Float64Array` kernels, **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`). One call across the Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
+- **v8go**: JIT-compiled and by far the fastest for general dynamic JavaScript (Octane 2.0) and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~3.2× slower than QNGG on Octane 2.0 and allocates on the Go heap (no per-script memory limit).
+- **QNGG**: runs general JavaScript ~3.2× faster than goja on Octane 2.0 without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For supported numeric and `Float64Array` kernels, **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`). One call across the Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
 
 **Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~0.9 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms. See [benchmarks/README.md](benchmarks/README.md) for reproduction commands and methodology (`v8go` requires cgo and clang 21+).
 
