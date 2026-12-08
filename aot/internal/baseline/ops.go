@@ -75,6 +75,8 @@ func (fc *funcCompiler) emitInst(ci *cfgInst) {
 func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 	in := ci.inst
 	if in.Op == qjsbc.OpRegexp {
+		fc.emitEnsureRangeBoxed(ci.depth-2, ci.depth)
+
 		dst2 := fc.stackSlot[ci.depth-2]
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtRegexp)
@@ -93,8 +95,13 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpPushI32:
-		fc.c.u64Const(BoxInt32(in.A))
-		fc.c.localSet(dst)
+		if fc.outType(ci.depth).isUnboxedI32() {
+			fc.c.i32Const(in.A)
+			fc.c.localSet(fc.stackI32[ci.depth])
+		} else {
+			fc.c.u64Const(BoxInt32(in.A))
+			fc.c.localSet(dst)
+		}
 	case qjsbc.OpPushBigintI32:
 		fc.c.u64Const(BoxShortBigInt(in.A))
 		fc.c.localSet(dst)
@@ -111,7 +118,7 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 		fc.c.u64Const(JSTrue)
 		fc.c.localSet(dst)
 	case qjsbc.OpPushConst:
-		fc.emitPushConst(in.A, dst)
+		fc.emitPushConst(in.A, ci.depth)
 	case qjsbc.OpPushEmptyString:
 		fc.mod.useRT(rtAtomToValue)
 		fc.c.localGet(paramCtx)
@@ -171,8 +178,10 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 	}
 }
 
-func (fc *funcCompiler) emitPushConst(idx int32, dst uint32) {
+func (fc *funcCompiler) emitPushConst(idx int32, depth int) {
 	c := fc.fn.CPool[idx]
+	dst := fc.stackSlot[depth]
+	outT := fc.outType(depth)
 
 	switch c.Kind {
 	case qjsbc.ConstUndefined:
@@ -190,11 +199,21 @@ func (fc *funcCompiler) emitPushConst(idx int32, dst uint32) {
 
 		fc.c.localSet(dst)
 	case qjsbc.ConstInt32:
-		fc.c.u64Const(BoxInt32(c.Int))
-		fc.c.localSet(dst)
+		if outT.isUnboxedI32() {
+			fc.c.i32Const(c.Int)
+			fc.c.localSet(fc.stackI32[depth])
+		} else {
+			fc.c.u64Const(BoxInt32(c.Int))
+			fc.c.localSet(dst)
+		}
 	case qjsbc.ConstFloat64:
-		fc.c.u64Const(BoxFloat64(c.Num))
-		fc.c.localSet(dst)
+		if outT.isUnboxedF64() {
+			fc.c.f64Const(c.Num)
+			fc.c.localSet(fc.stackF64[depth])
+		} else {
+			fc.c.u64Const(BoxFloat64(c.Num))
+			fc.c.localSet(dst)
+		}
 	default:
 		fc.mod.needMemory = true
 		fc.c.localGet(fc.fnCPool)
@@ -263,104 +282,105 @@ func (fc *funcCompiler) emitSpecialObject(ci *cfgInst, dst uint32) {
 
 func (fc *funcCompiler) emitStackOp(ci *cfgInst) {
 	d := ci.depth
-	s := fc.stackSlot
-
-	copyVal := func(src, dst uint32) {
-		fc.c.localGet(src)
-		fc.c.localSet(dst)
-	}
-
-	dupVal := func(src, dst uint32) {
-		copyVal(src, dst)
-		fc.emitDupIfRC(dst)
-	}
 
 	switch ci.inst.Op {
 	case qjsbc.OpDrop:
-		fc.emitFreeIfRC(s[d-1])
+		fc.emitFreeStackSlot(d-1, fc.inType(d-1))
 	case qjsbc.OpNip:
-		fc.emitFreeIfRC(s[d-2])
-		copyVal(s[d-1], s[d-2])
+		fc.emitFreeStackSlot(d-2, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-1, d-2, fc.inType(d-1))
 	case qjsbc.OpNip1:
-		fc.emitFreeIfRC(s[d-3])
-		copyVal(s[d-2], s[d-3])
-		copyVal(s[d-1], s[d-2])
+		fc.emitFreeStackSlot(d-3, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-2, d-3, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-1, d-2, fc.inType(d-1))
 	case qjsbc.OpDup:
-		dupVal(s[d-1], s[d])
+		fc.emitDupStackSlot(d-1, d, fc.inType(d-1))
 	case qjsbc.OpDup1:
-		copyVal(s[d-1], s[d])
-		dupVal(s[d-2], s[d-1])
+		fc.emitCopyStackSlot(d-1, d, fc.inType(d-1))
+		fc.emitDupStackSlot(d-2, d-1, fc.inType(d-2))
 	case qjsbc.OpDup2:
-		dupVal(s[d-2], s[d])
-		dupVal(s[d-1], s[d+1])
+		fc.emitDupStackSlot(d-2, d, fc.inType(d-2))
+		fc.emitDupStackSlot(d-1, d+1, fc.inType(d-1))
 	case qjsbc.OpDup3:
-		dupVal(s[d-3], s[d])
-		dupVal(s[d-2], s[d+1])
-		dupVal(s[d-1], s[d+2])
+		fc.emitDupStackSlot(d-3, d, fc.inType(d-3))
+		fc.emitDupStackSlot(d-2, d+1, fc.inType(d-2))
+		fc.emitDupStackSlot(d-1, d+2, fc.inType(d-1))
 	case qjsbc.OpInsert2:
-		copyVal(s[d-1], s[d])
-		copyVal(s[d-2], s[d-1])
-		dupVal(s[d], s[d-2])
+		tTop := fc.inType(d - 1)
+		fc.emitCopyStackSlot(d-1, d, tTop)
+		fc.emitCopyStackSlot(d-2, d-1, fc.inType(d-2))
+		fc.emitDupStackSlot(d, d-2, tTop)
 	case qjsbc.OpInsert3:
-		copyVal(s[d-1], s[d])
-		copyVal(s[d-2], s[d-1])
-		copyVal(s[d-3], s[d-2])
-		dupVal(s[d], s[d-3])
+		tTop := fc.inType(d - 1)
+		fc.emitCopyStackSlot(d-1, d, tTop)
+		fc.emitCopyStackSlot(d-2, d-1, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-3, d-2, fc.inType(d-3))
+		fc.emitDupStackSlot(d, d-3, tTop)
 	case qjsbc.OpInsert4:
-		copyVal(s[d-1], s[d])
-		copyVal(s[d-2], s[d-1])
-		copyVal(s[d-3], s[d-2])
-		copyVal(s[d-4], s[d-3])
-		dupVal(s[d], s[d-4])
+		tTop := fc.inType(d - 1)
+		fc.emitCopyStackSlot(d-1, d, tTop)
+		fc.emitCopyStackSlot(d-2, d-1, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-3, d-2, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-4, d-3, fc.inType(d-4))
+		fc.emitDupStackSlot(d, d-4, tTop)
 	case qjsbc.OpSwap:
-		copyVal(s[d-2], fc.tmpA)
-		copyVal(s[d-1], s[d-2])
-		copyVal(fc.tmpA, s[d-1])
+		tA, tB := fc.inType(d-2), fc.inType(d-1)
+		fc.emitSaveStackToTmp(d-2, tA, 0)
+		fc.emitCopyStackSlot(d-1, d-2, tB)
+		fc.emitLoadTmpToStack(d-1, tA, 0)
 	case qjsbc.OpSwap2:
-		copyVal(s[d-4], fc.tmpA)
-		copyVal(s[d-3], fc.tmpB)
-		copyVal(s[d-2], s[d-4])
-		copyVal(s[d-1], s[d-3])
-		copyVal(fc.tmpA, s[d-2])
-		copyVal(fc.tmpB, s[d-1])
+		t0, t1, t2, t3 := fc.inType(d-4), fc.inType(d-3), fc.inType(d-2), fc.inType(d-1)
+		fc.emitSaveStackToTmp(d-4, t0, 0)
+		fc.emitSaveStackToTmp(d-3, t1, 1)
+		fc.emitCopyStackSlot(d-2, d-4, t2)
+		fc.emitCopyStackSlot(d-1, d-3, t3)
+		fc.emitLoadTmpToStack(d-2, t0, 0)
+		fc.emitLoadTmpToStack(d-1, t1, 1)
 	case qjsbc.OpPerm3:
-		copyVal(s[d-2], fc.tmpA)
-		copyVal(s[d-3], s[d-2])
-		copyVal(fc.tmpA, s[d-3])
+		tA, tB := fc.inType(d-2), fc.inType(d-3)
+		fc.emitSaveStackToTmp(d-2, tA, 0)
+		fc.emitCopyStackSlot(d-3, d-2, tB)
+		fc.emitLoadTmpToStack(d-3, tA, 0)
 	case qjsbc.OpPerm4:
-		copyVal(s[d-2], fc.tmpA)
-		copyVal(s[d-3], s[d-2])
-		copyVal(s[d-4], s[d-3])
-		copyVal(fc.tmpA, s[d-4])
+		t := fc.inType(d - 2)
+		fc.emitSaveStackToTmp(d-2, t, 0)
+		fc.emitCopyStackSlot(d-3, d-2, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-4, d-3, fc.inType(d-4))
+		fc.emitLoadTmpToStack(d-4, t, 0)
 	case qjsbc.OpPerm5:
-		copyVal(s[d-2], fc.tmpA)
-		copyVal(s[d-3], s[d-2])
-		copyVal(s[d-4], s[d-3])
-		copyVal(s[d-5], s[d-4])
-		copyVal(fc.tmpA, s[d-5])
+		t := fc.inType(d - 2)
+		fc.emitSaveStackToTmp(d-2, t, 0)
+		fc.emitCopyStackSlot(d-3, d-2, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-4, d-3, fc.inType(d-4))
+		fc.emitCopyStackSlot(d-5, d-4, fc.inType(d-5))
+		fc.emitLoadTmpToStack(d-5, t, 0)
 	case qjsbc.OpRot3l:
-		copyVal(s[d-3], fc.tmpA)
-		copyVal(s[d-2], s[d-3])
-		copyVal(s[d-1], s[d-2])
-		copyVal(fc.tmpA, s[d-1])
+		t := fc.inType(d - 3)
+		fc.emitSaveStackToTmp(d-3, t, 0)
+		fc.emitCopyStackSlot(d-2, d-3, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-1, d-2, fc.inType(d-1))
+		fc.emitLoadTmpToStack(d-1, t, 0)
 	case qjsbc.OpRot3r:
-		copyVal(s[d-1], fc.tmpA)
-		copyVal(s[d-2], s[d-1])
-		copyVal(s[d-3], s[d-2])
-		copyVal(fc.tmpA, s[d-3])
+		t := fc.inType(d - 1)
+		fc.emitSaveStackToTmp(d-1, t, 0)
+		fc.emitCopyStackSlot(d-2, d-1, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-3, d-2, fc.inType(d-3))
+		fc.emitLoadTmpToStack(d-3, t, 0)
 	case qjsbc.OpRot4l:
-		copyVal(s[d-4], fc.tmpA)
-		copyVal(s[d-3], s[d-4])
-		copyVal(s[d-2], s[d-3])
-		copyVal(s[d-1], s[d-2])
-		copyVal(fc.tmpA, s[d-1])
+		t := fc.inType(d - 4)
+		fc.emitSaveStackToTmp(d-4, t, 0)
+		fc.emitCopyStackSlot(d-3, d-4, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-2, d-3, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-1, d-2, fc.inType(d-1))
+		fc.emitLoadTmpToStack(d-1, t, 0)
 	case qjsbc.OpRot5l:
-		copyVal(s[d-5], fc.tmpA)
-		copyVal(s[d-4], s[d-5])
-		copyVal(s[d-3], s[d-4])
-		copyVal(s[d-2], s[d-3])
-		copyVal(s[d-1], s[d-2])
-		copyVal(fc.tmpA, s[d-1])
+		t := fc.inType(d - 5)
+		fc.emitSaveStackToTmp(d-5, t, 0)
+		fc.emitCopyStackSlot(d-4, d-5, fc.inType(d-4))
+		fc.emitCopyStackSlot(d-3, d-4, fc.inType(d-3))
+		fc.emitCopyStackSlot(d-2, d-3, fc.inType(d-2))
+		fc.emitCopyStackSlot(d-1, d-2, fc.inType(d-1))
+		fc.emitLoadTmpToStack(d-1, t, 0)
 	}
 }
 
@@ -371,24 +391,27 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpGetLoc:
-		fc.emitLoadVarBorrowed(idx, fc.stackSlot[d])
-		fc.emitDupIfRC(fc.stackSlot[d])
+		fc.emitGetLocTyped(idx, d)
 	case qjsbc.OpPutLoc:
-		fc.emitStoreVar(idx, fc.stackSlot[d-1])
+		fc.emitPutOrSetLocTyped(idx, d-1, false)
 	case qjsbc.OpSetLoc:
-		fc.c.localGet(fc.stackSlot[d-1])
-		fc.c.localSet(fc.tmpA)
-		fc.emitDupIfRC(fc.tmpA)
-		fc.emitStoreVar(idx, fc.tmpA)
+		fc.emitPutOrSetLocTyped(idx, d-1, true)
 	case qjsbc.OpGetArg:
 		fc.emitLoadArgBorrowed(idx, fc.stackSlot[d])
 		fc.emitDupIfRC(fc.stackSlot[d])
 	case qjsbc.OpPutArg:
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreArg(idx, fc.stackSlot[d-1])
 	case qjsbc.OpSetArg:
+		inT := fc.inType(d - 1)
+		fc.emitEnsureStackBoxed(d-1, inT)
 		fc.c.localGet(fc.stackSlot[d-1])
 		fc.c.localSet(fc.tmpA)
-		fc.emitDupIfRC(fc.tmpA)
+
+		if inT == vtAny {
+			fc.emitDupIfRC(fc.tmpA)
+		}
+
 		fc.emitStoreArg(idx, fc.tmpA)
 	case qjsbc.OpSetLocUninitialized:
 		fc.c.u64Const(JSUninitialized)
@@ -399,14 +422,19 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitLocal, d, ci.catches)
 		fc.c.localGet(fc.tmpA)
 		fc.c.localSet(fc.stackSlot[d])
-		fc.emitDupIfRC(fc.stackSlot[d])
+
+		if fc.outType(d) == vtAny {
+			fc.emitDupIfRC(fc.stackSlot[d])
+		}
 	case qjsbc.OpPutLocCheck:
 		fc.emitLoadVarBorrowed(idx, fc.tmpA)
 		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitLocal, d, ci.catches)
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreVar(idx, fc.stackSlot[d-1])
 	case qjsbc.OpPutLocCheckInit:
 		fc.emitLoadVarBorrowed(idx, fc.tmpA)
 		fc.emitCheckTDZ(fc.tmpA, false, 0, ThrowThisInitOnce, d, ci.catches)
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreVar(idx, fc.stackSlot[d-1])
 	case qjsbc.OpGetVarRef:
 		fc.emitLoadOuterVarRefPtr(idx)
@@ -415,11 +443,18 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.localSet(fc.stackSlot[d])
 		fc.emitDupIfRC(fc.stackSlot[d])
 	case qjsbc.OpPutVarRef:
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreOuterVarRef(idx, fc.stackSlot[d-1])
 	case qjsbc.OpSetVarRef:
+		inT := fc.inType(d - 1)
+		fc.emitEnsureStackBoxed(d-1, inT)
 		fc.c.localGet(fc.stackSlot[d-1])
 		fc.c.localSet(fc.tmpA)
-		fc.emitDupIfRC(fc.tmpA)
+
+		if inT == vtAny {
+			fc.emitDupIfRC(fc.tmpA)
+		}
+
 		fc.emitStoreOuterVarRef(idx, fc.tmpA)
 	case qjsbc.OpGetVarRefCheck:
 		fc.emitLoadOuterVarRefPtr(idx)
@@ -436,6 +471,7 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpA)
 		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitVarRef, d, ci.catches)
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreOuterVarRef(idx, fc.stackSlot[d-1])
 	case qjsbc.OpPutVarRefCheckInit:
 		fc.emitLoadOuterVarRefPtr(idx)
@@ -443,6 +479,7 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpA)
 		fc.emitCheckTDZ(fc.tmpA, false, int32(idx), ThrowUninitVarRef, d, ci.catches)
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreOuterVarRef(idx, fc.stackSlot[d-1])
 	case qjsbc.OpCloseLoc:
 		if vrIdx, ok := fc.locVarRef[idx]; ok {
@@ -464,6 +501,98 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.emitIncDecLoc(ci, idx, false)
 	case qjsbc.OpAddLoc:
 		fc.emitAddLoc(ci, idx)
+	}
+}
+
+func (fc *funcCompiler) emitGetLocTyped(idx, d int) {
+	if _, isCap := fc.locVarRef[idx]; isCap {
+		fc.emitLoadVarBorrowed(idx, fc.stackSlot[d])
+		fc.emitDupIfRC(fc.stackSlot[d])
+
+		return
+	}
+
+	outT := fc.outType(d)
+
+	switch fc.varRepOf(idx) {
+	case repI32:
+		fc.c.localGet(fc.varI32[idx])
+		fc.c.localSet(fc.stackI32[d])
+	case repF64:
+		fc.c.localGet(fc.varF64[idx])
+		fc.c.localSet(fc.stackF64[d])
+	case repNonRC:
+		fc.c.localGet(fc.varLocal[idx])
+
+		if outT.isUnboxedI32() {
+			fc.c.op(opI32WrapI64)
+			fc.c.localSet(fc.stackI32[d])
+		} else {
+			fc.c.localSet(fc.stackSlot[d])
+		}
+	default:
+		fc.c.localGet(fc.varLocal[idx])
+
+		switch {
+		case outT.isUnboxedI32():
+			fc.c.op(opI32WrapI64)
+			fc.c.localSet(fc.stackI32[d])
+		case outT == vtNonRC:
+			fc.c.localSet(fc.stackSlot[d])
+		default:
+			fc.c.localSet(fc.stackSlot[d])
+			fc.emitDupIfRC(fc.stackSlot[d])
+		}
+	}
+}
+
+func (fc *funcCompiler) emitPutOrSetLocTyped(idx, valIdx int, keepOnStack bool) {
+	inT := fc.inType(valIdx)
+
+	if _, isCap := fc.locVarRef[idx]; isCap {
+		fc.emitEnsureStackBoxed(valIdx, inT)
+
+		if keepOnStack {
+			fc.c.localGet(fc.stackSlot[valIdx])
+			fc.c.localSet(fc.tmpA)
+
+			if inT == vtAny {
+				fc.emitDupIfRC(fc.tmpA)
+			}
+
+			fc.emitStoreVar(idx, fc.tmpA)
+		} else {
+			fc.emitStoreVar(idx, fc.stackSlot[valIdx])
+		}
+
+		return
+	}
+
+	switch fc.varRepOf(idx) {
+	case repI32:
+		fc.c.localGet(fc.stackI32[valIdx])
+		fc.c.localSet(fc.varI32[idx])
+	case repF64:
+		fc.emitPushStackF64(valIdx, inT)
+		fc.c.localSet(fc.varF64[idx])
+	case repNonRC:
+		fc.emitPushStackBoxed(valIdx, inT)
+		fc.c.localSet(fc.varLocal[idx])
+	default:
+		fc.emitPushStackBoxed(valIdx, inT)
+		fc.c.localSet(fc.tmpA)
+
+		if keepOnStack && inT == vtAny {
+			fc.emitDupIfRC(fc.tmpA)
+		}
+
+		prevT := fc.types.instVarIn[fc.curInstIdx]
+		if prevT.isNonRC() {
+			fc.c.localGet(fc.tmpA)
+			fc.c.localSet(fc.varLocal[idx])
+		} else {
+			fc.emitReplaceLocal(fc.varLocal[idx], fc.tmpA)
+		}
 	}
 }
 
@@ -517,12 +646,29 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpGetField:
+		if !fc.hasBorrowedObj {
+			fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
+		}
+
 		fc.emitGetField(ci, false, 0)
 	case qjsbc.OpGetField2:
+		if !fc.hasBorrowedObj {
+			fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
+		}
+
 		fc.emitGetField(ci, true, 0)
 	case qjsbc.OpGetLength:
+		if !fc.hasBorrowedObj {
+			fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
+		}
+
 		fc.emitGetField(ci, false, AtomLength)
 	case qjsbc.OpPutField:
+		if !fc.hasBorrowedObj {
+			fc.emitEnsureStackBoxed(d-2, fc.inType(d-2))
+		}
+
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitPutField(ci)
 	case qjsbc.OpGetArrayEl:
 		fc.emitGetArrayEl(ci, false)
@@ -533,6 +679,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
 		fc.emitGetVar(ci, in.Op == qjsbc.OpGetVarUndef)
 	case qjsbc.OpPutVar, qjsbc.OpPutVarInit:
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitPutVar(ci, in.Op == qjsbc.OpPutVarInit)
 	case qjsbc.OpDefineVar, qjsbc.OpCheckDefineVar:
 		fc.emitUpdateCurPC()
@@ -550,6 +697,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 		fc.c.callRT(rtDefineVar)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpDefineFunc:
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtDefineFunc)
 		fc.c.localGet(paramCtx)
@@ -559,6 +707,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 		fc.c.callRT(rtDefineFunc)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpDelete:
+		fc.emitEnsureRangeBoxed(d-2, d)
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtDelete)
 		fc.c.localGet(paramCtx)
@@ -578,6 +727,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 		fc.c.localSet(s[d])
 		fc.emitCheckException(fc.tmpRes, d, ci.catches)
 	case qjsbc.OpGetRefValue:
+		fc.emitEnsureRangeBoxed(d-2, d)
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtGetRefValue)
 		fc.c.localGet(paramCtx)
@@ -588,6 +738,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 		fc.c.localSet(s[d])
 		fc.emitCheckException(fc.tmpRes, d, ci.catches)
 	case qjsbc.OpPutRefValue:
+		fc.emitEnsureRangeBoxed(d-3, d)
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtPutRefValue)
 		fc.c.localGet(paramCtx)
@@ -653,6 +804,19 @@ func (fc *funcCompiler) emitObjPropOp(ci *cfgInst) {
 	in := ci.inst
 	d := ci.depth
 	s := fc.stackSlot
+
+	if in.Op == qjsbc.OpCopyDataProperties {
+		mask := in.A
+		i0 := d - 1 - int(mask&3)
+		i1 := d - 1 - int((mask>>2)&7)
+		i2 := d - 1 - int((mask>>5)&7)
+
+		fc.emitEnsureStackBoxed(i0, fc.inType(i0))
+		fc.emitEnsureStackBoxed(i1, fc.inType(i1))
+		fc.emitEnsureStackBoxed(i2, fc.inType(i2))
+	} else if pop, _, err := opStackDelta(in, d, ci.catches); err == nil && pop > 0 {
+		fc.emitEnsureRangeBoxed(d-pop, d)
+	}
 
 	switch in.Op {
 	case qjsbc.OpDefineField:
@@ -764,6 +928,10 @@ func (fc *funcCompiler) emitClassPrivateOp(ci *cfgInst) {
 	in := ci.inst
 	d := ci.depth
 	s := fc.stackSlot
+
+	if pop, _, err := opStackDelta(in, d, ci.catches); err == nil && pop > 0 {
+		fc.emitEnsureRangeBoxed(d-pop, d)
+	}
 
 	switch in.Op {
 	case qjsbc.OpDefineClass, qjsbc.OpDefineClassComputed:
@@ -985,11 +1153,23 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 	case qjsbc.OpCall, qjsbc.OpTailCall:
 		argc := int(in.A)
 		base := d - argc - 1
-		fc.emitCallHelper(s[base], 0, false, argc, s[base+1:d], base, ci.catches)
+
+		if !fc.activeCallBorrow.hasFunc {
+			fc.emitEnsureStackBoxed(base, fc.inType(base))
+		}
+
+		for i := range argc {
+			if i >= maxBorrowedCallArgs || !fc.activeCallBorrow.argValid[i] {
+				fc.emitEnsureStackBoxed(base+1+i, fc.inType(base+1+i))
+			}
+		}
+
+		fc.emitCallHelper(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
 
 		if in.Op == qjsbc.OpTailCall {
 			fc.c.localGet(fc.tmpRes)
 			fc.c.localSet(fc.retVal)
+			fc.emitClearUnboxedStackSlots(base, fc.curInTypes)
 			fc.c.i32Const(int32(base))
 			fc.c.localSet(fc.errDepth)
 			fc.c.br(fc.frameDepth(ctrlReturn, -1))
@@ -1002,11 +1182,25 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 	case qjsbc.OpCallMethod, qjsbc.OpTailCallMethod:
 		argc := int(in.A)
 		base := d - argc - 2
-		fc.emitCallHelper(s[base+1], s[base], true, argc, s[base+2:d], base, ci.catches)
+
+		if !fc.activeCallBorrow.hasThis {
+			fc.emitEnsureStackBoxed(base, fc.inType(base))
+		}
+
+		fc.emitEnsureStackBoxed(base+1, fc.inType(base+1))
+
+		for i := range argc {
+			if i >= maxBorrowedCallArgs || !fc.activeCallBorrow.argValid[i] {
+				fc.emitEnsureStackBoxed(base+2+i, fc.inType(base+2+i))
+			}
+		}
+
+		fc.emitCallHelper(s[base+1], s[base], true, argc, base+2, s[base+2:d], base, ci.catches)
 
 		if in.Op == qjsbc.OpTailCallMethod {
 			fc.c.localGet(fc.tmpRes)
 			fc.c.localSet(fc.retVal)
+			fc.emitClearUnboxedStackSlots(base, fc.curInTypes)
 			fc.c.i32Const(int32(base))
 			fc.c.localSet(fc.errDepth)
 			fc.c.br(fc.frameDepth(ctrlReturn, -1))
@@ -1019,12 +1213,14 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 	case qjsbc.OpCallConstructor:
 		argc := int(in.A)
 		base := d - argc - 2
+		fc.emitEnsureRangeBoxed(base, d)
 		fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:d], base, ci.catches)
 		fc.c.localGet(fc.tmpRes)
 		fc.c.localSet(s[base])
 	case qjsbc.OpArrayFrom:
 		argc := int(in.A)
 		base := d - argc
+		fc.emitEnsureRangeBoxed(base, d)
 
 		fc.emitUpdateCurPC()
 
@@ -1056,6 +1252,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		fc.c.localSet(s[base])
 	case qjsbc.OpApply:
 		base := d - 3
+		fc.emitEnsureRangeBoxed(base, d)
 
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtApply)
@@ -1074,13 +1271,13 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 func (fc *funcCompiler) emitCallHelper(
 	funcSlot, thisSlot uint32,
 	hasThis bool,
-	argc int,
+	argc, argStackBase int,
 	argSlots []uint32,
 	unwindDepth int,
 	catches []catchFrame,
 ) {
 	if fc.directCallEnabled() {
-		fc.emitCallDirect(funcSlot, thisSlot, hasThis, argc, argSlots, unwindDepth, catches)
+		fc.emitCallDirect(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
 
 		return
 	}
@@ -1138,18 +1335,21 @@ func (fc *funcCompiler) emitControlOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpReturn:
-		fc.c.localGet(s[d-1])
+		fc.emitPushStackBoxed(d-1, fc.inType(d-1))
 		fc.c.localSet(fc.retVal)
+		fc.emitClearUnboxedStackSlots(d-1, fc.curInTypes)
 		fc.c.i32Const(int32(d - 1))
 		fc.c.localSet(fc.errDepth)
 		fc.c.br(fc.frameDepth(ctrlReturn, -1))
 	case qjsbc.OpReturnUndef:
 		fc.c.u64Const(JSUndefined)
 		fc.c.localSet(fc.retVal)
+		fc.emitClearUnboxedStackSlots(d, fc.curInTypes)
 		fc.c.i32Const(int32(d))
 		fc.c.localSet(fc.errDepth)
 		fc.c.br(fc.frameDepth(ctrlReturn, -1))
 	case qjsbc.OpThrow:
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtThrow)
 		fc.c.localGet(paramCtx)
@@ -1173,15 +1373,14 @@ func (fc *funcCompiler) emitControlOp(ci *cfgInst) {
 	case qjsbc.OpNipCatch:
 		// Move top ret_val aside, free intermediate slots down to nipSlot+1,
 		// overwrite catch marker at nipSlot with ret_val.
-		fc.c.localGet(s[d-1])
-		fc.c.localSet(fc.tmpA)
+		tTop := fc.inType(d - 1)
+		fc.emitSaveStackToTmp(d-1, tTop, 0)
 
 		for k := d - 2; k > ci.nipSlot; k-- {
-			fc.emitFreeIfRC(s[k])
+			fc.emitFreeStackSlot(k, fc.inType(k))
 		}
 
-		fc.c.localGet(fc.tmpA)
-		fc.c.localSet(s[ci.nipSlot])
+		fc.emitLoadTmpToStack(ci.nipSlot, tTop, 0)
 	}
 }
 
@@ -1189,6 +1388,10 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 	in := ci.inst
 	d := ci.depth
 	s := fc.stackSlot
+
+	if in.Op != qjsbc.OpForOfNext && in.Op != qjsbc.OpIteratorClose && d > 0 {
+		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
+	}
 
 	switch in.Op {
 	case qjsbc.OpForInStart:

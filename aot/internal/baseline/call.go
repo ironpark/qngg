@@ -395,13 +395,18 @@ func emitDirectCallLinkAndInvoke(
 	c.op(opReturn)
 }
 
-// borrowedCallInfo describes borrowed receiver (`this`) and/or arguments for
-// a call instruction so the direct AOT->AOT fast path skips dup/free RMWs.
+const maxBorrowedCallArgs = 8
+
+// borrowedCallInfo describes borrowed callee, receiver (`this`), and/or
+// arguments for a direct call instruction so the AOT->AOT fast path skips
+// dup/free RMWs.
 type borrowedCallInfo struct {
+	hasFunc  bool
+	funcReg  uint32
 	hasThis  bool
 	thisSrc  borrowedSource
-	argSrc   [3]borrowedSource // valid when argValid[j] is true (argc <= 3)
-	argValid [3]bool
+	argSrc   [maxBorrowedCallArgs]borrowedSource // valid when argValid[j] is true
+	argValid [maxBorrowedCallArgs]bool
 }
 
 // emitCallDirect emits OpCall / OpTailCall / OpCallMethod / OpTailCallMethod
@@ -409,7 +414,7 @@ type borrowedCallInfo struct {
 func (fc *funcCompiler) emitCallDirect(
 	funcSlot, thisSlot uint32,
 	hasThis bool,
-	argc int,
+	argc, argStackBase int,
 	argSlots []uint32,
 	unwindDepth int,
 	catches []catchFrame,
@@ -436,7 +441,7 @@ func (fc *funcCompiler) emitCallDirect(
 
 	fc.c.elseOp()
 
-	fc.emitCallDirectFastCleanup(funcSlot, thisSlot, hasThis, argc, argSlots, &info)
+	fc.emitCallDirectFastCleanup(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, &info)
 
 	fc.popFrame()
 	fc.c.end()
@@ -481,11 +486,19 @@ func (fc *funcCompiler) emitCallDirectInvoke(
 	argSlots []uint32,
 	info *borrowedCallInfo,
 ) {
+	pushFunc := func() {
+		if info.hasFunc {
+			fc.c.localGet(info.funcReg)
+		} else {
+			fc.c.localGet(funcSlot)
+		}
+	}
+
 	if argc <= 3 {
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(fc.fnStackFrame)
 		fc.c.localGet(fc.fnRT)
-		fc.c.localGet(funcSlot)
+		pushFunc()
 		fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 
 		for i := range argc {
@@ -506,14 +519,20 @@ func (fc *funcCompiler) emitCallDirectInvoke(
 
 	for i := range argc {
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.localGet(argSlots[i])
+
+		if i < maxBorrowedCallArgs && info.argValid[i] {
+			fc.c.localGet(info.argSrc[i].localReg)
+		} else {
+			fc.c.localGet(argSlots[i])
+		}
+
 		fc.c.mem(opI64Store, 3, uint32(i)*8)
 	}
 
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fc.fnStackFrame)
 	fc.c.localGet(fc.fnRT)
-	fc.c.localGet(funcSlot)
+	pushFunc()
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 	fc.c.i32Const(int32(argc))
 	fc.c.localGet(fc.tmpPtr)
@@ -530,19 +549,23 @@ func (fc *funcCompiler) emitCallDirectSlowFallback(
 	argSlots []uint32,
 	info *borrowedCallInfo,
 ) {
-	// Slow path: materialize any borrowed receiver/args into their owned slots
-	// before calling qjs_rt_call* (which consumes all inputs).
+	// Slow path: materialize any borrowed callee/receiver/args into their owned
+	// slots before calling qjs_rt_call* (which consumes all inputs).
+	if info.hasFunc {
+		fc.c.localGet(info.funcReg)
+		fc.c.localSet(funcSlot)
+		fc.emitDupIfRC(funcSlot)
+	}
+
 	if hasThis && info.hasThis {
 		fc.emitMaterializeCallThis(thisSlot, info.thisSrc)
 	}
 
-	if argc <= 3 {
-		for i := range argc {
-			if info.argValid[i] {
-				fc.c.localGet(info.argSrc[i].localReg)
-				fc.c.localSet(argSlots[i])
-				fc.emitDupIfRC(argSlots[i])
-			}
+	for i := range min(argc, maxBorrowedCallArgs) {
+		if info.argValid[i] {
+			fc.c.localGet(info.argSrc[i].localReg)
+			fc.c.localSet(argSlots[i])
+			fc.emitDupIfRC(argSlots[i])
 		}
 	}
 
@@ -552,17 +575,21 @@ func (fc *funcCompiler) emitCallDirectSlowFallback(
 func (fc *funcCompiler) emitCallDirectFastCleanup(
 	funcSlot, thisSlot uint32,
 	hasThis bool,
-	argc int,
+	argc, argStackBase int,
 	argSlots []uint32,
 	info *borrowedCallInfo,
 ) {
 	// Fast path succeeded (normal return or JSException): inline-free every
-	// owned (non-borrowed) operand. funcSlot is guaranteed JS_TAG_OBJECT.
-	fc.emitFreeKnownRC(funcSlot, 0, false)
+	// owned (non-borrowed, possibly-RC) operand. funcSlot is guaranteed JS_TAG_OBJECT.
+	if !info.hasFunc {
+		fc.emitFreeKnownRC(funcSlot, 0, false)
+	}
 
 	if hasThis {
 		if !info.hasThis {
-			fc.emitFreeIfRC(thisSlot)
+			if fc.inType(argStackBase-2) == vtAny {
+				fc.emitFreeIfRC(thisSlot)
+			}
 		} else if info.thisSrc.isThis && !fc.fn.Strict {
 			// No-op (JSUndefined) when paramThisVal was an object; frees boxed
 			// primitive materialized by OpGetField2 otherwise.
@@ -571,7 +598,7 @@ func (fc *funcCompiler) emitCallDirectFastCleanup(
 	}
 
 	for i := range argc {
-		if i >= 3 || !info.argValid[i] {
+		if (i >= maxBorrowedCallArgs || !info.argValid[i]) && fc.inType(argStackBase+i) == vtAny {
 			fc.emitFreeIfRC(argSlots[i])
 		}
 	}

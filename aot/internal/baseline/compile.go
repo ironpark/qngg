@@ -193,13 +193,22 @@ type funcCompiler struct {
 	locals []byte
 
 	// Storage mapping for formal args, locals, operand stack, and captured var_refs.
-	argLocal    []uint32
-	argReadOnly []bool // true for non-captured formal args never written in the function
-	varLocal    []uint32
-	stackSlot   []uint32
-	capVR       []uint32
-	argVarRef   map[int]int // argIdx -> var_ref_idx (iff captured)
-	locVarRef   map[int]int // varIdx -> var_ref_idx (iff captured)
+	types          *funcTypeInfo
+	argLocal       []uint32
+	argReadOnly    []bool // true for non-captured formal args never written in the function
+	varLocal       []uint32
+	varI32         []uint32 // unboxed i32 locals (valid when types.varRep[i] == repI32)
+	varF64         []uint32 // unboxed f64 locals (valid when types.varRep[i] == repF64)
+	stackSlot      []uint32
+	stackI32       []uint32 // unboxed i32 stack slots (valid when types.needI32Slot[s])
+	stackF64       []uint32 // unboxed f64 stack slots (valid when types.needF64Slot[s])
+	capVR          []uint32
+	argVarRef      map[int]int // argIdx -> var_ref_idx (iff captured)
+	locVarRef      map[int]int // varIdx -> var_ref_idx (iff captured)
+	curInstIdx     int
+	curInTypes     []valType
+	curOutTypes    []valType
+	curUnwindTypes []valType
 
 	// Cached prologue pointers.
 	needBytecode   bool
@@ -220,10 +229,12 @@ type funcCompiler struct {
 
 	// Active borrowed-object source for the instruction currently being emitted
 	// (eliminates redundant dup/free RMW bounces on non-captured locals/args/this).
-	hasBorrowedObj   bool
-	borrowedIsThis   bool
-	borrowedObj      uint32
-	activeCallBorrow borrowedCallInfo
+	hasBorrowedObj    bool
+	borrowedIsThis    bool
+	borrowedObj       uint32
+	activeCallBorrow  borrowedCallInfo
+	activeUnaryBorrow borrowedUnaryInfo
+	activeBinBorrow   borrowedBinaryInfo
 
 	// Control and epilogue locals.
 	retVal   uint32
@@ -299,6 +310,8 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 			}
 		}
 	}
+
+	fc.types = analyzeFuncTypes(fc.cfg, fc.locVarRef)
 
 	if len(fn.ClosureVars) > 0 {
 		fc.needOuterVRs = true
@@ -386,15 +399,38 @@ func (fc *funcCompiler) assignLocals() {
 	}
 
 	fc.varLocal = make([]uint32, fn.VarCount)
+	fc.varI32 = make([]uint32, fn.VarCount)
+	fc.varF64 = make([]uint32, fn.VarCount)
+
 	for i := range fn.VarCount {
-		if _, isCap := fc.locVarRef[i]; !isCap {
+		if _, isCap := fc.locVarRef[i]; isCap {
+			continue
+		}
+
+		switch fc.varRepOf(i) {
+		case repI32:
+			fc.varI32[i] = fc.allocLocal(tI32)
+		case repF64:
+			fc.varF64[i] = fc.allocLocal(tF64)
+		default:
 			fc.varLocal[i] = fc.allocLocal(tI64)
 		}
 	}
 
 	fc.stackSlot = make([]uint32, fc.cfg.maxStack)
+	fc.stackI32 = make([]uint32, fc.cfg.maxStack)
+	fc.stackF64 = make([]uint32, fc.cfg.maxStack)
+
 	for i := range fc.cfg.maxStack {
 		fc.stackSlot[i] = fc.allocLocal(tI64)
+
+		if fc.types.needI32Slot[i] {
+			fc.stackI32[i] = fc.allocLocal(tI32)
+		}
+
+		if fc.types.needF64Slot[i] {
+			fc.stackF64[i] = fc.allocLocal(tF64)
+		}
 	}
 
 	if fn.VarRefCount > 0 {
@@ -533,8 +569,10 @@ func (fc *funcCompiler) emitPrologue() {
 
 	for i := range fc.fn.VarCount {
 		if _, isCap := fc.locVarRef[i]; !isCap {
-			fc.c.u64Const(JSUndefined)
-			fc.c.localSet(fc.varLocal[i])
+			if rep := fc.varRepOf(i); rep == repAny || rep == repNonRC {
+				fc.c.u64Const(JSUndefined)
+				fc.c.localSet(fc.varLocal[i])
+			}
 		}
 	}
 
@@ -669,7 +707,7 @@ func (fc *funcCompiler) emitStackWaterfall() {
 
 func (fc *funcCompiler) emitFreeVarsAndArgs() {
 	for i := range fc.fn.VarCount {
-		if _, isCap := fc.locVarRef[i]; !isCap {
+		if _, isCap := fc.locVarRef[i]; !isCap && fc.varRepOf(i) == repAny {
 			fc.emitFreeIfRC(fc.varLocal[i])
 		}
 	}
@@ -777,26 +815,24 @@ type borrowedSource struct {
 
 // emitBlockBody emits all instructions and the outgoing transfer of block b.
 func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
-	var (
-		skipPush      map[int]bool
-		borrowedObjs  map[int]borrowedSource
-		borrowedCalls map[int]borrowedCallInfo
-	)
-
-	if fc.opt.EnableArrayFastPath || (fc.opt.EnableICFastPath && fc.abi.hasPropIC()) || fc.directCallEnabled() {
-		skipPush, borrowedObjs, borrowedCalls = fc.analyzeBorrowedObjs(b)
-	}
+	plan := fc.analyzeBorrowedObjs(b)
 
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]
 		fc.curPC = ci.inst.PC
+		fc.curInstIdx = i
+		fc.curInTypes = fc.types.instIn[i]
+		fc.curOutTypes = fc.types.instOut[i]
+		fc.curUnwindTypes = fc.curInTypes
 
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
 		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) {
 			nextCI := &fc.cfg.insts[i+1]
 			if nextCI.inst.Op == qjsbc.OpIfFalse || nextCI.inst.Op == qjsbc.OpIfTrue {
-				fc.emitFusedCmpBranch(b, ci, nextCI, structured)
+				fc.activeBinBorrow = plan.borrowedBin[i]
+				fc.emitFusedCmpBranch(b, i, ci, nextCI, structured)
+				fc.activeBinBorrow = borrowedBinaryInfo{}
 
 				return
 			}
@@ -805,17 +841,20 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		if i == b.end-1 {
 			switch ci.inst.Op {
 			case qjsbc.OpGoto:
+				fc.curUnwindTypes = fc.curOutTypes
 				fc.emitTransfer(b, b.succs[0], ci.afterDepth, ci.catches, structured)
 
 				return
 			case qjsbc.OpIfFalse, qjsbc.OpIfTrue:
+				fc.activeUnaryBorrow = plan.borrowedUnary[i]
 				fc.emitCondBranch(b, ci, structured)
+				fc.activeUnaryBorrow = borrowedUnaryInfo{}
 
 				return
 			}
 		}
 
-		if skipPush[i] {
+		if plan.skipPush[i] {
 			// Leave non-RC JSUndefined in stackSlot[depth] so any intermediate
 			// exception unwind is a safe no-op while the target op borrows
 			// the non-captured local/arg/this directly.
@@ -825,66 +864,55 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			continue
 		}
 
-		if src, ok := borrowedObjs[i]; ok {
+		if src, ok := plan.borrowedObjs[i]; ok {
 			fc.hasBorrowedObj = true
 			fc.borrowedIsThis = src.isThis
 			fc.borrowedObj = src.localReg
-			fc.emitInst(ci)
-			fc.hasBorrowedObj = false
-			fc.borrowedIsThis = false
-
-			continue
 		}
 
-		if cinfo, ok := borrowedCalls[i]; ok {
+		if cinfo, ok := plan.borrowedCalls[i]; ok {
 			fc.activeCallBorrow = cinfo
-			fc.emitInst(ci)
-			fc.activeCallBorrow = borrowedCallInfo{}
+		}
 
-			continue
+		if uinfo, ok := plan.borrowedUnary[i]; ok {
+			fc.activeUnaryBorrow = uinfo
+		}
+
+		if binfo, ok := plan.borrowedBin[i]; ok {
+			fc.activeBinBorrow = binfo
 		}
 
 		fc.emitInst(ci)
+
+		fc.hasBorrowedObj = false
+		fc.borrowedIsThis = false
+		fc.activeCallBorrow = borrowedCallInfo{}
+		fc.activeUnaryBorrow = borrowedUnaryInfo{}
+		fc.activeBinBorrow = borrowedBinaryInfo{}
 	}
 
 	// Implicit fallthrough to b.succs[0] if not terminated.
 	if len(b.succs) == 1 {
 		last := &fc.cfg.insts[b.end-1]
 		if !isTerminatorOp(last.inst.Op) {
+			fc.curOutTypes = fc.types.instOut[b.end-1]
+			fc.curUnwindTypes = fc.curOutTypes
 			fc.emitTransfer(b, b.succs[0], last.afterDepth, b.succs[0].entryCatches, structured)
 		}
 	}
 }
 
 // analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg/OpPushThis
-// loads inside block b whose value is consumed exclusively as:
-//   - the target object of a downstream array or property IC op (including
-//     chained `x[i] = ...` and `this.x = ...`),
-//   - the receiver of a fused OpGetField2 + OpCallMethod/OpTailCallMethod, or
-//   - an argument of a direct AOT->AOT OpCall/OpCallMethod (argc <= 3),
-//
-// without intervening writes to that local or accesses to its stack slot.
-func (fc *funcCompiler) analyzeBorrowedObjs(
-	b *cfgBlock,
-) (map[int]bool, map[int]borrowedSource, map[int]borrowedCallInfo) {
-	var (
-		skipPush      map[int]bool
-		borrowedObjs  map[int]borrowedSource
-		borrowedCalls map[int]borrowedCallInfo
-	)
-
-	ensureMaps := func() {
-		if skipPush == nil {
-			skipPush = make(map[int]bool)
-			borrowedObjs = make(map[int]borrowedSource)
-			borrowedCalls = make(map[int]borrowedCallInfo)
-		}
-	}
+// loads inside block b whose value can be borrowed directly by a downstream
+// consumer (array/property IC, direct call receiver/callee/args, arithmetic,
+// bitwise, comparison, or conditional branch) without redundant dup/free RMWs.
+func (fc *funcCompiler) analyzeBorrowedObjs(b *cfgBlock) blockBorrowPlan {
+	var plan blockBorrowPlan
 
 	for i := b.start; i < b.end-1; i++ {
 		ci := &fc.cfg.insts[i]
 
-		isArg, isThis, idx, localReg, ok := fc.borrowableLoad(ci.inst)
+		isArg, isThis, idx, localReg, ok := fc.borrowableLoad(i, ci)
 		if !ok {
 			continue
 		}
@@ -892,43 +920,81 @@ func (fc *funcCompiler) analyzeBorrowedObjs(
 		src := borrowedSource{localReg: localReg, isThis: isThis}
 
 		if consumer, matched := fc.findBorrowedConsumer(b, i, ci.depth, isArg, isThis, idx); matched {
-			ensureMaps()
+			plan.ensure()
 
-			skipPush[i] = true
-			borrowedObjs[consumer] = src
+			plan.skipPush[i] = true
+			plan.borrowedObjs[consumer] = src
 
 			continue
 		}
 
 		if gf2Idx, callIdx, matched := fc.findBorrowedMethodCall(b, i, ci.depth, isArg, isThis, idx); matched {
-			ensureMaps()
+			plan.ensure()
 
-			skipPush[i] = true
-			borrowedObjs[gf2Idx] = src
+			plan.skipPush[i] = true
+			plan.borrowedObjs[gf2Idx] = src
 
-			info := borrowedCalls[callIdx]
+			info := plan.borrowedCalls[callIdx]
 			info.hasThis = true
 			info.thisSrc = src
-			borrowedCalls[callIdx] = info
+			plan.borrowedCalls[callIdx] = info
 
 			continue
 		}
 
-		if !isThis {
-			if callIdx, argIdx, matched := fc.findBorrowedCallArg(b, i, ci.depth, isArg, idx); matched {
-				ensureMaps()
+		if isThis {
+			continue
+		}
 
-				skipPush[i] = true
+		if callIdx, matched := fc.findBorrowedCallFunc(b, i, ci.depth, isArg, idx); matched {
+			plan.ensure()
 
-				info := borrowedCalls[callIdx]
-				info.argValid[argIdx] = true
-				info.argSrc[argIdx] = src
-				borrowedCalls[callIdx] = info
+			plan.skipPush[i] = true
+
+			info := plan.borrowedCalls[callIdx]
+			info.hasFunc = true
+			info.funcReg = localReg
+			plan.borrowedCalls[callIdx] = info
+
+			continue
+		}
+
+		if callIdx, argIdx, matched := fc.findBorrowedCallArg(b, i, ci.depth, isArg, idx); matched {
+			plan.ensure()
+
+			plan.skipPush[i] = true
+
+			info := plan.borrowedCalls[callIdx]
+			info.argValid[argIdx] = true
+			info.argSrc[argIdx] = src
+			plan.borrowedCalls[callIdx] = info
+
+			continue
+		}
+
+		if consumer, kind, matched := fc.findBorrowedUnaryOrBin(b, i, ci.depth, isArg, idx); matched {
+			plan.ensure()
+
+			plan.skipPush[i] = true
+
+			switch kind {
+			case 1:
+				plan.borrowedUnary[consumer] = borrowedUnaryInfo{valid: true, reg: localReg}
+			case 2:
+				info := plan.borrowedBin[consumer]
+				info.hasA = true
+				info.regA = localReg
+				plan.borrowedBin[consumer] = info
+			case 3:
+				info := plan.borrowedBin[consumer]
+				info.hasB = true
+				info.regB = localReg
+				plan.borrowedBin[consumer] = info
 			}
 		}
 	}
 
-	return skipPush, borrowedObjs, borrowedCalls
+	return plan
 }
 
 // findBorrowedMethodCall matches a borrowable receiver pushed at start (slotD)
@@ -991,7 +1057,7 @@ func (fc *funcCompiler) findBorrowedCallArg(
 
 		if isDirectCallOp(ck.inst.Op) {
 			argc := int(ck.inst.A)
-			if argc > 0 && argc <= 3 {
+			if argc > 0 && argc <= maxBorrowedCallArgs {
 				argIdx := slotD - (ck.depth - argc)
 				if argIdx >= 0 && argIdx < argc {
 					return k, argIdx, true
@@ -1012,12 +1078,18 @@ func (fc *funcCompiler) findBorrowedCallArg(
 	return -1, -1, false
 }
 
-func (fc *funcCompiler) borrowableLoad(in qjsbc.Inst) (isArg, isThis bool, idx int, localReg uint32, ok bool) {
+func (fc *funcCompiler) borrowableLoad(
+	instIdx int,
+	ci *cfgInst,
+) (isArg, isThis bool, idx int, localReg uint32, ok bool) {
+	in := ci.inst
 	switch in.Op {
 	case qjsbc.OpGetLoc:
 		idx = int(in.A)
-		if _, isCap := fc.locVarRef[idx]; !isCap {
-			return false, false, idx, fc.varLocal[idx], true
+		if _, isCap := fc.locVarRef[idx]; !isCap && fc.varRepOf(idx) == repAny {
+			if out := fc.types.instOut[instIdx]; ci.depth < len(out) && out[ci.depth] == vtAny {
+				return false, false, idx, fc.varLocal[idx], true
+			}
 		}
 	case qjsbc.OpGetArg:
 		idx = int(in.A)
@@ -1191,11 +1263,20 @@ func isFusableCmpOp(op qjsbc.Op) bool {
 
 // emitFusedCmpBranch lowers a trailing comparison + conditional branch without
 // boxing and unboxing the intermediate boolean JSValue.
-func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpCI, brCI *cfgInst, structured bool) {
+func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpIdx int, cmpCI, brCI *cfgInst, structured bool) {
 	fc.curPC = cmpCI.inst.PC
+	fc.curInstIdx = cmpIdx
+	fc.curInTypes = fc.types.instIn[cmpIdx]
+	fc.curOutTypes = fc.types.instOut[cmpIdx]
+	fc.curUnwindTypes = fc.curInTypes
 	fc.emitCmpBoolI32(cmpCI)
+	fc.activeBinBorrow = borrowedBinaryInfo{}
 
 	fc.curPC = brCI.inst.PC
+	fc.curInstIdx = cmpIdx + 1
+	fc.curInTypes = fc.types.instIn[cmpIdx+1]
+	fc.curOutTypes = fc.types.instOut[cmpIdx+1]
+	fc.curUnwindTypes = fc.curOutTypes
 
 	if brCI.inst.Op == qjsbc.OpIfFalse {
 		fc.c.op(opI32Eqz)
@@ -1205,11 +1286,16 @@ func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpCI, brCI *cfgInst, st
 }
 
 // emitTransfer emits an unconditional edge from b to target, inserting a
-// loop-backedge interrupt poll whenever target.id <= b.id.
+// loop-backedge interrupt poll whenever target.id <= b.id and widening any
+// unboxed stack slots whose representation differs at target's entry.
 func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []catchFrame, structured bool) {
+	outTypes := fc.types.instOut[b.end-1]
 	if target.id <= b.id {
+		fc.curUnwindTypes = outTypes
 		fc.emitInterruptCheck(depth, catches)
 	}
+
+	fc.emitCoerceStack(outTypes[:depth], fc.types.blockEntry[target.id])
 
 	if !structured {
 		fc.c.i32Const(int32(target.id))
@@ -1232,9 +1318,11 @@ func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []c
 // emitCondBranch lowers OpIfTrue / OpIfFalse with inline truthiness fast path
 // and backedge interrupt check on any backward edge.
 func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool) {
-	// Pop condition into tmpA and compute boolean (0 or 1) onto Wasm stack.
-	condSlot := fc.stackSlot[ci.depth-1]
-	fc.emitToBoolConsuming(condSlot)
+	// Pop condition and compute boolean (0 or 1) onto Wasm stack.
+	condIdx := ci.depth - 1
+	fc.emitSlotToBoolI32(condIdx, fc.inType(condIdx))
+	fc.activeUnaryBorrow = borrowedUnaryInfo{}
+	fc.curUnwindTypes = fc.curOutTypes
 
 	if ci.inst.Op == qjsbc.OpIfFalse {
 		fc.c.op(opI32Eqz)
@@ -1246,9 +1334,11 @@ func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool
 func (fc *funcCompiler) emitBranchOnI32(b *cfgBlock, ci *cfgInst, structured bool) {
 	taken := b.succs[0]
 	fall := b.succs[1]
+	outTypes := fc.types.instOut[b.end-1]
 
-	// Check if taken is a bare br with no backedge interrupt check.
-	if structured && taken.id > b.id && (taken.fwdPreds >= 2 || taken.isCatchEntry) {
+	// Check if taken is a bare br with no backedge interrupt check or stack coercion.
+	if structured && taken.id > b.id && (taken.fwdPreds >= 2 || taken.isCatchEntry) &&
+		!needsStackCoercion(outTypes[:ci.afterDepth], fc.types.blockEntry[taken.id]) {
 		fc.c.brIf(fc.frameDepth(ctrlBlock, taken.id))
 		fc.emitTransfer(b, fall, ci.afterDepth, ci.catches, structured)
 
@@ -1319,7 +1409,10 @@ func (fc *funcCompiler) emitUpdateCurPC() {
 // iterator-close markers and delivers a catchable exception to the innermost
 // catch handler, or exits via $unwind_fn for uncaught/uncatchable errors.
 func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
+	slotTypes := fc.curUnwindTypes
+
 	if len(catches) == 0 {
+		fc.emitClearUnboxedStackSlots(unwindDepth, slotTypes)
 		fc.c.i32Const(int32(unwindDepth))
 		fc.c.localSet(fc.errDepth)
 		fc.c.br(fc.frameDepth(ctrlUnwind, -1))
@@ -1332,7 +1425,9 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 	for _, fr := range slices.Backward(catches) {
 		// Free operand stack temporaries strictly above fr.slot.
 		for s := curDepth - 1; s > fr.slot; s-- {
-			fc.emitFreeIfRC(fc.stackSlot[s])
+			if s >= len(slotTypes) || slotTypes[s] == vtAny {
+				fc.emitFreeIfRC(fc.stackSlot[s])
+			}
 		}
 
 		if fr.isIter {
@@ -1360,11 +1455,17 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 		fc.c.ifOpen(tVoid)
 		fc.pushFrame(ctrlIf, -1)
 		// Uncatchable exception (interrupt/OOM/stack overflow): unwind remaining slots below fr.slot.
+		fc.emitClearUnboxedStackSlots(fr.slot, slotTypes)
 		fc.c.i32Const(int32(fr.slot))
 		fc.c.localSet(fc.errDepth)
 		fc.c.br(fc.frameDepth(ctrlUnwind, -1))
 		fc.popFrame()
 		fc.c.end()
+
+		// Coerce surviving slots [0..fr.slot) to catch block's entry representation.
+		if fr.slot > 0 && len(slotTypes) >= fr.slot {
+			fc.emitCoerceStack(slotTypes[:fr.slot], fc.types.blockEntry[fr.targetBlk][:fr.slot])
+		}
 
 		// Catchable exception: place caught value in stackSlot[fr.slot] and jump to handler.
 		fc.c.localGet(fc.tmpRes)
@@ -1382,6 +1483,7 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 	}
 
 	// Only iterator frames existed; unwind remaining stack below the outermost iterator.
+	fc.emitClearUnboxedStackSlots(curDepth, slotTypes)
 	fc.c.i32Const(int32(curDepth))
 	fc.c.localSet(fc.errDepth)
 	fc.c.br(fc.frameDepth(ctrlUnwind, -1))

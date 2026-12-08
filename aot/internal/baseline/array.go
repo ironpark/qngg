@@ -29,15 +29,29 @@ func (a *ABI) hasContiguousTypedArrays() bool {
 // emitGetArrayEl lowers OpGetArrayEl (keepObj == false) and OpGetArrayEl2
 // (keepObj == true).
 func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
+	objIdx := ci.depth - 2
+	keyIdx := ci.depth - 1
+	keyT := fc.inType(keyIdx)
+
 	if !fc.opt.EnableArrayFastPath {
+		if !fc.hasBorrowedObj || keepObj {
+			fc.emitEnsureStackBoxed(objIdx, fc.inType(objIdx))
+		}
+
+		fc.emitEnsureStackBoxed(keyIdx, keyT)
 		fc.emitGetArrayElSlow(ci, keepObj)
 
 		return
 	}
 
-	stackObjSlot := fc.stackSlot[ci.depth-2]
-	keySlot := fc.stackSlot[ci.depth-1]
+	stackObjSlot := fc.stackSlot[objIdx]
+	keySlot := fc.stackSlot[keyIdx]
 	borrowed := fc.hasBorrowedObj && !keepObj
+	borrowedKey := fc.activeBinBorrow.hasB && !keepObj
+
+	if !borrowed {
+		fc.emitEnsureStackBoxed(objIdx, fc.inType(objIdx))
+	}
 
 	objReadSlot := stackObjSlot
 	if borrowed {
@@ -50,7 +64,7 @@ func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
 	fc.c.block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.emitGuardObjAndIntKey(objReadSlot, keySlot)
+	fc.emitGuardObjAndIntKey(objReadSlot, keyIdx, keyT, borrowedKey, fc.activeBinBorrow.regB)
 
 	// Dense JS_CLASS_ARRAY fast path (count > 0 implies fast_array == 1 and no holes).
 	fc.c.localGet(fc.tmpI1)
@@ -99,34 +113,87 @@ func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
 	}
 
+	if borrowedKey {
+		fc.emitMaterializeBorrowedSlot(keyIdx, fc.activeBinBorrow.regB)
+	} else {
+		fc.emitEnsureStackBoxed(keyIdx, keyT)
+	}
+
 	fc.emitGetArrayElSlow(ci, keepObj)
 
 	fc.popFrame()
 	fc.c.end() // $done
 }
 
-// emitGuardObjAndIntKey verifies objSlot has JS_TAG_OBJECT and keySlot has
-// JS_TAG_INT (branching to $slow at label 0 otherwise), then populates
+// emitGuardObjAndIntKey verifies objSlot has JS_TAG_OBJECT and keyIdx holds an
+// exact int32 index (branching to $slow at label 0 otherwise), then populates
 // tmpPtr = JSObject*, tmpI0 = uint32 idx, tmpI1 = class_id.
-func (fc *funcCompiler) emitGuardObjAndIntKey(objSlot, keySlot uint32) {
-	fc.c.localGet(objSlot)
-	fc.c.u64Const(ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.localGet(keySlot)
-	fc.c.u64Const(1 << 32)
-	fc.c.op(opI64GeU)
-	fc.c.op(opI32Or)
-	fc.c.brIf(0) // -> $slow
+func (fc *funcCompiler) emitGuardObjAndIntKey(
+	objSlot uint32,
+	keyIdx int,
+	keyT valType,
+	borrowedKey bool,
+	borrowedKeyReg uint32,
+) {
+	switch {
+	case keyT.isUnboxedI32():
+		fc.c.localGet(objSlot)
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.brIf(0) // -> $slow
 
-	fc.c.localGet(objSlot)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.localSet(fc.tmpI1)
+		fc.c.localGet(objSlot)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+		fc.c.localSet(fc.tmpI1)
 
-	fc.c.localGet(keySlot)
-	fc.c.op(opI32WrapI64)
-	fc.c.localSet(fc.tmpI0)
+		fc.c.localGet(fc.stackI32[keyIdx])
+		fc.c.localSet(fc.tmpI0)
+	case keyT.isUnboxedF64():
+		// Check obj is JS_TAG_OBJECT and key f64 is an exact int32 (handles -0 -> 0).
+		fc.c.localGet(objSlot)
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.localGet(fc.stackF64[keyIdx])
+		fc.c.fc(fcI32TruncSatF64S)
+		fc.c.localTee(fc.tmpI0)
+		fc.c.op(opF64ConvertI32S)
+		fc.c.localGet(fc.stackF64[keyIdx])
+		fc.c.op(opF64Ne)
+		fc.c.op(opI32Or)
+		fc.c.brIf(0) // -> $slow
+
+		fc.c.localGet(objSlot)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+		fc.c.localSet(fc.tmpI1)
+	default:
+		keySlot := fc.stackSlot[keyIdx]
+		if borrowedKey {
+			keySlot = borrowedKeyReg
+		}
+
+		fc.c.localGet(objSlot)
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.localGet(keySlot)
+		fc.c.u64Const(1 << 32)
+		fc.c.op(opI64GeU)
+		fc.c.op(opI32Or)
+		fc.c.brIf(0) // -> $slow
+
+		fc.c.localGet(objSlot)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+		fc.c.localSet(fc.tmpI1)
+
+		fc.c.localGet(keySlot)
+		fc.c.op(opI32WrapI64)
+		fc.c.localSet(fc.tmpI0)
+	}
 }
 
 func (fc *funcCompiler) emitFinishGetArrayEl(stackObjSlot, keySlot uint32, keepObj, borrowed bool) {
@@ -174,16 +241,32 @@ func (fc *funcCompiler) emitGetArrayElSlow(ci *cfgInst, keepObj bool) {
 // JS_CLASS_ARRAY overwrites and internal Wasm helpers for fast-array append and
 // TypedArray stores.
 func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
+	objIdx := ci.depth - 3
+	keyIdx := ci.depth - 2
+	valIdx := ci.depth - 1
+	keyT := fc.inType(keyIdx)
+	valT := fc.inType(valIdx)
+
 	if !fc.opt.EnableArrayFastPath {
+		if !fc.hasBorrowedObj {
+			fc.emitEnsureStackBoxed(objIdx, fc.inType(objIdx))
+		}
+
+		fc.emitEnsureStackBoxed(keyIdx, keyT)
+		fc.emitEnsureStackBoxed(valIdx, valT)
 		fc.emitPutArrayElSlow(ci)
 
 		return
 	}
 
-	stackObjSlot := fc.stackSlot[ci.depth-3]
-	keySlot := fc.stackSlot[ci.depth-2]
-	valSlot := fc.stackSlot[ci.depth-1]
+	stackObjSlot := fc.stackSlot[objIdx]
+	valSlot := fc.stackSlot[valIdx]
 	borrowed := fc.hasBorrowedObj
+	borrowedKey := fc.activeBinBorrow.hasB
+
+	if !borrowed {
+		fc.emitEnsureStackBoxed(objIdx, fc.inType(objIdx))
+	}
 
 	objReadSlot := stackObjSlot
 	if borrowed {
@@ -196,7 +279,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.emitGuardObjAndIntKey(objReadSlot, keySlot)
+	fc.emitGuardObjAndIntKey(objReadSlot, keyIdx, keyT, borrowedKey, fc.activeBinBorrow.regB)
 
 	// Dense JS_CLASS_ARRAY fast path (in-bounds overwrite inline; append via helper).
 	fc.c.localGet(fc.tmpI1)
@@ -219,7 +302,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.localSet(fc.tmpOld)
 
 	fc.c.localGet(fc.tmpI1)
-	fc.c.localGet(valSlot)
+	fc.emitPushStackBoxed(valIdx, valT)
 	fc.c.mem(opI64Store, 3, 0)
 
 	fc.emitFreeIfRC(fc.tmpOld)
@@ -232,6 +315,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.end()
 
 	// Fast append helper (idx == count && capacity && standard Array.prototype).
+	fc.emitEnsureStackBoxed(valIdx, valT)
 	fc.mod.useHelper(helperArrAppend, func() wasmFunc { return buildArrAppendHelper(fc.abi) })
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fc.tmpPtr)
@@ -249,6 +333,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.end()
 
 	if fc.abi.hasContiguousTypedArrays() {
+		fc.emitEnsureStackBoxed(valIdx, valT)
 		fc.mod.useHelper(helperTAPut, func() wasmFunc { return buildTAPutHelper(fc.abi) })
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.localGet(fc.tmpI0)
@@ -273,6 +358,13 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
 	}
 
+	if borrowedKey {
+		fc.emitMaterializeBorrowedSlot(keyIdx, fc.activeBinBorrow.regB)
+	} else {
+		fc.emitEnsureStackBoxed(keyIdx, keyT)
+	}
+
+	fc.emitEnsureStackBoxed(valIdx, valT)
 	fc.emitPutArrayElSlow(ci)
 
 	fc.popFrame()

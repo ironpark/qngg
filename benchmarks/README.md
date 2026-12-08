@@ -70,20 +70,20 @@ Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, 
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT with direct AOT→AOT calls + 4-way Shape/Global IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT with local `i32`/`f64` unboxing + direct AOT→AOT calls + 4-way Shape/Global IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.61 ms | **1.01 ms** | 7.12 ms | **52.2 µs** | **2.58×** | **7.0×** |
-| `DeltaBlue` | 4.82 ms | **2.86 ms** | 11.3 ms | **30.6 µs** | **1.69×** | **4.0×** |
-| `Crypto` | 78.3 ms | **49.1 ms** | 381 ms | **1.05 ms** | **1.59×** | **7.8×** |
-| `RayTrace` | 29.8 ms | **25.3 ms** | 119 ms | **297 µs** | **1.18×** | **4.7×** |
-| `EarleyBoyer` | 81.7 ms | **63.2 ms** | 226 ms | **1.78 ms** | **1.29×** | **3.6×** |
-| `RegExp` | 155 ms | **133 ms** | 198 ms | **3.83 ms** | **1.17×** | **1.5×** |
-| `Splay` | 1.52 ms | **1.20 ms** | 3.60 ms | **116 µs** | **1.27×** | **3.0×** |
-| `NavierStokes` | 37.0 ms | **19.5 ms** | 271 ms | **1.85 ms** | **1.90×** | **13.9×** |
+| `Richards` | 2.67 ms | **997 µs** | 7.11 ms | **52.2 µs** | **2.68×** | **7.1×** |
+| `DeltaBlue` | 4.74 ms | **2.92 ms** | 10.9 ms | **29.8 µs** | **1.62×** | **3.7×** |
+| `Crypto` | 77.7 ms | **45.8 ms** | 390 ms | **1.03 ms** | **1.70×** | **8.5×** |
+| `RayTrace` | 29.6 ms | **24.3 ms** | 122 ms | **296 µs** | **1.22×** | **5.0×** |
+| `EarleyBoyer` | 83.6 ms | **61.5 ms** | 223 ms | **1.69 ms** | **1.36×** | **3.6×** |
+| `RegExp` | 138 ms | **133 ms** | 195 ms | **3.66 ms** | **1.04×** | **1.5×** |
+| `Splay` | 1.44 ms | **1.13 ms** | 3.58 ms | **115 µs** | **1.27×** | **3.2×** |
+| `NavierStokes` | 38.3 ms | **18.4 ms** | 293 ms | **1.89 ms** | **2.08×** | **16.0×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.53× faster than QuickJS-NG and 4.67× faster than `goja`** (interpreter-only QNGG is 3.06× faster than `goja`).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.55× faster than QuickJS-NG and 4.85× faster than `goja`** (interpreter-only QNGG is 3.12× faster than `goja`).
 
 ### Tier 2 Shared-Memory Dispatch & Baseline Caching
 

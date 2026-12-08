@@ -163,6 +163,13 @@ func (fc *funcCompiler) emitLoadVarBorrowed(idx int, dstLocal uint32) {
 
 // emitStoreVar stores owned newValLocal into local var idx, freeing the previous value.
 func (fc *funcCompiler) emitStoreVar(idx int, newValLocal uint32) {
+	if _, isCap := fc.locVarRef[idx]; !isCap && fc.varRepOf(idx) == repNonRC {
+		fc.c.localGet(newValLocal)
+		fc.c.localSet(fc.varLocal[idx])
+
+		return
+	}
+
 	fc.emitStoreSlot(fc.locVarRef, fc.varLocal, idx, newValLocal)
 }
 

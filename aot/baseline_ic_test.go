@@ -479,6 +479,158 @@ func TestBaselineShapeICEdgeCases(t *testing.T) {
 				[sum, c.res, delRes, dupAndMut(3), primRes, stackHasAll, recErr, clsErr, argRes];
 			`,
 		},
+		{
+			name:      "UnboxedLocalsNumericCornerCasesAndBigInt",
+			nonStrict: true,
+			src: `
+				function negZeroAndOverflow(n) {
+					var z = 0;
+					var nz = -z;
+					var m = (-1) * z;
+					var big = 2147483647;
+					big++;
+					var min = -2147483648;
+					var negMin = -min;
+					var inf = 1 / nz;
+					var huge = 1e30;
+					var hugeBit = huge | 0;
+					var nanVal = 0 / 0;
+					var nanBit = nanVal | 0;
+					var nanBool = nanVal ? 1 : 0;
+					var sum = 0;
+					for (var i = 0; i < n; i++) {
+						sum += i * 0.5;
+					}
+					return [
+						Object.is(nz, -0),
+						Object.is(m, -0),
+						big,
+						negMin,
+						inf === -Infinity,
+						hugeBit,
+						nanBit,
+						nanBool,
+						sum,
+					];
+				}
+
+				function condInitAndTryCatch(flag, failAt) {
+					var maybe;
+					if (flag) maybe = 7;
+					var acc = 10;
+					var mask = 0xff;
+					var caught = "none";
+					try {
+						for (var i = 0; i < 4; i++) {
+							acc = acc + (i * 2) + (mask & i);
+							if (i === failAt) throw new Error("at:" + i);
+						}
+					} catch (e) {
+						caught = e.message + ":" + acc + ":" + mask;
+					}
+					return [maybe, acc, mask, caught];
+				}
+
+				function bigIntOps(a, b) {
+					const r1 = String(a + b);
+					const r2 = String(a - b);
+					const r3 = String(a * b);
+					const r4 = String(a & b);
+					const r5 = String(~a);
+					let mixErr = "none";
+					try { a - 1; } catch (e) { mixErr = e.name; }
+					let shrErr = "none";
+					try { a >>> b; } catch (e) { shrErr = e.name; }
+					let plusErr = "none";
+					try { +a; } catch (e) { plusErr = e.name; }
+					return [r1, r2, r3, r4, r5, mixErr, shrErr, plusErr];
+				}
+
+				[
+					negZeroAndOverflow(10),
+					condInitAndTryCatch(false, 2),
+					condInitAndTryCatch(true, 99),
+					bigIntOps(10n, 3n),
+				];
+			`,
+		},
+		{
+			name:      "BorrowedOperandsArithCmpBranchArrayKeyAndCalls",
+			nonStrict: true,
+			src: `
+				function sum5(a, b, c, d, e) { return a + b + c + d + e; }
+
+				function walkAndCompare(head, fn) {
+					var cur = head;
+					var total = 0;
+					var same = 0;
+					while (cur !== null) {
+						if (cur) {
+							total += cur.v;
+							if (cur === head) same++;
+							if (!cur) total -= 1000;
+						}
+						cur = cur.next;
+					}
+					// Borrowed callee + 5 borrowed args.
+					var a = 1, b = 2, c = 3, d = 4, e = 5;
+					var callRes = fn(a, b, c, d, e);
+					return [total, same, callRes];
+				}
+
+				function slowPathsAndAliases(s, obj, arr) {
+					// Same local borrowed for both LHS and RHS (string concat + strict eq).
+					var doubled = s + s;
+					var selfEq = (s === s);
+					// Object with valueOf and throwing valueOf.
+					var valAdd = obj + 5;
+					var valCmp = obj < 20;
+					var valNot = ~obj;
+					var valInc = +obj;
+					// Mid-expression mutation must abort borrowing.
+					var x = 10;
+					var mutAdd = x + (x = 30);
+					var k = 0;
+					var mutArr = arr[k] + (k = 2) + arr[k];
+					// Borrowed arg mutated inside subsequent arg.
+					var p = 2;
+					var mutCall = sum5(p, p, (p = 7), p, 1);
+					// Post-inc/dec on borrowed arg.
+					function postOps(idx, n) {
+						var out = 0;
+						while (--n >= 0) {
+							out += arr[idx++];
+						}
+						return [out, idx, n];
+					}
+					return [
+						doubled, selfEq, valAdd, valCmp, valNot, valInc,
+						mutAdd, x, mutArr, k, mutCall, p, postOps(0, 3),
+					];
+				}
+
+				function throwingBorrowed(bad) {
+					const errs = [];
+					try { var r = bad + 1; errs.push(r); } catch (e) { errs.push(e.message); }
+					try { var r = bad < 1; errs.push(r); } catch (e) { errs.push(e.message); }
+					try { var r = bad & 1; errs.push(r); } catch (e) { errs.push(e.message); }
+					try { var r = +bad; errs.push(r); } catch (e) { errs.push(e.message); }
+					return errs;
+				}
+
+				const n3 = { v: 30, next: null };
+				const n2 = { v: 20, next: n3 };
+				const n1 = { v: 10, next: n2 };
+				const vo = { valueOf() { return 12; } };
+				const bad = { valueOf() { throw new Error("vo-boom"); } };
+
+				[
+					walkAndCompare(n1, sum5),
+					slowPathsAndAliases("ab", vo, [100, 200, 300]),
+					throwingBorrowed(bad),
+				];
+			`,
+		},
 	}
 
 	for _, tc := range cases {
