@@ -58,10 +58,29 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
+	"github.com/ironpark/qngg/typescript"
 )
 
+var script = `
+type Item = { sku: string; qty: number };
+
+function checkout(items: Item[]): number {
+	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
+}
+
+checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
+`
+
 func main() {
-	rt, err := qngg.New(qngg.WithMemoryLimit(32 << 20)) // 32 MiB JS heap
+	cache := qngg.NewMemoryCache() // or qngg.NewDirCache("/var/cache/qngg")
+
+	rt, err := qngg.New(
+		qngg.WithMemoryLimit(32<<20),             // 32 MiB JS heap
+		qngg.WithCache(cache),                    // shared across qjs.wasm & AOT
+		qngg.WithTransform(typescript.Transform), // optional TypeScript support
+		aot.WithAOT(),                            // auto-compile hot functions
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -82,10 +101,10 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	total, err := rt.EvalAs[float64](ctx, `3 * price("apple") + price("pear")`)
+	total, err := rt.EvalAs[float64](ctx, script, qngg.WithFilename("checkout.ts"))
 	fmt.Println(total, err) // 5.75 <nil>
 
-	_, err = rt.Eval(ctx, `price("kiwi")`, qngg.WithFilename("rule.js"))
+	_, err = rt.Eval(ctx, `price("kiwi")`)
 	var jsErr *qngg.Error
 	fmt.Println(errors.As(err, &jsErr), errors.Is(err, errUnknownSKU), jsErr.Message)
 	// true true unknown SKU: "kiwi"

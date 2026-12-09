@@ -1,10 +1,10 @@
-// Package typescript runs TypeScript in QNGG runtimes. Set Transform as
-// Config.Transform, and the runtime compiles TypeScript to JavaScript as it
+// Package typescript runs TypeScript in QNGG runtimes. Pass Transform to
+// qngg.WithTransform, and the runtime compiles TypeScript to JavaScript as it
 // loads it:
 //
-//	rt, err := qngg.New(qngg.Config{CWD: dir, Transform: typescript.Transform})
+//	rt, err := qngg.New(qngg.WithDir(dir), qngg.WithTransform(typescript.Transform))
 //	...
-//	result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
+//	result, err := rt.EvalFile(ctx, "main.ts", qngg.WithModule())
 //
 // The compiler is the one of TypeScript 7, through
 // github.com/ironpark/exits. Like tsc with isolatedModules, it compiles each
