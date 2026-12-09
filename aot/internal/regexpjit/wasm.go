@@ -4,8 +4,9 @@ import "encoding/binary"
 
 // Core WebAssembly binary constants.
 const (
-	valI32 byte = 0x7f
-	valI64 byte = 0x7e
+	valI32  byte = 0x7f
+	valI64  byte = 0x7e
+	valV128 byte = 0x7b
 
 	blockVoid byte = 0x40
 	blockI32  byte = 0x7f
@@ -85,13 +86,25 @@ const (
 // SIMD128 sub-opcodes (ULEB128 after 0xfd prefix).
 const (
 	simdV128Load     uint32 = 0x00
+	simdV128Const    uint32 = 0x0c
+	simdI8x16Swizzle uint32 = 0x0e
 	simdI8x16Splat   uint32 = 0x0f
 	simdI16x8Splat   uint32 = 0x10
 	simdI8x16Eq      uint32 = 0x23
+	simdI8x16Ne      uint32 = 0x24
+	simdI8x16LeU     uint32 = 0x2a
+	simdI8x16GeU     uint32 = 0x2c
 	simdI16x8Eq      uint32 = 0x2d
+	simdI16x8Ne      uint32 = 0x2e
+	simdI16x8LeU     uint32 = 0x34
+	simdV128Not      uint32 = 0x4d
+	simdV128And      uint32 = 0x4e
 	simdV128Or       uint32 = 0x50
 	simdI8x16Bitmask uint32 = 0x64
+	simdI8x16ShrU    uint32 = 0x6d
+	simdI8x16Sub     uint32 = 0x71
 	simdI16x8Bitmask uint32 = 0x84
+	simdI16x8Sub     uint32 = 0x91
 )
 
 type funcType struct {
@@ -385,6 +398,29 @@ func (w *wasmBuf) v128Load(offset uint32) {
 	w.simdOp(simdV128Load)
 	w.b = append(w.b, 0) // align = 1 byte (unaligned safe)
 	w.b = appendULEB(w.b, offset)
+}
+
+func (w *wasmBuf) v128Const(lanes [16]byte) {
+	w.simdOp(simdV128Const)
+	w.b = append(w.b, lanes[:]...)
+}
+
+func (w *wasmBuf) v128ConstByte(b byte) {
+	var lanes [16]byte
+	for i := range lanes {
+		lanes[i] = b
+	}
+
+	w.v128Const(lanes)
+}
+
+func (w *wasmBuf) v128ConstU16(v uint16) {
+	var lanes [16]byte
+	for i := 0; i < 16; i += 2 {
+		binary.LittleEndian.PutUint16(lanes[i:i+2], v)
+	}
+
+	w.v128Const(lanes)
 }
 
 func (w *wasmBuf) call(fnIdx uint32) {

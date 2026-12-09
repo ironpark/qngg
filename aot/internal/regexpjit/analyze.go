@@ -19,12 +19,32 @@ type PureLiteralPlan struct {
 	Chars             []LiteralChar
 }
 
-// FusedQuant describes a greedy `*` loop over a single-character atomic
-// instruction (`split_next_first exit; <atomic>; goto loop`).
+// FusedQuant describes a greedy `*` or `+` loop over a single-character atomic
+// instruction (`split_next_first exit; <atomic>; goto loop` for `*`, or
+// `<atomic>; split_goto_first loop` for `+`).
 type FusedQuant struct {
 	Matcher     Inst
 	ExitIdx     int
+	Span        int  // number of bytecode instructions consumed (3 for *, 2 for +)
+	MinOne      bool // true for greedy +, false for greedy *
 	NoBacktrack bool
+}
+
+// SplitGuardKind classifies a cheap zero-side-effect guard that can skip
+// pushing a backtrack frame when a split's first-tried branch cannot match.
+type SplitGuardKind uint8
+
+const (
+	GuardNone SplitGuardKind = iota
+	GuardLineStart
+	GuardLineEnd
+	GuardAtomicChar
+)
+
+// SplitGuard describes a speculative guard checked before pushing a split frame.
+type SplitGuard struct {
+	Kind    SplitGuardKind
+	Matcher Inst
 }
 
 // CharFilter records the set of first characters that can start a match when
@@ -57,6 +77,9 @@ type Analysis struct {
 	StartAnchored      bool
 	PureLiteral        *PureLiteralPlan
 	FusedQuants        map[int]FusedQuant
+	SplitGuards        map[int]SplitGuard
+	GuaranteedMatch    []bool // GuaranteedMatch[i] is true if reaching i always reaches OpMatch
+	FirstAtStart       CharFilter
 	FirstAfterStart    CharFilter
 	RequiredLiteral    *ReqLiteral
 	NeedsTimeout       bool
@@ -64,17 +87,18 @@ type Analysis struct {
 	NeedsSpaceNonASCII bool
 	HasLookahead       bool
 	HasRegisters       bool
+	HasBacktrack       bool
 }
 
 // Analyze inspects prog and produces optimization metadata for Wasm codegen.
 func Analyze(prog *Program) *Analysis {
 	a := &Analysis{
 		FusedQuants:  make(map[int]FusedQuant),
+		SplitGuards:  make(map[int]SplitGuard),
 		HasRegisters: prog.RegCount > 0,
 	}
 
 	detectUnanchored(prog, a)
-	detectImports(prog, a)
 
 	if a.Unanchored {
 		a.StartAnchored = isStartAnchored(prog, a.BodyStart)
@@ -86,12 +110,21 @@ func Analyze(prog *Program) *Analysis {
 	}
 
 	detectFusedQuants(prog, a)
+	detectImports(prog, a)
+	detectSplitGuards(prog, a)
+	detectBacktrack(prog, a)
+
+	if a.HasBacktrack && !a.HasLookahead {
+		a.GuaranteedMatch = computeGuaranteedMatch(prog.Insts)
+	}
 
 	if a.Unanchored && !a.StartAnchored {
-		a.FirstAfterStart = computeFirstFilter(prog, a.BodyStart)
+		a.FirstAfterStart = computeFirstFilter(prog, a.BodyStart, false)
 		if !a.FirstAfterStart.Usable && !a.FirstAfterStart.CanMatchEmptyMid {
 			a.RequiredLiteral = findRequiredLiteral(prog, a.BodyStart)
 		}
+	} else {
+		a.FirstAtStart = computeFirstFilter(prog, a.BodyStart, true)
 	}
 
 	return a
@@ -119,14 +152,42 @@ func detectUnanchored(prog *Program, a *Analysis) {
 }
 
 func detectImports(prog *Program, a *Analysis) {
-	if a.Unanchored {
+	if a.Unanchored && !a.StartAnchored {
 		a.NeedsTimeout = true
 	}
 
+	forwardSplits := 0
+
 	for i := a.BodyStart; i < len(prog.Insts); i++ {
-		switch prog.Insts[i].Op {
-		case OpGoto, OpSplitGotoFirst, OpSplitNextFirst,
-			OpLoop, OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
+		if fq, ok := a.FusedQuants[i]; ok {
+			if !fq.NoBacktrack {
+				a.NeedsTimeout = true
+			}
+
+			switch fq.Matcher.Op {
+			case OpCharI, OpChar32I, OpRangeI, OpRange32I:
+				a.NeedsCanonicalize = true
+			case OpSpace, OpNotSpace:
+				a.NeedsSpaceNonASCII = true
+			}
+
+			i += fq.Span - 1
+
+			continue
+		}
+
+		inst := prog.Insts[i]
+		switch inst.Op {
+		case OpGoto:
+			if inst.TargetIdx <= i {
+				a.NeedsTimeout = true
+			}
+		case OpSplitGotoFirst, OpSplitNextFirst:
+			forwardSplits++
+			if inst.TargetIdx <= i || forwardSplits > 4 {
+				a.NeedsTimeout = true
+			}
+		case OpLoop, OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
 			OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst:
 			a.NeedsTimeout = true
 		case OpLookahead, OpNegativeLookahead, OpLookaheadMatch, OpNegativeLookaheadMatch:
@@ -292,40 +353,64 @@ func detectFusedQuants(prog *Program, a *Analysis) {
 		}
 	}
 
-	for i := a.BodyStart; i+2 < len(insts); i++ {
-		if insts[i].Op != OpSplitNextFirst || insts[i].TargetIdx != i+3 {
+	isUnicode := prog.Flags.IsUnicode()
+
+	for i := a.BodyStart; i < len(insts); i++ {
+		// Greedy `*`: split_next_first exit; <atomic>; goto loop
+		if i+2 < len(insts) &&
+			insts[i].Op == OpSplitNextFirst && insts[i].TargetIdx == i+3 &&
+			insts[i+1].Op.IsAtomicChar() &&
+			insts[i+2].Op == OpGoto && insts[i+2].TargetIdx == i &&
+			refCount[i+1] == 0 && refCount[i+2] == 0 {
+			fq := FusedQuant{
+				Matcher: insts[i+1],
+				ExitIdx: i + 3,
+				Span:    3,
+				MinOne:  false,
+			}
+			fq.NoBacktrack = isGuaranteedNoBacktrack(insts, fq, isUnicode)
+			a.FusedQuants[i] = fq
+			i += 2
+
 			continue
 		}
 
-		if !insts[i+1].Op.IsAtomicChar() {
-			continue
-		}
-
-		if insts[i+2].Op != OpGoto || insts[i+2].TargetIdx != i {
-			continue
-		}
-
-		if refCount[i+1] != 0 || refCount[i+2] != 0 {
-			continue
-		}
-
-		a.FusedQuants[i] = FusedQuant{
-			Matcher:     insts[i+1],
-			ExitIdx:     i + 3,
-			NoBacktrack: isGuaranteedNoBacktrack(insts, i+3),
+		// Greedy `+`: <atomic>; split_goto_first loop
+		if i+1 < len(insts) &&
+			insts[i].Op.IsAtomicChar() &&
+			insts[i+1].Op == OpSplitGotoFirst && insts[i+1].TargetIdx == i &&
+			refCount[i+1] == 0 {
+			fq := FusedQuant{
+				Matcher: insts[i],
+				ExitIdx: i + 2,
+				Span:    2,
+				MinOne:  true,
+			}
+			fq.NoBacktrack = isGuaranteedNoBacktrack(insts, fq, isUnicode)
+			a.FusedQuants[i] = fq
+			i++
 		}
 	}
 }
 
-func isGuaranteedNoBacktrack(insts []Inst, idx int) bool {
-	seenLineEnd := false
+func isGuaranteedNoBacktrack(insts []Inst, fq FusedQuant, isUnicode bool) bool {
+	if isGuaranteedToMatch(insts, fq.ExitIdx) {
+		return true
+	}
 
-	for steps := 0; idx < len(insts) && steps < 32; steps++ {
-		switch insts[idx].Op {
+	// Check linear suffix after optional saves/resets/gotos.
+	seenLineEnd := false
+	idx := fq.ExitIdx
+
+	for steps := 0; idx >= 0 && idx < len(insts) && steps < 32; steps++ {
+		inst := insts[idx]
+		switch inst.Op {
 		case OpMatch:
 			return true
 		case OpSaveStart, OpSaveEnd, OpSaveReset:
 			idx++
+		case OpGoto:
+			idx = inst.TargetIdx
 		case OpLineEnd:
 			if seenLineEnd {
 				return false
@@ -333,12 +418,195 @@ func isGuaranteedNoBacktrack(insts []Inst, idx int) bool {
 
 			seenLineEnd = true
 			idx++
+		case OpWordBoundary:
+			if !seenLineEnd && fq.MinOne && isStrictASCIIWordMatcher(fq.Matcher, isUnicode) {
+				return true
+			}
+
+			return false
 		default:
+			if !seenLineEnd && inst.Op.IsAtomicChar() && areAtomicCharsDisjoint(fq.Matcher, inst, isUnicode) {
+				return true
+			}
+
 			return false
 		}
 	}
 
 	return false
+}
+
+func isGuaranteedToMatch(insts []Inst, start int) bool {
+	visited := make([]bool, len(insts))
+
+	var walk func(idx int) bool
+
+	walk = func(idx int) bool {
+		for idx >= 0 && idx < len(insts) {
+			if visited[idx] {
+				return false
+			}
+
+			visited[idx] = true
+			inst := insts[idx]
+
+			switch inst.Op {
+			case OpMatch:
+				return true
+			case OpSaveStart, OpSaveEnd, OpSaveReset:
+				idx++
+			case OpGoto:
+				idx = inst.TargetIdx
+			case OpSplitNextFirst, OpSplitGotoFirst:
+				return walk(idx+1) || walk(inst.TargetIdx)
+			default:
+				return false
+			}
+		}
+
+		return false
+	}
+
+	return walk(start)
+}
+
+func atomicCharFilter(inst Inst, isUnicode bool) CharFilter {
+	var f CharFilter
+
+	switch inst.Op {
+	case OpChar, OpChar32:
+		f.addByte(inst.Char)
+	case OpCharI, OpChar32I:
+		f.addCharICase(inst.Char, isUnicode)
+	case OpDot:
+		f.addDot()
+	case OpAny:
+		f.addAny()
+	case OpSpace:
+		f.addSpace()
+	case OpNotSpace:
+		f.addNotSpace()
+	case OpRange, OpRange32:
+		f.addRanges(inst.Ranges, false, isUnicode)
+	case OpRangeI, OpRange32I:
+		f.addRanges(inst.Ranges, true, isUnicode)
+	default:
+		f.addAny()
+	}
+
+	return f
+}
+
+func areAtomicCharsDisjoint(a, b Inst, isUnicode bool) bool {
+	if (a.Op == OpSpace && b.Op == OpNotSpace) || (a.Op == OpNotSpace && b.Op == OpSpace) {
+		return true
+	}
+
+	fa := atomicCharFilter(a, isUnicode)
+	fb := atomicCharFilter(b, isUnicode)
+
+	if fa.MatchNonLatin1 && fb.MatchNonLatin1 {
+		return false
+	}
+
+	return (fa.ASCIILo&fb.ASCIILo) == 0 &&
+		(fa.ASCIIHi&fb.ASCIIHi) == 0 &&
+		(fa.Latin1Lo&fb.Latin1Lo) == 0 &&
+		(fa.Latin1Hi&fb.Latin1Hi) == 0
+}
+
+func isStrictASCIIWordMatcher(inst Inst, isUnicode bool) bool {
+	f := atomicCharFilter(inst, isUnicode)
+
+	return !f.MatchNonLatin1 &&
+		f.Latin1Lo == 0 &&
+		f.Latin1Hi == 0 &&
+		(f.ASCIILo&^wordMaskLo) == 0 &&
+		(f.ASCIIHi&^wordMaskHi) == 0
+}
+
+func detectSplitGuards(prog *Program, a *Analysis) {
+	insts := prog.Insts
+
+	for i := a.BodyStart; i < len(insts); i++ {
+		if fq, ok := a.FusedQuants[i]; ok {
+			i += fq.Span - 1
+
+			continue
+		}
+
+		inst := insts[i]
+		if inst.Op != OpSplitNextFirst && inst.Op != OpSplitGotoFirst {
+			continue
+		}
+
+		firstIdx := i + 1
+		if inst.Op == OpSplitGotoFirst {
+			firstIdx = inst.TargetIdx
+		}
+
+		if guard := findLeadingGuard(insts, firstIdx); guard.Kind != GuardNone {
+			a.SplitGuards[i] = guard
+		}
+	}
+}
+
+func computeGuaranteedMatch(insts []Inst) []bool {
+	res := make([]bool, len(insts))
+
+	for i := range insts {
+		if insts[i].Op == OpSaveStart || insts[i].Op == OpSaveEnd || insts[i].Op == OpSaveReset {
+			res[i] = isGuaranteedToMatch(insts, i)
+		}
+	}
+
+	return res
+}
+
+func findLeadingGuard(insts []Inst, start int) SplitGuard {
+	idx := start
+
+	for steps := 0; idx >= 0 && idx < len(insts) && steps < 16; steps++ {
+		inst := insts[idx]
+		switch inst.Op {
+		case OpSaveStart, OpSaveEnd, OpSaveReset:
+			idx++
+		case OpLineStart:
+			return SplitGuard{Kind: GuardLineStart}
+		case OpLineEnd:
+			return SplitGuard{Kind: GuardLineEnd}
+		case OpChar, OpChar32, OpSpace, OpNotSpace, OpDot, OpAny:
+			return SplitGuard{Kind: GuardAtomicChar, Matcher: inst}
+		default:
+			return SplitGuard{}
+		}
+	}
+
+	return SplitGuard{}
+}
+
+func detectBacktrack(prog *Program, a *Analysis) {
+	insts := prog.Insts
+
+	for i := a.BodyStart; i < len(insts); i++ {
+		if fq, ok := a.FusedQuants[i]; ok {
+			if !fq.NoBacktrack {
+				a.HasBacktrack = true
+			}
+
+			i += fq.Span - 1
+
+			continue
+		}
+
+		switch insts[i].Op {
+		case OpSplitGotoFirst, OpSplitNextFirst,
+			OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
+			OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst,
+			OpLookahead, OpNegativeLookahead:
+			a.HasBacktrack = true
+		}
+	}
 }
 
 func (f *CharFilter) addByte(b uint32) {
@@ -448,7 +716,7 @@ func (f *CharFilter) addAny() {
 	f.MatchNonLatin1 = true
 }
 
-func computeFirstFilter(prog *Program, start int) CharFilter {
+func computeFirstFilter(prog *Program, start int, allowLineStart bool) CharFilter {
 	f := CharFilter{SingleByte: -1, CaseFoldASCII: -1}
 	visited := make([]bool, len(prog.Insts))
 	isUnicode := prog.Flags.IsUnicode()
@@ -464,7 +732,7 @@ func computeFirstFilter(prog *Program, start int) CharFilter {
 			visited[idx] = true
 			inst := prog.Insts[idx]
 
-			next, cont := stepFirstFilter(&f, inst, isUnicode, walk)
+			next, cont := stepFirstFilter(&f, inst, isUnicode, allowLineStart, walk)
 			if !cont {
 				return
 			}
@@ -500,9 +768,13 @@ func computeFirstFilter(prog *Program, start int) CharFilter {
 	return f
 }
 
-func stepFirstFilter(f *CharFilter, inst Inst, isUnicode bool, walk func(int)) (int, bool) {
+func stepFirstFilter(f *CharFilter, inst Inst, isUnicode, allowLineStart bool, walk func(int)) (int, bool) {
 	switch inst.Op {
 	case OpLineStart:
+		if allowLineStart {
+			return -1, true
+		}
+
 		return 0, false
 	case OpLineEnd:
 		f.CanMatchOnlyAtEnd = true
@@ -600,9 +872,10 @@ func findASCIIFoldPair(f *CharFilter) int {
 	return -1
 }
 
-// findRequiredLiteral looks for an ASCII literal of length >= 2 that must
-// appear at a small bounded character offset [minOff, maxOff] from match start
-// (for example `/(^|[^\\])"\/Qngr\(/`).
+// findRequiredLiteral looks for an ASCII literal of length >= 2 (or a single
+// required ASCII char at offset >= 1) that must appear at a small bounded
+// character offset [minOff, maxOff] from match start (for example
+// `/(^|[^\\])"\/Qngr\(/` or `/[^+>~] [^+>~]/`).
 func findRequiredLiteral(prog *Program, start int) *ReqLiteral {
 	insts := prog.Insts
 	isUnicode := prog.Flags.IsUnicode()
@@ -610,10 +883,14 @@ func findRequiredLiteral(prog *Program, start int) *ReqLiteral {
 	idx := start
 	minOff, maxOff := 0, 0
 
+	var singleFallback *ReqLiteral
+
 	for steps := 0; steps < 32 && idx < len(insts); steps++ {
-		// Check if a literal of length >= 2 starts right here.
+		// Prefer a literal of length >= 2.
 		if lit := extractASCIILiteralAt(insts, idx, isUnicode); len(lit) >= 2 {
 			return &ReqLiteral{MinOff: minOff, MaxOff: maxOff, Chars: lit}
+		} else if len(lit) == 1 && minOff >= 1 && singleFallback == nil {
+			singleFallback = &ReqLiteral{MinOff: minOff, MaxOff: maxOff, Chars: lit}
 		}
 
 		inst := insts[idx]
@@ -643,11 +920,11 @@ func findRequiredLiteral(prog *Program, start int) *ReqLiteral {
 		}
 
 		if maxOff > 4 {
-			return nil
+			return singleFallback
 		}
 	}
 
-	return nil
+	return singleFallback
 }
 
 func isZeroWidthAnchorOrSave(op Opcode) bool {

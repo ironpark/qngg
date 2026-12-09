@@ -150,3 +150,127 @@ func TestAnalyzePureLiteralAndUnicodeKS(t *testing.T) {
 		t.Fatalf("expected /iu 's' to avoid pure literal fast path for U+017F parity")
 	}
 }
+
+func TestAnalyzeFusedPlusNoBacktrackAndGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("greedy plus followed by disjoint char is fused NoBacktrack", func(t *testing.T) {
+		t.Parallel()
+		// Sticky: save_start 0, range [0-9], split_goto_first -> range, char ':', save_end 0, match.
+		var body []byte
+		body = append(body, byte(regexpjit.OpSaveStart), 0)
+		rangePC := len(body)
+		body = append(body, byte(regexpjit.OpRange))
+		body = appendU16(body, 1)
+		body = appendU16(body, '0')
+		body = appendU16(body, '9')
+		splitEnd := len(body) + 5
+		rel := int32(rangePC - splitEnd)
+		body = append(body, byte(regexpjit.OpSplitGotoFirst))
+		body = appendU32(body, uint32(rel))
+		body = append(body, byte(regexpjit.OpChar))
+		body = appendU16(body, ':')
+		body = append(body, byte(regexpjit.OpSaveEnd), 0)
+		body = append(body, byte(regexpjit.OpMatch))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(regexpjit.FlagSticky, 1, 0, body))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		fq, ok := a.FusedQuants[1]
+		if !ok {
+			t.Fatalf("expected fused greedy + at inst 1, got %+v", a.FusedQuants)
+		}
+
+		if !fq.MinOne || !fq.NoBacktrack || fq.Span != 2 {
+			t.Fatalf("expected MinOne=true NoBacktrack=true Span=2, got %+v", fq)
+		}
+
+		if a.HasBacktrack {
+			t.Fatalf("expected HasBacktrack=false for disjoint fused +")
+		}
+
+		if a.NeedsTimeout {
+			t.Fatalf("expected NeedsTimeout=false for sticky disjoint fused +")
+		}
+
+		if !a.FirstAtStart.Usable {
+			t.Fatalf("expected FirstAtStart.Usable=true for sticky [0-9]+:")
+		}
+
+		wasm, err := regexpjit.CompileProgram(prog)
+		if err != nil {
+			t.Fatalf("CompileProgram: %v", err)
+		}
+
+		if !bytes.Contains(wasm, []byte{0xfd}) {
+			t.Fatalf("expected SIMD128 opcodes in compiled Wasm for 8-bit fused quant")
+		}
+	})
+
+	t.Run("greedy plus followed by overlapping char keeps backtrack", func(t *testing.T) {
+		t.Parallel()
+		// Sticky: save_start 0, range [a-z], split_goto_first -> range, char 'z', save_end 0, match.
+		var body []byte
+		body = append(body, byte(regexpjit.OpSaveStart), 0)
+		rangePC := len(body)
+		body = append(body, byte(regexpjit.OpRange))
+		body = appendU16(body, 1)
+		body = appendU16(body, 'a')
+		body = appendU16(body, 'z')
+		splitEnd := len(body) + 5
+		rel := int32(rangePC - splitEnd)
+		body = append(body, byte(regexpjit.OpSplitGotoFirst))
+		body = appendU32(body, uint32(rel))
+		body = append(body, byte(regexpjit.OpChar))
+		body = appendU16(body, 'z')
+		body = append(body, byte(regexpjit.OpSaveEnd), 0)
+		body = append(body, byte(regexpjit.OpMatch))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(regexpjit.FlagSticky, 1, 0, body))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		fq, ok := a.FusedQuants[1]
+		if !ok || !fq.MinOne || fq.NoBacktrack {
+			t.Fatalf("expected backtracking fused +, got ok=%v fq=%+v", ok, fq)
+		}
+
+		if !a.HasBacktrack {
+			t.Fatalf("expected HasBacktrack=true when follow char overlaps quantifier")
+		}
+	})
+
+	t.Run("split guard detects leading line_start and char", func(t *testing.T) {
+		t.Parallel()
+		// Sticky: save_start 0, split_next_first -> char ';', space, char ';', save_end 0, match.
+		var body []byte
+		body = append(body, byte(regexpjit.OpSaveStart), 0)
+		body = append(body, byte(regexpjit.OpSplitNextFirst))
+		body = appendU32(body, 1) // skip 1-byte OpSpace
+		body = append(body, byte(regexpjit.OpSpace))
+		body = append(body, byte(regexpjit.OpChar))
+		body = appendU16(body, ';')
+		body = append(body, byte(regexpjit.OpSaveEnd), 0)
+		body = append(body, byte(regexpjit.OpMatch))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(regexpjit.FlagSticky, 1, 0, body))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		guard, ok := a.SplitGuards[1]
+		if !ok || guard.Kind != regexpjit.GuardAtomicChar || guard.Matcher.Op != regexpjit.OpSpace {
+			t.Fatalf("expected OpSpace split guard at inst 1, got ok=%v guard=%+v", ok, guard)
+		}
+
+		if a.NeedsTimeout {
+			t.Fatalf("expected NeedsTimeout=false for small acyclic sticky pattern")
+		}
+	})
+}

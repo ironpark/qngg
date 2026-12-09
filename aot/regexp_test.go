@@ -197,7 +197,25 @@ func TestRegExpJITDifferentialParity(t *testing.T) {
 
 		// Sticky (/y)
 		{`foo`, `y`, []string{"foo", "xfoo", "foofoo"}},
-		{`\s?;\s?`, `y`, []string{"; ", " ; ", "a;b", ";"}},
+		{`\s?;\s?`, `y`, []string{"; ", " ; ", "a;b", ";", ""}},
+		{`[+, ]`, `y`, []string{"+", ",", " ", "a", ""}},
+		{`\s+`, `y`, []string{"   abc", "\t\n\u00a0x", "abc", ""}},
+		{`;\s*`, `y`, []string{";   abc", ";", "abc", ""}},
+
+		// SIMD128 multi-byte literal, swizzle nibble-lookup, and fused `+` / `*` edge cases
+		{`aaaab`, `g`, []string{strings.Repeat("a", 50) + "b", strings.Repeat("a", 16) + "b", "aaab", ""}},
+		{`FooBar`, `gi`, []string{strings.Repeat("x", 33) + "fOoBaR" + strings.Repeat("y", 17), strings.Repeat("z", 64), "fooba"}},
+		{`[aeiou02468]+`, `g`, []string{strings.Repeat("x", 15) + "a2e" + strings.Repeat("z", 17) + "8u", strings.Repeat("b", 48)}},
+		{`[^a-zA-Z0-9\s]+`, `g`, []string{strings.Repeat("a", 18) + "!@#" + strings.Repeat("b", 16) + "\u00e9\u00fc", strings.Repeat("x", 35)}},
+		{`[qZluUzfgsm\u00e9]+`, `g`, []string{strings.Repeat("a", 20) + "qZ\u00e9" + strings.Repeat("b", 19) + "sm", strings.Repeat("a", 40)}},
+		{`[^+>~] [^+>~]`, `g`, []string{strings.Repeat("a", 19) + " b" + strings.Repeat("+", 17) + " c", "a b", "+++"}},
+		{`\b\w+\b`, `g`, []string{strings.Repeat(" ", 18) + "hello_world_1234567890" + strings.Repeat(" ", 17) + "end", "   "}},
+		{`\w+a`, `g`, []string{strings.Repeat("b", 20) + "a" + strings.Repeat("c", 18) + "a", "bbbb"}},
+		{`\w*\b`, `g`, []string{"abc def", "", "  "}},
+		{`([a-z]+)z`, ``, []string{strings.Repeat("a", 25) + "z", strings.Repeat("a", 25)}},
+		{`((a)b)?`, ``, []string{"ab", "a", "x", ""}},
+		{`((a|))`, ``, []string{"a", "b", ""}},
+		{`^\s*$`, ``, []string{"", "   ", strings.Repeat(" ", 20), strings.Repeat(" ", 20) + "x"}},
 
 		// Latin-1 & Unicode case-folding edge cases (0x80..0xff, ſ U+017F, K U+212A, emoji)
 		{`é`, `i`, []string{"é", "É", "e", "xÉy"}},
@@ -560,6 +578,228 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 
 	if st.CompiledPatterns < 150 {
 		t.Fatalf("expected >= 150 compiled Octane RegExp patterns, got %+v", st)
+	}
+}
+
+func TestRegExpJITSIMDBoundaries(t *testing.T) {
+	refRT, err := qngg.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refRT.Close()
+
+	jitRT, err := qngg.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jitRT.Close()
+
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+
+	// Exercise SIMD128 16-byte / 8-code-unit boundaries for lengths 0..64 across
+	// pure literals, case-insensitive literals, required literals, swizzle char
+	// filters, negated/Latin-1 char filters, and fused quantifiers.
+	script := `
+	(function() {
+		var pats = [
+			/needle/g,
+			/NeEdLe/gi,
+			/ab/g,
+			/[+, ]/g,
+			/\s+/g,
+			/\b\w+\b/g,
+			/qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l|mm|m/g,
+			/[^\/:]+/g,
+			/(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"/g,
+			/[aeiou\u00e9\u00a0]+/g
+		];
+		var out = [];
+		for (var p = 0; p < pats.length; p++) {
+			var re = pats[p];
+			for (var round = 0; round < 2; round++) {
+				for (var n = 0; n <= 48; n++) {
+					var pad = "x".repeat(n);
+					var s8 = pad + "needle, \u00e9 qqq \"\\/Qngr(42)\\/\" " + pad;
+					var s16 = "\u2030" + pad + "NeEdLe \"\\/Qngr(-7)\\/\" " + pad;
+					var miss8 = "x".repeat(n);
+					var miss16 = "\u2030" + "x".repeat(n);
+					var inputs = [s8, s16, miss8, miss16];
+					if (round === 1) {
+						for (var k = 0; k < inputs.length; k++) {
+							re.lastIndex = 0;
+							var m = inputs[k].match(re);
+							out.push(m ? m.join("|") : "");
+						}
+					} else {
+						re.lastIndex = 0;
+						re.exec(s8);
+					}
+				}
+			}
+		}
+		return out.join("#");
+	})()
+	`
+
+	want := evalString(t, refRT, script)
+	got := evalString(t, jitRT, script)
+	if got != want {
+		t.Fatalf("SIMD boundary parity mismatch (len got=%d want=%d)", len(got), len(want))
+	}
+}
+
+func BenchmarkRegExpJIT(b *testing.B) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "LiteralLong8Bit",
+			src: `
+			var s = "a".repeat(4000) + "NQ_VQ" + "b".repeat(4000);
+			var re = /NQ_VQ/g;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					re.lastIndex = 0;
+					var m = re.exec(s);
+					if (m) sum += m.index;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "LiteralICaseLong8Bit",
+			src: `
+			var s = "x".repeat(4000) + "fOoBaR" + "y".repeat(4000);
+			var re = /foobar/gi;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					re.lastIndex = 0;
+					var m = re.exec(s);
+					if (m) sum += m.index;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "ReqLiteralJSON16Bit",
+			src: `
+			var s = ('{"k":"val","num":123,"sym":"\u2030"},').repeat(60) + '"\\/Qngr(98765)\\/"';
+			var re = /(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"/g;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					re.lastIndex = 0;
+					var m = re.exec(s);
+					if (m) sum += m.index;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "CharClassSwizzle8Bit",
+			src: `
+			var s = "abcde0123456789".repeat(250) + "qqqq" + "abcde0123456789".repeat(250);
+			var re = /qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l|uu|u|UU|U|zz|z|ff|f|gg|g|sss|ss|s|mmm|mm|m/g;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					re.lastIndex = 0;
+					var m = re.exec(s);
+					if (m) sum += m.index;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "WhitespaceScan8Bit",
+			src: `
+			var s = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(120);
+			var re = /^\s*|\s*$/g;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					sum += s.replace(re, "").length;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "FusedQuantNegClass8Bit",
+			src: `
+			var s = "http://www.example.com/" + "pathsegment".repeat(300) + "?query=1#hash";
+			var re = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					var m = re.exec(s);
+					if (m) sum += m[7].length;
+				}
+				return sum;
+			}`,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			for _, enableJIT := range []bool{false, true} {
+				label := "lre_exec"
+				if enableJIT {
+					label = "regexpjit"
+				}
+
+				b.Run(label, func(b *testing.B) {
+					rt, err := qngg.New()
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Cleanup(func() { rt.Close() })
+
+					if enableJIT {
+						ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+						if err != nil {
+							b.Fatal(err)
+						}
+						b.Cleanup(func() { _ = ctrl.Close() })
+					}
+
+					v, err := rt.Eval(ctx, tc.src, qngg.WithFilename("bench.js"))
+					if err != nil {
+						b.Fatal(err)
+					}
+					v.Free()
+
+					runFn, err := rt.Get("run")
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Cleanup(runFn.Free)
+
+					// Warm up JIT.
+					w, err := runFn.Call(ctx, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					w.Free()
+
+					for b.Loop() {
+						r, err := runFn.Call(ctx, nil)
+						if err != nil {
+							b.Fatal(err)
+						}
+						r.Free()
+					}
+				})
+			}
+		})
 	}
 }
 

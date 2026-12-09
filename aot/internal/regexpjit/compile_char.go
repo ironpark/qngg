@@ -1,5 +1,7 @@
 package regexpjit
 
+import "math/bits"
+
 const (
 	wordMaskLo uint64 = 0x03ff000000000000 // '0'..'9'
 	wordMaskHi uint64 = 0x07fffffe87fffffe // 'A'..'Z', '_', 'a'..'z'
@@ -548,6 +550,40 @@ func emitSingleRange(w *wasmBuf, charLocal uint32, r CharRange) {
 // emitASCIIMaskTest pushes 1 if charLocal matches the 128-bit ASCII bitmask
 // (or matchAbove127 when charLocal >= 128), else 0.
 func emitASCIIMaskTest(w *wasmBuf, charLocal uint32, loMask, hiMask uint64, matchAbove127 bool) {
+	if hiMask == 0 && !matchAbove127 {
+		if loMask == 0 {
+			w.i32Const(0)
+
+			return
+		}
+
+		w.localGet(charLocal)
+		w.i32Const(64)
+		w.op(wI32LtU)
+		w.ifStart(blockI32)
+		emitBitmask64(w, charLocal, loMask, 0)
+		w.elseOp()
+		w.i32Const(0)
+		w.end()
+
+		return
+	}
+
+	if loMask == 0 && !matchAbove127 {
+		w.localGet(charLocal)
+		w.i32Const(64)
+		w.op(wI32Sub)
+		w.i32Const(64)
+		w.op(wI32LtU)
+		w.ifStart(blockI32)
+		emitBitmask64(w, charLocal, hiMask, 64)
+		w.elseOp()
+		w.i32Const(0)
+		w.end()
+
+		return
+	}
+
 	w.localGet(charLocal)
 	w.i32Const(64)
 	w.op(wI32LtU)
@@ -556,13 +592,7 @@ func emitASCIIMaskTest(w *wasmBuf, charLocal uint32, loMask, hiMask uint64, matc
 	if loMask == 0 {
 		w.i32Const(0)
 	} else {
-		w.i64Const(loMask)
-		w.localGet(charLocal)
-		w.op(wI64ExtendI32U)
-		w.op(wI64ShrU)
-		w.op(wI32WrapI64)
-		w.i32Const(1)
-		w.op(wI32And)
+		emitBitmask64(w, charLocal, loMask, 0)
 	}
 
 	w.elseOp()
@@ -574,15 +604,7 @@ func emitASCIIMaskTest(w *wasmBuf, charLocal uint32, loMask, hiMask uint64, matc
 	if hiMask == 0 {
 		w.i32Const(0)
 	} else {
-		w.i64Const(hiMask)
-		w.localGet(charLocal)
-		w.i32Const(64)
-		w.op(wI32Sub)
-		w.op(wI64ExtendI32U)
-		w.op(wI64ShrU)
-		w.op(wI32WrapI64)
-		w.i32Const(1)
-		w.op(wI32And)
+		emitBitmask64(w, charLocal, hiMask, 64)
 	}
 
 	w.elseOp()
@@ -595,6 +617,22 @@ func emitASCIIMaskTest(w *wasmBuf, charLocal uint32, loMask, hiMask uint64, matc
 
 	w.end()
 	w.end()
+}
+
+func emitBitmask64(w *wasmBuf, charLocal uint32, mask uint64, base int32) {
+	w.i64Const(mask)
+	w.localGet(charLocal)
+
+	if base != 0 {
+		w.i32Const(base)
+		w.op(wI32Sub)
+	}
+
+	w.op(wI64ExtendI32U)
+	w.op(wI64ShrU)
+	w.op(wI32WrapI64)
+	w.i32Const(1)
+	w.op(wI32And)
 }
 
 // emitCharFilterMatch pushes 1 if charLocal (in 0..255 for !isWide, or any
@@ -632,17 +670,58 @@ func emitCharFilterMatch(w *wasmBuf, charLocal uint32, f *CharFilter, isWide boo
 		return
 	}
 
+	// Fast 8-bit path for low-ASCII + single Latin-1 byte (e.g. \s, [\s\xa0], \s?;\s?).
+	if !isWide && f.ASCIIHi == 0 && f.Latin1Hi == 0 && bits.OnesCount64(f.Latin1Lo) == 1 {
+		singleLatin := int32(128 + bits.TrailingZeros64(f.Latin1Lo))
+
+		w.localGet(charLocal)
+		w.i32Const(64)
+		w.op(wI32LtU)
+		w.ifStart(blockI32)
+		emitBitmask64(w, charLocal, f.ASCIILo, 0)
+		w.elseOp()
+		w.localGet(charLocal)
+		w.i32Const(singleLatin)
+		w.op(wI32Eq)
+		w.end()
+
+		return
+	}
+
 	// Full 256-bit Latin-1 + non-Latin-1 test.
 	w.localGet(charLocal)
 	w.i32Const(128)
 	w.op(wI32LtU)
 	w.ifStart(blockI32)
-	emitASCIIMaskTest(w, charLocal, f.ASCIILo, f.ASCIIHi, false)
-	w.elseOp()
 	w.localGet(charLocal)
-	w.i32Const(256)
+	w.i32Const(64)
 	w.op(wI32LtU)
 	w.ifStart(blockI32)
+
+	if f.ASCIILo == 0 {
+		w.i32Const(0)
+	} else {
+		emitBitmask64(w, charLocal, f.ASCIILo, 0)
+	}
+
+	w.elseOp()
+
+	if f.ASCIIHi == 0 {
+		w.i32Const(0)
+	} else {
+		emitBitmask64(w, charLocal, f.ASCIIHi, 64)
+	}
+
+	w.end()
+	w.elseOp()
+
+	if isWide {
+		w.localGet(charLocal)
+		w.i32Const(256)
+		w.op(wI32LtU)
+		w.ifStart(blockI32)
+	}
+
 	w.localGet(charLocal)
 	w.i32Const(192)
 	w.op(wI32LtU)
@@ -651,15 +730,7 @@ func emitCharFilterMatch(w *wasmBuf, charLocal uint32, f *CharFilter, isWide boo
 	if f.Latin1Lo == 0 {
 		w.i32Const(0)
 	} else {
-		w.i64Const(f.Latin1Lo)
-		w.localGet(charLocal)
-		w.i32Const(128)
-		w.op(wI32Sub)
-		w.op(wI64ExtendI32U)
-		w.op(wI64ShrU)
-		w.op(wI32WrapI64)
-		w.i32Const(1)
-		w.op(wI32And)
+		emitBitmask64(w, charLocal, f.Latin1Lo, 128)
 	}
 
 	w.elseOp()
@@ -667,120 +738,24 @@ func emitCharFilterMatch(w *wasmBuf, charLocal uint32, f *CharFilter, isWide boo
 	if f.Latin1Hi == 0 {
 		w.i32Const(0)
 	} else {
-		w.i64Const(f.Latin1Hi)
-		w.localGet(charLocal)
-		w.i32Const(192)
-		w.op(wI32Sub)
-		w.op(wI64ExtendI32U)
-		w.op(wI64ShrU)
-		w.op(wI32WrapI64)
-		w.i32Const(1)
-		w.op(wI32And)
+		emitBitmask64(w, charLocal, f.Latin1Hi, 192)
 	}
 
 	w.end()
-	w.elseOp()
 
-	if isWide && f.MatchNonLatin1 {
-		w.i32Const(1)
-	} else {
-		w.i32Const(0)
-	}
-
-	w.end()
-	w.end()
-}
-
-// emitSIMDAdvanceToChar advances ptrLocal in 16-byte SIMD128 chunks (16 bytes
-// for 8-bit strings, 8 code units for 16-bit strings) until a lane matches
-// target (stopping at the exact matching address) or fewer than 16 bytes
-// remain before limitLocal (inclusive).
-//
-// Precondition: limitLocal + step <= cbufEnd, so ptrLocal + 16 <= cbufEnd
-// whenever ptrLocal <= limitLocal and limitLocal - ptrLocal >= 16 - step.
-func emitSIMDAdvanceToChar(
-	w *wasmBuf,
-	ptrLocal, limitLocal, maskLocal uint32,
-	target uint32,
-	icaseASCII, isWide bool,
-	pollTimeout func(),
-) {
-	minRem := int32(15)
 	if isWide {
-		minRem = 14
-	}
+		w.elseOp()
 
-	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
-
-	w.localGet(ptrLocal)
-	w.localGet(limitLocal)
-	w.op(wI32GtU)
-	w.brIf(simdDone)
-
-	w.localGet(limitLocal)
-	w.localGet(ptrLocal)
-	w.op(wI32Sub)
-	w.i32Const(minRem)
-	w.op(wI32LtU)
-	w.brIf(simdDone)
-
-	w.localGet(ptrLocal)
-	w.v128Load(0)
-
-	cmpTarget := target
-
-	if icaseASCII {
-		w.i32Const(0x20)
-
-		if isWide {
-			w.simdOp(simdI16x8Splat)
+		if f.MatchNonLatin1 {
+			w.i32Const(1)
 		} else {
-			w.simdOp(simdI8x16Splat)
+			w.i32Const(0)
 		}
 
-		w.simdOp(simdV128Or)
-
-		cmpTarget = target | 0x20
+		w.end()
 	}
 
-	w.u32Const(cmpTarget)
-
-	if isWide {
-		w.simdOp(simdI16x8Splat)
-		w.simdOp(simdI16x8Eq)
-		w.simdOp(simdI16x8Bitmask)
-	} else {
-		w.simdOp(simdI8x16Splat)
-		w.simdOp(simdI8x16Eq)
-		w.simdOp(simdI8x16Bitmask)
-	}
-
-	w.localTee(maskLocal)
-	w.ifStart(blockVoid)
-	w.localGet(ptrLocal)
-	w.localGet(maskLocal)
-	w.op(wI32Ctz)
-
-	if isWide {
-		w.i32Const(1)
-		w.op(wI32Shl)
-	}
-
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	w.br(simdDone)
 	w.end()
-
-	w.localGet(ptrLocal)
-	w.i32Const(16)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	pollTimeout()
-	w.br(simdLoop)
-
-	w.end() // simdLoop
-	w.end() // simdDone
 }
 
 func isASCIIICaseLetter(lc LiteralChar) bool {

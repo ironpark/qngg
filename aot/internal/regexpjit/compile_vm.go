@@ -1,27 +1,29 @@
 package regexpjit
 
-// Local variable indices for compiled exec8/exec16 functions.
+// Local variable indices for compiled exec/exec16 functions.
 const (
 	vmCtx       uint32 = 0
 	vmCapture   uint32 = 1
 	vmCBuf      uint32 = 2
 	vmCIndex    uint32 = 3
 	vmCLen      uint32 = 4
-	vmBTStack   uint32 = 5
-	vmBTCap     uint32 = 6
-	vmCBufEnd   uint32 = 7
-	vmPos       uint32 = 8
-	vmCPtr      uint32 = 9
-	vmSP        uint32 = 10
-	vmBP        uint32 = 11
-	vmState     uint32 = 12
-	vmChar      uint32 = 13
-	vmTmp1      uint32 = 14
-	vmTmp2      uint32 = 15
-	vmTmp3      uint32 = 16
-	vmIntCount  uint32 = 17
-	vmCapsDirty uint32 = 18
-	vmReqFound  uint32 = 19
+	vmCBufType  uint32 = 5
+	vmBTStack   uint32 = 6
+	vmBTCap     uint32 = 7
+	vmCBufEnd   uint32 = 8
+	vmPos       uint32 = 9
+	vmCPtr      uint32 = 10
+	vmSP        uint32 = 11
+	vmBP        uint32 = 12
+	vmState     uint32 = 13
+	vmChar      uint32 = 14
+	vmTmp1      uint32 = 15
+	vmTmp2      uint32 = 16
+	vmTmp3      uint32 = 17
+	vmIntCount  uint32 = 18
+	vmCapsDirty uint32 = 19
+	vmReqFound  uint32 = 20
+	vmVec0      uint32 = 21
 )
 
 type vmGen struct {
@@ -31,6 +33,7 @@ type vmGen struct {
 	imps      vmImports
 	isWide    bool
 	isUnicode bool
+	usedVec0  bool
 	w         wasmBuf
 }
 
@@ -85,6 +88,13 @@ func (g *vmGen) emitFunc() []byte {
 		w.end()
 	}
 
+	// Fast entry first-char reject for single-attempt (sticky / start-anchored)
+	// patterns before touching captures, timeout counter, or backtrack state.
+	if (!g.a.Unanchored || g.a.StartAnchored) &&
+		g.a.FirstAtStart.Usable && !g.a.FirstAtStart.CanMatchEmptyMid {
+		g.emitFirstAtStartGuard()
+	}
+
 	// Zero capture[0 .. 2*captureCount - 1].
 	g.emitZeroCaptures(0)
 
@@ -136,14 +146,92 @@ func (g *vmGen) emitPollTimeout() {
 	w.end()
 }
 
+func (g *vmGen) emitFirstAtStartGuard() {
+	w := &g.w
+	f := &g.a.FirstAtStart
+
+	w.localGet(vmPos)
+	w.localGet(vmCBufEnd)
+	w.op(wI32GeU)
+	w.ifStart(blockVoid)
+
+	if !f.CanMatchOnlyAtEnd {
+		w.i32Const(0)
+		w.op(wReturn)
+	}
+
+	w.elseOp()
+	w.localGet(vmPos)
+
+	if g.isWide {
+		w.load16U(0)
+	} else {
+		w.load8U(0)
+	}
+
+	w.localSet(vmChar)
+	emitCharFilterMatch(w, vmChar, f, g.isWide)
+	w.op(wI32Eqz)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+	w.end()
+}
+
+func (g *vmGen) canOmitDispatchLoop() bool {
+	if len(g.plan.stateInsts) != 1 || g.a.HasBacktrack {
+		return false
+	}
+
+	for i := g.a.BodyStart; i < len(g.prog.Insts); i++ {
+		if fq, ok := g.a.FusedQuants[i]; ok {
+			i += fq.Span - 1
+
+			continue
+		}
+
+		switch g.prog.Insts[i].Op {
+		case OpGoto, OpLoop, OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
+			OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst,
+			OpLookaheadMatch:
+			return false
+		}
+	}
+
+	return true
+}
+
+func (g *vmGen) hasBacktrackingQuant() bool {
+	for _, fq := range g.a.FusedQuants {
+		if !fq.NoBacktrack {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (g *vmGen) emitSingleAttempt() {
 	w := &g.w
 	w.localGet(vmPos)
 	w.localSet(vmCPtr)
-	w.i32Const(0)
-	w.localSet(vmSP)
-	w.i32Const(0)
-	w.localSet(vmBP)
+
+	if g.canOmitDispatchLoop() {
+		attemptDone := w.block(blockVoid)
+		g.emitStateBody(0, -1, attemptDone)
+		w.end()
+
+		return
+	}
+
+	if g.a.HasBacktrack {
+		w.i32Const(0)
+		w.localSet(vmSP)
+		w.i32Const(0)
+		w.localSet(vmBP)
+	}
+
 	w.i32Const(0)
 	w.localSet(vmState)
 
@@ -154,6 +242,7 @@ func (g *vmGen) emitSingleAttempt() {
 
 func (g *vmGen) emitUnanchoredLoop() {
 	w := &g.w
+	omitDispatch := g.canOmitDispatchLoop()
 
 	outerDone := w.block(blockVoid)
 	outerLoop := w.loop(blockVoid)
@@ -168,16 +257,26 @@ func (g *vmGen) emitUnanchoredLoop() {
 	// Attempt match starting at vmPos.
 	w.localGet(vmPos)
 	w.localSet(vmCPtr)
-	w.i32Const(0)
-	w.localSet(vmSP)
-	w.i32Const(0)
-	w.localSet(vmBP)
-	w.i32Const(0)
-	w.localSet(vmState)
 
-	attemptDone := w.block(blockVoid)
-	g.emitDispatchLoop(attemptDone)
-	w.end()
+	if omitDispatch {
+		attemptDone := w.block(blockVoid)
+		g.emitStateBody(0, -1, attemptDone)
+		w.end()
+	} else {
+		if g.a.HasBacktrack {
+			w.i32Const(0)
+			w.localSet(vmSP)
+			w.i32Const(0)
+			w.localSet(vmBP)
+		}
+
+		w.i32Const(0)
+		w.localSet(vmState)
+
+		attemptDone := w.block(blockVoid)
+		g.emitDispatchLoop(attemptDone)
+		w.end()
+	}
 
 	// Attempt failed: if vmPos >= vmCBufEnd, no more positions exist.
 	w.localGet(vmPos)
@@ -215,26 +314,11 @@ func (g *vmGen) emitFirstFilterSkip() {
 	w.op(wI32GtU)
 	w.ifStart(blockVoid)
 
-	// SIMD128 fast-skip when FirstAfterStart is a single byte or ASCII case pair.
-	if f.SingleByte >= 0 || f.CaseFoldASCII >= 0 {
-		target := uint32(f.SingleByte)
-		icaseASCII := false
-
-		if f.SingleByte < 0 {
-			target = uint32(f.CaseFoldASCII)
-			icaseASCII = true
-		}
-
-		w.localGet(vmCBufEnd)
-		w.localGet(vmPos)
-		w.op(wI32GtU)
-		w.ifStart(blockVoid)
-		w.localGet(vmCBufEnd)
-		w.i32Const(g.step())
-		w.op(wI32Sub)
-		w.localSet(vmTmp2)
-		emitSIMDAdvanceToChar(w, vmPos, vmTmp2, vmTmp1, target, icaseASCII, g.isWide, g.emitPollTimeout)
-		w.end()
+	// SIMD128 fast-skip across 16 bytes for any 8-bit FirstAfterStart filter
+	// (single byte, ASCII fold pair, small set, ranges, \s, \w, or swizzle) and
+	// 16-bit single/fold/small-set filters.
+	if emitSIMDAdvanceToFilter(w, vmPos, vmCBufEnd, vmTmp1, vmVec0, f, g.isWide, g.emitPollTimeout) {
+		g.usedVec0 = true
 	}
 
 	skipDone := w.block(blockVoid)
@@ -382,12 +466,11 @@ func (g *vmGen) emitReqLiteralRescan(rl *ReqLiteral, step, minBytes, litBytes in
 	w.localSet(vmTmp2)
 
 	first := rl.Chars[0]
-	icaseLetter := isASCIIICaseLetter(first)
 
 	foundBlk := w.block(blockVoid)
 	scanLoop := w.loop(blockVoid)
 
-	emitSIMDAdvanceToChar(w, vmTmp1, vmTmp2, vmTmp3, first.Char, icaseLetter, g.isWide, g.emitPollTimeout)
+	emitSIMDAdvanceToLiteral(w, vmTmp1, vmTmp2, vmTmp3, rl.Chars, g.isWide, g.emitPollTimeout)
 
 	w.localGet(vmTmp1)
 	w.localGet(vmTmp2)
@@ -521,6 +604,12 @@ func (g *vmGen) emitDispatchLoop(attemptDone int) {
 func (g *vmGen) emitBacktrackHandler(dispatchLoop, attemptDone int) {
 	w := &g.w
 
+	if !g.a.HasBacktrack {
+		w.br(attemptDone)
+
+		return
+	}
+
 	btLoop := w.loop(blockVoid)
 
 	// If bp == 0, this attempt failed completely.
@@ -543,7 +632,7 @@ func (g *vmGen) emitBacktrackHandler(dispatchLoop, attemptDone int) {
 	w.localSet(vmTmp3) // prev_bp
 
 	// Handle fused quantifier frame (4 words: resume_state, cur_cptr, min_cptr, tag).
-	if len(g.a.FusedQuants) > 0 {
+	if g.hasBacktrackingQuant() {
 		w.localGet(vmTmp2)
 		w.i32Const(btQuant)
 		w.op(wI32Eq)
@@ -632,6 +721,17 @@ func (g *vmGen) emitUndoToBP() {
 	w.end()
 }
 
+func (g *vmGen) emitJumpToState(stateID, targetState, dispatchLoop int) {
+	if targetState == stateID+1 && stateID+1 < len(g.plan.stateInsts) {
+		return
+	}
+
+	w := &g.w
+	w.i32Const(int32(targetState))
+	w.localSet(vmState)
+	w.br(dispatchLoop)
+}
+
 func (g *vmGen) emitStateBody(stateID, dispatchLoop, noMatchBlk int) {
 	w := &g.w
 	insts := g.prog.Insts
@@ -639,22 +739,24 @@ func (g *vmGen) emitStateBody(stateID, dispatchLoop, noMatchBlk int) {
 
 	for idx < len(insts) {
 		if idx != g.plan.stateInsts[stateID] && g.plan.instState[idx] >= 0 {
-			w.i32Const(int32(g.plan.instState[idx]))
-			w.localSet(vmState)
-			w.br(dispatchLoop)
+			g.emitJumpToState(stateID, g.plan.instState[idx], dispatchLoop)
 
 			return
 		}
 
 		if fq, ok := g.a.FusedQuants[idx]; ok {
-			g.emitFusedQuant(fq, dispatchLoop)
+			if g.emitFusedQuant(fq, stateID, dispatchLoop, noMatchBlk) {
+				return
+			}
 
-			return
+			idx = fq.ExitIdx
+
+			continue
 		}
 
 		inst := insts[idx]
 
-		done := g.emitInst(idx, inst, dispatchLoop, noMatchBlk)
+		done := g.emitInst(stateID, idx, inst, dispatchLoop, noMatchBlk)
 		if done {
 			return
 		}
@@ -665,10 +767,22 @@ func (g *vmGen) emitStateBody(stateID, dispatchLoop, noMatchBlk int) {
 	w.br(noMatchBlk)
 }
 
-func (g *vmGen) emitFusedQuant(fq FusedQuant, dispatchLoop int) {
+func (g *vmGen) emitFusedQuant(fq FusedQuant, stateID, dispatchLoop, noMatchBlk int) bool {
 	w := &g.w
 
-	// Save starting cptr in vmTmp1 (for backtracking if !NoBacktrack).
+	// Greedy `+`: must match at least one character before entering loop.
+	if fq.MinOne {
+		w.localGet(vmCPtr)
+		w.localGet(vmCBufEnd)
+		w.op(wI32GeU)
+		w.brIf(noMatchBlk)
+		emitGetChar(w, vmCPtr, vmCBufEnd, vmChar, vmTmp1, g.isWide, g.isUnicode)
+		g.emitAtomicCharPred(fq.Matcher)
+		w.op(wI32Eqz)
+		w.brIf(noMatchBlk)
+	}
+
+	// Save minimum cptr in vmTmp1 (for backtracking if !NoBacktrack).
 	if !fq.NoBacktrack {
 		w.localGet(vmCPtr)
 		w.localSet(vmTmp1)
@@ -676,6 +790,16 @@ func (g *vmGen) emitFusedQuant(fq FusedQuant, dispatchLoop int) {
 
 	// Greedy loop: match fq.Matcher as many times as possible in registers.
 	qDone := w.block(blockVoid)
+
+	// 8-bit SIMD128 16-byte fast scan before scalar tail loop.
+	if !g.isWide {
+		if b0, b1, b2, b3, ok := atomicByteSet8(fq.Matcher); ok {
+			if emitSIMDFusedQuant8(w, vmCPtr, vmCBufEnd, vmTmp2, vmVec0, ^b0, ^b1, ^b2, ^b3, qDone) {
+				g.usedVec0 = true
+			}
+		}
+	}
+
 	qLoop := w.loop(blockVoid)
 
 	w.localGet(vmCPtr)
@@ -711,41 +835,43 @@ func (g *vmGen) emitFusedQuant(fq FusedQuant, dispatchLoop int) {
 	w.end() // qLoop
 	w.end() // qDone
 
-	exitState := g.plan.instState[fq.ExitIdx]
-
-	if !fq.NoBacktrack {
-		// Push a single compact BT_QUANT frame if we matched >= 1 char.
-		w.localGet(vmCPtr)
-		w.localGet(vmTmp1)
-		w.op(wI32GtU)
-		w.ifStart(blockVoid)
-		g.emitCheckStack(4)
-		g.emitBTStore(vmSP, 0, func() { w.i32Const(int32(exitState)) })
-		g.emitBTStore(vmSP, 1, func() { w.localGet(vmCPtr) })
-		g.emitBTStore(vmSP, 2, func() { w.localGet(vmTmp1) })
-		g.emitBTStore(vmSP, 3, func() {
-			w.localGet(vmBP)
-			w.i32Const(3)
-			w.op(wI32Shl)
-			w.i32Const(btQuant)
-			w.op(wI32Or)
-		})
-		w.localGet(vmSP)
-		w.i32Const(4)
-		w.op(wI32Add)
-		w.localTee(vmSP)
-		w.localSet(vmBP)
-		w.end()
+	if fq.NoBacktrack {
+		return false
 	}
 
-	w.i32Const(int32(exitState))
-	w.localSet(vmState)
-	w.br(dispatchLoop)
+	exitState := g.plan.instState[fq.ExitIdx]
+
+	// Push a single compact BT_QUANT frame if we matched >= 1 extra char.
+	w.localGet(vmCPtr)
+	w.localGet(vmTmp1)
+	w.op(wI32GtU)
+	w.ifStart(blockVoid)
+	g.emitCheckStack(4)
+	g.emitBTStore(vmSP, 0, func() { w.i32Const(int32(exitState)) })
+	g.emitBTStore(vmSP, 1, func() { w.localGet(vmCPtr) })
+	g.emitBTStore(vmSP, 2, func() { w.localGet(vmTmp1) })
+	g.emitBTStore(vmSP, 3, func() {
+		w.localGet(vmBP)
+		w.i32Const(3)
+		w.op(wI32Shl)
+		w.i32Const(btQuant)
+		w.op(wI32Or)
+	})
+	w.localGet(vmSP)
+	w.i32Const(4)
+	w.op(wI32Add)
+	w.localTee(vmSP)
+	w.localSet(vmBP)
+	w.end()
+
+	g.emitJumpToState(stateID, exitState, dispatchLoop)
+
+	return true
 }
 
 // emitInst emits one libregexp instruction. Returns true if it terminated the
 // current basic block.
-func (g *vmGen) emitInst(idx int, inst Inst, dispatchLoop, noMatchBlk int) bool {
+func (g *vmGen) emitInst(stateID, idx int, inst Inst, dispatchLoop, noMatchBlk int) bool {
 	w := &g.w
 
 	switch inst.Op {
@@ -776,42 +902,66 @@ func (g *vmGen) emitInst(idx int, inst Inst, dispatchLoop, noMatchBlk int) bool 
 		return false
 
 	case OpSaveStart, OpSaveEnd, OpSaveReset, OpSetI32, OpSetCharPos, OpCheckAdvance:
-		g.emitSaveOrReg(inst, noMatchBlk)
+		g.emitSaveOrReg(idx, inst, noMatchBlk)
 
 		return false
 
 	case OpGoto:
-		g.emitPollTimeout()
-		w.i32Const(int32(g.plan.instState[inst.TargetIdx]))
-		w.localSet(vmState)
-		w.br(dispatchLoop)
+		if inst.TargetIdx <= idx {
+			g.emitPollTimeout()
+		}
+
+		g.emitJumpToState(stateID, g.plan.instState[inst.TargetIdx], dispatchLoop)
 
 		return true
 
-	case OpSplitGotoFirst, OpSplitNextFirst:
-		nextState := g.plan.instState[idx+1]
+	case OpSplitNextFirst:
 		targetState := g.plan.instState[inst.TargetIdx]
-		pushState, jumpState := targetState, nextState
 
-		if inst.Op == OpSplitGotoFirst {
-			pushState, jumpState = nextState, targetState
+		if guard, ok := g.a.SplitGuards[idx]; ok {
+			g.emitSplitGuard(guard)
+			w.op(wI32Eqz)
+			w.ifStart(blockVoid)
+			w.i32Const(int32(targetState))
+			w.localSet(vmState)
+			w.br(dispatchLoop)
+			w.end()
 		}
 
-		g.emitPushFrame3(btSplit, pushState)
-		w.i32Const(int32(jumpState))
-		w.localSet(vmState)
-		w.br(dispatchLoop)
+		g.emitPushFrame3(btSplit, targetState)
+
+		return false
+
+	case OpSplitGotoFirst:
+		nextState := g.plan.instState[idx+1]
+		targetState := g.plan.instState[inst.TargetIdx]
+
+		if guard, ok := g.a.SplitGuards[idx]; ok {
+			g.emitSplitGuard(guard)
+			w.ifStart(blockVoid)
+			g.emitPushFrame3(btSplit, nextState)
+			w.i32Const(int32(targetState))
+			w.localSet(vmState)
+			w.br(dispatchLoop)
+			w.end()
+			g.emitJumpToState(stateID, nextState, dispatchLoop)
+
+			return true
+		}
+
+		g.emitPushFrame3(btSplit, nextState)
+		g.emitJumpToState(stateID, targetState, dispatchLoop)
 
 		return true
 
 	case OpLoop:
-		g.emitLoop(idx, inst, dispatchLoop)
+		g.emitLoop(stateID, idx, inst, dispatchLoop)
 
 		return true
 
 	case OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
 		OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst:
-		g.emitLoopSplit(idx, inst, dispatchLoop, noMatchBlk)
+		g.emitLoopSplit(stateID, idx, inst, dispatchLoop, noMatchBlk)
 
 		return true
 
@@ -884,16 +1034,41 @@ func (g *vmGen) emitAssertion(op Opcode, noMatchBlk int) {
 	}
 }
 
-func (g *vmGen) emitSaveOrReg(inst Inst, noMatchBlk int) {
+func (g *vmGen) emitSaveOrReg(idx int, inst Inst, noMatchBlk int) {
 	w := &g.w
+	skipUndo := len(g.a.GuaranteedMatch) > idx && g.a.GuaranteedMatch[idx]
 
 	switch inst.Op {
 	case OpSaveStart:
+		if skipUndo {
+			w.localGet(vmCapture)
+			w.localGet(vmCPtr)
+			w.store32(uint32(inst.CapIdx) * 8)
+
+			return
+		}
+
 		g.emitSaveSlot(uint32(inst.CapIdx)*2, func() { w.localGet(vmCPtr) }, false)
 	case OpSaveEnd:
+		if skipUndo {
+			w.localGet(vmCapture)
+			w.localGet(vmCPtr)
+			w.store32(uint32(inst.CapIdx)*8 + 4)
+
+			return
+		}
+
 		g.emitSaveSlot(uint32(inst.CapIdx)*2+1, func() { w.localGet(vmCPtr) }, false)
 	case OpSaveReset:
 		for c := inst.CapIdx; c <= inst.CapEnd; c++ {
+			if skipUndo {
+				w.localGet(vmCapture)
+				w.i64Const(0)
+				w.store64(uint32(c) * 8)
+
+				continue
+			}
+
 			g.emitResetCaptureSlot(uint32(c) * 2)
 			g.emitResetCaptureSlot(uint32(c)*2 + 1)
 		}
@@ -952,7 +1127,34 @@ func (g *vmGen) emitAtomicCharPred(inst Inst) {
 	}
 }
 
-func (g *vmGen) emitLoop(idx int, inst Inst, dispatchLoop int) {
+func (g *vmGen) emitSplitGuard(guard SplitGuard) {
+	w := &g.w
+
+	switch guard.Kind {
+	case GuardLineStart:
+		w.localGet(vmCPtr)
+		w.localGet(vmCBuf)
+		w.op(wI32Eq)
+	case GuardLineEnd:
+		w.localGet(vmCPtr)
+		w.localGet(vmCBufEnd)
+		w.op(wI32Eq)
+	case GuardAtomicChar:
+		w.localGet(vmCPtr)
+		w.localGet(vmCBufEnd)
+		w.op(wI32LtU)
+		w.ifStart(blockI32)
+		emitPeekChar(w, vmCPtr, vmCBufEnd, vmChar, vmTmp1, g.isWide, g.isUnicode)
+		g.emitAtomicCharPred(guard.Matcher)
+		w.elseOp()
+		w.i32Const(0)
+		w.end()
+	default:
+		w.i32Const(1)
+	}
+}
+
+func (g *vmGen) emitLoop(stateID, idx int, inst Inst, dispatchLoop int) {
 	w := &g.w
 	slot := uint32(g.prog.CaptureCount)*2 + uint32(inst.RegIdx)
 
@@ -970,12 +1172,10 @@ func (g *vmGen) emitLoop(idx int, inst Inst, dispatchLoop int) {
 	w.br(dispatchLoop)
 	w.end()
 
-	w.i32Const(int32(g.plan.instState[idx+1]))
-	w.localSet(vmState)
-	w.br(dispatchLoop)
+	g.emitJumpToState(stateID, g.plan.instState[idx+1], dispatchLoop)
 }
 
-func (g *vmGen) emitLoopSplit(idx int, inst Inst, dispatchLoop, noMatchBlk int) {
+func (g *vmGen) emitLoopSplit(stateID, idx int, inst Inst, dispatchLoop, noMatchBlk int) {
 	w := &g.w
 	slot := uint32(g.prog.CaptureCount)*2 + uint32(inst.RegIdx)
 	checkAdv := inst.Op == OpLoopCheckAdvSplitGotoFirst || inst.Op == OpLoopCheckAdvSplitNextFirst
@@ -1028,9 +1228,7 @@ func (g *vmGen) emitLoopSplit(idx int, inst Inst, dispatchLoop, noMatchBlk int) 
 	w.br(dispatchLoop)
 	w.end()
 
-	w.i32Const(int32(nextState))
-	w.localSet(vmState)
-	w.br(dispatchLoop)
+	g.emitJumpToState(stateID, nextState, dispatchLoop)
 }
 
 func (g *vmGen) emitLookaheadMatch(dispatchLoop int) {
@@ -1249,6 +1447,19 @@ func (g *vmGen) emitPushFrame3(frameType, resumeState int) {
 func (g *vmGen) emitSaveSlot(slot uint32, emitVal func(), checkDup bool) {
 	w := &g.w
 
+	if !g.a.HasBacktrack {
+		if g.a.Unanchored && !g.a.StartAnchored && slot >= 2 && slot < uint32(g.prog.CaptureCount)*2 {
+			w.i32Const(1)
+			w.localSet(vmCapsDirty)
+		}
+
+		w.localGet(vmCapture)
+		emitVal()
+		w.store32(slot * 4)
+
+		return
+	}
+
 	w.localGet(vmBP)
 	w.ifStart(blockVoid)
 
@@ -1302,6 +1513,14 @@ func (g *vmGen) emitSaveSlot(slot uint32, emitVal func(), checkDup bool) {
 
 func (g *vmGen) emitResetCaptureSlot(slot uint32) {
 	w := &g.w
+
+	if !g.a.HasBacktrack {
+		w.localGet(vmCapture)
+		w.i32Const(0)
+		w.store32(slot * 4)
+
+		return
+	}
 
 	// Skip write & undo push if capture[slot] is already 0.
 	g.emitCapLoad(slot)

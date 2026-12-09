@@ -5,6 +5,7 @@ package regexpjit
 func compilePureLiteral(prog *Program, a *Analysis) []byte {
 	plan := a.PureLiteral
 	unanchored := a.Unanchored && !plan.LeadLineStart
+	needsTimeout := unanchored && !plan.TrailLineEnd
 
 	var mod wasmModule
 
@@ -16,7 +17,7 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 
 	var fnTimeout uint32
 
-	if unanchored {
+	if needsTimeout {
 		timeoutType := mod.addType([]byte{valI32}, []byte{valI32})
 		fnTimeout = mod.addFuncImport("qjs", "qjs_rt_lre_check_timeout", timeoutType)
 	}
@@ -24,32 +25,26 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 	subParams := []byte{valI32, valI32, valI32, valI32, valI32}
 	subType := mod.addType(subParams, []byte{valI32})
 
-	fn8 := mod.addFunc(subType, []localDecl{{count: 6, typ: valI32}},
-		emitPureLiteralBody(plan, unanchored, false, prog.Flags.IsUnicode(), fnTimeout))
 	fn16 := mod.addFunc(subType, []localDecl{{count: 6, typ: valI32}},
-		emitPureLiteralBody(plan, unanchored, true, prog.Flags.IsUnicode(), fnTimeout))
+		emitPureLiteralBody(plan, unanchored, true, prog.Flags.IsUnicode(), fnTimeout, 5))
 
-	// Exported wrapper: dispatch cbuf_type == 0 -> fn8, else -> fn16.
+	// Inline the 8-bit fast path directly in exec to avoid a sub-call on the
+	// dominant Latin-1/ASCII case; dispatch cbuf_type != 0 to fn16.
 	var w wasmBuf
 	w.localGet(5) // cbuf_type
-	w.op(wI32Eqz)
-	w.ifStart(blockI32)
+	w.ifStart(blockVoid)
 	w.localGet(0) // ctx
 	w.localGet(1) // capture
 	w.localGet(2) // cbuf
 	w.localGet(3) // cindex
 	w.localGet(4) // clen
-	w.call(fn8)
-	w.elseOp()
-	w.localGet(0)
-	w.localGet(1)
-	w.localGet(2)
-	w.localGet(3)
-	w.localGet(4)
 	w.call(fn16)
+	w.op(wReturn)
 	w.end()
 
-	fnExec := mod.addFunc(execType, nil, w.b)
+	w.b = append(w.b, emitPureLiteralBody(plan, unanchored, false, prog.Flags.IsUnicode(), fnTimeout, 8)...)
+
+	fnExec := mod.addFunc(execType, []localDecl{{count: 6, typ: valI32}}, w.b)
 	mod.addExport("exec", fnExec)
 
 	return mod.encode()
@@ -57,25 +52,26 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 
 // Local layout for emitPureLiteralBody:
 // Params: 0=ctx, 1=capture, 2=cbuf, 3=cindex, 4=clen
-// Locals: 5=pos, 6=endLimit, 7=cbufEnd, 8=ch, 9=tmp, 10=intCounter.
+// Locals starting at localBase: +0=pos, +1=limit, +2=cbufEnd, +3=ch, +4=tmp, +5=intCounter.
 func emitPureLiteralBody(
 	plan *PureLiteralPlan,
 	unanchored, isWide, isUnicode bool,
-	fnTimeout uint32,
+	fnTimeout, localBase uint32,
 ) []byte {
 	const (
-		lCtx      = 0
-		lCapture  = 1
-		lCBuf     = 2
-		lCIndex   = 3
-		lCLen     = 4
-		lPos      = 5
-		lLimit    = 6
-		lCBufEnd  = 7
-		lChar     = 8
-		lTmp      = 9
-		lIntCount = 10
+		lCtx     = 0
+		lCapture = 1
+		lCBuf    = 2
+		lCIndex  = 3
+		lCLen    = 4
 	)
+
+	lPos := localBase
+	lLimit := localBase + 1
+	lCBufEnd := localBase + 2
+	lChar := localBase + 3
+	lTmp := localBase + 4
+	lIntCount := localBase + 5
 
 	step := int32(1)
 	shift := int32(0)
@@ -220,13 +216,12 @@ func emitPureLiteralScanLoop(
 	}
 
 	first := plan.Chars[0]
-	icaseLetter := isASCIIICaseLetter(first)
 
 	outerBlk := w.block(blockVoid)
 	scanLoop := w.loop(blockVoid)
 
-	// SIMD128 16-byte / 8-code-unit fast skip straight to next candidate.
-	emitSIMDAdvanceToChar(w, lPos, lLimit, lTmp, first.Char, icaseLetter, isWide, pollTimeout)
+	// SIMD128 16-byte / 8-code-unit dual-offset fast skip straight to next candidate.
+	emitSIMDAdvanceToLiteral(w, lPos, lLimit, lTmp, plan.Chars, isWide, pollTimeout)
 
 	w.localGet(lPos)
 	w.localGet(lLimit)

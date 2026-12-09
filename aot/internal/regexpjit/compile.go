@@ -57,11 +57,11 @@ func buildStatePlan(prog *Program, a *Analysis) (*statePlan, error) {
 
 	for i := a.BodyStart; i < n; i++ {
 		if fq, ok := a.FusedQuants[i]; ok {
-			if fq.ExitIdx < n {
+			if !fq.NoBacktrack && fq.ExitIdx < n {
 				isEntry[fq.ExitIdx] = true
 			}
 
-			i += 2
+			i += fq.Span - 1
 
 			continue
 		}
@@ -72,7 +72,7 @@ func buildStatePlan(prog *Program, a *Analysis) (*statePlan, error) {
 		}
 
 		switch inst.Op {
-		case OpSplitGotoFirst, OpSplitNextFirst,
+		case OpSplitGotoFirst,
 			OpLoop, OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
 			OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst:
 			if i+1 < n {
@@ -133,49 +133,47 @@ func compileGeneral(prog *Program, a *Analysis) ([]byte, error) {
 		imps.fnSpaceNon = mod.addFuncImport("qjs", "qjs_rt_lre_is_space_non_ascii", ty)
 	}
 
-	subParams := []byte{valI32, valI32, valI32, valI32, valI32, valI32, valI32}
-	subType := mod.addType(subParams, []byte{valI32})
+	g16 := &vmGen{
+		prog: prog, a: a, plan: plan, imps: imps,
+		isWide: true, isUnicode: prog.Flags.IsUnicode(),
+	}
+	body16 := g16.emitFunc()
+	locals16 := []localDecl{{count: 13, typ: valI32}}
 
-	// 13 extra i32 locals (indices 7..19).
-	subLocals := []localDecl{{count: 13, typ: valI32}}
+	if g16.usedVec0 {
+		locals16 = append(locals16, localDecl{count: 1, typ: valV128})
+	}
+
+	fn16 := mod.addFunc(execType, locals16, body16)
+
+	// Inline the 8-bit fast path directly in exec; dispatch cbuf_type != 0 to fn16.
+	var w wasmBuf
+	w.localGet(vmCBufType)
+	w.ifStart(blockVoid)
+	w.localGet(vmCtx)
+	w.localGet(vmCapture)
+	w.localGet(vmCBuf)
+	w.localGet(vmCIndex)
+	w.localGet(vmCLen)
+	w.localGet(vmCBufType)
+	w.localGet(vmBTStack)
+	w.localGet(vmBTCap)
+	w.call(fn16)
+	w.op(wReturn)
+	w.end()
 
 	g8 := &vmGen{
 		prog: prog, a: a, plan: plan, imps: imps,
 		isWide: false, isUnicode: prog.Flags.IsUnicode(),
 	}
-	fn8 := mod.addFunc(subType, subLocals, g8.emitFunc())
+	w.b = append(w.b, g8.emitFunc()...)
 
-	g16 := &vmGen{
-		prog: prog, a: a, plan: plan, imps: imps,
-		isWide: true, isUnicode: prog.Flags.IsUnicode(),
+	locals8 := []localDecl{{count: 13, typ: valI32}}
+	if g8.usedVec0 {
+		locals8 = append(locals8, localDecl{count: 1, typ: valV128})
 	}
-	fn16 := mod.addFunc(subType, subLocals, g16.emitFunc())
 
-	// Exported wrapper dispatching cbuf_type == 0 -> fn8, else -> fn16.
-	var w wasmBuf
-	w.localGet(5) // cbuf_type
-	w.op(wI32Eqz)
-	w.ifStart(blockI32)
-	w.localGet(0) // ctx
-	w.localGet(1) // capture
-	w.localGet(2) // cbuf
-	w.localGet(3) // cindex
-	w.localGet(4) // clen
-	w.localGet(6) // bt_stack
-	w.localGet(7) // bt_cap
-	w.call(fn8)
-	w.elseOp()
-	w.localGet(0)
-	w.localGet(1)
-	w.localGet(2)
-	w.localGet(3)
-	w.localGet(4)
-	w.localGet(6)
-	w.localGet(7)
-	w.call(fn16)
-	w.end()
-
-	fnExec := mod.addFunc(execType, nil, w.b)
+	fnExec := mod.addFunc(execType, locals8, w.b)
 	mod.addExport("exec", fnExec)
 
 	return mod.encode(), nil
