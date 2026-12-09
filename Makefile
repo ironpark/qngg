@@ -1,4 +1,4 @@
-.PHONY: build build-debug build-linux libm verify-wasm clean test lint
+.PHONY: build build-debug build-linux libm verify-wasm clean test lint bench-svg
 
 # Toolchain used to build qjs.wasm: wasi-sdk 34 and binaryen 133.
 WASI_SDK ?= /opt/wasi-sdk
@@ -64,3 +64,7 @@ test:
 
 lint:
 	golangci-lint run
+
+# Runs the benchmark suite and regenerates docs/benchmarks.svg from the medians.
+bench-svg:
+	go -C benchmarks run ./cmd/gen-svg -run -out ../docs/benchmarks.svg

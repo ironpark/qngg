@@ -36,6 +36,22 @@ CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkCompute/Sieve100k' -count 8
 CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkOctane$' -count 8
 ```
 
+### Regenerating `docs/benchmarks.svg`
+
+The animated chart embedded in the root README ([docs/benchmarks.svg](../docs/benchmarks.svg)) is generated automatically by [`benchmarks/cmd/gen-svg`](cmd/gen-svg/main.go) from standard `go test -bench` output:
+
+```bash
+# 1. Run benchmarks and regenerate docs/benchmarks.svg in one step (from repo root):
+make bench-svg
+
+# 2. Or generate from previously saved go test -bench output (supports multiple -in files):
+go -C benchmarks run ./cmd/gen-svg -in results.txt -out ../docs/benchmarks.svg
+
+# 3. Or pipe directly from go test -bench:
+CGO_CXXFLAGS=-nostdinc++ go -C benchmarks test -bench . -count 3 | \
+  go -C benchmarks run ./cmd/gen-svg -out ../docs/benchmarks.svg
+```
+
 ## Workloads
 
 All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_test.go), and [simd_bench_test.go](simd_bench_test.go):
