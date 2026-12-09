@@ -47,11 +47,21 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https:
 go get github.com/ironpark/qngg
 ```
 
+```ts
+// scripts/checkout.ts
+export type Item = { sku: string; qty: number };
+
+export function checkout(items: Item[]): number {
+	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
+}
+```
+
 ```go
 package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"fmt"
 	"log"
@@ -59,27 +69,24 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
+	"github.com/ironpark/qngg/registry"
 	"github.com/ironpark/qngg/typescript"
 )
 
-var script = `
-type Item = { sku: string; qty: number };
-
-function checkout(items: Item[]): number {
-	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
-}
-
-checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
-`
+//go:embed scripts/*.ts
+var scriptsFS embed.FS // embed.FS, fstest.MapFS, os.DirFS 등 모든 io/fs.FS 지원
 
 func main() {
-	cache := qngg.NewMemoryCache() // 또는 qngg.NewDirCache("/var/cache/qngg")
+	reg := registry.New(
+		registry.WithFS(scriptsFS),
+		registry.WithTransformer(typescript.Transform), // 선택적 TypeScript 지원
+	)
 
 	rt, err := qngg.New(
-		qngg.WithMemoryLimit(32<<20),             // JavaScript 힙 32 MiB
-		qngg.WithCache(cache),                    // qjs.wasm과 AOT가 함께 공유
-		qngg.WithTransform(typescript.Transform), // 선택적 TypeScript 지원
-		aot.WithAOT(),                            // 핫 함수 자동 AOT 컴파일
+		qngg.WithMemoryLimit(32<<20),          // JavaScript 힙 32 MiB
+		qngg.WithCache(qngg.NewMemoryCache()), // qjs.wasm과 AOT가 함께 공유
+		aot.WithAOT(),                         // 핫 함수 자동 AOT 컴파일
+		registry.WithRegistry(reg),            // embed.FS를 ESM/CJS 모듈로 마운트
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -101,7 +108,11 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	total, err := rt.EvalAs[float64](ctx, script, qngg.WithFilename("checkout.ts"))
+	// 바이너리에 내장된 메모리 파일시스템(embed.FS)에서 ESM 모듈을 바로 import해 실행합니다.
+	total, err := rt.EvalAs[float64](ctx, `
+		import { checkout } from "./scripts/checkout.ts";
+		export default checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
+	`, qngg.WithModule())
 	fmt.Println(total, err) // 5.75 <nil>
 
 	_, err = rt.Eval(ctx, `price("kiwi")`)

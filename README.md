@@ -47,11 +47,21 @@ Requires **Go 1.27+**. Wasmtime is embedded via [wasmtime-pure-go](https://githu
 go get github.com/ironpark/qngg
 ```
 
+```ts
+// scripts/checkout.ts
+export type Item = { sku: string; qty: number };
+
+export function checkout(items: Item[]): number {
+	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
+}
+```
+
 ```go
 package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"fmt"
 	"log"
@@ -59,27 +69,24 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
+	"github.com/ironpark/qngg/registry"
 	"github.com/ironpark/qngg/typescript"
 )
 
-var script = `
-type Item = { sku: string; qty: number };
-
-function checkout(items: Item[]): number {
-	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
-}
-
-checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
-`
+//go:embed scripts/*.ts
+var scriptsFS embed.FS // any io/fs.FS works (embed.FS, fstest.MapFS, os.DirFS)
 
 func main() {
-	cache := qngg.NewMemoryCache() // or qngg.NewDirCache("/var/cache/qngg")
+	reg := registry.New(
+		registry.WithFS(scriptsFS),
+		registry.WithTransformer(typescript.Transform), // optional TypeScript support
+	)
 
 	rt, err := qngg.New(
-		qngg.WithMemoryLimit(32<<20),             // 32 MiB JS heap
-		qngg.WithCache(cache),                    // shared across qjs.wasm & AOT
-		qngg.WithTransform(typescript.Transform), // optional TypeScript support
-		aot.WithAOT(),                            // auto-compile hot functions
+		qngg.WithMemoryLimit(32<<20),          // 32 MiB JS heap
+		qngg.WithCache(qngg.NewMemoryCache()), // shared across qjs.wasm & AOT
+		aot.WithAOT(),                         // auto-compile hot functions
+		registry.WithRegistry(reg),            // mount embed.FS for ESM/CJS imports
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -101,7 +108,11 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	total, err := rt.EvalAs[float64](ctx, script, qngg.WithFilename("checkout.ts"))
+	// Import and call an ES module directly from the embedded in-memory FS.
+	total, err := rt.EvalAs[float64](ctx, `
+		import { checkout } from "./scripts/checkout.ts";
+		export default checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
+	`, qngg.WithModule())
 	fmt.Println(total, err) // 5.75 <nil>
 
 	_, err = rt.Eval(ctx, `price("kiwi")`)
