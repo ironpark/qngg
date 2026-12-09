@@ -185,7 +185,15 @@
      p->free_mark = 1; /* used to tell the object is invalid when
                           freeing cycles */
      /* free all the fields */
-@@ -10347,6 +10412,7 @@
+@@ -8947,6 +9012,7 @@
+     if (proto)
+         proto->is_prototype = true;
+     if (p->is_prototype) {
++        qjs_bump_proto_epoch(ctx->rt);
+         /* track modification of Array.prototype */
+         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
+             ctx->std_array_prototype = false;
+@@ -10347,6 +10413,7 @@
      JSShape *sh, *new_sh;
  
      if (unlikely(p->is_prototype)) {

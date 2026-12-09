@@ -181,6 +181,7 @@ type liveTargetCheck struct {
 	expectedFunc   uint64
 	calleeBC       uint32
 	calleeEntry    *specEntry
+	isCtor         bool
 }
 
 // specJob is an immutable compilation request sent from the JS goroutine to
@@ -923,7 +924,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 		return 0, nil
 	}
 
-	fb, checks := rctx.extractFeedback(bcPtr, entry, 0, make(map[uint32]bool))
+	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
 	if fb == nil {
 		entry.state = specDone
 
@@ -1091,7 +1092,11 @@ func (m *specManager) verifyLiveTargets(
 }
 
 func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
-	if chk.calleeEntry == nil || chk.calleeEntry.owner.isClosed() {
+	if !chk.isCtor && chk.calleeEntry == nil {
+		return false
+	}
+
+	if chk.calleeEntry != nil && chk.calleeEntry.owner.isClosed() {
 		return false
 	}
 
@@ -1127,6 +1132,10 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 		return false
 	}
 
+	if chk.calleeEntry == nil {
+		return chk.isCtor
+	}
+
 	calleeSlot, ok := rc.m.readU32(calleeBC + rc.m.abi.OffFuncBCAOTSlot)
 	if !ok || calleeSlot == 0 {
 		return false
@@ -1155,7 +1164,7 @@ func (rc *specReadCtx) verifyGlobalTarget(chk liveTargetCheck) (uint64, bool) {
 }
 
 func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
-	if len(chain) < 2 {
+	if len(chain) == 0 {
 		return 0, false
 	}
 
@@ -1288,63 +1297,8 @@ func readMonoICEntry(icBytes []byte, icIdx int) (rawICEntry, bool) {
 	return e0, true
 }
 
-func (rc *specReadCtx) extractFeedback(
-	bcPtr uint32,
-	entry *specEntry,
-	depth int,
-	visiting map[uint32]bool,
-) (*baseline.SpecFeedback, []liveTargetCheck) {
-	if visiting[bcPtr] {
-		return nil, nil
-	}
-
-	visiting[bcPtr] = true
-	defer delete(visiting, bcPtr)
-
-	sm := entry.ensureSiteMap()
-	if sm == nil || sm.ICCount == 0 {
-		return nil, nil
-	}
-
-	icPtr, ok := rc.m.readU32(bcPtr + rc.m.abi.OffFuncBCAOTIC)
-	if !ok || icPtr == 0 {
-		return nil, nil
-	}
-
-	icBytes, err := rc.m.host.Memory().Read(icPtr, uint32(sm.ICCount)*baseline.PropICSize)
-	if err != nil {
-		return nil, nil
-	}
-
-	fb := &baseline.SpecFeedback{
-		Fields:      make(map[int]baseline.SpecFieldFeedback),
-		Inlines:     make(map[int]baseline.SpecInlineTarget),
-		DirectCalls: make(map[int]baseline.SpecDirectCallTarget),
-		ProtoEpoch:  rc.curEpoch,
-	}
-
-	var checks []liveTargetCheck
-
-	for _, site := range sm.Sites {
-		e0, ok := readMonoICEntry(icBytes, site.ICIndex)
-		if !ok {
-			continue
-		}
-
-		siteChecks := rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
-		checks = append(checks, siteChecks...)
-	}
-
-	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.DirectCalls) == 0 {
-		return nil, nil
-	}
-
-	return fb, checks
-}
-
 func (rc *specReadCtx) recordSiteFeedback(
 	fb *baseline.SpecFeedback,
-	icBytes []byte,
 	site baseline.FuncSite,
 	e0 rawICEntry,
 	depth int,
@@ -1386,25 +1340,6 @@ func (rc *specReadCtx) recordSiteFeedback(
 		if site.CallInstIdx >= 0 && depth < 2 {
 			return rc.recordGlobalCallSite(fb, site, e0, depth, visiting)
 		}
-
-	case baseline.SiteGetField2:
-		if e0.holderPtr == 0 {
-			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
-				ShapeID:    e0.shapeID,
-				SlotOffset: e0.slotOffset,
-			}
-		} else if e0.protoEpoch == rc.curEpoch {
-			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
-				ShapeID:    e0.shapeID,
-				SlotOffset: e0.slotOffset,
-				ProtoEpoch: e0.protoEpoch,
-				HolderPtr:  e0.holderPtr,
-			}
-		}
-
-		if site.CallInstIdx >= 0 && depth < 2 {
-			return rc.recordMethodCallSite(fb, icBytes, site, e0, depth, visiting)
-		}
 	}
 
 	return nil
@@ -1417,60 +1352,6 @@ type resolvedCallee struct {
 	calleeFn       *qjsbc.Func
 	globalObjShape uint32
 	check          liveTargetCheck
-}
-
-func (rc *specReadCtx) recordMethodCallSite(
-	fb *baseline.SpecFeedback,
-	icBytes []byte,
-	site baseline.FuncSite,
-	e0 rawICEntry,
-	depth int,
-	visiting map[uint32]bool,
-) []liveTargetCheck {
-	var (
-		kind baseline.SpecInlineKind
-		res  resolvedCallee
-		ok   bool
-	)
-
-	if e0.holderPtr != 0 {
-		if e0.protoEpoch != rc.curEpoch {
-			return nil
-		}
-
-		fnVal, readOK := rc.readObjPropValue(e0.holderPtr, e0.slotOffset)
-		if !readOK {
-			return nil
-		}
-
-		kind = baseline.InlineProtoMethod
-		res, ok = rc.resolveCalleeFunc(fnVal, liveTargetCheck{
-			kind:       checkProtoMethod,
-			holderPtr:  e0.holderPtr,
-			slotOffset: e0.slotOffset,
-		})
-	} else {
-		if len(site.ChainICs) < 2 {
-			return nil
-		}
-
-		fnVal, chain, walkOK := rc.walkGlobalChain(icBytes, site.ChainICs)
-		if !walkOK {
-			return nil
-		}
-
-		kind = baseline.InlineOwnMethod
-		res, ok = rc.resolveCalleeFunc(fnVal, liveTargetCheck{
-			kind:  checkGlobalChain,
-			chain: chain,
-		})
-	}
-
-	if !ok {
-		return nil
-	}
-
-	return rc.attachResolvedCall(fb, kind, site, e0, res, depth, visiting)
 }
 
 func (rc *specReadCtx) recordGlobalCallSite(
@@ -1579,8 +1460,8 @@ func (rc *specReadCtx) attachResolvedCall(
 
 	// Record candidate for guarded small-method inlining (acyclic only).
 	if !visiting[res.calleeBC] && baseline.IsInlineEligible(res.calleeFn) {
-		calleeFB, nestedChecks := rc.extractFeedback(res.calleeBC, res.calleeEntry, depth+1, visiting)
-		fb.Inlines[site.CallInstIdx] = baseline.SpecInlineTarget{
+		calleeFB, nestedChecks := rc.extractFeedbackForShape(res.calleeBC, res.calleeEntry, depth+1, visiting, 0)
+		fb.Inlines[site.CallInstIdx] = []baseline.SpecInlineTarget{{
 			Kind:           kind,
 			CallInstIdx:    site.CallInstIdx,
 			LookupInstIdx:  site.InstIdx,
@@ -1593,7 +1474,7 @@ func (rc *specReadCtx) attachResolvedCall(
 			CalleeBC:       res.calleeBC,
 			Callee:         res.calleeFn,
 			CalleeFeedback: calleeFB,
-		}
+		}}
 		checks = append(checks, res.check)
 		checks = append(checks, nestedChecks...)
 		addedCheck = true
@@ -1603,12 +1484,7 @@ func (rc *specReadCtx) attachResolvedCall(
 	// `call` candidate (including self-recursion and callees rejected by the
 	// inliner) when the callee belongs to the same owner, has no captured
 	// var_refs, and lives in the same realm.
-	if depth == 0 &&
-		rc.callerOwner != nil &&
-		res.calleeEntry.owner == rc.callerOwner &&
-		res.calleeEntry.tier1Slot != 0 &&
-		res.calleeFn.VarRefCount == 0 &&
-		rc.calleeInRealm(res.calleeBC) {
+	if depth == 0 && rc.canDirectCall(res) {
 		fb.DirectCalls[site.CallInstIdx] = baseline.SpecDirectCallTarget{
 			CallInstIdx:  site.CallInstIdx,
 			ExpectedFunc: res.fnVal,
@@ -1623,6 +1499,14 @@ func (rc *specReadCtx) attachResolvedCall(
 	}
 
 	return checks
+}
+
+func (rc *specReadCtx) canDirectCall(res resolvedCallee) bool {
+	return rc.callerOwner != nil &&
+		res.calleeEntry.owner == rc.callerOwner &&
+		res.calleeEntry.tier1Slot != 0 &&
+		res.calleeFn.VarRefCount == 0 &&
+		rc.calleeInRealm(res.calleeBC)
 }
 
 func (rc *specReadCtx) calleeInRealm(calleeBC uint32) bool {

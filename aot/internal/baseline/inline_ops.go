@@ -8,7 +8,8 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 	case qjsbc.OpNop:
 		return
 	case qjsbc.OpPushI32, qjsbc.OpPushConst, qjsbc.OpUndefined, qjsbc.OpNull,
-		qjsbc.OpPushFalse, qjsbc.OpPushTrue, qjsbc.OpPushThis, qjsbc.OpGetArg,
+		qjsbc.OpPushFalse, qjsbc.OpPushTrue, qjsbc.OpPushThis,
+		qjsbc.OpGetArg, qjsbc.OpPutArg, qjsbc.OpSetArg,
 		qjsbc.OpGetLoc, qjsbc.OpPutLoc, qjsbc.OpSetLoc,
 		qjsbc.OpDrop, qjsbc.OpNip, qjsbc.OpDup, qjsbc.OpDup1, qjsbc.OpSwap, qjsbc.OpInsert2:
 		em.emitStackAndLocalOp(ci)
@@ -27,6 +28,8 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 	case qjsbc.OpLt, qjsbc.OpLte, qjsbc.OpGt, qjsbc.OpGte,
 		qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq:
 		em.emitCmpOp(ci)
+	case qjsbc.OpCallConstructor:
+		em.emitInlineCallCtor(ci)
 	case qjsbc.OpReturn, qjsbc.OpReturnUndef:
 		em.emitReturnOp(ci)
 	}
@@ -87,6 +90,17 @@ func (em *inlineEmitter) emitStackAndLocalOp(ci *cfgInst) {
 		fc.c.localGet(em.argRegs[int(in.A)])
 		fc.c.localSet(s[d])
 		fc.emitDupIfRC(s[d])
+	case qjsbc.OpPutArg:
+		idx := int(in.A)
+		fc.emitReplaceLocal(em.argRegs[idx], s[d-1])
+		em.clearSlot(s[d-1])
+	case qjsbc.OpSetArg:
+		idx := int(in.A)
+
+		fc.c.localGet(s[d-1])
+		fc.c.localSet(fc.tmpA)
+		fc.emitDupIfRC(fc.tmpA)
+		fc.emitReplaceLocal(em.argRegs[idx], fc.tmpA)
 	case qjsbc.OpGetLoc:
 		if int(in.A) == em.prep.thisLoc {
 			fc.c.localGet(em.thisReg)
@@ -281,14 +295,37 @@ func (em *inlineEmitter) emitInlinePutField(ci *cfgInst) {
 	objSlot := s[d-2]
 	valSlot := s[d-1]
 
-	// Receiver's shape was already verified before any mutation (either
-	// `this` at method guard or pre-guarded formal arg).
-	if em.curBorrow.kind == inlineBorrowThis {
-		fc.c.localGet(em.thisPtr)
+	if em.prep.putPreGuarded[em.curInstIdx] {
+		// Receiver's shape was already verified before any mutation (either
+		// `this` at method guard or pre-guarded formal arg).
+		if em.curBorrow.kind == inlineBorrowThis {
+			fc.c.localGet(em.thisPtr)
+		} else {
+			fc.c.localGet(em.borrowReadReg(objSlot))
+			fc.c.op(opI32WrapI64)
+			fc.c.localTee(fc.tmpPtr)
+		}
 	} else {
-		fc.c.localGet(em.borrowReadReg(objSlot))
+		// First mutation in callee on an arbitrary receiver: guard object tag
+		// and shape_id before performing the store; abort cleanly on mismatch.
+		abort := em.frameDepth(ctrlInlineAbort, -1)
+		readReg := em.borrowReadReg(objSlot)
+
+		fc.c.localGet(readReg)
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.brIf(abort)
+
+		fc.c.localGet(readReg)
 		fc.c.op(opI32WrapI64)
 		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.i32Const(int32(fb.ShapeID))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(abort)
+
+		fc.c.localGet(fc.tmpPtr)
 	}
 
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
@@ -736,60 +773,175 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 		fc.emitBoxNumberF64(fc.tmpF0)
 		fc.c.localSet(s[d-1])
 	case qjsbc.OpInc, qjsbc.OpDec:
-		em.emitUnboxNumberInline(s[d-1])
-		fc.c.f64Const(1)
-
-		if ci.inst.Op == qjsbc.OpInc {
-			fc.c.op(opF64Add)
-		} else {
-			fc.c.op(opF64Sub)
-		}
-
-		fc.c.localSet(fc.tmpF0)
-		fc.emitBoxNumberF64(fc.tmpF0)
-		fc.c.localSet(s[d-1])
+		em.emitInlineIncDec(s[d-1], s[d-1], ci.inst.Op == qjsbc.OpInc)
 	case qjsbc.OpPostInc, qjsbc.OpPostDec:
-		em.emitUnboxNumberInline(s[d-1])
-		fc.c.localTee(fc.tmpF0)
-		fc.c.f64Const(1)
-
-		if ci.inst.Op == qjsbc.OpPostInc {
-			fc.c.op(opF64Add)
-		} else {
-			fc.c.op(opF64Sub)
-		}
-
-		fc.c.localSet(fc.tmpF1)
-		fc.emitBoxNumberF64(fc.tmpF0)
-		fc.c.localSet(s[d-1])
-		fc.emitBoxNumberF64(fc.tmpF1)
-		fc.c.localSet(s[d])
+		em.emitInlinePostIncDec(s[d-1], s[d], ci.inst.Op == qjsbc.OpPostInc)
 	case qjsbc.OpIncLoc, qjsbc.OpDecLoc:
 		idx := int(ci.inst.A)
-		em.emitUnboxNumberInline(em.vars[idx])
-		fc.c.f64Const(1)
-
-		if ci.inst.Op == qjsbc.OpIncLoc {
-			fc.c.op(opF64Add)
-		} else {
-			fc.c.op(opF64Sub)
-		}
-
-		fc.c.localSet(fc.tmpF0)
-		fc.emitBoxNumberF64(fc.tmpF0)
-		fc.c.localSet(em.vars[idx])
+		em.emitInlineIncDec(em.vars[idx], em.vars[idx], ci.inst.Op == qjsbc.OpIncLoc)
 	case qjsbc.OpAddLoc:
 		idx := int(ci.inst.A)
-		em.emitUnboxNumberInline(em.vars[idx])
-		fc.c.localSet(fc.tmpF0)
-		em.emitUnboxNumberInline(s[d-1])
-		fc.c.localGet(fc.tmpF0)
-		fc.c.op(opF64Add)
-		fc.c.localSet(fc.tmpF0)
-		fc.emitBoxNumberF64(fc.tmpF0)
-		fc.c.localSet(em.vars[idx])
+		em.emitInlineAddLoc(em.vars[idx], s[d-1])
 		em.clearSlot(s[d-1])
 	}
+}
+
+func (em *inlineEmitter) emitInlineIncDec(srcLocal, dstLocal uint32, isInc bool) {
+	fc := em.fc
+
+	// Fast int32 path (avoids f64 conversion/reboxing on counters).
+	fc.c.block(tVoid)
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.c.localGet(srcLocal)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(srcLocal)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpI0)
+
+	if isInc {
+		fc.c.i32Const(0x7FFFFFFF)
+	} else {
+		fc.c.i32Const(-0x80000000)
+	}
+
+	fc.c.op(opI32Ne)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(1)
+
+	if isInc {
+		fc.c.op(opI32Add)
+	} else {
+		fc.c.op(opI32Sub)
+	}
+
+	fc.c.op(opI64ExtendI32U)
+	fc.c.localSet(dstLocal)
+	fc.c.br(2)
+	fc.c.end()
+	fc.c.end()
+
+	em.emitUnboxNumberInline(srcLocal)
+	fc.c.f64Const(1)
+
+	if isInc {
+		fc.c.op(opF64Add)
+	} else {
+		fc.c.op(opF64Sub)
+	}
+
+	fc.c.localSet(fc.tmpF0)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.localSet(dstLocal)
+
+	em.popFrame()
+	fc.c.end()
+}
+
+func (em *inlineEmitter) emitInlinePostIncDec(oldDst, newDst uint32, isInc bool) {
+	fc := em.fc
+
+	fc.c.block(tVoid)
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.c.localGet(oldDst)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(oldDst)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpI0)
+
+	if isInc {
+		fc.c.i32Const(0x7FFFFFFF)
+	} else {
+		fc.c.i32Const(-0x80000000)
+	}
+
+	fc.c.op(opI32Ne)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(1)
+
+	if isInc {
+		fc.c.op(opI32Add)
+	} else {
+		fc.c.op(opI32Sub)
+	}
+
+	fc.c.op(opI64ExtendI32U)
+	fc.c.localSet(newDst)
+	fc.c.br(2)
+	fc.c.end()
+	fc.c.end()
+
+	em.emitUnboxNumberInline(oldDst)
+	fc.c.localTee(fc.tmpF0)
+	fc.c.f64Const(1)
+
+	if isInc {
+		fc.c.op(opF64Add)
+	} else {
+		fc.c.op(opF64Sub)
+	}
+
+	fc.c.localSet(fc.tmpF1)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.localSet(oldDst)
+	fc.emitBoxNumberF64(fc.tmpF1)
+	fc.c.localSet(newDst)
+
+	em.popFrame()
+	fc.c.end()
+}
+
+func (em *inlineEmitter) emitInlineAddLoc(locLocal, rhsLocal uint32) {
+	fc := em.fc
+
+	fc.c.block(tVoid)
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.c.localGet(locLocal)
+	fc.c.localGet(rhsLocal)
+	fc.c.op(opI64Or)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(locLocal)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opI64ExtendI32S)
+	fc.c.localGet(rhsLocal)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opI64ExtendI32S)
+	fc.c.op(opI64Add)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localGet(fc.tmpRes)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opI64ExtendI32S)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(fc.tmpRes)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opI64ExtendI32U)
+	fc.c.localSet(locLocal)
+	fc.c.br(2)
+	fc.c.end()
+	fc.c.end()
+
+	em.emitUnboxNumberInline(locLocal)
+	fc.c.localSet(fc.tmpF0)
+	em.emitUnboxNumberInline(rhsLocal)
+	fc.c.localGet(fc.tmpF0)
+	fc.c.op(opF64Add)
+	fc.c.localSet(fc.tmpF0)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.localSet(locLocal)
+
+	em.popFrame()
+	fc.c.end()
 }
 
 func (em *inlineEmitter) emitCmpOp(ci *cfgInst) {

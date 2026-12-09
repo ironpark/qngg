@@ -268,6 +268,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=qjs_rt_call2"
     "LINKER:--export=qjs_rt_call3"
     "LINKER:--export=qjs_rt_call_ctor"
+    "LINKER:--export=qjs_rt_new_shape_obj"
     "LINKER:--export=qjs_rt_apply"
     "LINKER:--export=qjs_rt_for_in_start"
     "LINKER:--export=qjs_rt_for_in_next"

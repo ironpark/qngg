@@ -3,7 +3,6 @@ package baseline
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
@@ -62,7 +61,8 @@ type SpecInlineTarget struct {
 // compilation of one hot function.
 type SpecFeedback struct {
 	Fields      map[int]SpecFieldFeedback    // icIndex -> monomorphic field/global feedback
-	Inlines     map[int]SpecInlineTarget     // CallInstIdx -> guarded inline target
+	Inlines     map[int][]SpecInlineTarget   // CallInstIdx -> 1..4 guarded inline target arms
+	Ctors       map[int]SpecCtorTarget       // OpCallConstructor instIdx -> guarded constructor target
 	DirectCalls map[int]SpecDirectCallTarget // CallInstIdx -> monomorphic AOT callee for intra-batch direct call
 	ProtoEpoch  uint32                       // live rt->proto_epoch when feedback was sampled
 	MaxDepth    int                          // max nested inline depth (<=0 selects defaultMaxInlineDepth)
@@ -225,39 +225,7 @@ func findPairedGlobalCall(cfg *funcCFG, b *cfgBlock, gvIdx int) (int, int, bool)
 // `Strength.stronger(...)` or `Flog.RayTracer.Vector.prototype.add(...)`.
 // Returns the ordered IC indices [GetVar, GetField*, GetField2], or nil.
 func traceGlobalReceiverChain(cfg *funcCFG, b *cfgBlock, gf2Idx int) []int {
-	var rev []int
-
-	rev = append(rev, cfg.insts[gf2Idx].icIndex)
-	targetSlot := cfg.insts[gf2Idx].depth - 1
-
-	for k := gf2Idx - 1; k >= b.start; k-- {
-		ck := &cfg.insts[k]
-		if ck.afterDepth != targetSlot+1 {
-			return nil
-		}
-
-		switch ck.inst.Op {
-		case qjsbc.OpGetField:
-			if ck.icIndex < 0 || ck.depth != targetSlot+1 {
-				return nil
-			}
-
-			rev = append(rev, ck.icIndex)
-		case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
-			if ck.icIndex < 0 || ck.depth != targetSlot {
-				return nil
-			}
-
-			rev = append(rev, ck.icIndex)
-			slices.Reverse(rev)
-
-			return rev
-		default:
-			return nil
-		}
-	}
-
-	return nil
+	return traceGlobalChainBackward(cfg, b, gf2Idx-1, cfg.insts[gf2Idx].depth-1, cfg.insts[gf2Idx].icIndex)
 }
 
 // SpecOutput extends Output with metrics for one speculatively compiled Tier

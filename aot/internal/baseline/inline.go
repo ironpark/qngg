@@ -7,11 +7,13 @@ import (
 )
 
 const (
-	maxInlineInsts        = 48
-	maxInlineStack        = 16
-	maxInlineVars         = 8
-	maxInlineArgs         = 4
-	defaultMaxInlineDepth = 2
+	maxInlineInsts         = 64
+	maxInlineStack         = 16
+	maxInlineVars          = 8
+	maxInlineArgs          = 4
+	defaultMaxInlineDepth  = 2
+	maxPolyInlineArms      = 4
+	maxInlinedBCsPerCaller = 32
 )
 
 // inlineLocalPool holds reusable Wasm locals sized to the exact maximum stack,
@@ -23,6 +25,7 @@ type inlineLocalPool struct {
 	args    [][]uint32 // [depth][argIdx] i64 slots
 	thisReg []uint32   // [depth] i64 borrowed receiver
 	thisP   []uint32   // [depth] i32 cached JSObject* of inlined receiver
+	thisSID []uint32   // [depth] i32 cached receiver shape_id for polymorphic dispatch
 }
 
 func (fc *funcCompiler) ensureInlinePool() {
@@ -35,6 +38,14 @@ func (fc *funcCompiler) ensureInlinePool() {
 	var measure func(p *preparedInline, d int)
 
 	measure = func(p *preparedInline, d int) {
+		if len(p.polyArms) > 0 {
+			for _, arm := range p.polyArms {
+				measure(arm, d)
+			}
+
+			return
+		}
+
 		for len(stackCaps) <= d {
 			stackCaps = append(stackCaps, 0)
 			varCaps = append(varCaps, 0)
@@ -62,11 +73,13 @@ func (fc *funcCompiler) ensureInlinePool() {
 		args:    make([][]uint32, depth),
 		thisReg: make([]uint32, depth),
 		thisP:   make([]uint32, depth),
+		thisSID: make([]uint32, depth),
 	}
 
 	for d := range depth {
 		fc.inlinePool.thisReg[d] = fc.allocLocal(tI64)
 		fc.inlinePool.thisP[d] = fc.allocLocal(tI32)
+		fc.inlinePool.thisSID[d] = fc.allocLocal(tI32)
 
 		if d < len(stackCaps) && stackCaps[d] > 0 {
 			fc.inlinePool.stack[d] = make([]uint32, stackCaps[d])
@@ -92,21 +105,28 @@ func (fc *funcCompiler) ensureInlinePool() {
 }
 
 // preparedInline holds the pre-validated CFG and pre-guard plan for one
-// eligible inline call target.
+// eligible inline call target, or (when polyArms has >=2 elements) a 2-4-way
+// polymorphic dispatch site sharing a single receiver shape_id load.
 type preparedInline struct {
-	target         SpecInlineTarget
-	cfg            *funcCFG
-	thisLoc        int            // >=0 if block 0 starts with immutable `push_this; put_loc k`
-	deferLookup    bool           // true if lookup (OpGetField2/OpGetVar) can be skipped on fast path
-	preGuardArg    map[int]uint32 // argIdx -> required shape_id guarded before any mutation
-	nestedInlines  map[int]*preparedInline
-	nestedSkipLkup map[int]bool
-	hasMutation    bool
+	target          SpecInlineTarget
+	cfg             *funcCFG
+	thisLoc         int            // >=0 if block 0 starts with immutable `push_this; put_loc k`
+	deferLookup     bool           // true if lookup (OpGetField2/OpGetVar) can be skipped on fast path
+	preGuardArg     map[int]uint32 // argIdx -> required shape_id guarded before any mutation
+	putPreGuarded   map[int]bool   // instIdx -> PutField receiver already guarded before mutation
+	coldThrowBlocks map[int]bool   // blockID -> unconditional throw leaf block (emits br $inline_abort)
+	mutatedArgs     []bool         // [argIdx] true if OpPutArg/OpSetArg mutates this formal arg
+	nestedInlines   map[int]*preparedInline
+	nestedSkipLkup  map[int]bool
+	hasMutation     bool
+	hasCtorCall     bool
+	ctorBCs         []uint32
+	polyArms        []*preparedInline // non-empty (>=2) for polymorphic method dispatch sites
 }
 
-// prepareSpecInlines validates every SpecInlineTarget in fb against the
-// caller's CFG, returning only targets that satisfy strict acyclic,
-// refcount, evaluation-order, and no-throw-after-mutation soundness rules.
+// prepareSpecInlines validates every SpecInlineTarget arm in fb against the
+// caller's CFG, returning only sites that satisfy strict acyclic, refcount,
+// evaluation-order, GC/ABA BC cap, and no-throw-after-mutation soundness rules.
 func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline, map[int]bool) {
 	if fb == nil || len(fb.Inlines) == 0 {
 		return nil, nil
@@ -117,37 +137,35 @@ func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline
 		maxDepth = defaultMaxInlineDepth
 	}
 
+	callIdxs := make([]int, 0, len(fb.Inlines))
+	for callIdx := range fb.Inlines {
+		callIdxs = append(callIdxs, callIdx)
+	}
+
+	slices.Sort(callIdxs)
+
 	byCall := make(map[int]*preparedInline)
 	skipLookup := make(map[int]bool)
+	usedBCs := make(map[uint32]bool)
 
-	for callIdx, target := range fb.Inlines {
-		if callIdx < 0 || callIdx >= len(cfg.insts) {
-			continue
-		}
-
-		if target.LookupInstIdx < 0 || target.LookupInstIdx >= callIdx {
+	for _, callIdx := range callIdxs {
+		targets := fb.Inlines[callIdx]
+		if len(targets) == 0 || callIdx < 0 || callIdx >= len(cfg.insts) {
 			continue
 		}
 
 		callCI := &cfg.insts[callIdx]
-		if !isInlineableCallSiteOp(callCI.inst.Op, target.Kind) {
-			continue
-		}
-
 		if int(callCI.inst.A) > maxInlineArgs {
 			continue
 		}
 
-		prep, ok := validateInlineTarget(&target, 0, maxDepth)
-		if !ok {
+		prep := prepareInlineSite(cfg, callIdx, callCI, targets, 0, maxDepth, usedBCs)
+		if prep == nil {
 			continue
 		}
 
-		// Defer lookup only if lookup and call are in the same basic block and
-		// every intermediate instruction is pure (cannot throw or mutate state).
-		if sameBlockPureBetween(cfg, target.LookupInstIdx, callIdx) {
-			prep.deferLookup = true
-			skipLookup[target.LookupInstIdx] = true
+		if prep.deferLookup {
+			skipLookup[prep.target.LookupInstIdx] = true
 		}
 
 		byCall[callIdx] = prep
@@ -158,6 +176,144 @@ func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline
 	}
 
 	return byCall, skipLookup
+}
+
+func prepareInlineSite(
+	cfg *funcCFG,
+	callIdx int,
+	callCI *cfgInst,
+	targets []SpecInlineTarget,
+	depth, maxDepth int,
+	usedBCs map[uint32]bool,
+) *preparedInline {
+	lookupIdx := targets[0].LookupInstIdx
+	if lookupIdx < 0 || lookupIdx >= callIdx {
+		return nil
+	}
+
+	if len(targets) == 1 {
+		t := targets[0]
+		if !isInlineableCallSiteOp(callCI.inst.Op, t.Kind) {
+			return nil
+		}
+
+		prep, ok := validateInlineTarget(&t, depth, maxDepth)
+		if !ok {
+			return nil
+		}
+
+		if usedBCs != nil && !tryAdmitInlineBCs(usedBCs, prep) {
+			return nil
+		}
+
+		if sameBlockPureBetween(cfg, lookupIdx, callIdx) {
+			prep.deferLookup = true
+		}
+
+		return prep
+	}
+
+	// Polymorphic method dispatch (2..4 distinct shape_id arms).
+	seenShape := make(map[uint32]bool, len(targets))
+	arms := make([]*preparedInline, 0, min(len(targets), maxPolyInlineArms))
+
+	for i := range targets {
+		if len(arms) >= maxPolyInlineArms {
+			break
+		}
+
+		t := targets[i]
+		if (t.Kind != InlineProtoMethod && t.Kind != InlineOwnMethod) ||
+			!isInlineableCallSiteOp(callCI.inst.Op, t.Kind) ||
+			t.LookupInstIdx != lookupIdx ||
+			t.ShapeID == 0 || seenShape[t.ShapeID] {
+			continue
+		}
+
+		arm, ok := validateInlineTarget(&t, depth, maxDepth)
+		if !ok {
+			continue
+		}
+
+		if usedBCs != nil && !tryAdmitInlineBCs(usedBCs, arm) {
+			continue
+		}
+
+		seenShape[t.ShapeID] = true
+
+		arms = append(arms, arm)
+	}
+
+	if len(arms) == 0 {
+		return nil
+	}
+
+	deferLookup := sameBlockPureBetween(cfg, lookupIdx, callIdx)
+	if len(arms) == 1 {
+		arms[0].deferLookup = deferLookup
+
+		return arms[0]
+	}
+
+	hasMut := false
+
+	for _, a := range arms {
+		if a.hasMutation {
+			hasMut = true
+		}
+	}
+
+	return &preparedInline{
+		target:      arms[0].target,
+		deferLookup: deferLookup,
+		hasMutation: hasMut,
+		polyArms:    arms,
+	}
+}
+
+// tryAdmitInlineBCs checks whether adding all unique CalleeBC pointers in p
+// stays within maxInlinedBCsPerCaller (matching C's inlined_buf capacity) and
+// records them into usedBCs when admitted.
+func tryAdmitInlineBCs(usedBCs map[uint32]bool, p *preparedInline) bool {
+	added := make([]uint32, 0, 4)
+
+	var collect func(cur *preparedInline)
+
+	collect = func(cur *preparedInline) {
+		if len(cur.polyArms) > 0 {
+			for _, arm := range cur.polyArms {
+				collect(arm)
+			}
+
+			return
+		}
+
+		if bc := cur.target.CalleeBC; bc != 0 && !usedBCs[bc] && !slices.Contains(added, bc) {
+			added = append(added, bc)
+		}
+
+		for _, bc := range cur.ctorBCs {
+			if bc != 0 && !usedBCs[bc] && !slices.Contains(added, bc) {
+				added = append(added, bc)
+			}
+		}
+
+		for _, n := range cur.nestedInlines {
+			collect(n)
+		}
+	}
+
+	collect(p)
+
+	if len(usedBCs)+len(added) > maxInlinedBCsPerCaller {
+		return false
+	}
+
+	for _, bc := range added {
+		usedBCs[bc] = true
+	}
+
+	return true
 }
 
 func isInlineableCallSiteOp(op qjsbc.Op, kind SpecInlineKind) bool {
@@ -262,13 +418,18 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 		thisLoc = detectInlineThisLoc(cfg)
 	}
 
+	mutatedArgs := detectMutatedInlineArgs(cfg)
+
 	prep := &preparedInline{
-		target:         *target,
-		cfg:            cfg,
-		thisLoc:        thisLoc,
-		preGuardArg:    make(map[int]uint32),
-		nestedInlines:  make(map[int]*preparedInline),
-		nestedSkipLkup: make(map[int]bool),
+		target:          *target,
+		cfg:             cfg,
+		thisLoc:         thisLoc,
+		preGuardArg:     make(map[int]uint32),
+		putPreGuarded:   make(map[int]bool),
+		coldThrowBlocks: make(map[int]bool),
+		mutatedArgs:     mutatedArgs,
+		nestedInlines:   make(map[int]*preparedInline),
+		nestedSkipLkup:  make(map[int]bool),
 	}
 
 	// Pre-validate nested inline calls if depth allows.
@@ -276,7 +437,7 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 		prepareNestedInlines(prep, target.CalleeFeedback, depth, maxDepth)
 	}
 
-	if !checkInlineBodySafety(prep, target) {
+	if !checkInlineBodySafety(prep, target, depth) {
 		return nil, false
 	}
 
@@ -295,32 +456,77 @@ func isAcyclicCFG(cfg *funcCFG) bool {
 	return true
 }
 
+func detectMutatedInlineArgs(cfg *funcCFG) []bool {
+	if cfg.fn.ArgCount == 0 {
+		return nil
+	}
+
+	mut := make([]bool, cfg.fn.ArgCount)
+	anyMut := false
+
+	for i := range cfg.insts {
+		in := cfg.insts[i].inst
+		if (in.Op == qjsbc.OpPutArg || in.Op == qjsbc.OpSetArg) && int(in.A) < len(mut) {
+			mut[int(in.A)] = true
+			anyMut = true
+		}
+	}
+
+	if !anyMut {
+		return nil
+	}
+
+	return mut
+}
+
 func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int) {
 	cfg := prep.cfg
 
-	for nCallIdx, nTarget := range fb.Inlines {
-		if !isNestedInlineCandidate(cfg, nCallIdx, &nTarget) {
+	callIdxs := make([]int, 0, len(fb.Inlines))
+	for nCallIdx := range fb.Inlines {
+		callIdxs = append(callIdxs, nCallIdx)
+	}
+
+	slices.Sort(callIdxs)
+
+	for _, nCallIdx := range callIdxs {
+		nTargets := fb.Inlines[nCallIdx]
+		if len(nTargets) == 0 || !isNestedInlineSiteCandidate(cfg, nCallIdx, nTargets) {
 			continue
 		}
 
-		if nPrep, ok := validateInlineTarget(&nTarget, depth+1, maxDepth); ok {
-			nPrep.deferLookup = true
+		// When calling a method directly on `this` inside a shape-specialized
+		// method callee, narrow polymorphic arms to the single matching ShapeID.
+		nLookupIdx := nTargets[0].LookupInstIdx
+		filtered := nTargets
+
+		if len(nTargets) > 1 &&
+			(prep.target.Kind == InlineProtoMethod || prep.target.Kind == InlineOwnMethod) &&
+			nLookupIdx > 0 && isInlineThisPush(prep, cfg.insts[nLookupIdx-1].inst) {
+			for i := range nTargets {
+				if nTargets[i].ShapeID == prep.target.ShapeID {
+					filtered = nTargets[i : i+1]
+
+					break
+				}
+			}
+		}
+
+		nPrep := prepareInlineSite(cfg, nCallIdx, &cfg.insts[nCallIdx], filtered, depth+1, maxDepth, nil)
+		if nPrep != nil && nPrep.deferLookup {
 			prep.nestedInlines[nCallIdx] = nPrep
-			prep.nestedSkipLkup[nTarget.LookupInstIdx] = true
+			prep.nestedSkipLkup[nLookupIdx] = true
 		}
 	}
 }
 
-func isNestedInlineCandidate(cfg *funcCFG, nCallIdx int, nTarget *SpecInlineTarget) bool {
+func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []SpecInlineTarget) bool {
 	if nCallIdx < 0 || nCallIdx >= len(cfg.insts) {
 		return false
 	}
 
-	if nTarget.LookupInstIdx < 0 || nTarget.LookupInstIdx >= nCallIdx {
-		return false
-	}
-
-	if !isInlineableCallSiteOp(cfg.insts[nCallIdx].inst.Op, nTarget.Kind) {
+	nLookupIdx := nTargets[0].LookupInstIdx
+	if nLookupIdx < 0 || nLookupIdx >= nCallIdx {
 		return false
 	}
 
@@ -328,49 +534,19 @@ func isNestedInlineCandidate(cfg *funcCFG, nCallIdx int, nTarget *SpecInlineTarg
 		return false
 	}
 
-	return sameBlockPureBetween(cfg, nTarget.LookupInstIdx, nCallIdx)
+	return sameBlockPureBetween(cfg, nLookupIdx, nCallIdx)
 }
 
 // checkInlineBodySafety verifies that every instruction in prep.cfg is
 // supported by inlineEmitter and enforces the No-Throw-After-Mutation rule.
-func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget) bool {
+func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int) bool {
 	cfg := prep.cfg
-	fb := target.CalleeFeedback
 	mutatedEntry := make([]bool, len(cfg.blocks))
 
 	for bIdx, b := range cfg.blocks {
-		mutated := mutatedEntry[bIdx]
-
-		for i := b.start; i < b.end; i++ {
-			if prep.nestedSkipLkup[i] {
-				continue
-			}
-
-			ci := &cfg.insts[i]
-
-			if nPrep, isNested := prep.nestedInlines[i]; isNested {
-				if mutated {
-					// Nested inline calls could bail out; disallow after mutation.
-					return false
-				}
-
-				if nPrep.hasMutation {
-					mutated = true
-					prep.hasMutation = true
-				}
-
-				continue
-			}
-
-			ok, nowMutated := checkInlineInst(prep, b, i, ci, fb, target, mutated)
-			if !ok {
-				return false
-			}
-
-			if nowMutated {
-				mutated = true
-				prep.hasMutation = true
-			}
+		mutated, ok := checkInlineBlockSafety(prep, b, target, depth, mutatedEntry[bIdx])
+		if !ok {
+			return false
 		}
 
 		if mutated {
@@ -383,6 +559,56 @@ func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget) bool 
 	return true
 }
 
+func checkInlineBlockSafety(
+	prep *preparedInline,
+	b *cfgBlock,
+	target *SpecInlineTarget,
+	depth int,
+	mutated bool,
+) (bool, bool) {
+	cfg := prep.cfg
+	fb := target.CalleeFeedback
+
+	if !mutated && isColdThrowBlock(cfg, b) {
+		prep.coldThrowBlocks[b.id] = true
+
+		return false, true
+	}
+
+	for i := b.start; i < b.end; i++ {
+		if prep.nestedSkipLkup[i] {
+			continue
+		}
+
+		ci := &cfg.insts[i]
+
+		if nPrep, isNested := prep.nestedInlines[i]; isNested {
+			if mutated {
+				return false, false
+			}
+
+			if nPrep.hasMutation {
+				mutated = true
+				prep.hasMutation = true
+			}
+
+			continue
+		}
+
+		ok, nowMutated := checkInlineInst(prep, b, i, ci, fb, target, depth, mutated)
+		if !ok {
+			return false, false
+		}
+
+		if nowMutated {
+			mutated = true
+			prep.hasMutation = true
+		}
+	}
+
+	return mutated, true
+}
+
 func checkInlineInst(
 	prep *preparedInline,
 	b *cfgBlock,
@@ -390,13 +616,14 @@ func checkInlineInst(
 	ci *cfgInst,
 	fb *SpecFeedback,
 	target *SpecInlineTarget,
+	depth int,
 	mutated bool,
 ) (ok, setsMutated bool) {
 	in := ci.inst
 	switch in.Op {
 	case qjsbc.OpPushI32, qjsbc.OpUndefined, qjsbc.OpNull, qjsbc.OpPushFalse, qjsbc.OpPushTrue,
 		qjsbc.OpPushThis, qjsbc.OpGetLoc, qjsbc.OpPutLoc, qjsbc.OpSetLoc,
-		qjsbc.OpGetArg,
+		qjsbc.OpGetArg, qjsbc.OpPutArg, qjsbc.OpSetArg,
 		qjsbc.OpDrop, qjsbc.OpNip, qjsbc.OpDup, qjsbc.OpDup1, qjsbc.OpSwap, qjsbc.OpInsert2,
 		qjsbc.OpGoto, qjsbc.OpReturn, qjsbc.OpReturnUndef, qjsbc.OpNop,
 		qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull:
@@ -422,7 +649,7 @@ func checkInlineInst(
 		return checkInlineGetField(prep, b, instIdx, ci, fb, target, mutated), false
 
 	case qjsbc.OpPutField:
-		return checkInlinePutField(prep, b, instIdx, ci, fb, target), true
+		return checkInlinePutField(prep, b, instIdx, ci, fb, target, mutated), true
 
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
 		if mutated || fb == nil || ci.icIndex < 0 {
@@ -432,6 +659,9 @@ func checkInlineInst(
 		f, found := fb.Fields[ci.icIndex]
 
 		return found && f.ShapeID != 0 && f.ShapeID != 0xFFFFFFFF, false
+
+	case qjsbc.OpCallConstructor:
+		return checkInlineCallCtor(prep, instIdx, ci, fb, depth, mutated), true
 
 	default:
 		return false, false
@@ -474,6 +704,7 @@ func checkInlinePutField(
 	ci *cfgInst,
 	fb *SpecFeedback,
 	target *SpecInlineTarget,
+	mutated bool,
 ) bool {
 	if fb == nil || ci.icIndex < 0 {
 		return false
@@ -485,11 +716,16 @@ func checkInlinePutField(
 	}
 
 	objIdx := findPutFieldReceiverInst(prep.cfg, b, instIdx)
-	if objIdx < 0 {
-		return false
+	if objIdx >= 0 && bindGuardedPutReceiver(prep, objIdx, f.ShapeID, target) {
+		prep.putPreGuarded[instIdx] = true
+
+		return true
 	}
 
-	return bindGuardedPutReceiver(prep, objIdx, f.ShapeID, target)
+	// Before any mutation has happened in the callee, we can guard an arbitrary
+	// receiver's object tag and shape_id right before the store and cleanly
+	// abort to $inline_abort on mismatch.
+	return !mutated
 }
 
 func detectInlineThisLoc(cfg *funcCFG) int {
@@ -616,9 +852,24 @@ func collectInlinedBCs(inlines map[int]*preparedInline) []uint32 {
 	var walk func(p *preparedInline)
 
 	walk = func(p *preparedInline) {
+		if len(p.polyArms) > 0 {
+			for _, arm := range p.polyArms {
+				walk(arm)
+			}
+
+			return
+		}
+
 		if p.target.CalleeBC != 0 && !seen[p.target.CalleeBC] {
 			seen[p.target.CalleeBC] = true
 			out = append(out, p.target.CalleeBC)
+		}
+
+		for _, bc := range p.ctorBCs {
+			if bc != 0 && !seen[bc] {
+				seen[bc] = true
+				out = append(out, bc)
+			}
 		}
 
 		for _, n := range p.nestedInlines {
@@ -633,6 +884,34 @@ func collectInlinedBCs(inlines map[int]*preparedInline) []uint32 {
 	slices.Sort(out)
 
 	return out
+}
+
+func (p *preparedInline) maxArgCount() int {
+	if len(p.polyArms) == 0 {
+		return p.cfg.fn.ArgCount
+	}
+
+	n := 0
+	for _, arm := range p.polyArms {
+		n = max(n, arm.cfg.fn.ArgCount)
+	}
+
+	return n
+}
+
+func polySharedProtoEpoch(arms []*preparedInline) (uint32, bool) {
+	if len(arms) == 0 {
+		return 0, false
+	}
+
+	ep := arms[0].target.ProtoEpoch
+	for _, arm := range arms[1:] {
+		if arm.target.ProtoEpoch != ep {
+			return 0, false
+		}
+	}
+
+	return ep, true
 }
 
 // emitGuardedInlineCall emits a guarded inline expansion for prep at the
@@ -657,7 +936,7 @@ func (fc *funcCompiler) emitGuardedInlineCall(
 	fc.emitPushThisBorrowed(thisSlot, hasThis, &info)
 	fc.c.localSet(thisReg)
 
-	for i := range prep.cfg.fn.ArgCount {
+	for i := range prep.maxArgCount() {
 		if i < argc {
 			if i < maxBorrowedCallArgs && info.argValid[i] {
 				fc.c.localGet(info.argSrc[i].localReg)
@@ -677,41 +956,35 @@ func (fc *funcCompiler) emitGuardedInlineCall(
 	fc.c.block(tVoid) // $inline_bailout
 	fc.pushFrame(ctrlBlock, -1)
 
-	// Guard target shape / proto_epoch / expected function object.
-	fc.emitInlineTargetGuard(&prep.target, thisReg, funcSlot, prep.deferLookup, &info, fc.inlinePool.thisP[0])
+	if len(prep.polyArms) >= 2 {
+		fc.emitPolyGuardedInlineArms(
+			prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, &info, unwindDepth, catches,
+		)
+	} else {
+		// Monomorphic / global fast path.
+		fc.emitInlineTargetGuard(&prep.target, thisReg, funcSlot, prep.deferLookup, &info, fc.inlinePool.thisP[0])
+		fc.emitInlinePreGuardArgs(prep, argRegs, 0)
 
-	// Pre-guard any formal arguments mutated via OpPutField before any mutation.
-	for argIdx, wantShape := range prep.preGuardArg {
-		fc.c.localGet(argRegs[argIdx])
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(0)
+		em := &inlineEmitter{
+			fc:      fc,
+			prep:    prep,
+			depth:   0,
+			thisReg: thisReg,
+			thisPtr: fc.inlinePool.thisP[0],
+			argRegs: argRegs,
+			stack:   fc.inlinePool.stack[0],
+			vars:    fc.inlinePool.vars[0],
+		}
+		em.emit(1)
 
-		fc.c.localGet(argRegs[argIdx])
-		fc.c.op(opI32WrapI64)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(wantShape))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(0)
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, &info)
+
+		if prep.usesCtorCall() {
+			fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+		}
+
+		fc.c.br(1) // -> $inline_done
 	}
-
-	// Emit the inlined callee body (depth 0). Result lands in fc.tmpRes.
-	em := &inlineEmitter{
-		fc:      fc,
-		prep:    prep,
-		depth:   0,
-		thisReg: thisReg,
-		thisPtr: fc.inlinePool.thisP[0],
-		argRegs: argRegs,
-		stack:   fc.inlinePool.stack[0],
-		vars:    fc.inlinePool.vars[0],
-	}
-	em.emit()
-
-	// Normal inline completion: free caller's owned (non-borrowed) operands.
-	fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, &info)
-	fc.c.br(1) // -> $inline_done
 
 	fc.popFrame()
 	fc.c.end() // $inline_bailout
@@ -725,6 +998,137 @@ func (fc *funcCompiler) emitGuardedInlineCall(
 
 	fc.popFrame()
 	fc.c.end() // $inline_done
+}
+
+func (fc *funcCompiler) emitInlinePreGuardArgs(prep *preparedInline, argRegs []uint32, bailDepth uint32) {
+	if len(prep.preGuardArg) == 0 {
+		return
+	}
+
+	for argIdx := range prep.cfg.fn.ArgCount {
+		wantShape, ok := prep.preGuardArg[argIdx]
+		if !ok {
+			continue
+		}
+
+		fc.c.localGet(argRegs[argIdx])
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.brIf(bailDepth)
+
+		fc.c.localGet(argRegs[argIdx])
+		fc.c.op(opI32WrapI64)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.i32Const(int32(wantShape))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(bailDepth)
+	}
+}
+
+func (fc *funcCompiler) emitPolyGuardedInlineArms(
+	prep *preparedInline,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc, argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	thisReg := fc.inlinePool.thisReg[0]
+	thisPtr := fc.inlinePool.thisP[0]
+	thisSID := fc.inlinePool.thisSID[0]
+	argRegs := fc.inlinePool.args[0]
+
+	// Single shared receiver object check + JSObject* + shape_id load for all arms.
+	fc.c.localGet(thisReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(0) // -> $inline_bailout
+
+	fc.c.localGet(thisReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(thisPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.localSet(thisSID)
+
+	sharedEpoch, hasSharedEpoch := polySharedProtoEpoch(prep.polyArms)
+	if hasSharedEpoch {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(sharedEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(0) // -> $inline_bailout
+	}
+
+	for _, arm := range prep.polyArms {
+		fc.c.localGet(thisSID)
+		fc.c.i32Const(int32(arm.target.ShapeID))
+		fc.c.op(opI32Eq)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		// Inside `if`: depth 1 = $inline_bailout, depth 2 = $inline_done.
+		fc.emitPolyArmFuncGuard(&arm.target, thisPtr, funcSlot, prep.deferLookup, hasSharedEpoch, 1)
+		fc.emitInlinePreGuardArgs(arm, argRegs, 1)
+
+		em := &inlineEmitter{
+			fc:      fc,
+			prep:    arm,
+			depth:   0,
+			thisReg: thisReg,
+			thisPtr: thisPtr,
+			argRegs: argRegs,
+			stack:   fc.inlinePool.stack[0],
+			vars:    fc.inlinePool.vars[0],
+		}
+		em.emit(2) // abort jumps past $inline_exit(0) and if(1) -> $inline_bailout(2)
+
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+
+		if arm.hasCtorCall {
+			fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+		}
+
+		fc.c.br(2) // -> $inline_done
+
+		fc.popFrame()
+		fc.c.end()
+	}
+}
+
+func (fc *funcCompiler) emitPolyArmFuncGuard(
+	target *SpecInlineTarget,
+	thisPtrLocal, funcSlot uint32,
+	deferLookup, epochAlreadyChecked bool,
+	bailDepth uint32,
+) {
+	if !epochAlreadyChecked {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(target.ProtoEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(bailDepth)
+	}
+
+	switch {
+	case !deferLookup:
+		fc.c.localGet(funcSlot)
+	case target.Kind == InlineProtoMethod:
+		fc.c.i32Const(int32(target.HolderPtr))
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.mem(opI64Load, 3, target.SlotOffset+fc.abi.OffPropValue)
+	default: // InlineOwnMethod
+		fc.c.localGet(thisPtrLocal)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.mem(opI64Load, 3, target.SlotOffset+fc.abi.OffPropValue)
+	}
+
+	fc.c.u64Const(target.ExpectedFunc)
+	fc.c.op(opI64Ne)
+	fc.c.brIf(bailDepth)
 }
 
 func (fc *funcCompiler) emitInlineTargetGuard(
@@ -990,7 +1394,8 @@ type inlineEmitter struct {
 	stack   []uint32
 	vars    []uint32
 
-	curBorrow inlineBorrowSrc
+	curInstIdx int
+	curBorrow  inlineBorrowSrc
 
 	// Inline frame nesting: $inline_exit (normal return) and $inline_abort
 	// (bailout after freeing any dirty inline stack/var slots).
@@ -1022,9 +1427,17 @@ func (em *inlineEmitter) frameDepth(kind ctrlKind, block int) uint32 {
 	panic("baseline: missing inline control frame")
 }
 
-func (em *inlineEmitter) emit() {
+func (em *inlineEmitter) emit(abortBailDepth uint32) {
 	fc := em.fc
 	cfg := em.prep.cfg
+
+	// Promote mutated formal arguments from borrowed to owned so OpPutArg /
+	// OpSetArg can safely replace them without disturbing caller's copies.
+	for i, isMut := range em.prep.mutatedArgs {
+		if isMut {
+			fc.emitDupIfRC(em.argRegs[i])
+		}
+	}
 
 	// Initialize inline locals and stack slots to non-RC JSUndefined so
 	// bailout cleanup can unconditionally free every slot safely.
@@ -1062,13 +1475,13 @@ func (em *inlineEmitter) emit() {
 	fc.c.end() // $inline_abort
 
 	// Bailout cleanup: free any owned RC values left on inline stack/vars and
-	// branch out to caller's $inline_bailout (depth 1 outside $inline_exit).
+	// branch out to caller's $inline_bailout.
 	for i := range cfg.maxStack {
 		fc.emitFreeIfRC(em.stack[i])
 	}
 
 	em.emitFreeVars()
-	fc.c.br(1) // -> caller's $inline_bailout (outermost frame outside $inline_exit)
+	fc.c.br(abortBailDepth)
 
 	em.popFrame()
 	fc.c.end() // $inline_exit
@@ -1081,6 +1494,12 @@ func (em *inlineEmitter) emitFreeVars() {
 		}
 
 		em.fc.emitFreeIfRC(em.vars[i])
+	}
+
+	for i, isMut := range em.prep.mutatedArgs {
+		if isMut {
+			em.fc.emitFreeIfRC(em.argRegs[i])
+		}
 	}
 }
 
@@ -1109,6 +1528,12 @@ func (em *inlineEmitter) emitNodeWithin(x int, ys []int) {
 }
 
 func (em *inlineEmitter) emitBlock(b *cfgBlock) {
+	if em.prep.coldThrowBlocks[b.id] {
+		em.fc.c.br(em.frameDepth(ctrlInlineAbort, -1))
+
+		return
+	}
+
 	cfg := em.prep.cfg
 	start := b.start
 
@@ -1144,6 +1569,7 @@ func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 			}
 		}
 
+		em.curInstIdx = i
 		em.curBorrow = plan.borrow[i]
 		em.emitInst(ci)
 		em.curBorrow = inlineBorrowSrc{}
@@ -1382,7 +1808,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 
 	fc.c.localSet(nThisReg)
 
-	for i := range nPrep.cfg.fn.ArgCount {
+	for i := range nPrep.maxArgCount() {
 		if i < argc {
 			fc.c.localGet(s[argBase+i])
 		} else {
@@ -1392,75 +1818,14 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 		fc.c.localSet(nArgRegs[i])
 	}
 
-	// Guard nested target. On miss, bail out of the outer inline frame directly.
-	em.emitNestedTargetGuard(&nPrep.target, nThisReg, fc.inlinePool.thisP[nd])
-
-	for argIdx, wantShape := range nPrep.preGuardArg {
-		fc.c.localGet(nArgRegs[argIdx])
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(em.frameDepth(ctrlInlineAbort, -1))
-
-		fc.c.localGet(nArgRegs[argIdx])
-		fc.c.op(opI32WrapI64)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(wantShape))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(em.frameDepth(ctrlInlineAbort, -1))
+	if len(nPrep.polyArms) >= 2 {
+		em.emitNestedPolyArms(nPrep, nd, nThisReg, nArgRegs)
+	} else {
+		// Monomorphic / global nested call.
+		em.emitNestedTargetGuard(&nPrep.target, nThisReg, fc.inlinePool.thisP[nd])
+		fc.emitInlinePreGuardArgs(nPrep, nArgRegs, em.frameDepth(ctrlInlineAbort, -1))
+		em.emitNestedSubBody(nPrep, nd, nThisReg, fc.inlinePool.thisP[nd], nArgRegs, em.frameDepth(ctrlInlineAbort, -1)+1)
 	}
-
-	sub := &inlineEmitter{
-		fc:      fc,
-		prep:    nPrep,
-		depth:   nd,
-		thisReg: nThisReg,
-		thisPtr: fc.inlinePool.thisP[nd],
-		argRegs: nArgRegs,
-		stack:   fc.inlinePool.stack[nd],
-		vars:    fc.inlinePool.vars[nd],
-	}
-
-	// Run nested body inside a nested $sub_exit block; aborts unwind sub and
-	// jump directly to outer $inline_abort.
-	for i := range nPrep.cfg.fn.VarCount {
-		if i == nPrep.thisLoc {
-			continue
-		}
-
-		fc.c.u64Const(JSUndefined)
-		fc.c.localSet(sub.vars[i])
-	}
-
-	for i := range nPrep.cfg.maxStack {
-		fc.c.u64Const(JSUndefined)
-		fc.c.localSet(sub.stack[i])
-	}
-
-	fc.c.block(tVoid) // $sub_exit
-	sub.pushFrame(ctrlInlineExit, -1)
-	fc.c.block(tVoid) // $sub_abort
-	sub.pushFrame(ctrlInlineAbort, -1)
-
-	sub.emitTree(0)
-
-	fc.c.u64Const(JSUndefined)
-	fc.c.localSet(fc.tmpRes)
-	sub.emitFreeVars()
-	fc.c.br(sub.frameDepth(ctrlInlineExit, -1))
-
-	sub.popFrame()
-	fc.c.end() // $sub_abort
-
-	for i := range nPrep.cfg.maxStack {
-		fc.emitFreeIfRC(sub.stack[i])
-	}
-
-	sub.emitFreeVars()
-	fc.c.br(em.frameDepth(ctrlInlineAbort, -1) + 1)
-
-	sub.popFrame()
-	fc.c.end() // $sub_exit
 
 	// Free consumed receiver & argument slots on outer inline stack, place result at s[base].
 	for k := base; k < d; k++ {
@@ -1484,6 +1849,89 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 
 	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(s[base])
+}
+
+func (em *inlineEmitter) emitNestedPolyArms(
+	nPrep *preparedInline,
+	nd int,
+	nThisReg uint32,
+	nArgRegs []uint32,
+) {
+	fc := em.fc
+	nThisPtr := fc.inlinePool.thisP[nd]
+	nThisSID := fc.inlinePool.thisSID[nd]
+
+	fc.c.block(tVoid) // $sub_done
+	em.pushFrame(ctrlBlock, -1)
+
+	outerAbort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.localGet(nThisReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(outerAbort)
+
+	fc.c.localGet(nThisReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(nThisPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.localSet(nThisSID)
+
+	sharedEpoch, hasSharedEpoch := polySharedProtoEpoch(nPrep.polyArms)
+	if hasSharedEpoch {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(sharedEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(outerAbort)
+	}
+
+	for _, arm := range nPrep.polyArms {
+		fc.c.localGet(nThisSID)
+		fc.c.i32Const(int32(arm.target.ShapeID))
+		fc.c.op(opI32Eq)
+		fc.c.ifOpen(tVoid)
+		em.pushFrame(ctrlIf, -1)
+
+		armAbort := em.frameDepth(ctrlInlineAbort, -1)
+		fc.emitPolyArmFuncGuard(&arm.target, nThisPtr, 0, true, hasSharedEpoch, armAbort)
+		fc.emitInlinePreGuardArgs(arm, nArgRegs, armAbort)
+		em.emitNestedSubBody(arm, nd, nThisReg, nThisPtr, nArgRegs, armAbort+1)
+
+		fc.c.br(1) // -> $sub_done
+
+		em.popFrame()
+		fc.c.end()
+	}
+
+	// No arm matched: abort outer inline frame cleanly.
+	fc.c.br(outerAbort)
+
+	em.popFrame()
+	fc.c.end() // $sub_done
+}
+
+func (em *inlineEmitter) emitNestedSubBody(
+	arm *preparedInline,
+	nd int,
+	nThisReg, nThisPtr uint32,
+	nArgRegs []uint32,
+	outerAbortDepth uint32,
+) {
+	fc := em.fc
+
+	sub := &inlineEmitter{
+		fc:      fc,
+		prep:    arm,
+		depth:   nd,
+		thisReg: nThisReg,
+		thisPtr: nThisPtr,
+		argRegs: nArgRegs,
+		stack:   fc.inlinePool.stack[nd],
+		vars:    fc.inlinePool.vars[nd],
+	}
+	sub.emit(outerAbortDepth)
 }
 
 func (em *inlineEmitter) emitNestedTargetGuard(target *SpecInlineTarget, thisReg, thisPtrLocal uint32) {

@@ -119,8 +119,8 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 		Fields: map[int]SpecFieldFeedback{
 			0: {ShapeID: 42, SlotOffset: 8, ProtoEpoch: 7, HolderPtr: 0x1000},
 		},
-		Inlines: map[int]SpecInlineTarget{
-			2: {
+		Inlines: map[int][]SpecInlineTarget{
+			2: {{
 				Kind:           InlineProtoMethod,
 				CallInstIdx:    2,
 				LookupInstIdx:  1,
@@ -132,7 +132,7 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 				CalleeBC:       0x3000,
 				Callee:         callee,
 				CalleeFeedback: calleeFB,
-			},
+			}},
 		},
 		ProtoEpoch: 7,
 	}
