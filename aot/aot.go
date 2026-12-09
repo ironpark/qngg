@@ -112,6 +112,12 @@ type Config struct {
 	// the option remains for callers who want them run by QuickJS.
 	StrictTranscendentals bool
 
+	// FastMath enables opt-in pure-Wasm fast approximations (within ~2-4 ULP,
+	// preserving ECMAScript NaN/±0/±Inf edge cases) for Math.sin, cos, tan,
+	// exp, log, and pow instead of exact 0-ULP libm.wasm calls. Leave false
+	// (the default) for 100% bit-identical QuickJS-NG results.
+	FastMath bool
+
 	// MaxWasmStackBytes is the maximum stack compiled code may use, in
 	// bytes. Zero keeps the Wasmtime default. Deeper recursion stops with a
 	// *TrapError of kind TrapStackOverflow.
@@ -267,6 +273,7 @@ type Module struct {
 	cacheHit      bool
 	interruptible bool
 	strictTrans   bool
+	fastMath      bool
 	limits        CompileLimits
 
 	mu       sync.Mutex
@@ -338,7 +345,7 @@ func CompileBytecode(bytecode []byte, cfg Config) (*Module, error) {
 		return m, nil
 	}
 
-	out, err := wasmgen.Emit(res.Module)
+	out, err := wasmgen.EmitWithOptions(res.Module, wasmgen.EmitOptions{FastMath: cfg.FastMath})
 	if err != nil {
 		return nil, &InternalError{Stage: "wasmgen", Cause: err}
 	}
@@ -352,7 +359,12 @@ func CompileBytecode(bytecode []byte, cfg Config) (*Module, error) {
 		return nil, err
 	}
 
-	native, hit, err := loadModule(eng.engine, cfg.Cache, eng.profile, out.Wasm, &out.Manifest)
+	profile := eng.profile
+	if cfg.FastMath {
+		profile += ";fast-math"
+	}
+
+	native, hit, err := loadModule(eng.engine, cfg.Cache, profile, out.Wasm, &out.Manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -364,6 +376,7 @@ func CompileBytecode(bytecode []byte, cfg Config) (*Module, error) {
 	m.native = native
 	m.bytecode = slices.Clone(bytecode)
 	m.strictTrans = cfg.StrictTranscendentals
+	m.fastMath = cfg.FastMath
 	m.limits = cfg.Limits
 
 	return m, nil

@@ -65,6 +65,8 @@ type SharedConfig struct {
 	DisableInterrupts bool
 	// DisableStackCheck omits the $rec_depth guard on recursive functions.
 	DisableStackCheck bool
+	// FastMath emits pure-Wasm fast approximations for Math.sin/cos/tan/exp/log/pow.
+	FastMath bool
 	// Funcs lists the public functions requested for shared-memory dispatch.
 	Funcs []SharedFuncSpec
 }
@@ -177,6 +179,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 		mod:               mod,
 		allocs:            an.allocs,
 		hostUsed:          make([]bool, len(Hosts)),
+		fastMath:          cfg.FastMath,
 		shared:            true,
 		disableInterrupts: cfg.DisableInterrupts,
 		disableStackCheck: cfg.DisableStackCheck,
@@ -206,6 +209,15 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 	out.NeedPollInt = m.needPollInt
 
 	sw.funcs = append(sw.funcs, internalFuncs...)
+
+	var fastMathLocalIdx [numFastMath]uint32
+	for k := range numFastMath {
+		if m.fastMathUsed[k] {
+			fastMathLocalIdx[k] = uint32(len(sw.funcs))
+			sw.funcs = append(sw.funcs, buildFastMathFunc(m, k))
+		}
+	}
+
 	setIntFlagLocalIdx := uint32(len(sw.funcs))
 	sw.funcs = append(sw.funcs, sharedSetIntFlagFunc())
 
@@ -238,6 +250,8 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 			}
 
 			return hostIndex[r.index]
+		case refFastMath:
+			return nFuncImports + fastMathLocalIdx[r.index]
 		default: // refFunc
 			return nFuncImports + funcMap[r.index]
 		}

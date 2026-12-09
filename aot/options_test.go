@@ -133,3 +133,27 @@ func TestWithAOTOptionAndPoolSnapshotReset(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWithFastMathOption(t *testing.T) {
+	t.Parallel()
+
+	var cfg aot.TieredConfig
+	aot.WithFastMath()(&cfg)
+	assert.True(t, cfg.FastMath)
+
+	rt, err := qngg.New(
+		qngg.WithLeakCheck(),
+		aot.WithAOT(aot.WithThreshold(5), aot.WithFastMath()),
+	)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rt.Close()) }()
+
+	got, err := rt.EvalAs[float64](context.Background(), `
+		function f(x) { return Math.sin(x) + Math.cos(x); }
+		let s = 0;
+		for (let i = 0; i < 10; i++) s += f(i * 0.1);
+		s;
+	`)
+	require.NoError(t, err)
+	assert.Greater(t, got, 10.0)
+}

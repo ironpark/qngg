@@ -275,9 +275,10 @@ func checkShape(t testing.TB, mod *ir.Module, wasm []byte) []bodyShape {
 			}
 		}
 
-		if s.loops < want || s.loops > want+len(vecPlans) || s.brTables != 0 || s.bareTraps != 0 {
+		maxLoops := want + len(vecPlans) + wasmgen.UnrollLoops(f)
+		if s.loops < want || s.loops > maxLoops || s.brTables != 0 || s.bareTraps != 0 {
 			t.Fatalf("f%d: %d loops (want %d..%d), %d br_table, %d bare unreachable\n%s",
-				i, s.loops, want, want+len(vecPlans), s.brTables, s.bareTraps, ir.Format(f))
+				i, s.loops, want, maxLoops, s.brTables, s.bareTraps, ir.Format(f))
 		}
 	}
 

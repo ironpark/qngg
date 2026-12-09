@@ -419,37 +419,43 @@ func (e *funcEmitter) emitVecLimit(plan *ir.VecPlan) error {
 // emitVecBoundsGuard branches to $skip_simd (depth 0) if any element access
 // in [vecStart + MinOff, vecEnd + MaxOff) could fall outside [0, ab.Array.length).
 func (e *funcEmitter) emitVecBoundsGuard(ab ir.VecArrayBound) {
+	e.emitRangeBoundsGuard(ab.Array, e.vecStart, e.vecEnd, ab.MinOff, ab.MaxOff)
+}
+
+// emitRangeBoundsGuard branches to depth 0 if any element access in
+// [startLoc + minOff, endLoc + maxOff) could fall outside [0, arr.length).
+func (e *funcEmitter) emitRangeBoundsGuard(arr *ir.Value, startLoc, endLoc uint32, minOff, maxOff int32) {
 	c := e.c
 
-	if ab.MinOff < 0 {
-		c.localGet(e.vecStart)
-		c.i32Const(-ab.MinOff)
+	if minOff < 0 {
+		c.localGet(startLoc)
+		c.i32Const(-minOff)
 		c.op(opI32LtU)
 		c.brIf(0)
 	}
 
 	switch {
-	case ab.MaxOff == 0:
-		c.localGet(e.vecEnd)
-		e.length(ab.Array)
+	case maxOff == 0:
+		c.localGet(endLoc)
+		e.length(arr)
 		c.op(opI32GtU)
 		c.brIf(0)
-	case ab.MaxOff > 0:
-		e.length(ab.Array)
-		c.i32Const(ab.MaxOff)
+	case maxOff > 0:
+		e.length(arr)
+		c.i32Const(maxOff)
 		c.op(opI32LtU)
 		c.brIf(0)
 
-		c.localGet(e.vecEnd)
-		e.length(ab.Array)
-		c.i32Const(ab.MaxOff)
+		c.localGet(endLoc)
+		e.length(arr)
+		c.i32Const(maxOff)
 		c.op(opI32Sub, opI32GtU)
 		c.brIf(0)
 	default:
-		c.localGet(e.vecEnd)
-		c.i32Const(-ab.MaxOff)
+		c.localGet(endLoc)
+		c.i32Const(-maxOff)
 		c.op(opI32Sub)
-		e.length(ab.Array)
+		e.length(arr)
 		c.op(opI32GtU)
 		c.brIf(0)
 	}

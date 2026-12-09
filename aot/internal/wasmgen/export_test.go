@@ -21,3 +21,22 @@ func ModLoops(f *ir.Func) int {
 
 	return n
 }
+
+// UnrollLoops returns the maximum number of scalar-unrolled Wasm loops emit
+// may add for f.
+func UnrollLoops(f *ir.Func) int {
+	e := &funcEmitter{f: f}
+	e.computeLiveness()
+
+	dom := ir.ComputeDominators(f)
+	forest, err := ir.FindLoops(f, dom)
+	if err != nil {
+		return 0
+	}
+
+	vecPlans := ir.AnalyzeVectorLoops(f, dom, forest)
+	reset := make([]bool, len(f.Blocks))
+	plans := analyzeUnrollLoops(f, forest, vecPlans, reset, e.live)
+
+	return len(plans)
+}

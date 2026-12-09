@@ -363,6 +363,15 @@ func (e *funcEmitter) math(v *ir.Value) error {
 		e.c.op(mathUnary[fn])
 	case mathHostByFunc[fn] >= 0:
 		e.args(args)
+
+		if e.m.fastMath {
+			if fk, ok := mathFastKind(fn); ok {
+				e.c.call(opCall, e.m.useFastMath(fk))
+
+				break
+			}
+		}
+
 		e.c.call(opCall, e.m.useHost(mathHostByFunc[fn]))
 	case fn == ir.MathMin || fn == ir.MathMax:
 		// Wasm min/max propagate NaN and order -0 below +0, as JS does.

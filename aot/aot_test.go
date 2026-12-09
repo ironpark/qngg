@@ -1207,3 +1207,182 @@ func TestDirCacheIntegration(t *testing.T) {
 	require.False(t, compileSource(t, srcTail, Config{Cache: cache}).CacheHit())
 	require.True(t, compileSource(t, srcTail, Config{Cache: cache}).CacheHit())
 }
+
+func TestFastMathAndCacheSeparation(t *testing.T) {
+	ctx := context.Background()
+
+	const mathSrc = `
+function fSin(x) { return Math.sin(x); }
+function fCos(x) { return Math.cos(x); }
+function fTan(x) { return Math.tan(x); }
+function fExp(x) { return Math.exp(x); }
+function fLog(x) { return Math.log(x); }
+function fPow(x, y) { return Math.pow(x, y); }
+function fPow15(x) { return Math.pow(x, 1.5); }
+function trigLoop(n) {
+	let s = 0;
+	for (let i = 1; i <= n; i++) {
+		s += Math.sin(i * 0.001) * Math.cos(i * 0.002) + Math.pow(i * 0.001, 1.5) + Math.log(i);
+	}
+	return s;
+}
+`
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	// Evaluate in QuickJS as the 0-ULP reference oracle.
+	_, err = rt.Eval(ctx, mathSrc, qngg.WithFilename("fastmath.js"))
+	require.NoError(t, err)
+
+	callQJS := func(name string, args ...any) float64 {
+		t.Helper()
+
+		v, evalErr := rt.Eval(ctx, name)
+		require.NoError(t, evalErr)
+		defer v.Free()
+
+		res, callErr := v.Call(ctx, nil, args...)
+		require.NoError(t, callErr)
+		defer res.Free()
+
+		return res.Float64()
+	}
+
+	cache := NewMemoryCache()
+
+	// Compile exact (default FastMath: false) and fast (FastMath: true) against the same cache.
+	exactMod, err := Compile(rt, "fastmath.js", mathSrc, Config{Cache: cache})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = exactMod.Close() })
+	require.False(t, exactMod.CacheHit())
+
+	fastMod, err := Compile(rt, "fastmath.js", mathSrc, Config{Cache: cache, FastMath: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fastMod.Close() })
+	require.False(t, fastMod.CacheHit(), "FastMath artifact must not collide with exact-math cache entry")
+
+	// Subsequent compilations must hit their respective cache entries.
+	exactMod2, err := Compile(rt, "fastmath.js", mathSrc, Config{Cache: cache})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = exactMod2.Close() })
+	require.True(t, exactMod2.CacheHit())
+
+	fastMod2, err := Compile(rt, "fastmath.js", mathSrc, Config{Cache: cache, FastMath: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fastMod2.Close() })
+	require.True(t, fastMod2.CacheHit())
+
+	// Even a module without transcendentals must not collide across FastMath settings.
+	noTransExact := compileSource(t, srcTail, Config{Cache: cache})
+	require.False(t, noTransExact.CacheHit())
+	noTransFast := compileSource(t, srcTail, Config{Cache: cache, FastMath: true})
+	require.False(t, noTransFast.CacheHit(), "FastMath profile key must separate non-transcendental modules too")
+	require.True(t, compileSource(t, srcTail, Config{Cache: cache, FastMath: true}).CacheHit())
+
+	exactInst := instantiate(t, exactMod)
+	fastInst := instantiate(t, fastMod)
+
+	negZero := math.Copysign(0, -1)
+	unaryInputs := []float64{
+		0, negZero, 1, -1, 0.5, -0.5, 2.5, -2.5, 100.123, -100.123,
+		1e10, -1e10, 709.0, -745.0, 1e-308, math.Inf(1), math.Inf(-1), math.NaN(),
+	}
+
+	assertExact := func(label string, got, want float64) {
+		t.Helper()
+
+		if math.IsNaN(want) {
+			require.True(t, math.IsNaN(got), "%s: got %v, want NaN", label, got)
+
+			return
+		}
+
+		require.Equal(t, math.Float64bits(want), math.Float64bits(got),
+			"%s: got %.17g want %.17g", label, got, want)
+	}
+
+	assertApprox := func(label string, got, want float64, maxULP uint64) {
+		t.Helper()
+
+		if math.IsNaN(want) {
+			require.True(t, math.IsNaN(got), "%s: got %v, want NaN", label, got)
+
+			return
+		}
+
+		if math.IsInf(want, 0) || want == 0 {
+			assertExact(label, got, want)
+
+			return
+		}
+
+		ia := int64(math.Float64bits(got))
+		if ia < 0 {
+			ia = math.MinInt64 - ia
+		}
+
+		ib := int64(math.Float64bits(want))
+		if ib < 0 {
+			ib = math.MinInt64 - ib
+		}
+
+		var diff uint64
+		if ia > ib {
+			diff = uint64(ia - ib)
+		} else {
+			diff = uint64(ib - ia)
+		}
+
+		require.LessOrEqual(t, diff, maxULP, "%s: got %.17g want %.17g (ULP %d)", label, got, want, diff)
+	}
+
+	for _, name := range []string{"fSin", "fCos", "fTan", "fExp", "fLog", "fPow15"} {
+		eFn := mustFunc(t, exactInst, name)
+		fFn := mustFunc(t, fastInst, name)
+
+		for _, x := range unaryInputs {
+			want := callQJS(name, x)
+
+			gotExact, callErr := eFn.CallFloat64(ctx, x)
+			require.NoError(t, callErr)
+			assertExact(name+" exact", gotExact, want)
+
+			gotFast, callErr := fFn.CallFloat64(ctx, x)
+			require.NoError(t, callErr)
+			assertApprox(name+" fast", gotFast, want, 4)
+		}
+	}
+
+	// Verify general Math.pow edge cases and accuracy.
+	powPairs := [][2]float64{
+		{2, 10}, {3.14, 2.71}, {0.5, -3.5}, {-2, 3}, {-2, 1.5},
+		{0, 0}, {negZero, -3}, {negZero, 2}, {math.NaN(), 0}, {1, math.Inf(1)},
+		{-1, math.Inf(1)}, {math.Inf(-1), 1.5}, {math.Inf(-1), 3},
+	}
+	ePow := mustFunc(t, exactInst, "fPow")
+	fPow := mustFunc(t, fastInst, "fPow")
+
+	for _, p := range powPairs {
+		want := callQJS("fPow", p[0], p[1])
+
+		gotExact, callErr := ePow.CallFloat64(ctx, p[0], p[1])
+		require.NoError(t, callErr)
+		assertExact("fPow exact", gotExact, want)
+
+		gotFast, callErr := fPow.CallFloat64(ctx, p[0], p[1])
+		require.NoError(t, callErr)
+		assertApprox("fPow fast", gotFast, want, 4)
+	}
+
+	// Verify trigLoop(10000): exact matches QuickJS bit-for-bit, FastMath stays within 1e-8.
+	wantLoop := callQJS("trigLoop", float64(10000))
+	gotExactLoop, err := mustFunc(t, exactInst, "trigLoop").CallFloat64(ctx, 10000)
+	require.NoError(t, err)
+	assertExact("trigLoop exact", gotExactLoop, wantLoop)
+
+	gotFastLoop, err := mustFunc(t, fastInst, "trigLoop").CallFloat64(ctx, 10000)
+	require.NoError(t, err)
+	require.InDelta(t, wantLoop, gotFastLoop, 1e-8)
+}

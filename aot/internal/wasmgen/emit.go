@@ -7,6 +7,19 @@ import (
 	"github.com/ironpark/qngg/aot/internal/ir"
 )
 
+// EmitOptions configures EmitWithOptions.
+type EmitOptions struct {
+	// FastMath emits pure-Wasm fast approximations (<= ~2-4 ULP, handling
+	// ECMAScript NaN/±0/±Inf edge cases) for transcendental Math functions
+	// (sin, cos, tan, exp, log, pow) instead of exact 0-ULP libm.wasm calls.
+	FastMath bool
+}
+
+// EmitWithOptions lowers mod to a Wasm binary with the given options.
+func EmitWithOptions(mod *ir.Module, opt EmitOptions) (*Output, error) {
+	return emitWithOptions(mod, opt)
+}
+
 // moduleEmitter holds what lowering one function needs to know about the
 // rest of the module, and records which module-level helpers the lowered
 // code uses.
@@ -14,8 +27,10 @@ type moduleEmitter struct {
 	mod    *ir.Module
 	allocs []bool // allocs[i]: Funcs[i] may allocate, directly or through calls
 
-	hostUsed  []bool // by Hosts index
-	allocUsed bool
+	hostUsed     []bool // by Hosts index
+	allocUsed    bool
+	fastMath     bool
+	fastMathUsed [numFastMath]bool
 
 	// Shared-memory Tier 2 mode (EmitShared only; all zero for standard Emit).
 	shared            bool
@@ -27,7 +42,9 @@ type moduleEmitter struct {
 	needPollInt       bool
 }
 
-func emit(mod *ir.Module) (*Output, error) {
+func emit(mod *ir.Module) (*Output, error) { return emitWithOptions(mod, EmitOptions{}) }
+
+func emitWithOptions(mod *ir.Module, opt EmitOptions) (*Output, error) {
 	if mod == nil {
 		return nil, errors.New("wasmgen: nil module")
 	}
@@ -50,6 +67,7 @@ func emit(mod *ir.Module) (*Output, error) {
 		mod:      mod,
 		allocs:   allocatingFuncs(mod),
 		hostUsed: make([]bool, len(Hosts)),
+		fastMath: opt.FastMath,
 	}
 
 	w := &moduleWriter{}
@@ -66,6 +84,14 @@ func emit(mod *ir.Module) (*Output, error) {
 
 	if m.allocUsed {
 		w.funcs = append(w.funcs, allocFunc())
+	}
+
+	var fastMathLocalIdx [numFastMath]uint32
+	for k := range numFastMath {
+		if m.fastMathUsed[k] {
+			fastMathLocalIdx[k] = uint32(len(w.funcs))
+			w.funcs = append(w.funcs, buildFastMathFunc(m, k))
+		}
 	}
 
 	// $enter is always the last defined function.
@@ -89,6 +115,8 @@ func emit(mod *ir.Module) (*Output, error) {
 			return hostIndex[r.index]
 		case refFunc:
 			return nImports + uint32(r.index)
+		case refFastMath:
+			return nImports + fastMathLocalIdx[r.index]
 		default: // refAlloc
 			return nImports + uint32(len(mod.Funcs))
 		}

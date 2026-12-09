@@ -275,10 +275,11 @@ type funcRef struct {
 type refKind uint8
 
 const (
-	refHost    refKind = iota + 1 // an imported Host
-	refFunc                       // a compiled ir.Func
-	refAlloc                      // the internal arena allocator
-	refPollInt                    // "qjs"."qjs_rt_poll_interrupt" in shared mode
+	refHost     refKind = iota + 1 // an imported Host
+	refFunc                        // a compiled ir.Func
+	refAlloc                       // the internal arena allocator
+	refPollInt                     // "qjs"."qjs_rt_poll_interrupt" in shared mode
+	refFastMath                    // internal fast-math helper (fastMathKind index)
 )
 
 // fixup is a function index still to be encoded at offset at of a body.

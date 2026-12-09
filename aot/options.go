@@ -95,6 +95,13 @@ func WithDisableStackCheck() Option {
 	return func(c *TieredConfig) { c.DisableStackCheck = true }
 }
 
+// WithFastMath enables opt-in fast pure-Wasm approximations for transcendental
+// Math functions (sin, cos, tan, exp, log, pow) instead of exact 0-ULP libm
+// calls.
+func WithFastMath() Option {
+	return func(c *TieredConfig) { c.FastMath = true }
+}
+
 // WithLimits bounds QuickJS bytecode decoding resources.
 func WithLimits(limits CompileLimits) Option {
 	return func(c *TieredConfig) { c.Limits = limits }

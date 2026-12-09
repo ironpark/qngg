@@ -31,6 +31,10 @@ type TieredConfig struct {
 	// compiled baseline Wasm code.
 	DisableStackCheck bool
 
+	// FastMath opts into fast pure-Wasm approximations for transcendental Math
+	// functions (sin, cos, tan, exp, log, pow) when compiling Tier 2 code.
+	FastMath bool
+
 	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
 	// speculative recompilation after hot functions warm up their ICs.
 	DisableSpeculate bool

@@ -2,6 +2,7 @@ package aot
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/ironpark/qngg"
@@ -203,4 +204,77 @@ func BenchmarkAOTVsInterpreter(b *testing.B) {
 			}
 		})
 	})
+}
+
+// BenchmarkFastMath compares exact 0-ULP libm.wasm against opt-in pure-Wasm
+// FastMath on Trig100k.
+func BenchmarkFastMath(b *testing.B) {
+	ctx := context.Background()
+
+	rt, err := qngg.New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rt.Close()
+
+	fnVal, err := rt.Eval(ctx, benchTrigJS+"\ntrig", qngg.WithFilename("trig.js"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer fnVal.Free()
+
+	want, err := fnVal.CallAs[float64](ctx, nil, float64(100000))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		cfg   Config
+		exact bool
+	}{
+		{"libm", Config{}, true},
+		{"libm-nointerrupt", Config{DisableInterruption: true}, true},
+		{"fastmath", Config{FastMath: true}, false},
+		{"fastmath-nointerrupt", Config{FastMath: true, DisableInterruption: true}, false},
+	}
+
+	for _, tc := range cases {
+		mod, err := Compile(rt, "trig.js", benchTrigJS, tc.cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		in, err := mod.Instantiate()
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		fn, err := in.Func("trig")
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run("Trig100k/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+
+			for b.Loop() {
+				got, err := fn.CallFloat64(ctx, 100000)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				if tc.exact {
+					if got != want {
+						b.Fatalf("got %.17g want %.17g", got, want)
+					}
+				} else if math.IsNaN(got) || math.Abs(got-want) > 1e-6 {
+					b.Fatalf("got %.17g want %.17g (diff %.3e)", got, want, math.Abs(got-want))
+				}
+			}
+		})
+
+		_ = in.Close()
+		_ = mod.Close()
+	}
 }

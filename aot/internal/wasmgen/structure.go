@@ -49,9 +49,12 @@ type structure struct {
 
 	// SIMD128 vectorization plans keyed by loop header block ID.
 	vecPlans map[int]*ir.VecPlan
+
+	// Scalar 4x unrolling plans keyed by loop header block ID.
+	unrollPlans map[int]*unrollPlan
 }
 
-func analyze(m *moduleEmitter, f *ir.Func) (*structure, error) {
+func analyze(m *moduleEmitter, f *ir.Func, live []bool) (*structure, error) {
 	dom := ir.ComputeDominators(f)
 
 	forest, err := ir.FindLoops(f, dom)
@@ -103,6 +106,7 @@ func analyze(m *moduleEmitter, f *ir.Func) (*structure, error) {
 
 	s.selfReset = s.selfTail && selfTailResets(m, f)
 	s.vecPlans = ir.AnalyzeVectorLoops(f, dom, forest)
+	s.unrollPlans = analyzeUnrollLoops(f, forest, s.vecPlans, s.reset, live)
 
 	return s, nil
 }
@@ -227,6 +231,10 @@ func (e *funcEmitter) doTree(x int, tail bool) error {
 		e.c.localSet(hp)
 	} else if plan := s.vecPlans[x]; plan != nil {
 		if err := e.emitVectorLoop(plan); err != nil {
+			return err
+		}
+	} else if uplan := s.unrollPlans[x]; uplan != nil {
+		if err := e.emitUnrollLoop(uplan); err != nil {
 			return err
 		}
 	}

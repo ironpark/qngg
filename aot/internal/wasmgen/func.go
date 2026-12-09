@@ -44,6 +44,11 @@ type funcEmitter struct {
 	vecBase      uint32
 	vecLayouts   map[int]*vecLayout
 
+	// Reusable i32 locals shared across innermost 4x-unrolled scalar loops.
+	unrollI    uint32
+	unrollEnd  uint32
+	unrollStep uint32
+
 	cfg *structure
 	ctx []frame // enclosing control constructs, innermost last
 }
@@ -58,7 +63,7 @@ func lowerFunc(m *moduleEmitter, f *ir.Func) (moduleFunc, error) {
 	e.assignParams()
 	e.computeLiveness()
 
-	cfg, err := analyze(m, f)
+	cfg, err := analyze(m, f, e.live)
 	if err != nil {
 		return moduleFunc{}, err
 	}
@@ -231,6 +236,8 @@ func (e *funcEmitter) assignLocals() error {
 		nextI += extraVecI
 	}
 
+	nextI += e.prepareUnrollLocals(nextI, hasMod, extraVecI > 0)
+
 	firstL := nextI
 
 	if hasMod {
@@ -358,9 +365,13 @@ func (e *funcEmitter) inst(v *ir.Value) error {
 	case ir.OpMod:
 		e.mod(v.Args[0], v.Args[1])
 	case ir.OpPow:
-		e.get(v.Args[0])
-		e.get(v.Args[1])
-		e.c.call(opCall, e.m.useHost(hostPow))
+		if e.m.fastMath {
+			e.emitFastPow(v.Args[0], v.Args[1])
+		} else {
+			e.get(v.Args[0])
+			e.get(v.Args[1])
+			e.c.call(opCall, e.m.useHost(hostPow))
+		}
 	case ir.OpBoolEq:
 		e.get(v.Args[0])
 		e.get(v.Args[1])
