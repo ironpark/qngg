@@ -46,6 +46,9 @@ type structure struct {
 	selfTail  bool   // the function tail-calls itself
 	selfReset bool   // ... and each self tail call may restore $heap
 	selfHP    uint32 // local holding $heap saved at function entry
+
+	// SIMD128 vectorization plans keyed by loop header block ID.
+	vecPlans map[int]*ir.VecPlan
 }
 
 func analyze(m *moduleEmitter, f *ir.Func) (*structure, error) {
@@ -99,6 +102,7 @@ func analyze(m *moduleEmitter, f *ir.Func) (*structure, error) {
 	}
 
 	s.selfReset = s.selfTail && selfTailResets(m, f)
+	s.vecPlans = ir.AnalyzeVectorLoops(f, dom, forest)
 
 	return s, nil
 }
@@ -221,6 +225,10 @@ func (e *funcEmitter) doTree(x int, tail bool) error {
 	if hp != noLocal {
 		e.c.globalGet(globalHeap)
 		e.c.localSet(hp)
+	} else if plan := s.vecPlans[x]; plan != nil {
+		if err := e.emitVectorLoop(plan); err != nil {
+			return err
+		}
 	}
 
 	e.c.structured(opLoop, e.blockType(tail))

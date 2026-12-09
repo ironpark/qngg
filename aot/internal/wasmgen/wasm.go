@@ -17,6 +17,7 @@ const (
 	tI64  byte = 0x7e
 	tF32  byte = 0x7d
 	tF64  byte = 0x7c
+	tV128 byte = 0x7b
 	tVoid byte = 0x40
 )
 
@@ -84,14 +85,18 @@ const (
 	opI32LtU byte = 0x49
 	opI32GtS byte = 0x4a
 	opI32GtU byte = 0x4b
+	opI32LeU byte = 0x4d
 	opI32GeS byte = 0x4e
+	opI32GeU byte = 0x4f
 	opI64Eqz byte = 0x50
 	opI64Eq  byte = 0x51
 	opI64Ne  byte = 0x52
+	opI64LtS byte = 0x53
 	opI64LtU byte = 0x54
 	opI64GtU byte = 0x56
-	opI64GeU byte = 0x58
+	opI64LeU byte = 0x58
 	opI64GeS byte = 0x59
+	opI64GeU byte = 0x5a
 
 	opF64Eq byte = 0x61
 	opF64Ne byte = 0x62
@@ -145,6 +150,7 @@ const (
 	opF64ReinterpretI64 byte = 0xbf
 
 	opPrefixFC byte = 0xfc
+	opPrefixFD byte = 0xfd
 )
 
 // 0xfc-prefixed sub-opcodes.
@@ -154,6 +160,96 @@ const (
 	fcI64TruncSatF64S uint32 = 6
 	fcI64TruncSatF64U uint32 = 7
 	fcMemoryFill      uint32 = 11
+)
+
+// 0xfd-prefixed WebAssembly SIMD128 sub-opcodes (ULEB128-encoded after 0xfd).
+const (
+	fdV128Load      uint32 = 0
+	fdV128Load16x4S uint32 = 3
+	fdV128Load16x4U uint32 = 4
+	fdV128Store     uint32 = 11
+	fdV128Const     uint32 = 12
+
+	fdI8x16Splat uint32 = 15
+	fdI16x8Splat uint32 = 16
+	fdI32x4Splat uint32 = 17
+	fdF32x4Splat uint32 = 19
+	fdF64x2Splat uint32 = 20
+
+	fdI32x4ExtractLane uint32 = 27
+	fdI32x4ReplaceLane uint32 = 28
+	fdF64x2ReplaceLane uint32 = 34
+
+	fdV128Not uint32 = 77
+	fdV128And uint32 = 78
+	fdV128Or  uint32 = 80
+	fdV128Xor uint32 = 81
+
+	fdV128Store64Lane      uint32 = 91
+	fdV128Load32Zero       uint32 = 92
+	fdV128Load64Zero       uint32 = 93
+	fdF32x4DemoteF64x2Zero uint32 = 94
+	fdF64x2PromoteLowF32x4 uint32 = 95
+
+	fdI8x16Neg     uint32 = 97
+	fdF32x4Ceil    uint32 = 103
+	fdF32x4Floor   uint32 = 104
+	fdF32x4Trunc   uint32 = 105
+	fdI8x16Shl     uint32 = 107
+	fdI8x16ShrS    uint32 = 108
+	fdI8x16ShrU    uint32 = 109
+	fdI8x16Add     uint32 = 110
+	fdI8x16AddSatU uint32 = 112
+	fdI8x16Sub     uint32 = 113
+	fdI8x16SubSatU uint32 = 115
+
+	fdF64x2Ceil  uint32 = 116
+	fdF64x2Floor uint32 = 117
+	fdF64x2Trunc uint32 = 122
+
+	fdI16x8Neg             uint32 = 129
+	fdI16x8ExtendLowI8x16S uint32 = 135
+	fdI16x8ExtendLowI8x16U uint32 = 137
+	fdI16x8Shl             uint32 = 139
+	fdI16x8ShrS            uint32 = 140
+	fdI16x8ShrU            uint32 = 141
+	fdI16x8Add             uint32 = 142
+	fdI16x8Sub             uint32 = 145
+	fdI16x8Mul             uint32 = 149
+
+	fdI32x4Abs             uint32 = 160
+	fdI32x4Neg             uint32 = 161
+	fdI32x4ExtendLowI16x8S uint32 = 167
+	fdI32x4ExtendLowI16x8U uint32 = 169
+	fdI32x4Shl             uint32 = 171
+	fdI32x4ShrS            uint32 = 172
+	fdI32x4ShrU            uint32 = 173
+	fdI32x4Add             uint32 = 174
+	fdI32x4Sub             uint32 = 177
+	fdI32x4Mul             uint32 = 181
+
+	fdF32x4Abs  uint32 = 224
+	fdF32x4Neg  uint32 = 225
+	fdF32x4Sqrt uint32 = 227
+	fdF32x4Add  uint32 = 228
+	fdF32x4Sub  uint32 = 229
+	fdF32x4Mul  uint32 = 230
+	fdF32x4Div  uint32 = 231
+	fdF32x4Min  uint32 = 232
+	fdF32x4Max  uint32 = 233
+
+	fdF64x2Abs  uint32 = 236
+	fdF64x2Neg  uint32 = 237
+	fdF64x2Sqrt uint32 = 239
+	fdF64x2Add  uint32 = 240
+	fdF64x2Sub  uint32 = 241
+	fdF64x2Mul  uint32 = 242
+	fdF64x2Div  uint32 = 243
+	fdF64x2Min  uint32 = 244
+	fdF64x2Max  uint32 = 245
+
+	fdF64x2ConvertLowI32x4S uint32 = 254
+	fdF64x2ConvertLowI32x4U uint32 = 255
 )
 
 // Global indices: the module defines exactly these two globals.
@@ -203,6 +299,67 @@ func (c *code) u32(v uint32) { c.b = appendULEB(c.b, uint64(v)) }
 func (c *code) fc(sub uint32) {
 	c.op(opPrefixFC)
 	c.u32(sub)
+}
+
+func (c *code) fd(sub uint32) {
+	c.op(opPrefixFD)
+	c.u32(sub)
+}
+
+func (c *code) fdMem(sub, align, off uint32) {
+	c.fd(sub)
+	c.u32(align)
+	c.u32(off)
+}
+
+func (c *code) fdMemLane(sub, align, off uint32, lane byte) {
+	c.fd(sub)
+	c.u32(align)
+	c.u32(off)
+	c.op(lane)
+}
+
+func (c *code) fdLane(sub uint32, lane byte) {
+	c.fd(sub)
+	c.op(lane)
+}
+
+func (c *code) v128ConstF64(lo, hi float64) {
+	c.fd(fdV128Const)
+	c.b = binary.LittleEndian.AppendUint64(c.b, math.Float64bits(lo))
+	c.b = binary.LittleEndian.AppendUint64(c.b, math.Float64bits(hi))
+}
+
+func (c *code) v128ConstF32(l0, l1, l2, l3 float32) {
+	c.fd(fdV128Const)
+	c.b = binary.LittleEndian.AppendUint32(c.b, math.Float32bits(l0))
+	c.b = binary.LittleEndian.AppendUint32(c.b, math.Float32bits(l1))
+	c.b = binary.LittleEndian.AppendUint32(c.b, math.Float32bits(l2))
+	c.b = binary.LittleEndian.AppendUint32(c.b, math.Float32bits(l3))
+}
+
+func (c *code) v128ConstI32(l0, l1, l2, l3 int32) {
+	c.fd(fdV128Const)
+	c.b = binary.LittleEndian.AppendUint32(c.b, uint32(l0))
+	c.b = binary.LittleEndian.AppendUint32(c.b, uint32(l1))
+	c.b = binary.LittleEndian.AppendUint32(c.b, uint32(l2))
+	c.b = binary.LittleEndian.AppendUint32(c.b, uint32(l3))
+}
+
+func (c *code) v128ConstI16(lanes [8]int16) {
+	c.fd(fdV128Const)
+
+	for _, l := range lanes {
+		c.b = binary.LittleEndian.AppendUint16(c.b, uint16(l))
+	}
+}
+
+func (c *code) v128ConstI8(lanes [16]int8) {
+	c.fd(fdV128Const)
+
+	for _, l := range lanes {
+		c.b = append(c.b, byte(l))
+	}
 }
 
 func (c *code) i32Const(v int32) {

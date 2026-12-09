@@ -45,6 +45,7 @@ func engine(t testing.TB) (*wasmtime.Engine, *wasmtime.Linker) {
 		cfg.SetEpochInterruption(true)
 		cfg.SetWasmBulkMemory(true)
 		cfg.SetWasmTailCall(true)
+		cfg.SetWasmSIMD(true)
 		// The contract promises single-result blocks and functions only.
 		cfg.SetWasmMultiValue(false)
 		testEng = wasmtime.NewEngineWithConfig(cfg)

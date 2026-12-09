@@ -82,9 +82,10 @@ func getEngine(interruptible bool) *wasmtime.Engine {
 		config.SetMemoryMayMove(false)
 		config.SetMaxWasmStack(maxWasmStack)
 		// Shared-memory AOT modules compile on this engine and may use bulk
-		// memory and tail calls.
+		// memory, tail calls, and SIMD128.
 		config.SetWasmBulkMemory(true)
 		config.SetWasmTailCall(true)
+		config.SetWasmSIMD(true)
 		engines[idx] = wasmtime.NewEngineWithConfig(config)
 	}
 

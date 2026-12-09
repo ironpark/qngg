@@ -36,6 +36,14 @@ type funcEmitter struct {
 	scratchL1 uint32
 	scratchL2 uint32
 
+	// Reusable SIMD128 locals shared across innermost vectorized loops.
+	vecStart     uint32
+	vecI         uint32
+	vecEnd       uint32
+	vecShiftBase uint32
+	vecBase      uint32
+	vecLayouts   map[int]*vecLayout
+
 	cfg *structure
 	ctx []frame // enclosing control constructs, innermost last
 }
@@ -211,11 +219,30 @@ func (e *funcEmitter) assignLocals() error {
 	nextI += 2
 
 	nextI = e.cfg.assignArenaLocals(nextI)
+
+	hasMod := e.computesMod()
+	extraVecI, extraVecV := e.prepareVectorLocals(nextI, hasMod)
+
+	if extraVecI > 0 {
+		e.vecStart = nextI
+		e.vecI = nextI + 1
+		e.vecEnd = nextI + 2
+		e.vecShiftBase = nextI + 3
+		nextI += extraVecI
+	}
+
 	firstL := nextI
 
-	if e.computesMod() {
+	if hasMod {
 		e.scratchL0, e.scratchL1, e.scratchL2 = nextI, nextI+1, nextI+2
 		nextI += 3
+	}
+
+	firstV := nextI
+
+	if extraVecV > 0 {
+		e.vecBase = firstV
+		nextI += extraVecV
 	}
 
 	// LocalBound is the contract the middle end relies on to skip functions
@@ -237,6 +264,8 @@ func (e *funcEmitter) assignLocals() error {
 		switch {
 		case i < base+numF+2:
 			t = tF64
+		case i >= firstV:
+			t = tV128
 		case i >= firstL:
 			t = tI64
 		}

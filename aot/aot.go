@@ -674,6 +674,7 @@ func engineFor(key engineKey) (*engineEntry, error) {
 	cfg.SetEpochInterruption(key.interruptible)
 	cfg.SetWasmBulkMemory(true)
 	cfg.SetWasmTailCall(true)
+	cfg.SetWasmSIMD(true)
 
 	if key.maxWasmStack > 0 {
 		cfg.SetMaxWasmStack(key.maxWasmStack)
@@ -692,7 +693,7 @@ func engineFor(key engineKey) (*engineEntry, error) {
 		engine: engine,
 		libm:   lm,
 		profile: "epoch=" + strconv.FormatBool(key.interruptible) +
-			";stack=" + strconv.Itoa(key.maxWasmStack) + ";bulk-memory;tail-call",
+			";stack=" + strconv.Itoa(key.maxWasmStack) + ";bulk-memory;tail-call;simd",
 		bump: engine.IncrementEpoch,
 	}
 	engines[key] = e
