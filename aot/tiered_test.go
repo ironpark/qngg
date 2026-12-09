@@ -377,10 +377,21 @@ func TestTieredInterruption(t *testing.T) {
 			v.Free()
 			assert.Equal(t, 1, ctrl.Stats().CompiledFunctions)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			_, err = rt.Eval(ctx, "inf.js", `spin(1e15);`)
+			var timer *time.Timer
+			defer func() {
+				if timer != nil {
+					timer.Stop()
+				}
+			}()
+
+			require.NoError(t, rt.Set("armCancel", func() {
+				timer = time.AfterFunc(25*time.Millisecond, cancel)
+			}))
+
+			_, err = rt.Eval(ctx, "inf.js", `armCancel(); spin(1e15);`)
 			require.ErrorIs(t, err, qngg.ErrInterrupted)
 		})
 	}

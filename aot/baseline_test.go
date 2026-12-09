@@ -397,11 +397,23 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 				require.NoError(t, err)
 				defer rt.Close()
 
-				callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				callCtx, cancel := context.WithCancel(ctx)
 				defer cancel()
+
+				var timer *time.Timer
+				defer func() {
+					if timer != nil {
+						timer.Stop()
+					}
+				}()
+
+				require.NoError(t, rt.Set("armCancel", func() {
+					timer = time.AfterFunc(25*time.Millisecond, cancel)
+				}))
 
 				v, b, err := aot.EvalBaseline(callCtx, rt, "spin.js", `
 					function spin() { let x = 0; while (true) { x++; } }
+					armCancel();
 					spin();
 				`, aot.BaselineConfig{})
 				assert.Nil(t, v)
