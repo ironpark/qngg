@@ -1591,8 +1591,8 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                 JSShape *new_sh = find_hashed_shape_prop(ctx->rt, old_sh, atom, JS_PROP_C_W_E);
                 if (likely(new_sh != NULL && new_sh->deleted_prop_count == 0)) {
                     if (new_sh->prop_size > old_sh->prop_size) {
-                        JSProperty *new_prop = js_realloc(
-                            ctx, p->prop, sizeof(JSProperty) * new_sh->prop_size);
+                        JSProperty *new_prop = js_realloc_obj_prop(
+                            ctx, p, old_sh->prop_count, new_sh->prop_size);
                         if (unlikely(!new_prop)) {
                             JS_FreeValue(ctx, val);
                             JS_FreeValue(ctx, obj);
@@ -1656,6 +1656,34 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_array_el(JSContext *ctx, JSValue obj,
 QJS_AOT_EXPORT int32_t qjs_rt_define_field(JSContext *ctx, JSValueConst obj,
                                            JSAtom atom, JSValue val)
 {
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSShape *old_sh = p->shape;
+        if (likely(p->extensible && !p->is_exotic && !p->is_prototype &&
+                   old_sh->is_hashed && old_sh->deleted_prop_count == 0 &&
+                   !__JS_AtomIsTaggedInt(atom))) {
+            JSProperty *pr;
+            if (likely(old_sh->prop_count == 0 || !find_own_property(&pr, p, atom))) {
+                JSShape *new_sh = find_hashed_shape_prop(ctx->rt, old_sh, atom, JS_PROP_C_W_E);
+                if (likely(new_sh != NULL && new_sh->deleted_prop_count == 0)) {
+                    if (unlikely(new_sh->prop_size > old_sh->prop_size)) {
+                        JSProperty *new_prop = js_realloc_obj_prop(
+                            ctx, p, old_sh->prop_count, new_sh->prop_size);
+                        if (unlikely(!new_prop)) {
+                            JS_FreeValue(ctx, val);
+                            return -1;
+                        }
+                        p->prop = new_prop;
+                    }
+                    js_dup_shape(new_sh);
+                    js_free_shape(ctx->rt, old_sh);
+                    p->shape = new_sh;
+                    p->prop[new_sh->prop_count - 1].u.value = val;
+                    return 0;
+                }
+            }
+        }
+    }
     int ret = JS_DefinePropertyValue(ctx, obj, atom, val,
                                      JS_PROP_C_W_E | JS_PROP_THROW);
     return ret < 0 ? -1 : 0;
@@ -1918,8 +1946,16 @@ QJS_AOT_EXPORT JSValue qjs_rt_make_local_ref(JSContext *ctx, int32_t kind,
 
 /* Objects / Classes / Literals */
 
+static inline JSValue qjs_new_plain_object_from_shape(JSContext *ctx, JSShape *sh);
+
 QJS_AOT_EXPORT JSValue qjs_rt_new_object(JSContext *ctx)
 {
+    JSObject *proto = object_or_null(ctx->class_proto[JS_CLASS_OBJECT]);
+    JSShape *sh = find_hashed_shape_proto(ctx->rt, proto);
+    if (likely(sh != NULL)) {
+        js_dup_shape(sh);
+        return qjs_new_plain_object_from_shape(ctx, sh);
+    }
     return JS_NewObject(ctx);
 }
 
@@ -2497,6 +2533,55 @@ static JSShape *qjs_find_final_shape(JSRuntime *rt, JSObject *proto,
  * JS_PROP_C_W_E data properties (atoms[0..prop_count-1] = vals[0..prop_count-1]).
  * Always consumes vals[0..prop_count-1].
  */
+_Static_assert(sizeof(JSObject) % _Alignof(JSProperty) == 0,
+               "JSObject size must be aligned for inline JSProperty");
+
+static inline JSValue qjs_new_plain_object_from_shape(JSContext *ctx, JSShape *sh)
+{
+    JSRuntime *rt = ctx->rt;
+    uint32_t prop_size = (uint32_t)sh->prop_size;
+    size_t total = sizeof(JSObject) + sizeof(JSProperty) * prop_size;
+    JSObject *p;
+
+    js_trigger_gc(rt, total);
+    if (likely(prop_size > 0 && prop_size <= QJS_INLINE_PROP_MAX)) {
+        p = js_malloc(ctx, total);
+        if (unlikely(!p)) {
+            js_free_shape(rt, sh);
+            return JS_EXCEPTION;
+        }
+        p->prop = (JSProperty *)(p + 1);
+    } else {
+        p = js_malloc(ctx, sizeof(JSObject));
+        if (unlikely(!p)) {
+            js_free_shape(rt, sh);
+            return JS_EXCEPTION;
+        }
+        p->prop = js_malloc(ctx, sizeof(JSProperty) * prop_size);
+        if (unlikely(!p->prop)) {
+            js_free(ctx, p);
+            js_free_shape(rt, sh);
+            return JS_EXCEPTION;
+        }
+    }
+    p->class_id = JS_CLASS_OBJECT;
+    p->extensible = true;
+    p->free_mark = 0;
+    p->is_exotic = 0;
+    p->fast_array = 0;
+    p->is_constructor = 0;
+    p->is_uncatchable_error = 0;
+    p->tmp_mark = 0;
+    p->is_HTMLDDA = 0;
+    p->is_prototype = 0;
+    p->first_weak_ref = NULL;
+    p->u.opaque = NULL;
+    p->shape = sh;
+    JS_REF_COUNT(p) = 1;
+    add_gc_object(rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
+    return JS_MKPTR(JS_TAG_OBJECT, p);
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_new_shape_obj(JSContext *ctx,
                                             uint32_t proto_ptr,
                                             int32_t prop_count,
@@ -2508,7 +2593,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_new_shape_obj(JSContext *ctx,
     JSShape *sh = qjs_find_final_shape(rt, proto, prop_count, atoms);
     if (likely(sh != NULL)) {
         js_dup_shape(sh);
-        JSValue obj = JS_NewObjectFromShape(ctx, sh, JS_CLASS_OBJECT, NULL);
+        JSValue obj = qjs_new_plain_object_from_shape(ctx, sh);
         if (unlikely(JS_IsException(obj))) {
             for (int32_t i = 0; i < prop_count; i++)
                 JS_FreeValue(ctx, vals[i]);
@@ -2920,7 +3005,7 @@ static JSValue qjs_exec_direct_fill_ctor(JSContext *ctx,
     JSShape *sh = qjs_find_final_shape_hashed(rt, proto, e->shape_hash, n, e->atoms);
     if (likely(sh != NULL)) {
         js_dup_shape(sh);
-        JSValue obj = JS_NewObjectFromShape(ctx, sh, JS_CLASS_OBJECT, NULL);
+        JSValue obj = qjs_new_plain_object_from_shape(ctx, sh);
         if (unlikely(JS_IsException(obj)))
             return JS_EXCEPTION;
         JSObject *p = JS_VALUE_GET_OBJ(obj);
@@ -3483,6 +3568,10 @@ static void qjs_free_regexp_cache(JSRuntime *rt)
         free(rt->aot_regexp_stack);
         rt->aot_regexp_stack = NULL;
     }
+    if (rt->regexp_proto_cache) {
+        free(rt->regexp_proto_cache);
+        rt->regexp_proto_cache = NULL;
+    }
 }
 
 static void qjs_regexp_invalidate_bc(JSRuntime *rt, const uint8_t *bc_buf)
@@ -3696,4 +3785,854 @@ static int qjs_lre_exec(JSContext *ctx, uint8_t **capture,
         return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
     return qjs_lre_exec_jit(ctx, rt, capture, bc_buf, bc_len,
                             cbuf, cindex, clen, cbuf_type);
+}
+
+/* =========================================================================
+ * C-level RegExp Fast Paths (test, [Symbol.split], [Symbol.replace], [Symbol.match])
+ * ========================================================================= */
+
+typedef struct QJSRegExpProtoCache {
+    JSContext *ctx;
+    JSObject *proto;
+    JSObject *ctor;
+    uint32_t proto_shape_id;
+    uint32_t ctor_shape_id;
+    uint16_t exec_idx;
+    uint16_t ctor_idx;
+    uint16_t flags_idx;
+    uint16_t match_idx;
+    uint16_t replace_idx;
+    uint16_t split_idx;
+    uint16_t species_idx;
+    uint16_t flag_idx[8];
+    uint8_t has_exec;
+    uint8_t has_ctor;
+    uint8_t has_flags;
+    uint8_t has_match;
+    uint8_t has_replace;
+    uint8_t has_split;
+    uint8_t has_species;
+    uint8_t has_all_flag_getters;
+} QJSRegExpProtoCache;
+
+static const int qjs_regexp_flag_masks[8] = {
+    LRE_FLAG_INDICES,
+    LRE_FLAG_GLOBAL,
+    LRE_FLAG_IGNORECASE,
+    LRE_FLAG_MULTILINE,
+    LRE_FLAG_DOTALL,
+    LRE_FLAG_UNICODE,
+    LRE_FLAG_UNICODE_SETS,
+    LRE_FLAG_STICKY,
+};
+
+static const char *const qjs_regexp_flag_names[8] = {
+    "hasIndices",
+    "global",
+    "ignoreCase",
+    "multiline",
+    "dotAll",
+    "unicode",
+    "unicodeSets",
+    "sticky",
+};
+
+static inline bool qjs_is_cfunc_generic(JSValueConst v, JSCFunction *fn)
+{
+    if (unlikely(JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT))
+        return false;
+    JSObject *p = JS_VALUE_GET_OBJ(v);
+    return p->class_id == JS_CLASS_C_FUNCTION &&
+           p->u.cfunc.cproto == JS_CFUNC_generic &&
+           p->u.cfunc.c_function.generic == fn;
+}
+
+static inline bool qjs_is_cfunc_getter(JSObject *p,
+                                       JSValue (*fn)(JSContext *, JSValueConst))
+{
+    return p != NULL &&
+           p->class_id == JS_CLASS_C_FUNCTION &&
+           p->u.cfunc.cproto == JS_CFUNC_getter &&
+           p->u.cfunc.c_function.getter == fn;
+}
+
+static inline bool qjs_is_cfunc_getter_magic(JSObject *p,
+                                             JSValue (*fn)(JSContext *, JSValueConst, int),
+                                             int magic)
+{
+    return p != NULL &&
+           p->class_id == JS_CLASS_C_FUNCTION &&
+           p->u.cfunc.cproto == JS_CFUNC_getter_magic &&
+           p->u.cfunc.magic == magic &&
+           p->u.cfunc.c_function.getter_magic == fn;
+}
+
+static inline bool qjs_atom_eq_cstr(JSRuntime *rt, JSAtom atom, const char *name)
+{
+    if (__JS_AtomIsTaggedInt(atom) || atom >= (uint32_t)rt->atom_size)
+        return false;
+    JSAtomStruct *a = rt->atom_array[atom];
+    if (atom_is_free(a) || a->is_wide_char)
+        return false;
+    size_t n = strlen(name);
+    return a->len == n && memcmp(str8(a), name, n) == 0;
+}
+
+static QJSRegExpProtoCache *qjs_regexp_proto_cache_get(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *proto = object_or_null(ctx->class_proto[JS_CLASS_REGEXP]);
+    JSObject *ctor = object_or_null(ctx->regexp_ctor);
+    if (unlikely(!proto || !ctor || proto->is_exotic || ctor->is_exotic))
+        return NULL;
+    uint32_t p_sid = proto->shape->shape_id;
+    uint32_t c_sid = ctor->shape->shape_id;
+    if (unlikely(p_sid == 0 || c_sid == 0))
+        return NULL;
+
+    QJSRegExpProtoCache *c = (QJSRegExpProtoCache *)rt->regexp_proto_cache;
+    if (likely(c && c->ctx == ctx && c->proto == proto && c->ctor == ctor &&
+               c->proto_shape_id == p_sid && c->ctor_shape_id == c_sid)) {
+        return c;
+    }
+
+    if (!c) {
+        c = (QJSRegExpProtoCache *)calloc(1, sizeof(QJSRegExpProtoCache));
+        if (!c)
+            return NULL;
+        rt->regexp_proto_cache = c;
+    } else {
+        memset(c, 0, sizeof(QJSRegExpProtoCache));
+    }
+
+    c->ctx = ctx;
+    c->proto = proto;
+    c->ctor = ctor;
+    c->proto_shape_id = p_sid;
+    c->ctor_shape_id = c_sid;
+
+    JSShape *psh = proto->shape;
+    JSShapeProperty *prs = get_shape_prop(psh);
+    uint8_t flags_found = 0;
+    for (int i = 0; i < psh->prop_count; i++, prs++) {
+        JSAtom atom = prs->atom;
+        if (atom == JS_ATOM_NULL)
+            continue;
+        int tmask = prs->flags & JS_PROP_TMASK;
+        if (atom == JS_ATOM_exec) {
+            if (tmask == JS_PROP_NORMAL) {
+                c->exec_idx = (uint16_t)i;
+                c->has_exec = 1;
+            }
+        } else if (atom == JS_ATOM_constructor) {
+            if (tmask == JS_PROP_NORMAL) {
+                c->ctor_idx = (uint16_t)i;
+                c->has_ctor = 1;
+            }
+        } else if (atom == JS_ATOM_flags) {
+            if (tmask == JS_PROP_GETSET) {
+                c->flags_idx = (uint16_t)i;
+                c->has_flags = 1;
+            }
+        } else if (atom == JS_ATOM_Symbol_match) {
+            if (tmask == JS_PROP_NORMAL) {
+                c->match_idx = (uint16_t)i;
+                c->has_match = 1;
+            }
+        } else if (atom == JS_ATOM_Symbol_replace) {
+            if (tmask == JS_PROP_NORMAL) {
+                c->replace_idx = (uint16_t)i;
+                c->has_replace = 1;
+            }
+        } else if (atom == JS_ATOM_Symbol_split) {
+            if (tmask == JS_PROP_NORMAL) {
+                c->split_idx = (uint16_t)i;
+                c->has_split = 1;
+            }
+        } else if (tmask == JS_PROP_GETSET) {
+            for (int f = 0; f < 8; f++) {
+                if (!(flags_found & (1u << f)) &&
+                    qjs_atom_eq_cstr(rt, atom, qjs_regexp_flag_names[f])) {
+                    c->flag_idx[f] = (uint16_t)i;
+                    flags_found |= (uint8_t)(1u << f);
+                    break;
+                }
+            }
+        }
+    }
+    c->has_all_flag_getters = (flags_found == 0xFFu);
+
+    JSProperty *spr;
+    JSShapeProperty *sprs = find_own_property(&spr, ctor, JS_ATOM_Symbol_species);
+    if (sprs && (sprs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+        c->species_idx = (uint16_t)(spr - ctor->prop);
+        c->has_species = 1;
+    }
+
+    return c;
+}
+
+static inline bool qjs_regexp_check_flags_getters(const QJSRegExpProtoCache *c)
+{
+    if (unlikely(!c->has_flags || !c->has_all_flag_getters))
+        return false;
+    JSObject *proto = c->proto;
+    if (unlikely(!qjs_is_cfunc_getter(proto->prop[c->flags_idx].u.getset.getter,
+                                      js_regexp_get_flags))) {
+        return false;
+    }
+    for (int f = 0; f < 8; f++) {
+        if (unlikely(!qjs_is_cfunc_getter_magic(proto->prop[c->flag_idx[f]].u.getset.getter,
+                                                js_regexp_get_flag,
+                                                qjs_regexp_flag_masks[f]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool qjs_string_is_fast_regexp_method(JSContext *ctx, JSValueConst obj,
+                                             JSAtom sym_atom)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    if (unlikely(p->class_id != JS_CLASS_REGEXP || p->shape != ctx->regexp_shape))
+        return false;
+    QJSRegExpProtoCache *c = qjs_regexp_proto_cache_get(ctx);
+    if (unlikely(!c))
+        return false;
+    if (sym_atom == JS_ATOM_Symbol_replace) {
+        return c->has_replace &&
+               qjs_is_cfunc_generic(c->proto->prop[c->replace_idx].u.value,
+                                    js_regexp_Symbol_replace);
+    }
+    if (sym_atom == JS_ATOM_Symbol_split) {
+        return c->has_split &&
+               qjs_is_cfunc_generic(c->proto->prop[c->split_idx].u.value,
+                                    js_regexp_Symbol_split);
+    }
+    if (sym_atom == JS_ATOM_Symbol_match) {
+        return c->has_match &&
+               qjs_is_cfunc_generic(c->proto->prop[c->match_idx].u.value,
+                                    js_regexp_Symbol_match);
+    }
+    return false;
+}
+
+static inline void qjs_throw_lre_error(JSContext *ctx, int rc)
+{
+    switch (rc) {
+    case LRE_RET_TIMEOUT:
+        JS_ThrowInterrupted(ctx);
+        break;
+    case LRE_RET_MEMORY_ERROR:
+        JS_ThrowOutOfMemory(ctx);
+        break;
+    case LRE_RET_BYTECODE_ERROR:
+        JS_ThrowInternalError(ctx, "corrupted bytecode in regexp execution");
+        break;
+    default:
+        abort();
+    }
+}
+
+static inline int qjs_fast_array_push(JSContext *ctx, JSObject *ap,
+                                      uint32_t *plen, JSValue val)
+{
+    uint32_t n = *plen;
+    if (unlikely(n >= ap->u.array.u1.size)) {
+        if (unlikely(expand_fast_array(ctx, ap, n + 1))) {
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+    }
+    ap->u.array.u.values[n] = val;
+    ap->u.array.count = n + 1;
+    *plen = n + 1;
+    return 0;
+}
+
+static JSValue qjs_regexp_test_fast(JSContext *ctx, JSValueConst this_val,
+                                    JSValueConst arg)
+{
+    if (unlikely(JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT))
+        return JS_UNINITIALIZED;
+    JSObject *p = JS_VALUE_GET_OBJ(this_val);
+    if (unlikely(p->class_id != JS_CLASS_REGEXP || p->shape != ctx->regexp_shape))
+        return JS_UNINITIALIZED;
+    QJSRegExpProtoCache *c = qjs_regexp_proto_cache_get(ctx);
+    if (unlikely(!c || !c->has_exec ||
+                 !qjs_is_cfunc_generic(c->proto->prop[c->exec_idx].u.value,
+                                       js_regexp_exec))) {
+        return JS_UNINITIALIZED;
+    }
+
+    JSValue str_val = JS_ToString(ctx, arg);
+    if (unlikely(JS_IsException(str_val)))
+        return JS_EXCEPTION;
+
+    /* If arg was not already a string, arg.toString() could have mutated p or RegExp.prototype. */
+    if (unlikely(!JS_IsString(arg))) {
+        c = qjs_regexp_proto_cache_get(ctx);
+        if (unlikely(p->shape != ctx->regexp_shape || !c || !c->has_exec ||
+                     !qjs_is_cfunc_generic(c->proto->prop[c->exec_idx].u.value,
+                                           js_regexp_exec))) {
+            JSValue val = JS_RegExpExec(ctx, this_val, str_val);
+            JS_FreeValue(ctx, str_val);
+            if (JS_IsException(val))
+                return JS_EXCEPTION;
+            bool ret = !JS_IsNull(val);
+            JS_FreeValue(ctx, val);
+            return js_bool(ret);
+        }
+    }
+
+    int64_t last_index;
+    JSValue li_val = p->prop[0].u.value;
+    if (likely(JS_VALUE_GET_TAG(li_val) == JS_TAG_INT)) {
+        int32_t li = JS_VALUE_GET_INT(li_val);
+        last_index = li < 0 ? 0 : li;
+    } else {
+        if (unlikely(JS_ToLengthFree(ctx, &last_index, js_dup(li_val)))) {
+            JS_FreeValue(ctx, str_val);
+            return JS_EXCEPTION;
+        }
+    }
+
+    JSRegExp *re = &p->u.regexp;
+    uint8_t *re_bytecode = str8(re->bytecode);
+    int re_flags = lre_get_flags(re_bytecode);
+    if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0)
+        last_index = 0;
+
+    JSString *str = JS_VALUE_GET_STRING(str_val);
+    int alloc_count = lre_get_alloc_count(re_bytecode);
+    uint8_t *capture_buf[32];
+    uint8_t **capture = NULL;
+    if (alloc_count > 0) {
+        if (likely((unsigned)alloc_count <= countof(capture_buf))) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (unlikely(!capture)) {
+                JS_FreeValue(ctx, str_val);
+                return JS_EXCEPTION;
+            }
+        }
+    }
+
+    int shift = str->is_wide_char;
+    uint8_t *str_buf = str8(str);
+    int rc;
+    if (last_index > str->len) {
+        rc = 2;
+    } else {
+        rc = qjs_lre_exec(ctx, capture, re_bytecode, re->bytecode->len,
+                          str_buf, (int)last_index, str->len, shift);
+    }
+
+    JSValue ret;
+    if (rc == 1) {
+        if (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) {
+            JSValue new_li = js_int32((capture[1] - str_buf) >> shift);
+            if (likely(p->shape == ctx->regexp_shape)) {
+                set_value(ctx, &p->prop[0].u.value, new_li);
+            } else if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex, new_li) < 0) {
+                ret = JS_EXCEPTION;
+                goto done;
+            }
+        }
+        ret = JS_TRUE;
+    } else if (rc >= 0) {
+        if (rc == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
+            if (likely(p->shape == ctx->regexp_shape)) {
+                set_value(ctx, &p->prop[0].u.value, js_int32(0));
+            } else if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex, js_int32(0)) < 0) {
+                ret = JS_EXCEPTION;
+                goto done;
+            }
+        }
+        ret = JS_FALSE;
+    } else {
+        qjs_throw_lre_error(ctx, rc);
+        ret = JS_EXCEPTION;
+    }
+
+done:
+    JS_FreeValue(ctx, str_val);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return ret;
+}
+
+static JSValue qjs_regexp_symbol_split_fast(JSContext *ctx, JSValueConst rx,
+                                            JSValueConst arg0, JSValueConst arg1)
+{
+    JSObject *re_obj = JS_VALUE_GET_OBJ(rx);
+    if (unlikely(re_obj->class_id != JS_CLASS_REGEXP ||
+                 re_obj->shape != ctx->regexp_shape)) {
+        return JS_UNINITIALIZED;
+    }
+    if (unlikely(!JS_IsString(arg0)))
+        return JS_UNINITIALIZED;
+    uint32_t arg1_tag = JS_VALUE_GET_TAG(arg1);
+    if (unlikely(arg1_tag != JS_TAG_UNDEFINED &&
+                 arg1_tag != JS_TAG_INT &&
+                 !JS_TAG_IS_FLOAT64(arg1_tag))) {
+        return JS_UNINITIALIZED;
+    }
+
+    QJSRegExpProtoCache *c = qjs_regexp_proto_cache_get(ctx);
+    if (unlikely(!c || !c->has_exec || !c->has_ctor ||
+                 !c->has_match || !c->has_species)) {
+        return JS_UNINITIALIZED;
+    }
+    if (unlikely(!qjs_is_cfunc_generic(c->proto->prop[c->exec_idx].u.value,
+                                       js_regexp_exec) ||
+                 c->proto->prop[c->ctor_idx].u.value != ctx->regexp_ctor ||
+                 !qjs_is_cfunc_generic(c->proto->prop[c->match_idx].u.value,
+                                       js_regexp_Symbol_match) ||
+                 !qjs_is_cfunc_getter(c->ctor->prop[c->species_idx].u.getset.getter,
+                                      js_get_this) ||
+                 !qjs_regexp_check_flags_getters(c))) {
+        return JS_UNINITIALIZED;
+    }
+
+    uint32_t lim;
+    if (arg1_tag == JS_TAG_UNDEFINED) {
+        lim = 0xffffffffu;
+    } else if (arg1_tag == JS_TAG_INT) {
+        lim = (uint32_t)JS_VALUE_GET_INT(arg1);
+    } else {
+        if (unlikely(JS_ToUint32(ctx, &lim, arg1) < 0))
+            return JS_EXCEPTION;
+    }
+
+    JSValue str = JS_ToString(ctx, arg0);
+    if (unlikely(JS_IsException(str)))
+        return JS_EXCEPTION;
+
+    JSValue A = JS_NewArray(ctx);
+    if (unlikely(JS_IsException(A))) {
+        JS_FreeValue(ctx, str);
+        return JS_EXCEPTION;
+    }
+    if (unlikely(lim == 0)) {
+        JS_FreeValue(ctx, str);
+        return A;
+    }
+
+    JSObject *ap = JS_VALUE_GET_OBJ(A);
+    JSString *strp = JS_VALUE_GET_STRING(str);
+    JSRegExp *re = &re_obj->u.regexp;
+    uint8_t *re_bytecode = str8(re->bytecode);
+    uint32_t bc_len = re->bytecode->len;
+    int re_flags = lre_get_flags(re_bytecode);
+    int unicode_matching = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
+    int is_sticky = (re_flags & LRE_FLAG_STICKY) != 0;
+    int capture_count = lre_get_capture_count(re_bytecode);
+    int alloc_count = lre_get_alloc_count(re_bytecode);
+
+    uint8_t *capture_buf[32];
+    uint8_t **capture = NULL;
+    if (alloc_count > 0) {
+        if (likely((unsigned)alloc_count <= countof(capture_buf))) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (unlikely(!capture))
+                goto exception;
+        }
+    }
+
+    int shift = strp->is_wide_char;
+    uint8_t *str_buf = str8(strp);
+    uint32_t size = strp->len;
+    uint32_t lengthA = 0;
+    uint32_t p = 0, q = 0;
+
+    if (size == 0) {
+        int rc = qjs_lre_exec(ctx, capture, re_bytecode, bc_len, str_buf, 0, 0, shift);
+        if (unlikely(rc < 0)) {
+            qjs_throw_lre_error(ctx, rc);
+            goto exception;
+        }
+        if (rc == 0) {
+            JSValue sub = js_empty_string(ctx->rt);
+            if (unlikely(qjs_fast_array_push(ctx, ap, &lengthA, sub) < 0))
+                goto exception;
+        }
+        goto done;
+    }
+
+    while (q < size) {
+        int rc = qjs_lre_exec(ctx, capture, re_bytecode, bc_len,
+                              str_buf, (int)q, (int)size, shift);
+        if (unlikely(rc < 0)) {
+            qjs_throw_lre_error(ctx, rc);
+            goto exception;
+        }
+        if (rc == 0) {
+            if (!is_sticky)
+                break;
+            q = string_advance_index(strp, q, unicode_matching);
+            continue;
+        }
+        uint32_t match_start = (uint32_t)((capture[0] - str_buf) >> shift);
+        uint32_t e = (uint32_t)((capture[1] - str_buf) >> shift);
+        if (!is_sticky && match_start >= size)
+            break;
+        if (e > size)
+            e = size;
+        if (e == p) {
+            q = string_advance_index(strp, match_start, unicode_matching);
+            continue;
+        }
+        JSValue sub = js_sub_string(ctx, strp, p, match_start);
+        if (unlikely(JS_IsException(sub)))
+            goto exception;
+        if (unlikely(qjs_fast_array_push(ctx, ap, &lengthA, sub) < 0))
+            goto exception;
+        if (lengthA == lim)
+            goto done;
+        p = e;
+        for (int i = 1; i < capture_count; i++) {
+            uint8_t **m = &capture[2 * i];
+            if (m[0] && m[1]) {
+                int cstart = (int)((m[0] - str_buf) >> shift);
+                int cend = (int)((m[1] - str_buf) >> shift);
+                sub = js_sub_string(ctx, strp, cstart, cend);
+                if (unlikely(JS_IsException(sub)))
+                    goto exception;
+            } else {
+                sub = JS_UNDEFINED;
+            }
+            if (unlikely(qjs_fast_array_push(ctx, ap, &lengthA, sub) < 0))
+                goto exception;
+            if (lengthA == lim)
+                goto done;
+        }
+        q = p;
+    }
+
+    if (p > size)
+        p = size;
+    {
+        JSValue tail = js_sub_string(ctx, strp, p, size);
+        if (unlikely(JS_IsException(tail)))
+            goto exception;
+        if (unlikely(qjs_fast_array_push(ctx, ap, &lengthA, tail) < 0))
+            goto exception;
+    }
+
+done:
+    ap->prop[0].u.value = js_uint32(lengthA);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return A;
+
+exception:
+    JS_FreeValue(ctx, A);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return JS_EXCEPTION;
+}
+
+static JSValue qjs_regexp_symbol_replace_fast(JSContext *ctx, JSValueConst rx,
+                                              JSValueConst arg0, JSValueConst rep)
+{
+    JSObject *re_obj = JS_VALUE_GET_OBJ(rx);
+    if (unlikely(re_obj->class_id != JS_CLASS_REGEXP ||
+                 re_obj->shape != ctx->regexp_shape)) {
+        return JS_UNINITIALIZED;
+    }
+    if (unlikely(!JS_IsString(arg0) || !JS_IsString(rep)))
+        return JS_UNINITIALIZED;
+
+    QJSRegExpProtoCache *c = qjs_regexp_proto_cache_get(ctx);
+    if (unlikely(!c || !c->has_exec ||
+                 !qjs_is_cfunc_generic(c->proto->prop[c->exec_idx].u.value,
+                                       js_regexp_exec) ||
+                 !qjs_regexp_check_flags_getters(c))) {
+        return JS_UNINITIALIZED;
+    }
+
+    JSValue str = JS_ToString(ctx, arg0);
+    if (unlikely(JS_IsException(str)))
+        return JS_EXCEPTION;
+    JSValue rep_val = JS_ToString(ctx, rep);
+    if (unlikely(JS_IsException(rep_val))) {
+        JS_FreeValue(ctx, str);
+        return JS_EXCEPTION;
+    }
+
+    JSString *rp = JS_VALUE_GET_STRING(rep_val);
+    if (rp->len > 0 && string_indexof_char(rp, '$', 0) >= 0) {
+        JS_FreeValue(ctx, rep_val);
+        JS_FreeValue(ctx, str);
+        return JS_UNINITIALIZED;
+    }
+
+    JSRegExp *re = &re_obj->u.regexp;
+    uint8_t *re_bytecode = str8(re->bytecode);
+    uint32_t bc_len = re->bytecode->len;
+    int re_flags = lre_get_flags(re_bytecode);
+    int is_global = (re_flags & LRE_FLAG_GLOBAL) != 0;
+    int is_sticky = (re_flags & LRE_FLAG_STICKY) != 0;
+
+    int64_t last_index;
+    if (is_global) {
+        set_value(ctx, &re_obj->prop[0].u.value, js_int32(0));
+        last_index = 0;
+    } else {
+        JSValue li_val = re_obj->prop[0].u.value;
+        if (unlikely(JS_VALUE_GET_TAG(li_val) != JS_TAG_INT)) {
+            JS_FreeValue(ctx, rep_val);
+            JS_FreeValue(ctx, str);
+            return JS_UNINITIALIZED;
+        }
+        int32_t li = JS_VALUE_GET_INT(li_val);
+        last_index = is_sticky ? (li < 0 ? 0 : li) : 0;
+    }
+
+    JSString *sp = JS_VALUE_GET_STRING(str);
+    int alloc_count = lre_get_alloc_count(re_bytecode);
+    uint8_t *capture_buf[32];
+    uint8_t **capture = NULL;
+    if (alloc_count > 0) {
+        if (likely((unsigned)alloc_count <= countof(capture_buf))) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (unlikely(!capture)) {
+                JS_FreeValue(ctx, rep_val);
+                JS_FreeValue(ctx, str);
+                return JS_EXCEPTION;
+            }
+        }
+    }
+
+    int shift = sp->is_wide_char;
+    uint8_t *str_buf = str8(sp);
+    StringBuffer b_s, *b = &b_s;
+    bool buf_inited = false;
+    int next_src_pos = 0;
+
+    if (!is_global) {
+        int rc;
+        if (last_index > sp->len) {
+            rc = 2;
+        } else {
+            rc = qjs_lre_exec(ctx, capture, re_bytecode, bc_len,
+                              str_buf, (int)last_index, sp->len, shift);
+        }
+        if (rc != 1) {
+            if (unlikely(rc < 0)) {
+                qjs_throw_lre_error(ctx, rc);
+                goto fail;
+            }
+            if (rc == 2 || is_sticky)
+                set_value(ctx, &re_obj->prop[0].u.value, js_int32(0));
+            JS_FreeValue(ctx, rep_val);
+            if (capture != capture_buf)
+                js_free(ctx, capture);
+            return str;
+        }
+        int start = (int)((capture[0] - str_buf) >> shift);
+        int end = (int)((capture[1] - str_buf) >> shift);
+        if (is_sticky)
+            set_value(ctx, &re_obj->prop[0].u.value, js_int32(end));
+        if (start == 0 && end == (int)sp->len) {
+            JS_FreeValue(ctx, str);
+            if (capture != capture_buf)
+                js_free(ctx, capture);
+            return rep_val;
+        }
+        if (unlikely(string_buffer_init2(ctx, b, sp->len - (end - start) + rp->len,
+                                         sp->is_wide_char || rp->is_wide_char))) {
+            goto fail;
+        }
+        buf_inited = true;
+        if (start > 0 && string_buffer_concat(b, sp, 0, start))
+            goto fail;
+        if (rp->len > 0 && string_buffer_concat(b, rp, 0, rp->len))
+            goto fail;
+        if (end < (int)sp->len && string_buffer_concat(b, sp, end, sp->len))
+            goto fail;
+        JS_FreeValue(ctx, rep_val);
+        JS_FreeValue(ctx, str);
+        if (capture != capture_buf)
+            js_free(ctx, capture);
+        return string_buffer_end(b);
+    }
+
+    for (;;) {
+        if (last_index > sp->len)
+            break;
+        int rc = qjs_lre_exec(ctx, capture, re_bytecode, bc_len,
+                              str_buf, (int)last_index, sp->len, shift);
+        if (rc != 1) {
+            if (unlikely(rc < 0)) {
+                qjs_throw_lre_error(ctx, rc);
+                goto fail;
+            }
+            break;
+        }
+        int start = (int)((capture[0] - str_buf) >> shift);
+        int end = (int)((capture[1] - str_buf) >> shift);
+        if (!buf_inited) {
+            if (unlikely(string_buffer_init2(ctx, b, sp->len,
+                                             sp->is_wide_char || rp->is_wide_char))) {
+                goto fail;
+            }
+            buf_inited = true;
+        }
+        if (next_src_pos < start) {
+            if (string_buffer_concat(b, sp, next_src_pos, start))
+                goto fail;
+        }
+        if (rp->len > 0) {
+            if (string_buffer_concat(b, rp, 0, rp->len))
+                goto fail;
+        }
+        next_src_pos = end;
+        if (end == start) {
+            if (!(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) ||
+                (unsigned)end >= sp->len || !sp->is_wide_char) {
+                end++;
+            } else {
+                string_getc(sp, &end);
+            }
+        }
+        last_index = end;
+    }
+
+    if (!buf_inited) {
+        JS_FreeValue(ctx, rep_val);
+        if (capture != capture_buf)
+            js_free(ctx, capture);
+        return str;
+    }
+    if (next_src_pos < (int)sp->len) {
+        if (string_buffer_concat(b, sp, next_src_pos, sp->len))
+            goto fail;
+    }
+    JS_FreeValue(ctx, rep_val);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return string_buffer_end(b);
+
+fail:
+    if (buf_inited)
+        string_buffer_free(b);
+    JS_FreeValue(ctx, rep_val);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return JS_EXCEPTION;
+}
+
+static JSValue qjs_regexp_symbol_match_fast(JSContext *ctx, JSValueConst rx,
+                                            JSValueConst arg0)
+{
+    JSObject *re_obj = JS_VALUE_GET_OBJ(rx);
+    if (unlikely(re_obj->class_id != JS_CLASS_REGEXP ||
+                 re_obj->shape != ctx->regexp_shape)) {
+        return JS_UNINITIALIZED;
+    }
+    if (unlikely(!JS_IsString(arg0)))
+        return JS_UNINITIALIZED;
+
+    JSRegExp *re = &re_obj->u.regexp;
+    uint8_t *re_bytecode = str8(re->bytecode);
+    int re_flags = lre_get_flags(re_bytecode);
+    if (!(re_flags & LRE_FLAG_GLOBAL))
+        return JS_UNINITIALIZED;
+
+    QJSRegExpProtoCache *c = qjs_regexp_proto_cache_get(ctx);
+    if (unlikely(!c || !c->has_exec ||
+                 !qjs_is_cfunc_generic(c->proto->prop[c->exec_idx].u.value,
+                                       js_regexp_exec) ||
+                 !qjs_regexp_check_flags_getters(c))) {
+        return JS_UNINITIALIZED;
+    }
+
+    JSValue str = JS_ToString(ctx, arg0);
+    if (unlikely(JS_IsException(str)))
+        return JS_EXCEPTION;
+
+    set_value(ctx, &re_obj->prop[0].u.value, js_int32(0));
+
+    JSString *sp = JS_VALUE_GET_STRING(str);
+    uint32_t bc_len = re->bytecode->len;
+    int alloc_count = lre_get_alloc_count(re_bytecode);
+    uint8_t *capture_buf[32];
+    uint8_t **capture = NULL;
+    if (alloc_count > 0) {
+        if (likely((unsigned)alloc_count <= countof(capture_buf))) {
+            capture = capture_buf;
+        } else {
+            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+            if (unlikely(!capture)) {
+                JS_FreeValue(ctx, str);
+                return JS_EXCEPTION;
+            }
+        }
+    }
+
+    int shift = sp->is_wide_char;
+    uint8_t *str_buf = str8(sp);
+    int full_unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
+    int64_t last_index = 0;
+    JSValue A = JS_NULL;
+    JSObject *ap = NULL;
+    uint32_t lengthA = 0;
+
+    for (;;) {
+        if (last_index > sp->len)
+            break;
+        int rc = qjs_lre_exec(ctx, capture, re_bytecode, bc_len,
+                              str_buf, (int)last_index, sp->len, shift);
+        if (rc != 1) {
+            if (unlikely(rc < 0)) {
+                qjs_throw_lre_error(ctx, rc);
+                goto fail;
+            }
+            break;
+        }
+        int start = (int)((capture[0] - str_buf) >> shift);
+        int end = (int)((capture[1] - str_buf) >> shift);
+        if (JS_IsNull(A)) {
+            A = JS_NewArray(ctx);
+            if (unlikely(JS_IsException(A)))
+                goto fail;
+            ap = JS_VALUE_GET_OBJ(A);
+        }
+        JSValue sub = js_sub_string(ctx, sp, start, end);
+        if (unlikely(JS_IsException(sub)))
+            goto fail;
+        if (unlikely(qjs_fast_array_push(ctx, ap, &lengthA, sub) < 0))
+            goto fail;
+        if (end == start) {
+            last_index = string_advance_index(sp, end, full_unicode);
+        } else {
+            last_index = end;
+        }
+    }
+
+    if (ap)
+        ap->prop[0].u.value = js_uint32(lengthA);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return A;
+
+fail:
+    JS_FreeValue(ctx, A);
+    JS_FreeValue(ctx, str);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
+    return JS_EXCEPTION;
 }
