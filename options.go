@@ -43,6 +43,7 @@ type runtimeConfig struct {
 	gcThreshold       int
 	maxStackSize      int
 	interruption      InterruptionMode
+	cache             Cache
 	cacheDir          string
 	disableBuildCache bool
 	leakCheck         bool
@@ -178,8 +179,19 @@ func WithInterruption(mode InterruptionMode) Option {
 	return func(c *runtimeConfig) { c.interruption = mode }
 }
 
+// WithCache configures a shared Cache for compiled WebAssembly native code.
+// It is used for the QuickJS Wasm module and is automatically inherited by aot
+// compilation (aot.EnableTierUp, aot.EvalBaseline, aot.Load) on this runtime
+// unless overridden in the aot config. Takes precedence over WithCacheDir.
+// Use NewMemoryCache for an in-memory LRU cache or NewDirCache for on-disk
+// persistence.
+func WithCache(cache Cache) Option {
+	return func(c *runtimeConfig) { c.cache = cache }
+}
+
 // WithCacheDir caches the compiled QuickJS WebAssembly module across processes
-// in dir. Empty disables the on-disk cache.
+// in dir. Empty disables the on-disk cache. For a shared Cache covering both
+// QuickJS and AOT compilation, prefer WithCache(NewDirCache(dir)).
 func WithCacheDir(dir string) Option {
 	return func(c *runtimeConfig) { c.cacheDir = dir }
 }

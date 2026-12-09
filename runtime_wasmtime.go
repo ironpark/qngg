@@ -129,6 +129,7 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 func getCompiledModule(
 	interruptible bool,
 	disableBuildCache bool,
+	cache Cache,
 	cacheDir string,
 	qjsBytes []byte,
 	hash uint64,
@@ -148,7 +149,9 @@ func getCompiledModule(
 		cacheKey wasmcache.Key
 	)
 
-	if cacheDir != "" {
+	if cache != nil {
+		cacheKey = qjsCacheKey(qjsBytes, interruptible)
+	} else if cacheDir != "" {
 		var err error
 
 		store, err = wasmcache.NewDir(wasmcache.Config{
@@ -167,7 +170,7 @@ func getCompiledModule(
 		cacheKey = qjsCacheKey(qjsBytes, interruptible)
 	}
 
-	module, err := loadOrCompileModule(engine, qjsBytes, store, cacheKey)
+	module, err := loadOrCompileModule(engine, qjsBytes, cache, store, cacheKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -208,12 +211,18 @@ func qjsCacheKey(qjsBytes []byte, interruptible bool) wasmcache.Key {
 	return key
 }
 
-// loadOrCompileModule deserializes the module from store when possible,
-// otherwise compiles it and, if store is set, stores the sealed compilation.
+// loadOrCompileModule deserializes the module from cache or store when
+// possible, otherwise compiles it and populates the configured cache.
 func loadOrCompileModule(
-	engine *wasmtime.Engine, qjsBytes []byte, store *wasmcache.Dir, cacheKey wasmcache.Key,
+	engine *wasmtime.Engine, qjsBytes []byte, cache Cache, store *wasmcache.Dir, cacheKey wasmcache.Key,
 ) (*wasmtime.Module, error) {
-	if store != nil {
+	if cache != nil {
+		if payload, ok := cache.Get(CacheKey(cacheKey)); ok {
+			if module, err := wasmtime.NewModuleDeserialize(engine, payload); err == nil {
+				return module, nil
+			}
+		}
+	} else if store != nil {
 		// A missing, stale, tampered, or incompatible file is recompiled below.
 		if payload, err := store.Get(cacheKey); err == nil {
 			if module, err := wasmtime.NewModuleDeserialize(engine, payload); err == nil {
@@ -227,7 +236,11 @@ func loadOrCompileModule(
 		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
 	}
 
-	if store != nil {
+	if cache != nil {
+		if serialized, err := module.Serialize(); err == nil {
+			cache.Put(CacheKey(cacheKey), serialized)
+		}
+	} else if store != nil {
 		serialized, err := module.Serialize()
 		if err != nil {
 			return nil, fmt.Errorf("failed to serialize module: %w", err)

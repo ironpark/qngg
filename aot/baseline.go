@@ -420,7 +420,7 @@ func compileAndBindBaseline(
 	bcBytes []byte,
 	cfg BaselineConfig,
 ) (*BaselineBinding, error) {
-	cache, err := resolveBaselineCache(cfg.Cache, cfg.CacheDir)
+	cache, err := resolveBaselineCache(cfg.Cache, cfg.CacheDir, host)
 	if err != nil {
 		return nil, err
 	}

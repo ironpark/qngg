@@ -100,6 +100,7 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 	engine, module, err := getCompiledModule(
 		config.strictInterruption(),
 		config.disableBuildCache,
+		config.cache,
 		config.cacheDir,
 		qjsBytes,
 		hash,

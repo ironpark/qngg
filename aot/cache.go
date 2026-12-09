@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
@@ -17,29 +18,20 @@ import (
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
-// CacheKey identifies one compiled artifact. It is a SHA-256 digest over the
-// Wasm binary, its ABI manifest and everything about the host and engine that
-// affects the native code.
-type CacheKey [sha256.Size]byte
+// CacheKey identifies one compiled artifact. It is an alias of qngg.CacheKey so
+// the same Cache can be shared seamlessly across qngg.WithCache and package aot.
+type CacheKey = qngg.CacheKey
 
-// Cache stores and retrieves serialized Wasmtime native code artifacts.
-//
-// Security contract: the bytes Get returns are deserialized by Wasmtime into
-// host machine code and executed without further verification of the code
-// itself (the runtime only checks that the module's imports and exports match
-// the expected ABI). A Cache therefore is a trust boundary equivalent to
-// loading a shared library: an implementation must only ever return bytes
-// that a trusted principal with the same privileges previously passed to Put
-// for the same key. Never back a Cache with storage that less trusted parties
-// can write to unless every artifact is authenticated (see WithHMACKey).
-//
-// Implementations must be safe for concurrent use. Get must not modify the
-// returned slice afterwards; Put must not modify artifact. Caching is best
-// effort: Get reports a miss and Put silently drops the artifact on any
-// failure, and neither may panic.
-type Cache interface {
-	Get(key CacheKey) ([]byte, bool)
-	Put(key CacheKey, artifact []byte)
+// Cache stores and retrieves serialized Wasmtime native code artifacts. It is
+// an alias of qngg.Cache: pass the same Cache to qngg.WithCache(cache) to share
+// one cache across qjs.wasm and all AOT compilation on that runtime, or pass it
+// explicitly via Config.Cache / BaselineConfig.Cache / TieredConfig.Cache.
+type Cache = qngg.Cache
+
+// NewMemoryCache returns a concurrency-safe in-memory LRU Cache (identical to
+// qngg.NewMemoryCache).
+func NewMemoryCache(maxEntries ...int) Cache {
+	return qngg.NewMemoryCache(maxEntries...)
 }
 
 // DirCacheOption configures NewDirCache.
@@ -238,16 +230,39 @@ type baselineCacheMeta struct {
 	Skipped          []baseline.SkippedFunc
 }
 
-func resolveBaselineCache(cache Cache, cacheDir string) (Cache, error) {
+func resolveBaselineCache(cache Cache, cacheDir string, host aotbridge.Host) (Cache, error) {
 	if cache != nil {
 		return cache, nil
 	}
 
-	if cacheDir == "" {
-		return nil, nil
+	if cacheDir != "" {
+		return NewDirCache(cacheDir)
 	}
 
-	return NewDirCache(cacheDir)
+	return hostCache(host), nil
+}
+
+func hostCache(host aotbridge.Host) Cache {
+	if cp, ok := host.(aotbridge.CacheProvider); ok {
+		if c, ok := cp.Cache().(Cache); ok {
+			return c
+		}
+	}
+
+	return nil
+}
+
+func runtimeCache(rt *qngg.Runtime) Cache {
+	if rt == nil {
+		return nil
+	}
+
+	host, err := aotbridge.HostFor(rt)
+	if err != nil {
+		return nil
+	}
+
+	return hostCache(host)
 }
 
 // baselineCacheKey derives a domain-separated SHA-256 key over the host,

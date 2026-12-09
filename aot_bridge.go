@@ -316,6 +316,10 @@ func (h aotHost) Store() wasmtime.Storelike { return h.rt.storelike() }
 // Interruptible reports whether the runtime uses Wasmtime epoch interruption.
 func (h aotHost) Interruptible() bool { return h.rt.config.strictInterruption() }
 
+// Cache returns the runtime's configured Cache (if any) for automatic
+// inheritance by package aot.
+func (h aotHost) Cache() any { return h.rt.config.cache }
+
 // ABIOffsets reads and caches QJS_GetABIOffsets from qjs.wasm.
 func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
 	r := h.rt

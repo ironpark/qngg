@@ -159,14 +159,14 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		return nil, errors.New("aot: more than one TieredConfig")
 	}
 
-	cache, err := resolveBaselineCache(c.Cache, c.CacheDir)
-	if err != nil {
-		return nil, err
-	}
-
 	host, err := aotbridge.HostFor(rt)
 	if err != nil {
 		return nil, fmt.Errorf("aot: tier-up host: %w", err)
+	}
+
+	cache, err := resolveBaselineCache(c.Cache, c.CacheDir, host)
+	if err != nil {
+		return nil, err
 	}
 
 	abiOffsets, err := host.ABIOffsets()

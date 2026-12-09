@@ -288,8 +288,13 @@ Compiles QuickJS-NG bytecode directly to native code on Wasmtime Cranelift with 
 - **Tier 2 — Numeric & TypedArray kernels** (`aot.Load`, `aot.Compile`): unboxed `f64`/`i32` + automatic Wasm SIMD128 (`v128`) vectorization — **15×–71×** scalar speedup and up to **79×** extra SIMD speedup on TypedArray loops, with zero-copy shared-memory JS dispatch or direct allocation-free Go `Func.CallFloat64` calls.
 
 ```go
-// Tier 1: auto-compile hot functions on ordinary rt.Eval calls (0 cost for cold code)
-tierCtrl, _ := aot.EnableTierUp(rt, aot.TieredConfig{Threshold: 50, CacheDir: cacheDir})
+// Share one Cache (in-memory LRU or on-disk DirCache) across both qjs.wasm and AOT!
+cache := qngg.NewMemoryCache() // or qngg.NewDirCache("/var/cache/qngg")
+rt, _ := qngg.New(qngg.WithCache(cache))
+defer rt.Close()
+
+// Tier 1: auto-compile hot functions on ordinary rt.Eval calls (inherits rt's Cache automatically)
+tierCtrl, _ := aot.EnableTierUp(rt)
 defer tierCtrl.Close()
 
 // Tier 2: zero-copy shared-memory AOT for numeric / Float64Array kernels
@@ -319,7 +324,8 @@ Pass any combination of `qngg.Option` to `qngg.New(opts...)`, `snap.New(opts...)
 | `WithFieldNameMapper(m)` | Map Go struct field & method names (`TagFieldNameMapper`, `UncapFieldNameMapper`) |
 | `WithMemoryLimit(n)` / `WithGCThreshold(n)` / `WithMaxStackSize(n)` | QuickJS heap, GC, and call stack limits in bytes |
 | `WithInterruption(mode)` | `InterruptDefault`, `InterruptStrict` (Wasmtime epochs), or `InterruptDisabled` |
-| `WithCacheDir(dir)` / `WithDisableBuildCache()` | On-disk / in-memory compiled QuickJS Wasm module caching |
+| `WithCache(c)` | Unified `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, or custom) shared across `qjs.wasm` and `aot` |
+| `WithCacheDir(dir)` / `WithDisableBuildCache()` | Shorthand on-disk / in-memory QuickJS Wasm module cache control |
 | `WithSnapshot(snap)` | Restore initialized JS state from a `Runtime.Snapshot` |
 | `WithLeakCheck()` | Track `*Value` allocation stacks and report leaks on `Close()` |
 | `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 16,384) |

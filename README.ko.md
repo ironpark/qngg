@@ -288,8 +288,13 @@ QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift �
 - **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go
-// Tier 1: 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (콜드 코드 비용 0)
-tierCtrl, _ := aot.EnableTierUp(rt, aot.TieredConfig{Threshold: 50, CacheDir: cacheDir})
+// 하나의 Cache(인메모리 LRU 또는 디스크 DirCache)를 qjs.wasm과 AOT가 함께 공유
+cache := qngg.NewMemoryCache() // 또는 qngg.NewDirCache("/var/cache/qngg")
+rt, _ := qngg.New(qngg.WithCache(cache))
+defer rt.Close()
+
+// Tier 1: 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (rt의 Cache를 자동 상속)
+tierCtrl, _ := aot.EnableTierUp(rt)
 defer tierCtrl.Close()
 
 // Tier 2: 수치·Float64Array 커널용 공유 메모리 제로카피 AOT
@@ -319,7 +324,8 @@ defer binding.Close()
 | `WithFieldNameMapper(m)` | Go 구조체 필드·메서드 이름 매핑 (`TagFieldNameMapper`, `UncapFieldNameMapper`) |
 | `WithMemoryLimit(n)` / `WithGCThreshold(n)` / `WithMaxStackSize(n)` | QuickJS 힙·GC·호출 스택 상한(바이트) |
 | `WithInterruption(mode)` | `InterruptDefault`, `InterruptStrict`(Wasmtime epoch), `InterruptDisabled` |
-| `WithCacheDir(dir)` / `WithDisableBuildCache()` | 컴파일된 QuickJS Wasm 모듈의 디스크·인메모리 캐시 제어 |
+| `WithCache(c)` | `qjs.wasm`과 `aot`가 함께 공유하는 통합 `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, 커스텀 구현) |
+| `WithCacheDir(dir)` / `WithDisableBuildCache()` | QuickJS Wasm 모듈 전용 디스크·인메모리 캐시 제어 |
 | `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
 | `WithLeakCheck()` | `*Value` 생성 스택을 기록해 `Close()` 시 누수 보고 |
 | `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |

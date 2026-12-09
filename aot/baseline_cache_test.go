@@ -513,3 +513,77 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 		}
 	})
 }
+
+func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	sharedCache := qngg.NewMemoryCache()
+
+	// 1. EvalBaseline automatically inherits qngg.WithCache(sharedCache).
+	const baseSrc = `function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } fib(12);`
+
+	rt1, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	v1, b1, err := EvalBaseline(ctx, rt1, baseSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(144), v1.Int64())
+	assert.False(t, b1.Stats().CacheHit)
+	v1.Free()
+	require.NoError(t, b1.Close())
+	require.NoError(t, rt1.Close())
+
+	rt2, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	v2, b2, err := EvalBaseline(ctx, rt2, baseSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(144), v2.Int64())
+	assert.True(t, b2.Stats().CacheHit, "EvalBaseline should inherit runtime's WithCache")
+	v2.Free()
+	require.NoError(t, b2.Close())
+	require.NoError(t, rt2.Close())
+
+	// 2. EnableTierUp automatically inherits qngg.WithCache(sharedCache).
+	const tierSrc = `function hotAdd(a, b) { return a + b; } let s = 0; for (let i = 0; i < 40; i++) s += hotAdd(i, 1); s;`
+
+	rt3, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	ctrl3, err := EnableTierUp(rt3, TieredConfig{Threshold: 5})
+	require.NoError(t, err)
+	got3, err := rt3.EvalAs[int64](ctx, tierSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(820), got3)
+	assert.GreaterOrEqual(t, ctrl3.Stats().CompiledFunctions, 1)
+	require.NoError(t, ctrl3.Close())
+	require.NoError(t, rt3.Close())
+
+	rt4, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	ctrl4, err := EnableTierUp(rt4, TieredConfig{Threshold: 5})
+	require.NoError(t, err)
+	got4, err := rt4.EvalAs[int64](ctx, tierSrc)
+	require.NoError(t, err)
+	assert.Equal(t, int64(820), got4)
+	assert.GreaterOrEqual(t, ctrl4.Stats().CacheHits, 1, "EnableTierUp should inherit runtime's WithCache")
+	require.NoError(t, ctrl4.Close())
+	require.NoError(t, rt4.Close())
+
+	// 3. Tier 2 Compile/Load automatically inherits qngg.WithCache(sharedCache).
+	const t2Src = `function mulAdd(a, b, c) { return a * b + c; }`
+
+	rt5, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	mod5, err := Compile(rt5, "m.js", t2Src, Config{})
+	require.NoError(t, err)
+	assert.False(t, mod5.CacheHit())
+	require.NoError(t, mod5.Close())
+	require.NoError(t, rt5.Close())
+
+	rt6, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
+	require.NoError(t, err)
+	mod6, err := Compile(rt6, "m.js", t2Src, Config{})
+	require.NoError(t, err)
+	assert.True(t, mod6.CacheHit(), "Tier 2 Compile should inherit runtime's WithCache")
+	require.NoError(t, mod6.Close())
+	require.NoError(t, rt6.Close())
+}

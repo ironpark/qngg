@@ -298,6 +298,10 @@ func Compile(rt *qngg.Runtime, name, src string, cfg Config) (*Module, error) {
 		return nil, fmt.Errorf("aot: quickjs compile: %w", err)
 	}
 
+	if cfg.Cache == nil {
+		cfg.Cache = runtimeCache(rt)
+	}
+
 	return CompileBytecode(prog.Bytes(), cfg)
 }
 

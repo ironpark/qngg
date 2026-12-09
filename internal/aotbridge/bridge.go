@@ -487,6 +487,13 @@ type Host interface {
 	Loader() Loader
 }
 
+// CacheProvider is optionally implemented by a Host to expose the owning
+// Runtime's configured qngg.Cache so aot compilation can inherit it
+// automatically when no explicit aot Cache or CacheDir is set.
+type CacheProvider interface {
+	Cache() any
+}
+
 // ScriptFlags selects compilation and evaluation semantics for Loader methods.
 type ScriptFlags uint32
 
