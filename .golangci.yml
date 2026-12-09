@@ -55,10 +55,6 @@ linters:
           - gocritic
           - gosec
         path: _test\.go
-      - linters:
-          - gocognit
-          - gocyclo
-        path: convert_number.go
     paths:
       - examples$
       - _test\.go

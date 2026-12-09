@@ -1,10 +1,26 @@
 package qngg
 
 import (
+	"bytes"
+	"cmp"
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"math"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
 	"time"
+	"weak"
+
+	"github.com/ironpark/qngg/internal/wasifs"
+	"github.com/ironpark/qngg/internal/wasmcache"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
 // InterruptionMode controls how context cancellation stops running JavaScript.
@@ -266,4 +282,565 @@ func WithExtension(setup func(rt *Runtime) (cleanup func() error, err error)) Op
 // withQuickJSWasm replaces the embedded QuickJS build, for tests.
 func withQuickJSWasm(wasm []byte) Option {
 	return func(c *runtimeConfig) { c.quickJSWasm = wasm }
+}
+
+// ConsoleLevel identifies the console method invoked by JavaScript.
+type ConsoleLevel string
+
+const (
+	ConsoleLog   ConsoleLevel = "log"
+	ConsoleInfo  ConsoleLevel = "info"
+	ConsoleWarn  ConsoleLevel = "warn"
+	ConsoleError ConsoleLevel = "error"
+	ConsoleDebug ConsoleLevel = "debug"
+)
+
+// ConsoleMessage is passed to a ConsoleHandler configured with
+// WithConsoleHandler. Args are borrowed JavaScript values valid only during the
+// handler call; Clone them or convert them with As/String inside the handler.
+type ConsoleMessage struct {
+	Level ConsoleLevel
+	Args  []*Value
+}
+
+// Text formats Args separated by single spaces using JavaScript String()
+// semantics, matching console.log output.
+func (m ConsoleMessage) Text() string {
+	if len(m.Args) == 0 {
+		return ""
+	}
+
+	parts := make([]string, len(m.Args))
+	for i, arg := range m.Args {
+		parts[i] = arg.String()
+	}
+
+	return strings.Join(parts, " ")
+}
+
+// ConsoleHandler handles structured console output from JavaScript.
+type ConsoleHandler func(msg ConsoleMessage)
+
+func (r *Runtime) installHooks() error {
+	if r.config.consoleHandler != nil {
+		if err := r.installConsoleHook(); err != nil {
+			return fmt.Errorf("failed to install console handler: %w", err)
+		}
+	}
+
+	if r.config.timeSource != nil {
+		if err := r.installTimeHook(); err != nil {
+			return fmt.Errorf("failed to install time source: %w", err)
+		}
+	}
+
+	if r.config.randSource != nil {
+		if err := r.installRandHook(); err != nil {
+			return fmt.Errorf("failed to install rand source: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (r *Runtime) evalInternal(name, src string) (*Value, error) {
+	prev := r.internalEval
+
+	r.internalEval = true
+	defer func() { r.internalEval = prev }()
+
+	return r.Eval(context.Background(), src, WithFilename(name))
+}
+
+func (r *Runtime) installConsoleHook() error {
+	handler := r.config.consoleHandler
+
+	dispatch := r.NewFunction(func(call *FunctionCall) (*Value, error) {
+		args := call.Args()
+		if len(args) == 0 {
+			return nil, nil
+		}
+
+		handler(ConsoleMessage{
+			Level: ConsoleLevel(args[0].String()),
+			Args:  args[1:],
+		})
+
+		return nil, nil
+	})
+	defer dispatch.Free()
+
+	installer, err := r.evalInternal("<qngg:console>", `(dispatch) => {
+		const c = globalThis.console || (globalThis.console = {});
+		for (const level of ["log", "info", "warn", "error", "debug"]) {
+			c[level] = (...args) => dispatch(level, ...args);
+		}
+	}`)
+	if err != nil {
+		return err
+	}
+	defer installer.Free()
+
+	res, err := installer.Call(context.Background(), nil, dispatch)
+	if err != nil {
+		return err
+	}
+
+	res.Free()
+
+	return nil
+}
+
+func (r *Runtime) installTimeHook() error {
+	source := r.config.timeSource
+
+	nowFn := r.NewFunction(func(call *FunctionCall) (*Value, error) {
+		t := source()
+		ms := float64(t.UnixNano()) / nanosToMillis
+
+		return call.Runtime().NewFloat64(ms), nil
+	})
+	defer nowFn.Free()
+
+	installer, err := r.evalInternal("<qngg:time>", `(nowMs) => {
+		const OrigDate = globalThis.Date;
+		function MockDate(...args) {
+			if (!new.target) {
+				return new OrigDate(nowMs()).toString();
+			}
+			if (args.length === 0) {
+				return Reflect.construct(OrigDate, [nowMs()], new.target);
+			}
+			return Reflect.construct(OrigDate, args, new.target);
+		}
+		MockDate.prototype = OrigDate.prototype;
+		Object.setPrototypeOf(MockDate, OrigDate);
+		MockDate.now = () => Math.trunc(nowMs());
+		MockDate.parse = OrigDate.parse.bind(OrigDate);
+		MockDate.UTC = OrigDate.UTC.bind(OrigDate);
+		globalThis.Date = MockDate;
+	}`)
+	if err != nil {
+		return err
+	}
+	defer installer.Free()
+
+	res, err := installer.Call(context.Background(), nil, nowFn)
+	if err != nil {
+		return err
+	}
+
+	res.Free()
+
+	return nil
+}
+
+func (r *Runtime) installRandHook() error {
+	source := r.config.randSource
+
+	randFn := r.NewFunction(func(call *FunctionCall) (*Value, error) {
+		return call.Runtime().NewFloat64(source()), nil
+	})
+	defer randFn.Free()
+
+	mathObj, err := r.Get("Math")
+	if err != nil {
+		return err
+	}
+	defer mathObj.Free()
+
+	return mathObj.Set("random", randFn)
+}
+
+// DefaultMemoryCacheEntries is the default entry cap used by NewMemoryCache
+// when no limit is specified.
+const DefaultMemoryCacheEntries = 256
+
+// CacheKey identifies a compiled WebAssembly native-code artifact (either the
+// embedded QuickJS module or an AOT-compiled script/function module).
+type CacheKey [sha256.Size]byte
+
+// Cache stores and retrieves serialized Wasmtime native-code artifacts across
+// runtimes, Pool workers, or process restarts. The same Cache instance can be
+// passed to qngg.WithCache (covering both qjs.wasm and any aot compilation on
+// that runtime) as well as directly to aot.Config / aot.BaselineConfig /
+// aot.TieredConfig.
+//
+// Security contract: the bytes Get returns are deserialized by Wasmtime into
+// host machine code and executed without further verification of the code
+// itself. A Cache is therefore a trust boundary equivalent to loading a shared
+// library: only return bytes previously passed to Put by a trusted principal
+// for the same key (or authenticate every artifact with WithHMACKey).
+//
+// Implementations must be safe for concurrent use. Get must not modify the
+// returned slice afterwards; Put must not modify artifact. Caching is best
+// effort: Get reports a miss and Put silently drops the artifact on failure,
+// and neither may panic.
+type Cache interface {
+	Get(key CacheKey) ([]byte, bool)
+	Put(key CacheKey, artifact []byte)
+}
+
+// NewMemoryCache returns a concurrency-safe in-memory LRU Cache suitable for
+// sharing compiled modules across runtimes or Pool workers without touching
+// disk. Pass an optional maxEntries cap (default DefaultMemoryCacheEntries;
+// a negative value disables eviction).
+func NewMemoryCache(maxEntries ...int) Cache {
+	limit := DefaultMemoryCacheEntries
+	if len(maxEntries) > 0 {
+		limit = maxEntries[0]
+	}
+
+	return &memoryCache{
+		maxEntries: limit,
+		entries:    make(map[CacheKey]*list.Element),
+		lru:        list.New(),
+	}
+}
+
+type memoryCacheEntry struct {
+	key  CacheKey
+	data []byte
+}
+
+type memoryCache struct {
+	mu         sync.Mutex
+	maxEntries int
+	entries    map[CacheKey]*list.Element
+	lru        *list.List
+}
+
+func (c *memoryCache) Get(key CacheKey) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	elem, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+
+	c.lru.MoveToFront(elem)
+	entry := elem.Value.(*memoryCacheEntry) //nolint:forcetypeassert // only *memoryCacheEntry is stored
+
+	return entry.data, true
+}
+
+func (c *memoryCache) Put(key CacheKey, artifact []byte) {
+	if len(artifact) == 0 {
+		return
+	}
+
+	// Copy once on Put so the stored slice is immutable and safe to return
+	// directly from Get without per-read copying.
+	cloned := bytes.Clone(artifact)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		elem.Value.(*memoryCacheEntry).data = cloned //nolint:forcetypeassert // only *memoryCacheEntry is stored
+
+		return
+	}
+
+	if c.maxEntries == 0 {
+		return
+	}
+
+	elem := c.lru.PushFront(&memoryCacheEntry{key: key, data: cloned})
+	c.entries[key] = elem
+
+	if c.maxEntries > 0 {
+		for c.lru.Len() > c.maxEntries {
+			oldest := c.lru.Back()
+			if oldest == nil {
+				break
+			}
+
+			c.lru.Remove(oldest)
+			delete(c.entries, oldest.Value.(*memoryCacheEntry).key) //nolint:forcetypeassert // only *memoryCacheEntry is stored
+		}
+	}
+}
+
+// DirCacheOption configures NewDirCache.
+type DirCacheOption func(*dirCacheConfig)
+
+type dirCacheConfig struct {
+	hmacKey    []byte
+	hmacKeySet bool
+	onError    func(error)
+}
+
+// WithHMACKey authenticates every on-disk artifact with HMAC-SHA256 under key,
+// which must be at least 32 bytes of secret random data. Required on platforms
+// without POSIX file ownership checks (Windows) and recommended on shared
+// storage. The key is copied.
+func WithHMACKey(key []byte) DirCacheOption {
+	key = bytes.Clone(key)
+
+	return func(c *dirCacheConfig) {
+		c.hmacKey = key
+		c.hmacKeySet = true
+	}
+}
+
+// WithCacheErrorHandler sets a callback that receives every error encountered
+// by a DirCache (I/O failures, corrupt/forged artifacts, unsafe permissions).
+// Missing entries are normal misses and are not reported. fn may be called
+// concurrently.
+func WithCacheErrorHandler(fn func(error)) DirCacheOption {
+	return func(c *dirCacheConfig) { c.onError = fn }
+}
+
+// NewDirCache returns a Cache that stores compiled artifacts as files in dir,
+// creating dir with mode 0o700 if it does not exist. The returned Cache can be
+// passed to WithCache (sharing one directory for both qjs.wasm and AOT modules)
+// or directly to aot configs.
+func NewDirCache(dir string, opts ...DirCacheOption) (Cache, error) {
+	if dir == "" {
+		return nil, errors.New("qngg: cache directory is empty")
+	}
+
+	var cfg dirCacheConfig
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	if cfg.hmacKeySet && len(cfg.hmacKey) < wasmcache.MinHMACKeyBytes {
+		return nil, fmt.Errorf("qngg: cache HMAC key is %d bytes, need at least %d",
+			len(cfg.hmacKey), wasmcache.MinHMACKeyBytes)
+	}
+
+	if wasmcache.RequireHMAC && !cfg.hmacKeySet {
+		return nil, fmt.Errorf("qngg: NewDirCache requires WithHMACKey on %s", runtime.GOOS)
+	}
+
+	onError := cfg.onError
+	if onError == nil {
+		onError = func(error) {}
+	}
+
+	store, err := wasmcache.NewDir(wasmcache.Config{
+		Dir:       dir,
+		Ext:       ".qcache",
+		Magic:     "QNGG1",
+		MACDomain: "QNGG1-mac",
+		HMACKey:   cfg.hmacKey,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("qngg: %w", err)
+	}
+
+	c := &dirCache{store: store, onError: onError}
+	if err := store.EnsureDir(); err != nil {
+		onError(fmt.Errorf("qngg: %w", err))
+	}
+
+	return c, nil
+}
+
+type dirCache struct {
+	store   *wasmcache.Dir
+	onError func(error)
+}
+
+func (c *dirCache) Get(key CacheKey) ([]byte, bool) {
+	payload, err := c.store.Get(wasmcache.Key(key))
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			c.onError(fmt.Errorf("qngg: cache: %w", err))
+		}
+
+		return nil, false
+	}
+
+	return payload, true
+}
+
+func (c *dirCache) Put(key CacheKey, artifact []byte) {
+	if err := c.store.Put(wasmcache.Key(key), artifact); err != nil {
+		c.onError(fmt.Errorf("qngg: cache: %w", err))
+	}
+}
+
+// File is an open file in a filesystem. It has the same method set as
+// afero.File, using only standard-library types.
+type File interface { //nolint:interfacebloat // preserve the complete file method set for backend compatibility
+	io.Closer
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+	io.Writer
+	io.WriterAt
+
+	Name() string
+	Readdir(count int) ([]os.FileInfo, error)
+	Readdirnames(n int) ([]string, error)
+	Stat() (os.FileInfo, error)
+	Sync() error
+	Truncate(size int64) error
+	WriteString(s string) (int, error)
+}
+
+// FS is a filesystem exposed through Config.FS. Paths use the host's path
+// separators, with the filesystem root addressed as "/" ("\\" on Windows).
+// Implementations shared by several runtimes must support concurrent use.
+type FS interface {
+	FSBackend[File]
+}
+
+// FSBackend describes a filesystem whose open methods return F. Its method
+// set matches afero.Fs; AdaptFS bridges the differing file return types.
+type FSBackend[F File] interface { //nolint:interfacebloat // preserve the complete filesystem method set for delegation
+	Create(name string) (F, error)
+	Mkdir(name string, perm os.FileMode) error
+	MkdirAll(path string, perm os.FileMode) error
+	Open(name string) (F, error)
+	OpenFile(name string, flag int, perm os.FileMode) (F, error)
+	Remove(name string) error
+	RemoveAll(path string) error
+	Rename(oldname, newname string) error
+	Stat(name string) (os.FileInfo, error)
+	Name() string
+	Chmod(name string, mode os.FileMode) error
+	Chown(name string, uid, gid int) error
+	Chtimes(name string, atime, mtime time.Time) error
+}
+
+// Lstater optionally exposes symbolic-link metadata. The boolean reports
+// whether lstat was supported; false means Stat was used instead. Backends
+// that support symbolic links should implement this or Lstat(string).
+type Lstater interface {
+	LstatIfPossible(name string) (os.FileInfo, bool, error)
+}
+
+// AdaptFS adapts a backend such as afero.Fs without requiring an afero
+// dependency in qngg. Every operation is delegated to the original backend;
+// returned files are the original handles, and optional lstat support is
+// preserved. The caller retains ownership of the backend.
+//
+//	qngg.Config{FS: qngg.AdaptFS(afero.NewMemMapFs()), WritableFS: true}
+func AdaptFS[F File](backend FSBackend[F]) FS {
+	if backend == nil {
+		return nil
+	}
+
+	return &fsAdapter[F]{FSBackend: backend}
+}
+
+type fsAdapter[F File] struct {
+	FSBackend[F]
+}
+
+func (s *fsAdapter[F]) Create(name string) (File, error) {
+	return asFile(s.FSBackend.Create(name))
+}
+
+func (s *fsAdapter[F]) Open(name string) (File, error) {
+	return asFile(s.FSBackend.Open(name))
+}
+
+func (s *fsAdapter[F]) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
+	return asFile(s.FSBackend.OpenFile(name, flag, perm))
+}
+
+// asFile converts a backend file to File, returning a nil interface rather
+// than a typed nil on error.
+func asFile[F File](f F, err error) (File, error) {
+	if err != nil {
+		return nil, err
+	}
+
+	return f, nil
+}
+
+func (s *fsAdapter[F]) LstatIfPossible(name string) (os.FileInfo, bool, error) {
+	return lstatIfPossible(s.FSBackend, name)
+}
+
+func lstatIfPossible(backend interface {
+	Stat(name string) (os.FileInfo, error)
+}, name string) (os.FileInfo, bool, error) {
+	if lstater, ok := backend.(Lstater); ok {
+		return lstater.LstatIfPossible(name) //nolint:wrapcheck // preserve backend errors
+	}
+
+	if lstater, ok := backend.(interface {
+		Lstat(name string) (os.FileInfo, error)
+	}); ok {
+		info, err := lstater.Lstat(name)
+
+		return info, true, err //nolint:wrapcheck // preserve backend errors
+	}
+
+	info, err := backend.Stat(name)
+
+	return info, false, err //nolint:wrapcheck // preserve backend errors
+}
+
+// defineFilesystem replaces filesystem and polling imports. Clocks share
+// the polling time base. Native WASI must never receive a virtual fd.
+func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {
+	var err error
+
+	r.filesystem, err = wasifs.New(r.config.fs, r.config.writableFS,
+		cmp.Or[io.Writer](r.config.stdout, io.Discard), cmp.Or[io.Writer](r.config.stderr, io.Discard))
+	if err != nil {
+		return err //nolint:wrapcheck // wrapped by caller
+	}
+
+	r.linker.AllowShadowing(true)
+	defer r.linker.AllowShadowing(false)
+
+	weakRuntime := weak.Make(r)
+
+	for _, imp := range module.Imports() {
+		namePtr := imp.Name()
+		if namePtr == nil || !wasifs.IsHookedImport(imp.Module(), *namePtr) {
+			continue
+		}
+
+		name := *namePtr
+		ty := imp.Type().FuncType()
+		params := ty.Params()
+
+		err = r.linker.FuncNewUnchecked(imp.Module(), name, ty,
+			func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+				rt := weakRuntime.Value()
+				if rt == nil {
+					return wasmtime.NewTrap("qjs runtime has been released")
+				}
+
+				var done <-chan struct{}
+				if rt.interrupt.ctx != nil {
+					done = rt.interrupt.ctx.Done()
+				}
+
+				interrupted := rt.filesystem.Call(caller, vals, params, name, done)
+
+				// Trap now: the epoch bump that would stop wasm runs asynchronously,
+				// so wasm could otherwise finish before observing the interruption.
+				var trap *wasmtime.Trap
+
+				if interrupted && !rt.config.disableInterruption() {
+					if _, err := rt.interrupt.check(); err != nil {
+						trap = wasmtime.NewTrap(err.Error())
+					}
+				}
+
+				runtime.KeepAlive(rt)
+
+				return trap
+			})
+		if err != nil {
+			return fmt.Errorf("link %s: %w", name, err)
+		}
+	}
+
+	return nil
 }

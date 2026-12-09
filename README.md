@@ -21,7 +21,7 @@
 
 QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeScript) runtime for Go powered by [QuickJS-NG](https://github.com/quickjs-ng/quickjs) and [Wasmtime](https://wasmtime.dev/). It pairs sub-millisecond startup, `~31 µs` snapshot resets, strict context interruption, and pure-Go AOT compilation with a modern Go API.
 
-> Coming from `fastschema/qjs`? See [FORK.md](FORK.md).
+> Coming from `fastschema/qjs`? See [FORK.md](docs/FORK.md).
 
 ## Why QNGG?
 
@@ -123,7 +123,7 @@ func main() {
 ## Documentation Map
 
 - **Contents below**: [Values & `Scope`](#values-and-scope) · [Errors & Interruption](#errors-and-interruption) · [Go↔JS Interop & `DynamicObject`](#gojs-interop) · [Deterministic Sandbox Hooks](#deterministic-sandbox-hooks) · [Async, `Pool` & `Snapshot`](#async-pool-and-snapshots) · [Modules, `registry`, TypeScript & FS](#modules-typescript-and-filesystems) · [`Program` & `aot` Compilation](#precompiled-programs-and-aot) · [Options Reference](#options-reference) · [Architecture & Security](#architecture-and-security)
-- **Deep dives**: [AOT Reference](docs/aot-reference.md) · [AOT Compiler Architecture](docs/aot.md) · [Benchmarks](benchmarks/README.md) · [Building & Binary Verification](docs/building.md) · [Fork Notes (`fastschema/qjs`)](FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
+- **Deep dives**: [AOT Reference](docs/aot-reference.md) · [AOT Compiler Architecture](docs/aot.md) · [Benchmarks](benchmarks/README.md) · [Building & Binary Verification](docs/building.md) · [Fork Notes (`fastschema/qjs`)](docs/FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
 
 ---
 
@@ -353,4 +353,4 @@ Each `Runtime` runs QuickJS-NG (`qjs.wasm`) in its own isolated Wasmtime instanc
 
 ## License & Acknowledgments
 
-MIT License — see [LICENSE](LICENSE). Built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (MIT), [Wasmtime](https://wasmtime.dev/) / [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go) (Apache-2.0, ported via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) and [purego](https://github.com/ebitengine/purego)), and forked from [fastschema/qjs](https://github.com/fastschema/qjs) ([FORK.md](FORK.md)).
+MIT License — see [LICENSE](LICENSE). Built on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (MIT), [Wasmtime](https://wasmtime.dev/) / [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go) (Apache-2.0, ported via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) and [purego](https://github.com/ebitengine/purego)), and forked from [fastschema/qjs](https://github.com/fastschema/qjs) ([FORK.md](docs/FORK.md)).

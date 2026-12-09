@@ -21,7 +21,7 @@
 
 QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https://wasmtime.dev/) 기반의 cgo 없는(cgo-free) WebAssembly 샌드박스 ES2023 JavaScript(및 선택적 TypeScript) 런타임입니다. 1ms 미만의 빠른 기동, `~31 µs` 스냅샷 격리 리셋, `context.Context` 기반 강제 중단, 순수 Go AOT 컴파일을 간결한 Go API로 제공합니다.
 
-> `fastschema/qjs`에서 마이그레이션 중이신가요? [FORK.md](FORK.md)(영문)를 참고하세요.
+> `fastschema/qjs`에서 마이그레이션 중이신가요? [FORK.md](docs/FORK.md)(영문)를 참고하세요.
 
 ## 왜 QNGG인가요?
 
@@ -123,7 +123,7 @@ func main() {
 ## 문서 안내
 
 - **아래 목차**: [값과 `Scope`](#값과-scope) · [에러와 실행 중단](#에러와-실행-중단) · [Go↔JS 상호운용](#gojs-상호운용) · [결정적 샌드박스 훅](#결정적-샌드박스-훅) · [비동기, `Pool` & 스냅샷](#비동기-pool-스냅샷) · [모듈, `registry`, TypeScript & FS](#모듈-typescript-파일시스템) · [`Program` & `aot`](#사전-컴파일-program과-aot) · [옵션 레퍼런스](#옵션-레퍼런스) · [아키텍처와 보안](#아키텍처와-보안)
-- **상세 문서**: [AOT 레퍼런스](docs/aot-reference.ko.md) · [AOT 컴파일러 아키텍처 (영문)](docs/aot.md) · [벤치마크 (영문)](benchmarks/README.md) · [소스 빌드 & 바이너리 검증 (영문)](docs/building.md) · [포크 변경점 (`fastschema/qjs`)](FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
+- **상세 문서**: [AOT 레퍼런스](docs/aot-reference.ko.md) · [AOT 컴파일러 아키텍처 (영문)](docs/aot.md) · [벤치마크 (영문)](benchmarks/README.md) · [소스 빌드 & 바이너리 검증 (영문)](docs/building.md) · [포크 변경점 (`fastschema/qjs`)](docs/FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
 
 ---
 
@@ -353,4 +353,4 @@ defer binding.Close()
 
 ## 라이선스 및 감사의 말
 
-MIT License — [LICENSE](LICENSE). [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(MIT), [Wasmtime](https://wasmtime.dev/) / [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)(Apache-2.0, [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) 및 [purego](https://github.com/ebitengine/purego)로 포팅) 위에 만들어졌으며 [fastschema/qjs](https://github.com/fastschema/qjs)에서 포크되었습니다([FORK.md](FORK.md)).
+MIT License — [LICENSE](LICENSE). [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(MIT), [Wasmtime](https://wasmtime.dev/) / [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)(Apache-2.0, [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) 및 [purego](https://github.com/ebitengine/purego)로 포팅) 위에 만들어졌으며 [fastschema/qjs](https://github.com/fastschema/qjs)에서 포크되었습니다([FORK.md](docs/FORK.md)).
