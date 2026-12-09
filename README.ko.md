@@ -267,6 +267,10 @@ reg.RegisterNativeModule("env", func(rt *qngg.Runtime, module *qngg.Value) error
 ms, _ := reg.Enable(rt)
 ns, _ := ms.Import(ctx, "./app.ts") // import와 require() 모두 지원
 defer ns.Free()
+
+// 또는 qngg.New에 선언적으로 연결 (Restore / Pool 리셋 후에도 자동 재연결):
+rt, _ := qngg.New(registry.WithRegistry(reg))
+defer rt.Close()
 ```
 
 ## 사전 컴파일 `*Program`과 AOT
@@ -284,18 +288,17 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift 네이티브 코드로 직접 컴파일하며 QuickJS와 비트 일치하는 결과를 보장합니다:
 
-- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~2.9배(Octane 2.0 기준 `goja` 대비 **9.1배**) 가속합니다. 콜드 스크립트 컴파일 비용이 없는 `EnableTierUp`과 웜 로드 **21배** 가속을 위한 `CacheDir` 설정을 권장합니다.
+- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~2.9배(Octane 2.0 기준 `goja` 대비 **9.1배**) 가속합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
 - **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go
-// 하나의 Cache(인메모리 LRU 또는 디스크 DirCache)를 qjs.wasm과 AOT가 함께 공유
+// Tier 1: 선언적 한 줄 — WithCache 자동 상속 & rt.Close() 시 자동 정리!
 cache := qngg.NewMemoryCache() // 또는 qngg.NewDirCache("/var/cache/qngg")
-rt, _ := qngg.New(qngg.WithCache(cache))
+rt, _ := qngg.New(
+	qngg.WithCache(cache),
+	aot.WithAOT(), // 선택: aot.WithThreshold(50), aot.WithCache(...)
+)
 defer rt.Close()
-
-// Tier 1: 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (rt의 Cache를 자동 상속)
-tierCtrl, _ := aot.EnableTierUp(rt)
-defer tierCtrl.Close()
 
 // Tier 2: 수치·Float64Array 커널용 공유 메모리 제로카피 AOT
 mod, binding, _ := aot.Load(ctx, rt, "kernels.js", kernelSrc, aot.Config{}, aot.BindConfig{
@@ -327,6 +330,7 @@ defer binding.Close()
 | `WithCache(c)` | `qjs.wasm`과 `aot`가 함께 공유하는 통합 `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, 커스텀 구현) |
 | `WithCacheDir(dir)` / `WithDisableBuildCache()` | QuickJS Wasm 모듈 전용 디스크·인메모리 캐시 제어 |
 | `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
+| `WithExtension(fn)` | 라이프사이클 확장 조립 (`aot.WithAOT()`, `registry.WithRegistry(reg)`, 커스텀 확장 — 자동 정리·`Restore` 재연결) |
 | `WithLeakCheck()` | `*Value` 생성 스택을 기록해 `Close()` 시 누수 보고 |
 | `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |
 

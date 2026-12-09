@@ -53,6 +53,7 @@ type runtimeConfig struct {
 	consoleHandler    ConsoleHandler
 	timeSource        func() time.Time
 	randSource        func() float64
+	extensions        []func(rt *Runtime) (func() error, error)
 	quickJSWasm       []byte // replaces embedded QuickJS build, for tests
 }
 
@@ -244,6 +245,22 @@ func WithTimeSource(fn func() time.Time) Option {
 // execution and testing. Values should be in [0, 1).
 func WithRandSource(fn func() float64) Option {
 	return func(c *runtimeConfig) { c.randSource = fn }
+}
+
+// WithExtension registers a lifecycle extension that runs setup after the
+// Runtime is initialized and again after every Runtime.Restore. The optional
+// cleanup function returned by setup is called in reverse registration order
+// before Runtime.Restore and Runtime.Close.
+//
+// Subpackages such as aot (aot.WithAOT) and registry (registry.WithRegistry)
+// use WithExtension so they compose directly inside qngg.New and qngg.NewPool
+// with automatic cleanup and snapshot-restore re-attachment.
+func WithExtension(setup func(rt *Runtime) (cleanup func() error, err error)) Option {
+	return func(c *runtimeConfig) {
+		if setup != nil {
+			c.extensions = append(c.extensions, setup)
+		}
+	}
 }
 
 // withQuickJSWasm replaces the embedded QuickJS build, for tests.

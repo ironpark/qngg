@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,7 @@ type Runtime struct {
 	builders         []*objectBuilder // released, for reuse
 	moduleNormalizer func(ctx context.Context, base, name string) (string, error)
 	moduleLoader     func(ctx context.Context, name, attrType string) (string, error)
+	extCleanups      []func() error
 	leaks            *leakTracker // nil unless leak checking is on
 	draining         bool         // freeing the released queue
 	internalEval     bool         // bypasses user Transform for internal helpers
@@ -143,6 +145,12 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 	}
 
 	if err := runtime.installHooks(); err != nil {
+		_ = runtime.Close()
+
+		return nil, err
+	}
+
+	if err := runtime.installExtensions(); err != nil {
 		_ = runtime.Close()
 
 		return nil, err
@@ -253,6 +261,7 @@ func (r *Runtime) Close() (err error) {
 		return nil
 	}
 
+	extErr := r.closeExtensions()
 	leakErr := r.leakError()
 
 	// Flush any buffered stdio/file output before releasing the wasm store,
@@ -274,7 +283,43 @@ func (r *Runtime) Close() (err error) {
 	r.registry.Clear()
 	r.mem = nil
 
-	return errors.Join(err, leakErr)
+	return errors.Join(extErr, err, leakErr)
+}
+
+func (r *Runtime) installExtensions() error {
+	for _, setup := range r.config.extensions {
+		cleanup, err := setup(r)
+		if err != nil {
+			_ = r.closeExtensions()
+
+			return err
+		}
+
+		if cleanup != nil {
+			r.extCleanups = append(r.extCleanups, cleanup)
+		}
+	}
+
+	return nil
+}
+
+func (r *Runtime) closeExtensions() error {
+	cleanups := r.extCleanups
+	r.extCleanups = nil
+
+	if len(cleanups) == 0 {
+		return nil
+	}
+
+	var errs []error
+
+	for _, fn := range slices.Backward(cleanups) {
+		if err := fn(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // hasOutputOrFS reports whether the runtime has any output stream or

@@ -1606,3 +1606,46 @@ func TestUnicodeKeysAndThrowingGettersInESMFacade(t *testing.T) {
 	assert.Equal(t, int64(42), res["gDefGood"])
 	assert.Equal(t, true, res["getterThrew"])
 }
+
+func TestWithRegistryOptionAndSnapshotRestore(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// Nil registry fails qngg.New cleanly.
+	_, err := qngg.New(registry.WithRegistry(nil))
+	require.Error(t, err)
+
+	fsys := mapFS(map[string]string{
+		"cjs.cjs": `module.exports = { factor: 6 };`,
+		"esm.mjs": `export const base = 7;`,
+	})
+	reg := registry.New(registry.WithFS(fsys))
+
+	base, err := qngg.New()
+	require.NoError(t, err)
+	v, err := base.Eval(ctx, `globalThis.bonus = 1;`)
+	require.NoError(t, err)
+	v.Free()
+	snap, err := base.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, base.Close())
+
+	rt := newCheckedRuntime(t, qngg.WithSnapshot(snap), registry.WithRegistry(reg))
+
+	check := func() {
+		gotCJS, err := rt.EvalAs[int](ctx, `require("./cjs.cjs").factor + bonus`)
+		require.NoError(t, err)
+		assert.Equal(t, 7, gotCJS)
+
+		gotESM, err := rt.EvalAs[int](ctx, `import { base } from "./esm.mjs"; export default base * require("./cjs.cjs").factor;`, qngg.WithModule())
+		require.NoError(t, err)
+		assert.Equal(t, 42, gotESM)
+	}
+
+	check()
+
+	// Restore must automatically re-attach registry hooks.
+	require.NoError(t, rt.Restore(snap))
+	check()
+}

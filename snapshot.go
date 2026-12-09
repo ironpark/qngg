@@ -202,6 +202,8 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 		}
 	}
 
+	_ = r.closeExtensions()
+
 	r.interrupt.disable()
 	r.async.close()
 	r.async = newAsyncQueue()
@@ -225,7 +227,11 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 		return err
 	}
 
-	return r.installHooks()
+	if err := r.installHooks(); err != nil {
+		return err
+	}
+
+	return r.installExtensions()
 }
 
 // recoverable reports whether Restore can recover the runtime after an

@@ -38,6 +38,29 @@ type ModuleSystem struct {
 	esmDeps       map[string]map[string]bool
 }
 
+// WithRegistry returns a qngg.Option that attaches reg to a Runtime on creation
+// and re-attaches it automatically after every Runtime.Restore (including in a
+// Pool with WithSnapshotReset).
+//
+//	rt, err := qngg.New(registry.WithRegistry(reg))
+//	defer rt.Close()
+//
+// Use reg.Enable(rt) directly when you also need the *ModuleSystem handle for
+// ModuleSystem.Require, ModuleSystem.Import, or ModuleSystem.Detach.
+func WithRegistry(reg *Registry) qngg.Option {
+	return qngg.WithExtension(func(rt *qngg.Runtime) (func() error, error) {
+		if reg == nil {
+			return nil, errors.New("registry: registry is nil")
+		}
+
+		if _, err := reg.Enable(rt); err != nil {
+			return nil, err
+		}
+
+		return nil, nil
+	})
+}
+
 // Enable attaches the registry to rt, installing CommonJS require() (unless
 // WithDisableCJS was set) and ES Module hooks (unless WithDisableESM was set).
 //

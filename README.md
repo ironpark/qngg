@@ -267,6 +267,10 @@ reg.RegisterNativeModule("env", func(rt *qngg.Runtime, module *qngg.Value) error
 ms, _ := reg.Enable(rt)
 ns, _ := ms.Import(ctx, "./app.ts") // supports both import and require()
 defer ns.Free()
+
+// Or attach declaratively via qngg.New (auto re-attaches after Restore / Pool reset):
+rt, _ := qngg.New(registry.WithRegistry(reg))
+defer rt.Close()
 ```
 
 ## Precompiled Programs and AOT
@@ -284,18 +288,17 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 Compiles QuickJS-NG bytecode directly to native code on Wasmtime Cranelift with `CGO_ENABLED=0` and bit-identical QuickJS semantics:
 
-- **Tier 1 / 1.5 — General dynamic JS** (`aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~2.9× over QuickJS-NG (**9.1×** over `goja` on Octane 2.0). Use `EnableTierUp` for zero compile cost on cold scripts, and set `CacheDir` for **21×** faster warm loads.
+- **Tier 1 / 1.5 — General dynamic JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~2.9× over QuickJS-NG (**9.1×** over `goja` on Octane 2.0). Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
 - **Tier 2 — Numeric & TypedArray kernels** (`aot.Load`, `aot.Compile`): unboxed `f64`/`i32` + automatic Wasm SIMD128 (`v128`) vectorization — **15×–71×** scalar speedup and up to **79×** extra SIMD speedup on TypedArray loops, with zero-copy shared-memory JS dispatch or direct allocation-free Go `Func.CallFloat64` calls.
 
 ```go
-// Share one Cache (in-memory LRU or on-disk DirCache) across both qjs.wasm and AOT!
+// Tier 1: declarative one-liner — inherits WithCache and cleans up with rt.Close()!
 cache := qngg.NewMemoryCache() // or qngg.NewDirCache("/var/cache/qngg")
-rt, _ := qngg.New(qngg.WithCache(cache))
+rt, _ := qngg.New(
+	qngg.WithCache(cache),
+	aot.WithAOT(), // optional: aot.WithThreshold(50), aot.WithCache(...)
+)
 defer rt.Close()
-
-// Tier 1: auto-compile hot functions on ordinary rt.Eval calls (inherits rt's Cache automatically)
-tierCtrl, _ := aot.EnableTierUp(rt)
-defer tierCtrl.Close()
 
 // Tier 2: zero-copy shared-memory AOT for numeric / Float64Array kernels
 mod, binding, _ := aot.Load(ctx, rt, "kernels.js", kernelSrc, aot.Config{}, aot.BindConfig{
@@ -327,6 +330,7 @@ Pass any combination of `qngg.Option` to `qngg.New(opts...)`, `snap.New(opts...)
 | `WithCache(c)` | Unified `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, or custom) shared across `qjs.wasm` and `aot` |
 | `WithCacheDir(dir)` / `WithDisableBuildCache()` | Shorthand on-disk / in-memory QuickJS Wasm module cache control |
 | `WithSnapshot(snap)` | Restore initialized JS state from a `Runtime.Snapshot` |
+| `WithExtension(fn)` | Compose lifecycle extensions (`aot.WithAOT()`, `registry.WithRegistry(reg)`, or custom) with auto-cleanup & `Restore` re-attach |
 | `WithLeakCheck()` | Track `*Value` allocation stacks and report leaks on `Close()` |
 | `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 16,384) |
 
