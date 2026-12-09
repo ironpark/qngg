@@ -43,6 +43,16 @@ type BaselineConfig struct {
 	// compiled Wasm code.
 	DisableStackCheck bool
 
+	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
+	// speculative recompilation (guarded small-method inlining and speculative
+	// numeric property unboxing).
+	DisableSpeculate bool
+
+	// SpeculateThreshold is the per-function Tier 1 call budget before
+	// triggering automatic Tier 1.5 speculative recompilation. Zero selects
+	// DefaultSpeculateThreshold unless DisableSpeculate is true.
+	SpeculateThreshold uint32
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -82,6 +92,15 @@ type BaselineStats struct {
 	// CacheHit reports whether the native Wasmtime module was deserialized
 	// from BaselineConfig.Cache.
 	CacheHit bool
+	// SpeculatedFunctions is the number of hot functions upgraded to Tier 1.5
+	// speculative code using live IC feedback.
+	SpeculatedFunctions int
+	// InlinedCallSites is the total number of guarded small-method call sites
+	// inlined across speculated functions.
+	InlinedCallSites int
+	// SpecUnboxedFields is the total number of pure-prefix numeric property
+	// loads speculatively unboxed across speculated functions.
+	SpecUnboxedFields int
 }
 
 // BaselineBinding owns the __indirect_function_table slots and QuickJS
@@ -94,13 +113,16 @@ type BaselineStats struct {
 // slots. Close is idempotent and safe after Runtime.Close, Runtime.Snapshot,
 // or Runtime.Restore.
 type BaselineBinding struct {
-	host   aotbridge.Host
-	mod    *wasmtime.Module
-	slots  []uint32
-	gen    uint64
-	stats  BaselineStats
-	skips  []BaselineSkip
-	closed bool
+	host      aotbridge.Host
+	mod       *wasmtime.Module
+	slots     []uint32
+	specMgr   *specManager
+	specMods  []*wasmtime.Module
+	specSlots []uint32
+	gen       uint64
+	stats     BaselineStats
+	skips     []BaselineSkip
+	closed    bool
 }
 
 // EvalBaseline compiles src with QuickJS, translates all eligible functions in
@@ -216,9 +238,20 @@ func (b *BaselineBinding) Close() error {
 
 	b.closed = true
 
-	if b.host != nil && len(b.slots) > 0 && b.host.Table().Generation() == b.gen {
-		_, _ = b.host.Binder().UnbindSlots(b.slots)
-		b.host.Table().FreeSlots(b.slots, b.gen)
+	if b.specMgr != nil {
+		b.specMgr.unregisterOwner(b)
+		b.specMgr = nil
+	}
+
+	if b.host != nil && b.host.Table().Generation() == b.gen {
+		allSlots := make([]uint32, 0, len(b.slots)+len(b.specSlots))
+		allSlots = append(allSlots, b.slots...)
+		allSlots = append(allSlots, b.specSlots...)
+
+		if len(allSlots) > 0 {
+			_, _ = b.host.Binder().UnbindSlots(allSlots)
+			b.host.Table().FreeSlots(allSlots, b.gen)
+		}
 	}
 
 	if b.mod != nil {
@@ -226,10 +259,27 @@ func (b *BaselineBinding) Close() error {
 		b.mod = nil
 	}
 
+	for _, sm := range b.specMods {
+		sm.Close()
+	}
+
 	b.slots = nil
+	b.specSlots = nil
+	b.specMods = nil
 
 	return nil
 }
+
+func (b *BaselineBinding) addSpecArtifact(mod *wasmtime.Module, slot uint32, gen uint64, inlined, unboxed int) {
+	b.specMods = append(b.specMods, mod)
+	b.specSlots = append(b.specSlots, slot)
+	b.gen = gen
+	b.stats.SpeculatedFunctions++
+	b.stats.InlinedCallSites += inlined
+	b.stats.SpecUnboxedFields += unboxed
+}
+
+func (b *BaselineBinding) isClosed() bool { return b == nil || b.closed }
 
 func baselineScriptFlags(cfg BaselineConfig) aotbridge.ScriptFlags {
 	if cfg.AsModule {
@@ -300,15 +350,19 @@ func compileAndBindBaseline(
 		return nil, fmt.Errorf("aot: baseline ABI offsets: %w", err)
 	}
 
+	enableSpec := !cfg.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets)
 	opt := baseline.Options{
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
 		EnableICFastPath:    canEnableBaselineIC(abiOffsets),
+		EnableSpeculate:     enableSpec,
 	}
 
+	parsedABI, specMgr := initBaselineSpeculate(host, abiOffsets, cfg, &opt)
+
 	mod, meta, hit, err := loadOrCompileBaseline(
-		host, cache, abiOffsets, nil, host.Loader().EngineProfile(), bcBytes, opt, cfg.Limits, false,
+		host, cache, abiOffsets, parsedABI, host.Loader().EngineProfile(), bcBytes, opt, cfg.Limits, false,
 	)
 	if err != nil {
 		return nil, err
@@ -408,9 +462,14 @@ func compileAndBindBaseline(
 
 	binding.mod = mod
 	binding.slots = slots
+	binding.specMgr = specMgr
 	binding.gen = gen
 	binding.stats.CompiledFunctions = len(toBind)
 	binding.stats.ICSites = icSites
+
+	if specMgr != nil {
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, slots)
+	}
 
 	return binding, nil
 }
@@ -484,4 +543,37 @@ func canEnableBaselineIC(abiOffsets aotbridge.ABIOffsets) bool {
 	return abiOffsets.ShapeID != 0 &&
 		abiOffsets.RuntimeProtoEpoch != 0 &&
 		abiOffsets.PropICSize == baseline.PropICSize
+}
+
+func canEnableBaselineSpeculate(abiOffsets aotbridge.ABIOffsets) bool {
+	return canEnableBaselineIC(abiOffsets) &&
+		abiOffsets.BytecodeAOTSpecBudget != 0 &&
+		abiOffsets.CtxGlobalVarObj != 0
+}
+
+func initBaselineSpeculate(
+	host aotbridge.Host,
+	abiOffsets aotbridge.ABIOffsets,
+	cfg BaselineConfig,
+	opt *baseline.Options,
+) (*baseline.ABI, *specManager) {
+	if !opt.EnableSpeculate {
+		return nil, nil
+	}
+
+	abi, err := baseline.ParseABI(abiOffsets.Raw)
+	if err != nil {
+		opt.EnableSpeculate = false
+
+		return nil, nil
+	}
+
+	mgr, err := getOrCreateSpecManager(host, abi, cfg.SpeculateThreshold)
+	if err != nil {
+		opt.EnableSpeculate = false
+
+		return &abi, nil
+	}
+
+	return &abi, mgr
 }

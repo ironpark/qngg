@@ -127,6 +127,7 @@ type ABIOffsets struct {
 	BytecodeIsStrictMask    uint32
 	BytecodeAOTSlot         uint32
 	BytecodeAOTIC           uint32
+	BytecodeAOTSpecBudget   uint32
 	CtxRuntime              uint32
 	CtxInterruptCounter     uint32
 	CtxGlobalObj            uint32
@@ -335,6 +336,10 @@ func ParseABIOffsets(raw []uint32) (ABIOffsets, error) {
 		out.StackFrameIsStrictMask = raw[abiStackFrameIsStrictMask]
 	}
 
+	if len(raw) > abiBytecodeAOTSpecBudget {
+		out.BytecodeAOTSpecBudget = raw[abiBytecodeAOTSpecBudget]
+	}
+
 	return out, nil
 }
 
@@ -441,6 +446,7 @@ const (
 	abiStackFrameArgCount     = 95
 	abiStackFrameIsStrictOff  = 96
 	abiStackFrameIsStrictMask = 97
+	abiBytecodeAOTSpecBudget  = 98
 )
 
 // Host exposes a qngg.Runtime's shared-memory Wasmtime store, indirect
@@ -505,6 +511,17 @@ const (
 // compiled slots to bind.
 type TierUpHandler func(bc []byte, existingSlots []uint32) (newSlots, icCounts []uint32)
 
+// SpeculateHandler compiles a specialized Tier 1.5 Wasm function for the hot
+// bytecode at bcPtr using live IC feedback read from linear memory.
+//
+// Like TierUpHandler, it runs synchronously inside env.jsHostSpeculate and
+// MUST NOT call back into qjs.wasm exports (Host.Memory().Read,
+// Host.CompileModule, Host.Instantiate, Host.Store, and Host.Table() are safe).
+// Returning newSlot == 0 declines speculation; otherwise newSlot is installed
+// in b->aot_slot (saving Tier 1 in b->aot_fallback_slot) and every pointer in
+// inlinedBCs is marked aot_inlined = 1 for GC/ABA epoch invalidation.
+type SpeculateHandler func(ctxPtr, bcPtr uint32) (newSlot uint32, inlinedBCs []uint32)
+
 // Loader compiles or reads QuickJS scripts and modules into un-evaluated
 // LoadedScript handles so AOT slots can be bound before execution, configures
 // automatic hot-function tier-up, and links companion modules (such as libm)
@@ -522,6 +539,10 @@ type Loader interface {
 	SetTierUp(threshold uint16, handler TierUpHandler) error
 	// TierUpThreshold returns the runtime's current automatic tier-up threshold.
 	TierUpThreshold() (uint16, error)
+	// SetSpeculate sets QuickJS's Tier 1 -> Tier 1.5 speculative recompilation
+	// budget (0 disables speculative recompilation) and registers handler for
+	// env.jsHostSpeculate.
+	SetSpeculate(threshold uint32, handler SpeculateHandler) error
 	// EnsureModule instantiates mod once per runtime in Store and defines its
 	// exports under moduleName (for example "libm") in the AOT linker.
 	EnsureModule(moduleName string, mod *wasmtime.Module) error

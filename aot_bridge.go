@@ -35,8 +35,9 @@ func resolveAOTHost(v any) (aotbridge.Host, error) {
 // and cached QJS_GetABIOffsets metadata.
 type aotState struct {
 	table         *wasmtime.Table
-	activeCaller  *wasmtime.Caller // non-nil only inside env.jsHostTierUp
+	activeCaller  *wasmtime.Caller // non-nil only inside env.jsHostTierUp / env.jsHostSpeculate
 	tierUpHandler aotbridge.TierUpHandler
+	specHandler   aotbridge.SpeculateHandler
 	definedMods   map[string]bool
 	baseSlot      uint32 // initial qjs.wasm table size; never overwritten
 	grownEnd      uint32 // current table size (>= baseSlot)
@@ -55,6 +56,7 @@ func (s *aotState) clearOnRelease() {
 	s.table = nil
 	s.activeCaller = nil
 	s.tierUpHandler = nil
+	s.specHandler = nil
 	s.definedMods = nil
 	s.baseSlot = 0
 	s.grownEnd = 0
@@ -94,6 +96,7 @@ func (r *Runtime) resetAOTSlots() {
 	}
 
 	s.tierUpHandler = nil
+	s.specHandler = nil
 	s.nextSlot = s.baseSlot
 	s.freeSlots = s.freeSlots[:0]
 	clear(s.live)
@@ -168,6 +171,38 @@ func (r *Runtime) handleTierUp(
 	}
 
 	return bound
+}
+
+// handleSpeculate services the env.jsHostSpeculate host import synchronously
+// from inside qjs_rt_speculate without re-entering qjs.wasm.
+func (r *Runtime) handleSpeculate(
+	caller *wasmtime.Caller, ctxPtr, bcPtr, inlinedBufPtr, maxInlined uint32,
+) uint32 {
+	handler := r.aot.specHandler
+	if handler == nil || ctxPtr == 0 || bcPtr == 0 || r.mem == nil {
+		return 0
+	}
+
+	r.aot.activeCaller = caller
+	defer func() { r.aot.activeCaller = nil }()
+
+	newSlot, inlinedBCs := handler(ctxPtr, bcPtr)
+	if newSlot == 0 {
+		return 0
+	}
+
+	if inlinedBufPtr != 0 && maxInlined > 0 {
+		n := min(uint32(len(inlinedBCs)), maxInlined)
+		if view, ok := r.mem.viewStore(caller, inlinedBufPtr, (n+1)*4); ok {
+			binary.LittleEndian.PutUint32(view[0:4], n)
+
+			for i := range n {
+				binary.LittleEndian.PutUint32(view[4+4*i:], inlinedBCs[i])
+			}
+		}
+	}
+
+	return newSlot
 }
 
 func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
@@ -743,7 +778,7 @@ func (m aotMemory) Read(ptr, size uint32) ([]byte, error) {
 		return nil, nil
 	}
 
-	view, ok := r.mem.view(ptr, size)
+	view, ok := r.mem.viewStore(r.storelike(), ptr, size)
 	if !ok {
 		return nil, fmt.Errorf("%w: %d bytes at %#x", errIndexOutOfRange, size, ptr)
 	}
@@ -814,43 +849,14 @@ func (l aotLoader) LoadBytecode(ctx context.Context, bytecode []byte) (aotbridge
 }
 
 // SetTierUp sets QuickJS's hot-function call_count threshold and host callback.
-func (l aotLoader) SetTierUp(threshold uint16, handler aotbridge.TierUpHandler) (err error) {
-	r := l.rt
-	if err := r.interruptErr(); err != nil {
-		return err
-	}
-
-	if !r.hasExport(xSetTierUpThreshold) {
-		return aotbridge.ErrNotSupported
-	}
-
-	defer recoverInterrupt(r, &err)
-
-	if threshold == 0 || handler == nil {
-		r.aot.tierUpHandler = nil
-		r.call(xSetTierUpThreshold, r.jsCtx, 0)
-
-		return nil
-	}
-
-	// Ensure ABI offsets, table, and linker are initialized outside the host
-	// callback so jsHostTierUp never re-enters qjs.wasm.
-	if _, err := (aotHost(l)).ABIOffsets(); err != nil {
-		return err
-	}
-
-	if _, err := r.ensureAOTTable(); err != nil {
-		return err
-	}
-
-	if _, err := r.ensureAOTLinker(); err != nil {
-		return err
-	}
-
-	r.aot.tierUpHandler = handler
-	r.call(xSetTierUpThreshold, r.jsCtx, uint64(threshold))
-
-	return nil
+func (l aotLoader) SetTierUp(threshold uint16, handler aotbridge.TierUpHandler) error {
+	return l.setHotHook(xSetTierUpThreshold, uint64(threshold), threshold != 0 && handler != nil, func(on bool) {
+		if on {
+			l.rt.aot.tierUpHandler = handler
+		} else {
+			l.rt.aot.tierUpHandler = nil
+		}
+	})
 }
 
 // TierUpThreshold returns QuickJS's current automatic tier-up threshold.
@@ -867,6 +873,18 @@ func (l aotLoader) TierUpThreshold() (_ uint16, err error) {
 	defer recoverInterrupt(r, &err)
 
 	return uint16(r.call(xGetTierUpThreshold, r.jsCtx)), nil
+}
+
+// SetSpeculate sets QuickJS's Tier 1 -> Tier 1.5 speculative recompilation
+// budget and registers handler for env.jsHostSpeculate.
+func (l aotLoader) SetSpeculate(threshold uint32, handler aotbridge.SpeculateHandler) error {
+	return l.setHotHook(xSetSpeculateThreshold, uint64(threshold), threshold != 0 && handler != nil, func(on bool) {
+		if on {
+			l.rt.aot.specHandler = handler
+		} else {
+			l.rt.aot.specHandler = nil
+		}
+	})
 }
 
 // EnsureModule instantiates mod once per runtime and registers its exports
@@ -918,6 +936,45 @@ func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
 func (l aotLoader) EngineProfile() string {
 	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.StrictInterruption) +
 		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call"
+}
+
+func (l aotLoader) setHotHook(exp export, threshold uint64, enabled bool, apply func(bool)) (err error) {
+	r := l.rt
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if !r.hasExport(exp) {
+		return aotbridge.ErrNotSupported
+	}
+
+	defer recoverInterrupt(r, &err)
+
+	if !enabled {
+		apply(false)
+		r.call(exp, r.jsCtx, 0)
+
+		return nil
+	}
+
+	// Ensure ABI offsets, table, and linker are initialized outside the host
+	// callback so jsHostTierUp / jsHostSpeculate never re-enter qjs.wasm.
+	if _, err := (aotHost(l)).ABIOffsets(); err != nil {
+		return err
+	}
+
+	if _, err := r.ensureAOTTable(); err != nil {
+		return err
+	}
+
+	if _, err := r.ensureAOTLinker(); err != nil {
+		return err
+	}
+
+	apply(true)
+	r.call(exp, r.jsCtx, threshold)
+
+	return nil
 }
 
 func (l aotLoader) load(

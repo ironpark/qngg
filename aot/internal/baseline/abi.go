@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change.
-const CompilerVersion = "baseline-v2.3"
+const CompilerVersion = "baseline-v2.4"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -183,6 +183,7 @@ type ABI struct {
 	MaskFuncBCIsStrict        uint32
 	OffFuncBCAOTSlot          uint32
 	OffFuncBCAOTIC            uint32
+	OffFuncBCAOTSpecBudget    uint32
 	OffCtxRuntime             uint32
 	OffCtxInterruptCounter    uint32
 	OffCtxGlobalObj           uint32
@@ -286,6 +287,7 @@ func DefaultABI() ABI {
 		MaskFuncBCIsStrict:        1 << 0,
 		OffFuncBCAOTSlot:          76,
 		OffFuncBCAOTIC:            80,
+		OffFuncBCAOTSpecBudget:    84,
 		OffCtxRuntime:             8,
 		OffCtxInterruptCounter:    200,
 		OffCtxGlobalObj:           160,
@@ -442,6 +444,10 @@ func ParseABI(raw []uint32) (ABI, error) {
 		abi.OffStackFrameArgCount = raw[95]
 		abi.OffStackFrameIsStrictByte = raw[96]
 		abi.MaskStackFrameIsStrict = raw[97]
+	}
+
+	if len(raw) > 98 {
+		abi.OffFuncBCAOTSpecBudget = raw[98]
 	}
 
 	if err := abi.Validate(); err != nil {
@@ -616,6 +622,10 @@ const (
 	rtIteratorClose
 	rtIteratorCall
 
+	// Speculative Tier 1.5 recompilation & deopt.
+	rtSpeculate
+	rtDeopt
+
 	rtImportCount
 )
 
@@ -627,6 +637,7 @@ type rtFuncSpec struct {
 
 var (
 	sigVoidI     = FuncSig{Params: []ValType{I32}}
+	sigVoidII    = FuncSig{Params: []ValType{I32, I32}}
 	sigVoidL     = FuncSig{Params: []ValType{I64}}
 	sigVoidIL    = FuncSig{Params: []ValType{I32, I64}}
 	sigVoidILL   = FuncSig{Params: []ValType{I32, I64, I64}}
@@ -747,6 +758,8 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtIteratorGetValueDone: {name: "qjs_rt_iterator_get_value_done", sig: sigValILI},
 	rtIteratorClose:        {name: "qjs_rt_iterator_close", sig: sigIntILI},
 	rtIteratorCall:         {name: "qjs_rt_iterator_call", sig: sigValILLII},
+	rtSpeculate:            {name: "qjs_rt_speculate", sig: sigVoidII},
+	rtDeopt:                {name: "qjs_rt_deopt", sig: sigVoidIL},
 }
 
 var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {

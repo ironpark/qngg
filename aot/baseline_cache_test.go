@@ -249,6 +249,7 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 	mutate("DisableStackCheck", func(p *baselineKeyParams) { p.opt.DisableStackCheck = true })
 	mutate("EnableArrayFastPath", func(p *baselineKeyParams) { p.opt.EnableArrayFastPath = false })
 	mutate("EnableICFastPath", func(p *baselineKeyParams) { p.opt.EnableICFastPath = false })
+	mutate("EnableSpeculate", func(p *baselineKeyParams) { p.opt.EnableSpeculate = true })
 	mutate("SkipPreorder", func(p *baselineKeyParams) { p.opt.SkipPreorder = map[int]bool{1: true} })
 	mutate("limits", func(p *baselineKeyParams) { p.limits.MaxFunctions = 10 })
 	mutate("bcBytes", func(p *baselineKeyParams) { p.bcBytes = []byte{1, 2, 3, 5} })

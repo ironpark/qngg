@@ -129,16 +129,16 @@ func (s *typeState) joinFrom(other *typeState) bool {
 //     locals to repI32, repF64, or repNonRC.
 //  2. Finalize per-block and per-instruction stack types consistent with varRep
 //     so loop headers never oscillate between i32 and f64 representations.
-func analyzeFuncTypes(cfg *funcCFG, locVarRef map[int]int) *funcTypeInfo {
+func analyzeFuncTypes(cfg *funcCFG, locVarRef map[int]int, specFieldType []valType) *funcTypeInfo {
 	fn := cfg.fn
 	varCount := fn.VarCount
 
 	// Pass 1: discover local write/read types and promote varRep.
-	p1 := runTypeDataflow(cfg, locVarRef, nil)
+	p1 := runTypeDataflow(cfg, locVarRef, nil, specFieldType)
 	varRep := chooseLocalReps(cfg, locVarRef, p1)
 
 	// Pass 2: compute finalized stack and local types using chosen varRep.
-	p2 := runTypeDataflow(cfg, locVarRef, varRep)
+	p2 := runTypeDataflow(cfg, locVarRef, varRep, specFieldType)
 
 	info := &funcTypeInfo{
 		varRep:      varRep,
@@ -170,7 +170,7 @@ func analyzeFuncTypes(cfg *funcCFG, locVarRef map[int]int) *funcTypeInfo {
 				info.instVarIn[i] = cur.vars[idx]
 			}
 
-			stepTypeInst(fn, ci, &cur, locVarRef, varRep, nil)
+			stepTypeInst(fn, i, ci, &cur, locVarRef, varRep, nil, specFieldType)
 			info.instOut[i] = slices.Clone(cur.stack[:ci.afterDepth])
 			markSlotNeeds(info, info.instOut[i])
 		}
@@ -218,7 +218,12 @@ func newLocalObservations(varCount int) *localObservations {
 	}
 }
 
-func runTypeDataflow(cfg *funcCFG, locVarRef map[int]int, varRep []localRep) dataflowResult {
+func runTypeDataflow(
+	cfg *funcCFG,
+	locVarRef map[int]int,
+	varRep []localRep,
+	specFieldType []valType,
+) dataflowResult {
 	fn := cfg.fn
 	entry := make([]*typeState, len(cfg.blocks))
 
@@ -254,11 +259,11 @@ func runTypeDataflow(cfg *funcCFG, locVarRef map[int]int, varRep []localRep) dat
 		work = work[1:]
 		inQueue[bIdx] = false
 
-		processTypeBlock(cfg, bIdx, entry[bIdx], locVarRef, varRep, obs, propagate)
+		processTypeBlock(cfg, bIdx, entry[bIdx], locVarRef, varRep, obs, specFieldType, propagate)
 	}
 
 	if obs != nil {
-		obs = collectConvergedObs(cfg, locVarRef, entry)
+		obs = collectConvergedObs(cfg, locVarRef, entry, specFieldType)
 	}
 
 	return dataflowResult{entry: entry, obs: obs}
@@ -286,6 +291,7 @@ func processTypeBlock(
 	locVarRef map[int]int,
 	varRep []localRep,
 	obs *localObservations,
+	specFieldType []valType,
 	propagate func(target int, vars, stack []valType),
 ) {
 	b := cfg.blocks[bIdx]
@@ -312,7 +318,7 @@ func processTypeBlock(
 			propagateCatch(ci.catches, cur.vars, cur.stack)
 		}
 
-		stepTypeInst(cfg.fn, ci, &cur, locVarRef, varRep, obs)
+		stepTypeInst(cfg.fn, i, ci, &cur, locVarRef, varRep, obs, specFieldType)
 	}
 
 	if b.end == b.start {
@@ -329,7 +335,12 @@ func processTypeBlock(
 	}
 }
 
-func collectConvergedObs(cfg *funcCFG, locVarRef map[int]int, entry []*typeState) *localObservations {
+func collectConvergedObs(
+	cfg *funcCFG,
+	locVarRef map[int]int,
+	entry []*typeState,
+	specFieldType []valType,
+) *localObservations {
 	fn := cfg.fn
 	obs := newLocalObservations(fn.VarCount)
 
@@ -344,7 +355,7 @@ func collectConvergedObs(cfg *funcCFG, locVarRef map[int]int, entry []*typeState
 		for i := b.start; i < b.end; i++ {
 			ci := &cfg.insts[i]
 			markArrayKeyLocal(cfg, b, i, obs)
-			stepTypeInst(fn, ci, &cur, locVarRef, nil, obs)
+			stepTypeInst(fn, i, ci, &cur, locVarRef, nil, obs, specFieldType)
 		}
 	}
 
@@ -455,11 +466,13 @@ func localOpIndex(in qjsbc.Inst) int {
 // stepTypeInst advances abstract type state cur across ci.
 func stepTypeInst(
 	fn *qjsbc.Func,
+	instIdx int,
 	ci *cfgInst,
 	cur *typeState,
 	locVarRef map[int]int,
 	varRep []localRep,
 	obs *localObservations,
+	specFieldType []valType,
 ) {
 	in := ci.inst
 	d := ci.depth
@@ -515,6 +528,10 @@ func stepTypeInst(
 	default:
 		for s := base; s < ci.afterDepth; s++ {
 			cur.stack[s] = vtAny
+		}
+
+		if in.Op == qjsbc.OpGetField && instIdx < len(specFieldType) && specFieldType[instIdx] != vtBot {
+			cur.stack[base] = specFieldType[instIdx]
 		}
 	}
 

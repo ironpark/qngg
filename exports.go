@@ -111,6 +111,8 @@ const (
 	xEvalLoaded
 	xSetTierUpThreshold
 	xGetTierUpThreshold
+	xSetSpeculateThreshold
+	xGetSpeculateThreshold
 
 	numExports
 )
@@ -216,6 +218,8 @@ var exportNames = [numExports]string{
 	xEvalLoaded:            "QJS_EvalLoaded",
 	xSetTierUpThreshold:    "QJS_SetTierUpThreshold",
 	xGetTierUpThreshold:    "QJS_GetTierUpThreshold",
+	xSetSpeculateThreshold: "QJS_SetSpeculateThreshold",
+	xGetSpeculateThreshold: "QJS_GetSpeculateThreshold",
 }
 
 func (x export) String() string { return exportNames[x] }

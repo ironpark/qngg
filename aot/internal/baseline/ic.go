@@ -81,6 +81,14 @@ func (fc *funcCompiler) emitGetField(ci *cfgInst, keepObj bool, forcedAtom uint3
 		return
 	}
 
+	if !keepObj && fc.specFieldType != nil && fc.curInstIdx < len(fc.specFieldType) {
+		if wantT := fc.specFieldType[fc.curInstIdx]; wantT != vtBot {
+			fc.emitGetFieldSpecUnboxed(ci, fc.spec.Fields[ci.icIndex], wantT)
+
+			return
+		}
+	}
+
 	if fc.icFastEnabled(ci) {
 		fc.emitGetFieldIC(ci, keepObj, forcedAtom)
 

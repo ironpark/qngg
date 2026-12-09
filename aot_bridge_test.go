@@ -26,7 +26,8 @@ func TestAOTBridgeABIOffsets(t *testing.T) {
 
 	assert.Equal(t, uint32(aotbridge.ABIVersion), abi1.Version)
 	assert.Equal(t, uint32(len(abi1.Raw)), abi1.FieldCount)
-	assert.GreaterOrEqual(t, abi1.FieldCount, uint32(98))
+	assert.GreaterOrEqual(t, abi1.FieldCount, uint32(99))
+	assert.NotZero(t, abi1.BytecodeAOTSpecBudget)
 	assert.NotZero(t, abi1.Hash)
 	assert.Equal(t, aotbridge.ComputeABIHash(abi1.Raw), abi1.Hash)
 	assert.NotZero(t, abi1.RuntimeCurStackFrame)

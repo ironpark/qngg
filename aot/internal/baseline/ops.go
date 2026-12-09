@@ -1164,7 +1164,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 			}
 		}
 
-		fc.emitCallHelper(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
+		fc.emitCallOrInline(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
 
 		if in.Op == qjsbc.OpTailCall {
 			fc.c.localGet(fc.tmpRes)
@@ -1195,7 +1195,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 			}
 		}
 
-		fc.emitCallHelper(s[base+1], s[base], true, argc, base+2, s[base+2:d], base, ci.catches)
+		fc.emitCallOrInline(s[base+1], s[base], true, argc, base+2, s[base+2:d], base, ci.catches)
 
 		if in.Op == qjsbc.OpTailCallMethod {
 			fc.c.localGet(fc.tmpRes)
@@ -1266,6 +1266,23 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		fc.c.localSet(s[base])
 		fc.emitCheckException(fc.tmpRes, base, ci.catches)
 	}
+}
+
+func (fc *funcCompiler) emitCallOrInline(
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc, argStackBase int,
+	argSlots []uint32,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	if prep, ok := fc.specInlines[fc.curInstIdx]; ok {
+		fc.emitGuardedInlineCall(prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
+
+		return
+	}
+
+	fc.emitCallHelper(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
 }
 
 func (fc *funcCompiler) emitCallHelper(

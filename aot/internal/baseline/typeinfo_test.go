@@ -36,7 +36,7 @@ func analyzeNamedFunc(t *testing.T, rt *qngg.Runtime, src, funcName string) (*qj
 			}
 		}
 
-		return file, fn, analyzeFuncTypes(cfg, locVarRef)
+		return file, fn, analyzeFuncTypes(cfg, locVarRef, nil)
 	}
 
 	t.Fatalf("function %q not found in bytecode", funcName)

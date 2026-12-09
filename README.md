@@ -33,7 +33,7 @@ QNGG is a cgo-free, sandboxed JavaScript runtime for Go built on [QuickJS-NG](ht
 - **No cgo**: Wasmtime is loaded at runtime through [purego](https://github.com/ebitengine/purego) via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go), so builds work with `CGO_ENABLED=0` and cross-compile without a C toolchain.
 - **Fast startup & snapshots**: a new runtime starts in well under a millisecond, `Snapshot.New` clones preloaded JavaScript heaps into isolated runtimes in ~0.20 ms, and `Runtime.Restore` resets an existing runtime in place in **~31 µs** (~32,000 isolated resets/sec).
 - **2-tier pure-Go AOT compilation (`aot` package)**:
-  - **Tier 1 (Baseline + Unboxed Locals + 4-Way Shape/Global IC + Direct Calls)**: `aot.EvalBaseline*` and automatic hot-function tier-up (`aot.EnableTierUp`) compile arbitrary dynamic JS (objects, arrays, TypedArrays, closures, classes, `try`/`catch`) into Core WebAssembly sharing `qjs.wasm`'s linear memory and `__indirect_function_table` (local `i32`/`f64` unboxing, direct AOT→AOT `call_indirect`, zero Go crossings), beating QuickJS-NG on all 8 Octane 2.0 suites (**1.55×** geomean vs. QuickJS-NG, **4.85×** geomean vs. `goja`).
+  - **Tier 1 / 1.5 (Baseline + Unboxed Locals + 4-Way Shape/Global IC + Direct Calls + Speculative Guarded Inlining)**: `aot.EvalBaseline*` and automatic hot-function tier-up (`aot.EnableTierUp`) compile arbitrary dynamic JS (objects, arrays, TypedArrays, closures, classes, `try`/`catch`) into Core WebAssembly sharing `qjs.wasm`'s linear memory and `__indirect_function_table` (local `i32`/`f64` unboxing, direct AOT→AOT `call_indirect`, feedback-guided guarded small-method inlining & speculative numeric property unboxing, zero Go crossings), beating QuickJS-NG on all 8 Octane 2.0 suites (**1.72×** geomean vs. QuickJS-NG, **5.24×** geomean vs. `goja`).
   - **Tier 2 (Unboxed Numeric / `Float64Array`)**: `aot.Compile` / `aot.Load` compiles numeric and `Float64Array` kernels to unboxed Wasm bit-identical to QuickJS (**15×–71× faster** on bundled compute benchmarks; **34×** faster on zero-copy 10k `Float64Array` kernels via `BindConfig{SharedMemory: true}` at ~26 ns/call). Both tiers run with `CGO_ENABLED=0`, require no external toolchain, and support persistent native-code caching (`Cache` / `CacheDir`).
 
 QNGG fits plugin systems, user-defined rules and formulas, templating, and running untrusted code.
@@ -124,25 +124,25 @@ Notes on `QNGG (aot)`:
 
 #### Octane 2.0 (Core 8, Dynamic JS)
 
-For general dynamic JavaScript (objects, closures, GC, RegExp, dynamic dispatch), `BenchmarkOctane` runs the unmodified [Octane 2.0](https://github.com/chromium/octane) core 8 suites comparing QuickJS-NG (`qngg`), Tier 1 shared-memory Baseline AOT with local `i32`/`f64` unboxing + direct AOT→AOT calls + 4-way Shape/Global IC (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` (Apple M5 Ultra, `-benchtime=500ms -count=3` medians):
+For general dynamic JavaScript (objects, closures, GC, RegExp, dynamic dispatch), `BenchmarkOctane` runs the unmodified [Octane 2.0](https://github.com/chromium/octane) core 8 suites comparing QuickJS-NG (`qngg`), Tier 1/1.5 shared-memory Baseline AOT with local `i32`/`f64` unboxing + direct AOT→AOT calls + 4-way Shape/Global IC + feedback-guided guarded small-method inlining & speculative numeric unboxing (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` (Apple M5 Ultra, `-benchtime=500ms -count=3` medians):
 
 | Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.67 ms | **997 µs** | 7.11 ms | **52.2 µs** | **2.68×** | **7.1×** |
-| `DeltaBlue` | 4.74 ms | **2.92 ms** | 10.9 ms | **29.8 µs** | **1.62×** | **3.7×** |
-| `Crypto` | 77.7 ms | **45.8 ms** | 390 ms | **1.03 ms** | **1.70×** | **8.5×** |
-| `RayTrace` | 29.6 ms | **24.3 ms** | 122 ms | **296 µs** | **1.22×** | **5.0×** |
-| `EarleyBoyer` | 83.6 ms | **61.5 ms** | 223 ms | **1.69 ms** | **1.36×** | **3.6×** |
-| `RegExp` | 138 ms | **133 ms** | 195 ms | **3.66 ms** | **1.04×** | **1.5×** |
-| `Splay` | 1.44 ms | **1.13 ms** | 3.58 ms | **115 µs** | **1.27×** | **3.2×** |
-| `NavierStokes` | 38.3 ms | **18.4 ms** | 293 ms | **1.89 ms** | **2.08×** | **16.0×** |
+| `Richards` | 2.67 ms | **690 µs** | 7.11 ms | **52.2 µs** | **3.87×** | **10.3×** |
+| `DeltaBlue` | 4.85 ms | **1.66 ms** | 10.9 ms | **29.8 µs** | **2.92×** | **6.6×** |
+| `Crypto` | 78.1 ms | **45.4 ms** | 390 ms | **1.03 ms** | **1.72×** | **8.6×** |
+| `RayTrace` | 31.4 ms | **27.0 ms** | 122 ms | **296 µs** | **1.17×** | **4.5×** |
+| `EarleyBoyer` | 85.2 ms | **67.1 ms** | 223 ms | **1.69 ms** | **1.27×** | **3.3×** |
+| `RegExp` | 143 ms | **134 ms** | 195 ms | **3.66 ms** | **1.06×** | **1.5×** |
+| `Splay` | 1.55 ms | **1.26 ms** | 3.58 ms | **115 µs** | **1.23×** | **2.8×** |
+| `NavierStokes` | 37.2 ms | **18.6 ms** | 293 ms | **1.89 ms** | **2.01×** | **15.8×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.55× faster than QuickJS-NG and 4.85× faster than `goja`** (interpreter-only QNGG is 3.12× faster than `goja`).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.72× faster than QuickJS-NG and 5.24× faster than `goja`** (interpreter-only QNGG is 3.05× faster than `goja`).
 
 Trade-offs:
 - **v8go**: JIT-compiled and by far the fastest for general dynamic JavaScript (Octane 2.0) and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with high Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~3.1× slower than QNGG (~4.9× slower than QNGG `aot` Baseline) on Octane 2.0 and allocates on the Go heap (no per-script memory limit).
-- **QNGG**: runs general JavaScript ~3.1× faster than goja interpreted — and **~4.9× faster** with shared-memory **`aot` Baseline + Unboxed Locals + Direct Calls + 4-Way Shape/Global IC** — without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For numeric and `Float64Array` kernels, Tier 2 **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`), and `BindConfig{SharedMemory: true, TrustedBindings: true}` cuts JS→AOT call overhead from ~521–1,557 ns to **26–28 ns/call** with zero-copy `Float64Array` access (**33×** faster than QuickJS on 10k-element kernels). One call across the Go↔Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
+- **goja**: pure Go with near-zero startup and interop overhead, but interprets JavaScript ~3.1× slower than QNGG (~5.2× slower than QNGG `aot` Baseline) on Octane 2.0 and allocates on the Go heap (no per-script memory limit).
+- **QNGG**: runs general JavaScript ~3.1× faster than goja interpreted — and **~5.2× faster** with shared-memory **`aot` Baseline + Unboxed Locals + Direct Calls + 4-Way Shape/Global IC + Speculative Guarded Inlining** — without cgo, with per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. For numeric and `Float64Array` kernels, Tier 2 **`aot`** matches or beats V8 without cgo (`Factorial`, `Fib30`, and `Sieve100k` with `DisableInterruption`), and `BindConfig{SharedMemory: true, TrustedBindings: true}` cuts JS→AOT call overhead from ~521–1,557 ns to **26–28 ns/call** with zero-copy `Float64Array` access (**33×** faster than QuickJS on 10k-element kernels). One call across the Go↔Wasm boundary costs ~100 ns (`BenchmarkBoundaryCall`), so QNGG serializes entire objects and arrays in a single boundary call rather than per property.
 
 **Cold start & disk caching**: the first runtime in a process compiles `qjs.wasm` to native code (~0.9 s on the machine above); subsequent runtimes reuse it in memory. Setting `Config.CacheDir` caches the compiled module on disk, reducing first-runtime startup in subsequent processes to ~0.6 ms. See [benchmarks/README.md](benchmarks/README.md) for reproduction commands and methodology (`v8go` requires cgo and clang 21+).
 

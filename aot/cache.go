@@ -289,6 +289,10 @@ func baselineCacheKey(p *baselineKeyParams) CacheKey {
 		flags[1] |= 1 << 3
 	}
 
+	if p.opt.EnableSpeculate {
+		flags[1] |= 1 << 4
+	}
+
 	h.Write(flags[:])
 
 	if len(p.opt.SkipPreorder) > 0 {

@@ -31,6 +31,15 @@ type TieredConfig struct {
 	// compiled baseline Wasm code.
 	DisableStackCheck bool
 
+	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
+	// speculative recompilation after hot functions warm up their ICs.
+	DisableSpeculate bool
+
+	// SpeculateThreshold is the per-function Tier 1 call budget before
+	// triggering Tier 1.5 speculative recompilation. Zero selects
+	// DefaultSpeculateThreshold unless DisableSpeculate is true.
+	SpeculateThreshold uint32
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -66,6 +75,15 @@ type TieredStats struct {
 	// CacheHits is the number of hot-function tier-up compilations satisfied
 	// from Cache or CacheDir without running bytecode decode or Cranelift.
 	CacheHits int
+	// SpeculatedFunctions is the number of hot Tier 1 functions upgraded to
+	// Tier 1.5 speculative code using live IC feedback.
+	SpeculatedFunctions int
+	// InlinedCallSites is the total number of guarded small-method call sites
+	// inlined across speculated functions.
+	InlinedCallSites int
+	// SpecUnboxedFields is the total number of pure-prefix numeric property
+	// loads speculatively unboxed across speculated functions.
+	SpecUnboxedFields int
 }
 
 // TieredController manages automatic hot-function Baseline AOT tier-up on a
@@ -91,7 +109,9 @@ type TieredController struct {
 	abi           baseline.ABI
 	engineProfile string
 	enableIC      bool
+	enableSpec    bool
 	disableInts   bool
+	specMgr       *specManager
 	gen           uint64
 	mods          []*wasmtime.Module
 	slots         []uint32
@@ -155,10 +175,23 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		abi:           abi,
 		engineProfile: host.Loader().EngineProfile(),
 		enableIC:      canEnableBaselineIC(abiOffsets),
+		enableSpec:    !c.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets),
 		disableInts:   c.DisableInterrupts || host.Loader().DisableInterruption(),
 	}
 
+	if ctrl.enableSpec {
+		if mgr, serr := getOrCreateSpecManager(host, abi, c.SpeculateThreshold); serr == nil {
+			ctrl.specMgr = mgr
+		} else {
+			ctrl.enableSpec = false
+		}
+	}
+
 	if err := host.Loader().SetTierUp(threshold, ctrl.handleTierUp); err != nil {
+		if ctrl.specMgr != nil {
+			ctrl.specMgr.unregisterOwner(ctrl)
+		}
+
 		return nil, fmt.Errorf("aot: enable tier-up: %w", err)
 	}
 
@@ -186,6 +219,11 @@ func (c *TieredController) Close() error {
 
 	c.closed = true
 
+	if c.specMgr != nil {
+		c.specMgr.unregisterOwner(c)
+		c.specMgr = nil
+	}
+
 	if c.host != nil && c.host.Table().Generation() == c.gen {
 		_ = c.host.Loader().SetTierUp(0, nil)
 
@@ -204,6 +242,17 @@ func (c *TieredController) Close() error {
 
 	return nil
 }
+
+func (c *TieredController) addSpecArtifact(mod *wasmtime.Module, slot uint32, gen uint64, inlined, unboxed int) {
+	c.mods = append(c.mods, mod)
+	c.slots = append(c.slots, slot)
+	c.gen = gen
+	c.stats.SpeculatedFunctions++
+	c.stats.InlinedCallSites += inlined
+	c.stats.SpecUnboxedFields += unboxed
+}
+
+func (c *TieredController) isClosed() bool { return c == nil || c.closed }
 
 // handleTierUp runs synchronously inside env.jsHostTierUp without re-entering
 // qjs.wasm. All errors fall back cleanly to QuickJS's bytecode interpreter.
@@ -231,6 +280,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		DisableStackCheck:   c.cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
 		EnableICFastPath:    c.enableIC,
+		EnableSpeculate:     c.enableSpec,
 		SkipPreorder:        skipPreorder,
 	}
 
@@ -300,6 +350,10 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 	c.mods = append(c.mods, mod)
 	c.slots = append(c.slots, slots...)
 	c.gen = gen
+
+	if c.specMgr != nil {
+		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots)
+	}
 
 	outSlots := make([]uint32, len(existingSlots))
 	outIC := make([]uint32, len(existingSlots))

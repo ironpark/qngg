@@ -30,6 +30,9 @@ type Options struct {
 	EnableArrayFastPath bool
 	// EnableICFastPath enables Phase 3 inline property IC guards.
 	EnableICFastPath bool
+	// EnableSpeculate emits the Tier 1 prologue budget countdown that triggers
+	// automatic Tier 1.5 speculative recompilation once IC feedback warms up.
+	EnableSpeculate bool
 	// SkipPreorder, if non-nil, omits the listed preorder function indices from
 	// compilation (used by automatic tier-up to skip already-bound children).
 	SkipPreorder map[int]bool
@@ -174,6 +177,7 @@ type ctrlKind uint8
 
 const (
 	ctrlReturn ctrlKind = iota + 1
+	ctrlDeopt
 	ctrlUnwind
 	ctrlDispatchLoop
 	ctrlBlock
@@ -236,6 +240,14 @@ type funcCompiler struct {
 	activeUnaryBorrow borrowedUnaryInfo
 	activeBinBorrow   borrowedBinaryInfo
 
+	// Speculative Tier 1.5 feedback & guarded inlining state (nil in Tier 1).
+	spec             *SpecFeedback
+	specFieldType    []valType
+	hasSpecDeopt     bool
+	specInlines      map[int]*preparedInline
+	skipInlineLookup map[int]bool
+	inlinePool       inlineLocalPool
+
 	// Control and epilogue locals.
 	retVal   uint32
 	errDepth uint32
@@ -259,6 +271,19 @@ type funcCompiler struct {
 }
 
 func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportName string) (wasmFunc, error) {
+	wf, _, err := compileFuncSpec(mod, cfg, abi, opt, exportName, nil)
+
+	return wf, err
+}
+
+func compileFuncSpec(
+	mod *wasmModule,
+	cfg *funcCFG,
+	abi *ABI,
+	opt Options,
+	exportName string,
+	spec *SpecFeedback,
+) (wasmFunc, specCompileMetrics, error) {
 	fc := &funcCompiler{
 		mod:       mod,
 		cfg:       cfg,
@@ -268,13 +293,28 @@ func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportNam
 		c:         &wasmCode{},
 		argVarRef: make(map[int]int),
 		locVarRef: make(map[int]int),
+		spec:      spec,
+	}
+
+	var metrics specCompileMetrics
+
+	if spec != nil {
+		pureBefore := analyzePurePrefix(cfg)
+		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
+		fc.hasSpecDeopt = metrics.specUnboxedFields > 0
+		fc.specInlines, fc.skipInlineLookup = prepareSpecInlines(cfg, spec)
+		metrics.inlinedSites = len(fc.specInlines)
+		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
+		metrics.specMonoSites = len(spec.Fields)
 	}
 
 	fc.analyzePrologueNeeds()
 	fc.assignLocals()
 
 	if len(fc.locals)+int(numParams) > maxBaselineLocals {
-		return wasmFunc{}, fmt.Errorf("allocated %d locals exceeding %d", len(fc.locals)+int(numParams), maxBaselineLocals)
+		return wasmFunc{}, specCompileMetrics{}, fmt.Errorf(
+			"allocated %d locals exceeding %d", len(fc.locals)+int(numParams), maxBaselineLocals,
+		)
 	}
 
 	fc.emitPrologue()
@@ -284,7 +324,7 @@ func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportNam
 		name:   exportName,
 		locals: fc.locals,
 		body:   fc.c,
-	}, nil
+	}, metrics, nil
 }
 
 func (fc *funcCompiler) allocLocal(typ byte) uint32 {
@@ -311,7 +351,8 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		}
 	}
 
-	fc.types = analyzeFuncTypes(fc.cfg, fc.locVarRef)
+	fc.types = analyzeFuncTypes(fc.cfg, fc.locVarRef, fc.specFieldType)
+	fc.analyzeSpecPrologueNeeds()
 
 	if len(fn.ClosureVars) > 0 {
 		fc.needOuterVRs = true
@@ -342,6 +383,16 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		}
 
 		fc.scanInstPrologueNeeds(ci)
+	}
+}
+
+func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
+	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate() {
+		fc.needBytecode = true
+	}
+
+	if len(fc.specInlines) > 0 {
+		fc.needRT = true
 	}
 }
 
@@ -483,6 +534,10 @@ func (fc *funcCompiler) assignLocals() {
 	fc.rcCnt = fc.allocLocal(tI32)
 	fc.tmpF0 = fc.allocLocal(tF64)
 	fc.tmpF1 = fc.allocLocal(tF64)
+
+	if len(fc.specInlines) > 0 {
+		fc.ensureInlinePool()
+	}
 }
 
 func (fc *funcCompiler) emitPrologue() {
@@ -557,6 +612,8 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
 		fc.c.localSet(fc.fnStackFrame)
 	}
+
+	fc.emitSpecBudgetCheck()
 
 	// Initialize owned non-captured vars and args to JS_UNDEFINED first so that any
 	// early OOM while allocating captured JSVarRefs can safely free them.
@@ -642,6 +699,11 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.c.block(tVoid)
 	fc.pushFrame(ctrlReturn, -1)
 
+	if fc.hasSpecDeopt {
+		fc.c.block(tVoid)
+		fc.pushFrame(ctrlDeopt, -1)
+	}
+
 	fc.c.block(tVoid)
 	fc.pushFrame(ctrlUnwind, -1)
 
@@ -665,6 +727,20 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.emitFreeVarsAndArgs()
 	fc.c.u64Const(JSException)
 	fc.c.op(opReturn)
+
+	if fc.hasSpecDeopt {
+		fc.popFrame()
+		fc.c.end() // $deopt_fn
+
+		fc.mod.useRT(rtDeopt)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(paramFuncObj)
+		fc.c.callRT(rtDeopt)
+		fc.emitStackWaterfall()
+		fc.emitFreeVarsAndArgs()
+		fc.c.u64Const(JSUninitialized)
+		fc.c.op(opReturn)
+	}
 
 	fc.popFrame()
 	fc.c.end() // $return_epilogue
@@ -854,10 +930,10 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			}
 		}
 
-		if plan.skipPush[i] {
+		if plan.skipPush[i] || fc.skipInlineLookup[i] {
 			// Leave non-RC JSUndefined in stackSlot[depth] so any intermediate
 			// exception unwind is a safe no-op while the target op borrows
-			// the non-captured local/arg/this directly.
+			// the non-captured local/arg/this or defers lookup to bailout.
 			fc.c.u64Const(JSUndefined)
 			fc.c.localSet(fc.stackSlot[ci.depth])
 
@@ -1377,6 +1453,22 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	fc.c.op(opI32LeS)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
+
+	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate() {
+		// Hot loop inside a Tier 1 function: accelerate speculation budget to 1
+		// on the cold interrupt poll path so the very next call upgrades to Tier 1.5
+		// with warmed-up IC feedback (zero cycles added to the loop fast path).
+		fc.c.localGet(fc.fnBytecode)
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCAOTSpecBudget)
+		fc.c.i32Const(1)
+		fc.c.op(opI32GtU)
+		fc.c.ifOpen(tVoid)
+		fc.c.localGet(fc.fnBytecode)
+		fc.c.i32Const(1)
+		fc.c.mem(opI32Store, 2, fc.abi.OffFuncBCAOTSpecBudget)
+		fc.c.end()
+	}
+
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
 	fc.c.callRT(rtPollInterrupt)

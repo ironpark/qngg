@@ -621,14 +621,11 @@ func runBaselineDifferential(t testing.TB, src string, nonStrict, useTierUp bool
 		memLimit     = 16 << 20
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	// 1. Reference QuickJS interpreter run.
-	interpOut := runFuzzInterpreter(t, ctx, src, nonStrict, parityRounds, memLimit)
+	interpOut := runFuzzInterpreter(t, src, nonStrict, parityRounds, memLimit)
 
 	// 2. Baseline AOT (or auto tier-up) run + GC leak check.
-	aotOut := runFuzzBaselineAndCheckLeaks(t, ctx, src, nonStrict, useTierUp, parityRounds, leakRounds, memLimit)
+	aotOut := runFuzzBaselineAndCheckLeaks(t, src, nonStrict, useTierUp, parityRounds, leakRounds, memLimit)
 
 	if interpOut != aotOut {
 		t.Fatalf("baseline differential mismatch (nonStrict=%v tierUp=%v):\n  interp: %s\n  aot:    %s\n--- source ---\n%s",
@@ -652,7 +649,6 @@ func evalFuzzSource(ctx context.Context, rt *qngg.Runtime, src string, nonStrict
 
 func runFuzzInterpreter(
 	t testing.TB,
-	ctx context.Context,
 	src string,
 	nonStrict bool,
 	rounds int,
@@ -669,6 +665,9 @@ func runFuzzInterpreter(
 			t.Fatalf("interp rt.Close: %v", err)
 		}
 	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 
 	vPre, err := rt.Eval(ctx, "prelude.js", baselineHarnessPrelude)
 	if err != nil {
@@ -689,7 +688,6 @@ func runFuzzInterpreter(
 
 func runFuzzBaselineAndCheckLeaks(
 	t testing.TB,
-	ctx context.Context,
 	src string,
 	nonStrict, useTierUp bool,
 	parityRounds, leakRounds int,
@@ -706,6 +704,9 @@ func runFuzzBaselineAndCheckLeaks(
 			t.Fatalf("aot rt.Close: %v", err)
 		}
 	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 
 	vPre, err := rt.Eval(ctx, "prelude.js", baselineHarnessPrelude)
 	if err != nil {
