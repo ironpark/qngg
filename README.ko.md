@@ -1,4 +1,4 @@
-# QNGG - QuickJS-NG와 Wasmtime 기반 Go용 JavaScript 런타임
+# QNGG — Go용 샌드박스 JavaScript 런타임 (QuickJS-NG + Wasmtime)
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/ironpark/qngg#section-readme" target="_blank" rel="noopener">
@@ -19,35 +19,28 @@
   <a href="README.md">English</a> | <strong>한국어</strong>
 </p>
 
-QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(v0.18.0 이후 master)와 [Wasmtime](https://wasmtime.dev/)을 기반으로 만든 cgo 없는(cgo-free) 샌드박스 JavaScript 런타임입니다. 격리된 WebAssembly 인스턴스 안에서 최신 ES2023 JavaScript(및 선택적 TypeScript)를 실행하며, 1ms 미만의 빠른 시작 속도, `context.Context` 기반 실행 중단, 풍부한 Go–JS 상호운용을 제공합니다.
+QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https://wasmtime.dev/) 기반의 cgo 없는(cgo-free) WebAssembly 샌드박스 ES2023 JavaScript(및 선택적 TypeScript) 런타임입니다. 1ms 미만의 빠른 기동, `~31 µs` 스냅샷 격리 리셋, `context.Context` 기반 강제 중단, 순수 Go AOT 컴파일을 간결한 Go API로 제공합니다.
 
-> `fastschema/qjs`에서 마이그레이션 중이신가요? 주요 차이점과 마이그레이션 가이드는 [FORK.md](FORK.md)(영문)를 참고하세요.
+> `fastschema/qjs`에서 마이그레이션 중이신가요? [FORK.md](FORK.md)(영문)를 참고하세요.
 
-## 주요 특징
+## 왜 QNGG인가요?
 
-- **ES2023 JavaScript**: QuickJS-NG를 통해 ES 모듈, `async`/`await`, 최상위 `await`(top-level await)을 지원합니다.
-- **통합 CJS/ESM 모듈 레지스트리**: 선택 패키지 `registry`는 `goja_nodejs/require`에서 영감을 받은 동시성 안전 `Registry`(`io/fs.FS`, 커스텀 로더, 네이티브 Go 모듈, Node 스타일 경로 해석 및 `package.json` `exports`, CommonJS `require()` + 네이티브 ESM `import` 통합 상호운용)를 제공합니다.
-- **선택적 TypeScript 지원**: `typescript` 패키지를 통해 TypeScript 7의 Go 포트로 `.ts`/`.mts` 파일과 import를 자동 컴파일합니다.
-- **기본 샌드박스 격리**: 각 런타임은 독립된 WebAssembly 인스턴스에서 실행되며, 명시적으로 허용하지 않는 한 파일시스템·환경 변수·네트워크 접근이 차단되고 출력도 버려집니다.
-- **중단 가능한 실행**: `context.Context` 취소나 데드라인으로 `for (;;) {}` 같은 무한 루프를 포함해 폭주하는 스크립트를 즉시 중단할 수 있습니다.
-- **Go–JS 상호운용**: 구조체, 맵, 슬라이스, 함수, 채널을 양방향으로 변환하거나, `ProxyValue`로 Go 값을 복사 없이 참조 전달할 수 있습니다.
-- **No cgo**: [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)와 [purego](https://github.com/ebitengine/purego)를 통해 런타임에 Wasmtime을 로드하므로 `CGO_ENABLED=0` 빌드와 C 툴체인 없는 크로스 컴파일을 지원합니다.
-- **빠른 기동 속도 및 스냅샷**: 새 런타임 생성이 1ms 미만이며, `Snapshot.New`로 사전 로드된 JS 힙을 ~0.20ms 만에 격리 복원하거나 `Runtime.Restore`로 기존 런타임을 **~31µs** 만에 제자리 리셋(초당 ~32,000회)할 수 있습니다.
-- **순수 Go AOT & RegExp JIT (`aot` 패키지)**: 일반 동적 JS(Tier 1/1.5 + RegExp Wasm JIT, Octane 2.0 기준 `goja` 대비 **9.1배**)와 수치·TypedArray 커널(Tier 2 + Wasm SIMD128, QuickJS와 비트 일치)을 `CGO_ENABLED=0` 환경에서 Wasmtime 네이티브 코드로 컴파일하고 디스크 캐싱을 지원합니다.
+| 항목 | **QNGG** | [v8go](https://github.com/tommie/v8go) | [goja](https://github.com/dop251/goja) |
+| --- | :---: | :---: | :---: |
+| `CGO_ENABLED=0` & 크로스 컴파일 | ✅ | ❌ (cgo + V8 바이너리) | ✅ |
+| ES2023, ESM, `async`/`await`, TLA | ✅ | ✅ | ES5.1 / 일부 ES6 |
+| 통합 CJS + ESM 레지스트리 & TypeScript | ✅ (`registry`, `typescript`) | 직접 구현 | `goja_nodejs` (CJS) |
+| 런타임별 메모리·스택 상한 | ✅ (Wasm 격리) | ✅ | ❌ |
+| `context.Context`로 `for (;;) {}` 중단 | ✅ | 수동 `Terminate` | 수동 `Interrupt` |
+| 격리 힙 스냅샷 리셋 | ✅ (**~31 µs**) | ❌ | ❌ |
+| 동적 JS 속도 (Octane 2.0) | `goja` 대비 **9.1배** (`aot`) | QNGG `aot` 대비 **~18배** | 1× 기준 |
+| 기동 지연 | ~200 µs (`~31 µs` 복원) | ~1.5 ms | **~2 µs** |
 
-플러그인 시스템, 사용자 정의 규칙·수식 엔진, 템플릿 처리, 신뢰할 수 없는 코드 실행 등에 적합합니다.
-
-| 필요한 것 | 추천 |
-| --- | --- |
-| 신뢰할 수 없거나 테넌트가 여럿인 스크립트, 메모리 제한, 실행 중단, no cgo | **QNGG** |
-| 가장 빠른 범용·동적 JavaScript 연산 (cgo와 V8 바이너리 배포 가능) | [v8go](https://github.com/tommie/v8go) |
-| 신뢰하는 스크립트에서 가장 저렴한 기동과 Go 상호운용 | [goja](https://github.com/dop251/goja) |
-
-측정값은 [성능](#성능) 섹션을 참고하세요.
+**플러그인 시스템, 멀티테넌트 사용자 스크립트, 규칙·수식 엔진, 신뢰할 수 없는 코드 실행**처럼 cgo/V8 배포 부담 없이 최신 JS와 격리 보안을 함께 얻고 싶을 때 적합합니다.
 
 ## 빠른 시작
 
-**Go 1.27** 이상이 필요합니다. Wasmtime 공유 라이브러리가 바이너리에 내장되어 있어 별도 설치가 필요하지 않습니다([Wasmtime 네이티브 라이브러리](#wasmtime-네이티브-라이브러리) 참고).
+**Go 1.27+** 가 필요합니다. Wasmtime은 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)에 내장되어 있어 별도 C 툴체인이나 외부 라이브러리 설치가 필요 없습니다.
 
 ```bash
 go get github.com/ironpark/qngg
@@ -73,7 +66,7 @@ func main() {
 	}
 	defer rt.Close()
 
-	// Go 함수는 JavaScript 함수가 되며, 반환한 Go error는 JS 경계를 넘어도 Cause로 보존됩니다.
+	// Go 함수는 JS 함수가 되며, Go 에러 체인(Cause)은 JS throw/catch를 거쳐도 보존됩니다.
 	errUnknownSKU := errors.New("unknown SKU")
 	prices := map[string]float64{"apple": 1.25, "pear": 2}
 	if err := rt.Set("price", func(sku string) (float64, error) {
@@ -85,7 +78,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// JavaScript를 실행하는 모든 호출은 context를 받으므로, 데드라인이 폭주하는 코드를 멈춥니다.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
@@ -110,720 +102,209 @@ func main() {
 
 ### 트레이드오프
 
-- **QNGG**: cgo 없이 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단·`~31 µs` 스냅샷 리셋과 빠른 JS→Go 호출(`v8go` 대비 `4.6×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#aot-컴파일) 적용 시 **약 9.1배**(QuickJS-NG 대비 **2.89배**) 빠르며, Tier 2 AOT + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다.
-- **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 18배**, `Trig100k`/`FloatMath100k`에서는 **2.6배~3.3배** 빠릅니다. 대신 cgo와 플랫폼별 V8 바이너리가 필요하며 런타임 기동과 Go↔V8 호출 비용이 큽니다.
-- **goja**: 순수 Go로 기동 속도(**2 µs** vs QNGG 200 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 기준 실행이 약 9.1배 느리고 스크립트별 메모리 제한이 없습니다.
+- **QNGG**: cgo 없이 런타임별 Wasm 격리·메모리 상한·`~31 µs` 스냅샷 리셋·빠른 JS→Go 호출(`v8go` 대비 `4.6×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#사전-컴파일-program과-aot) 적용 시 **약 9.1배**(QuickJS-NG 대비 **2.89배**) 빠르며, Tier 2 AOT + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다.
+- **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 18배**, `Trig100k`/`FloatMath100k`에서는 **2.6배~3.3배** 빠르지만, cgo·플랫폼별 V8 바이너리·느린 기동·높은 Go↔V8 호출 비용이 따릅니다.
+- **goja**: 순수 Go로 기동 속도(**2 µs** vs 200 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 실행이 약 9.1배 느리고 스크립트별 메모리 상한이 없습니다.
 
-> 상세 벤치마크 수치(기동 시간, Go↔JS 호출, 값 변환, Octane 2.0 8종 세부표, 연산, Tier 2 SIMD128, 콜드 스타트/`CacheDir`)와 재현 방법은 [benchmarks/README.md](benchmarks/README.md)를 참고하세요.
+> 상세 벤치마크 수치와 재현 방법: [benchmarks/README.md](benchmarks/README.md)
 
-### 최적화 팁
+## 문서 안내
 
-1. **동시 워크로드에는 `Pool`을 사용**해 준비된 런타임을 재사용하세요.
-2. **사전 로드된 JS 라이브러리와 요청별 완전 격리가 함께 필요하면 `Runtime.Snapshot` + `Runtime.Restore` (또는 `WithSnapshotReset()`)을 사용**하세요(리셋당 ~31 µs, 125 KB 번들 재평가 대비 약 117배 빠름).
-3. **자주 실행하는 스크립트는 재사용 가능한 `*Program`으로 사전 컴파일**(`qngg.Compile` / `rt.Run`)하세요.
-4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
-5. **프로세스 재시작 간 재사용을 위해 `qngg.WithCacheDir(dir)`을 설정**하세요.
-6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하세요. 신뢰할 수 없는 코드처럼 오래 걸리는 C 내장 함수 안에서도 데드라인을 지켜야 할 때만 `qngg.WithInterruption(qngg.InterruptStrict)`을 사용하세요.
-7. **2단계 [`aot` 패키지](#aot-컴파일)로 핫 JS를 가속하세요**: 범용 동적 JS에는 `aot.EvalBaseline`(`CacheDir` 설정 시 웜 로드 **21배 가속**) 또는 `aot.EnableTierUp`(콜드 스크립트 컴파일 비용 0)을 사용하고, 수치·`Float64Array` 핫스팟에는 `BindConfig{SharedMemory: true, TrustedBindings: true}`(26–28 ns/호출, 제로카피 `Float64Array`) 또는 Go `Func.CallFloat64` 직접 호출(15배~71배 가속)을 활용하세요.
-
-## 목차
-
-- [핵심 개념](#핵심-개념) — [값과 메모리](#값과-메모리), [에러 처리](#에러-처리), [타임아웃과 취소](#타임아웃과-취소)
-- [Go-JS 상호운용](#go-js-상호운용) — [Go 함수 등록](#go-함수-등록), [Go에서 JavaScript 호출](#go에서-javascript-호출), [타입 변환](#타입-변환), [ProxyValue](#proxyvalue)
-- [비동기와 동시성](#비동기와-동시성) — [비동기 작업](#비동기-작업), [런타임 풀](#런타임-풀)
-- [모듈, TypeScript, 파일시스템](#모듈-typescript-파일시스템) — [ES 모듈](#es-모듈), [모듈 레지스트리 (CJS + ESM)](#모듈-레지스트리-cjs--esm), [TypeScript](#typescript), [가상 파일시스템](#가상-파일시스템)
-- [바이트코드, 스냅샷, AOT](#바이트코드-스냅샷-aot) — [바이트코드 컴파일](#바이트코드-컴파일), [런타임 스냅샷](#런타임-스냅샷), [AOT 컴파일](#aot-컴파일)
-- [설정과 API](#설정과-api)
-- [아키텍처와 보안](#아키텍처와-보안) — [아키텍처](#아키텍처), [보안](#보안), [Wasmtime 네이티브 라이브러리](#wasmtime-네이티브-라이브러리), [바이너리 검증](#바이너리-검증)
-- [소스에서 빌드하기](#소스에서-빌드하기) · [라이선스](#라이선스) · [감사의 말](#감사의-말)
-
-**추가 문서**: [AOT 레퍼런스](docs/aot-reference.ko.md) · [AOT 컴파일러 아키텍처 (영문)](docs/aot.md) · [벤치마크 (영문)](benchmarks/README.md) · [포크 변경점 및 `fastschema/qjs` 마이그레이션 (영문)](FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
+- **아래 목차**: [값과 `Scope`](#값과-scope) · [에러와 실행 중단](#에러와-실행-중단) · [Go↔JS 상호운용](#gojs-상호운용) · [결정적 샌드박스 훅](#결정적-샌드박스-훅) · [비동기, `Pool` & 스냅샷](#비동기-pool-스냅샷) · [모듈, `registry`, TypeScript & FS](#모듈-typescript-파일시스템) · [`Program` & `aot`](#사전-컴파일-program과-aot) · [옵션 레퍼런스](#옵션-레퍼런스) · [아키텍처와 보안](#아키텍처와-보안)
+- **상세 문서**: [AOT 레퍼런스](docs/aot-reference.ko.md) · [AOT 컴파일러 아키텍처 (영문)](docs/aot.md) · [벤치마크 (영문)](benchmarks/README.md) · [소스 빌드 & 바이너리 검증 (영문)](docs/building.md) · [포크 변경점 (`fastschema/qjs`)](FORK.md) · [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)
 
 ---
 
-*아래 코드 예제는 이미 생성된 런타임 `rt`와 컨텍스트 `ctx`가 있고, 감싸는 함수가 에러를 반환한다고 가정합니다.*
+## 값과 `Scope`
 
-## 핵심 개념
-
-### 값과 메모리
-
-JavaScript 값은 Go 힙이 아니라 QuickJS 힙에 존재하므로 Go 가비지 컬렉터가 해제할 수 없습니다. 모든 메서드는 단 하나의 소유권 규칙을 따릅니다:
-
-- **반환받은 모든 `*Value`는 호출자의 소유입니다** — 사용 후 `Free()`를 호출하세요.
-- **메서드에 값을 전달해도 소유권은 넘어가지 않습니다** — 전달한 뒤에도 호출자가 `Free()`해야 합니다.
-- **빌려온(borrowed) 값은 `Free()`가 no-op입니다**: `Runtime.Global()`, 그리고 `Function` 콜백의 인자와 `this`가 이에 해당합니다(콜백 반환 시까지만 유효하며, 더 오래 보관하려면 `Clone()`하세요).
-- **`Function`에서 반환한 값**은 JavaScript로 소유권이 넘어갑니다.
-- **`rt.Close()`**는 남은 모든 값을 해제하며, 이후 런타임이나 그 값에 접근하면 `ErrRuntimeClosed`로 실패합니다. 이미 해제된 값을 사용하면 `ErrFreed`가 반환됩니다.
+`*Value`는 Go 힙이 아닌 QuickJS 힙에 존재합니다. 여러 값을 다루는 블록에서는 **`rt.Scope()`**로 자동 해제(권장)하거나, 수동 `defer v.Free()` 및 원샷 제네릭 헬퍼(`EvalAs`, `EvalFileAs`, `RunAs`, `GetAs`, `IndexAs`, `CallAs`, `InvokeAs`)를 사용할 수 있습니다.
 
 ```go
 s := rt.Scope()
-defer s.Close() // 반환 시 user, name, tags를 자동 해제
+defer s.Close() // 이 블록에서 생성된 모든 소유 *Value를 자동 해제
 
 user := rt.NewObject()
-name := rt.NewString("Alice")
+_ = user.Set("name", "Alice")
+tags, _ := rt.NewArrayOf("admin", "editor")
+_ = user.Set("tags", tags)
 
-if err := user.Set("name", name); err != nil {
-	return err
-}
+firstTag, _ := tags.IndexAs[string](0) // "admin"
+data, _ := user.Export()               // map[string]any{"name":"Alice", "tags":[]any{...}}
 
-tags, err := rt.Eval(ctx, `["admin", "editor"]`)
-if err != nil {
-	return err
-}
-
-if err := user.Set("tags", tags); err != nil {
-	return err
-}
-
-if err := user.Set("age", 30); err != nil { // Go 값은 자동 변환됨
-	return err
-}
-
-keys, err := user.Keys()       // [name tags age]
-out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
+// s.Keep(v)를 호출하면 값을 바깥 Scope(또는 호출자 소유)로 승격합니다.
 ```
 
-`rt.Scope()`(`defer s.Close()`, 범위 밖으로 내보낼 값은 `s.Keep(v)`) 또는 `rt.WithScope` / `rt.WithScopeAs[T]`를 사용하면 값마다 `defer v.Free()`를 쓰지 않고도 중간 `*Value`를 일괄 자동 해제할 수 있습니다. `*Value`를 전혀 다루지 않고 바로 Go 타입으로 받으려면 `rt.EvalAs[T]`, `rt.EvalFileAs[T]`, `rt.RunAs[T]`, `rt.GetAs[T]`, `v.GetAs[T]`, `v.IndexAs[T]`, `v.CallAs[T]`, `v.InvokeAs[T]`를 사용하세요. `Value.Type()`, `Is*` 판별자(`IsRegExp`, `IsProxyValue`, `IsNullOrUndefined` 등), `Equals`/`StrictEquals`, `InstanceOf`, `Prototype`/`SetPrototype`, `DefineProperty`, `ForOf`, `Export()`로 JS 값을 세밀하게 다룰 수 있습니다. `rt.GC()`로 QuickJS 가비지 컬렉션을 수동 실행하고, `rt.MemoryUsage()`로 QuickJS 힙 통계를 조회할 수 있습니다.
+- **빌려온(borrowed) 값** (`rt.Global()`, `FunctionCall` 인자/`this`)은 `Free()`가 no-op이며, 콜백 밖에서 보관하려면 `Clone()`을 호출합니다.
+- **메모리 누수 탐지**: `qngg.WithLeakCheck()` 또는 `QNGG_LEAKCHECK=1 go test ./...`로 실행하면 `rt.Close()` 시 미해제 `*Value`와 생성 스택을 보고합니다(`ErrLeakedValues`).
+- **값 검사·조작**: `IsRegExp`, `IsProxyValue`, `IsNullOrUndefined`, `Equals`, `StrictEquals`, `InstanceOf`, `Prototype`/`SetPrototype`, `DefineProperty`, `ForOf`, `json.Marshal(val)`, `rt.GC()`, `rt.MemoryUsage()`.
 
-#### 메모리 누수 찾기
+## 에러와 실행 중단
 
-해제되지 않은 값은 런타임이 닫힐 때까지 QuickJS 힙에 남습니다. 누수 추적을 켜면 각 값의 생성 위치를 기록하며, `UnfreedValues()`로 미해제 값을 조회하고 `Close()` 시 `*LeakError`(`ErrLeakedValues`와 일치)로 누수 지점을 보고합니다.
+JavaScript 예외는 `*qngg.Error`로 반환됩니다:
+- `Name`, `Message`, `Stack` — 표준 JS 에러 정보 (`WithFilename("app.js")`로 스택 파일명 지정 가능).
+- `Cause` + `Unwrap()` — Go → JS → Go 경계를 넘어도 원본 Go 에러를 유지하므로, JS가 `try/catch`로 잡았다가 다시 throw해도 `errors.Is`/`errors.As`가 동작합니다.
+- `Value` — 비-Error 값(`throw { code: 404 }`)이나 Error 객체에 추가된 커스텀 열거 가능 프로퍼티를 Go 값으로 보존합니다.
+- Go 콜백용 타입 생성자: `qngg.NewTypeError`, `NewRangeError`, `NewReferenceError`, `NewSyntaxError`.
 
-```go
-rt, _ := qngg.New(qngg.WithLeakCheck())
-name := rt.NewString("Alice") // 해제되지 않음
+**센티넬 에러** (`errors.Is`): `ErrInterrupted`, `ErrWasmTrap`, `ErrRuntimeClosed`, `ErrPoolClosed`, `ErrFreed`, `ErrLeakedValues`.
 
-err := rt.Close()
-// 1 value was not freed
-//	1 × String created at main.run (/src/app/main.go:42)
-```
-
-코드 수정 없이 환경 변수 `QNGG_LEAKCHECK=1`로 모든 런타임에 누수 추적을 켤 수도 있습니다:
-
-```bash
-QNGG_LEAKCHECK=1 go test ./...
-```
-
-> [!NOTE]
-> 스택 트레이스 기록은 값 생성에 오버헤드를 추가하므로 프로덕션에서는 꺼 두세요.
-
-### 에러 처리
-
-JavaScript에서 throw된 예외는 `Name`, `Message`, `Stack`, `Cause`(`Unwrap()` 지원 — Go → JS → Go 경계를 넘어도 `errors.Is`/`errors.As` 동작), `Value`(비-Error 값이나 Error 객체의 커스텀 프로퍼티 보존)를 담은 `*qngg.Error`로 반환됩니다. `Error` 객체를 throw하지 않고 그냥 평가 결과로 반환한 경우에는 Go 에러가 아닙니다.
-
-```go
-_, err := rt.Eval(ctx, `JSON.parse("{")`, qngg.WithFilename("main.js"))
-
-var jsErr *qngg.Error
-if errors.As(err, &jsErr) {
-	fmt.Println(jsErr.Name)    // SyntaxError
-	fmt.Println(jsErr.Message) // Expected property name or '}' in JSON at position 1 ...
-	fmt.Println(jsErr.Stack)   // "at <eval> (main.js:1:5)"로 끝나는 JS 스택 트레이스
-}
-```
-
-센티넬 에러는 `errors.Is`로 판별할 수 있습니다:
-
-| 센티넬 | 의미 |
-| --- | --- |
-| `ErrInterrupted` | 호출의 `context.Context`가 취소되거나 데드라인을 초과함 |
-| `ErrWasmTrap` | QuickJS Wasm 모듈이 트랩됨 (예: 기본값보다 큰 `MaxStackSize`에서 깊게 중첩된 코드가 네이티브 스택을 소진함). `ErrInterrupted`처럼 런타임을 닫거나 `Restore`로 리셋해야 함 |
-| `ErrRuntimeClosed` | `Close()` 이후 런타임 또는 그 값에 접근함 |
-| `ErrPoolClosed` | `Close()` 이후 `Pool`을 사용함 |
-| `ErrFreed` | `Free()` 이후 `*Value`를 사용함 |
-| `ErrLeakedValues` | `LeakCheck` 활성화 상태에서 `Close()` 시 미해제 값이 존재함 |
-
-`Int32()`처럼 에러 반환값이 없는 메서드는 이 센티넬들로 패닉하며, 예외적으로 `String()`은 `<invalid qngg.Value>`를 반환합니다.
-
-### 타임아웃과 취소
-
-JavaScript를 실행하는 모든 호출은 `context.Context`를 받습니다. 컨텍스트가 취소되거나 데드라인이 지나면 무한 루프, 타이머 대기, 비동기 Go 함수 대기를 포함해 실행 중인 위치와 무관하게 즉시 중단되며 `ErrInterrupted`와 일치하는 에러를 반환합니다.
-
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-defer cancel()
-
-_, err := rt.Eval(ctx, `for (;;) {}`, qngg.WithFilename("untrusted.js"))
-fmt.Println(errors.Is(err, qngg.ErrInterrupted))      // true
-fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
-```
+**인터럽션 모드** (`WithInterruption`):
+- `InterruptDefault` (기본값): QuickJS 바이트코드 인터럽트 핸들러 — 연산 오버헤드 0%, JS 루프·재귀·정규식 역추적·타이머·비동기 Go 호출 중단.
+- `InterruptStrict`: Wasmtime epoch 인터럽션(연산 오버헤드 ~20–30%) — 거대한 `JSON.stringify`/`indexOf` 같은 C 내장 함수 내부까지 ~1 ms 이내 강제 중단(신뢰할 수 없는 코드 권장).
+- `InterruptDisabled`: 호출 시작 전에만 `ctx`를 검사.
 
 > [!WARNING]
-> 중단(interruption)된 런타임의 내부 상태는 정의되지 않습니다. `Close()`로 정리하거나 `Runtime.Restore`로 스냅샷에서 리셋해 복구하기 전까지 이후 모든 호출은 실패합니다. `Pool`은 중단된 런타임을 자동으로 폐기하며, `WithSnapshotReset()`을 쓰면 복원해 재사용합니다.
+> `ErrInterrupted` 또는 `ErrWasmTrap` 이후의 런타임은 닫거나 `Runtime.Restore(snap)`으로 리셋하기 전까지 재사용할 수 없습니다(`WithSnapshotReset()`이 켜진 `Pool`은 자동 복구). `WithMemoryLimit` 초과는 잡을 수 없는 `InternalError`를 발생시키며, 값 해제 후 런타임은 계속 사용할 수 있습니다.
 
-기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 다만 실행 중인 내장 함수를 중간에 멈추지는 못하므로, 데드라인 시점에 실행 중이던 내장 함수가 끝날 때까지 호출이 늦게 반환됩니다. 수백 MB 문자열에 대한 `indexOf`나 `JSON.stringify`, 수백 KB 문자열에서 긴 패턴을 찾는 `indexOf`는 몇 초가 걸릴 수 있습니다. `WithMemoryLimit`은 앞의 경우만 제한하고 뒤의 경우는 제한하지 못합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 1 ms 이내에 강제 중단하려면 `qngg.WithInterruption(qngg.InterruptStrict)`을 설정하세요(연산 오버헤드 ~20–30%). 신뢰할 수 없는 코드에서 데드라인을 반드시 지켜야 할 때 사용합니다. 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `qngg.WithInterruption(qngg.InterruptDisabled)`을 사용합니다.
+## Go↔JS 상호운용
 
-> [!NOTE]
-> `WithMemoryLimit`을 넘으면 `InternalError: out of memory`가 발생하며, QuickJS-NG는 이 오류를 `try`/`catch`로 잡을 수 없게 합니다. 호출은 이름이 `InternalError`인 `*qngg.Error`로 실패하고, 런타임은 계속 사용할 수 있습니다.
-
----
-
-## Go-JS 상호운용
-
-### Go 함수 등록
-
-`rt.Set`은 함수를 포함한 Go 값을 변환해 전역 변수에 바인딩합니다:
-
-```go
-if err := rt.Set("add", func(a, b int) int { return a + b }); err != nil {
-	return err
-}
-
-err := rt.Set("lookup", func(ctx context.Context, id string) (string, error) {
-	if id == "" {
-		return "", errors.New("id is required")
-	}
-	return "user:" + id, nil
-})
-if err != nil {
-	return err
-}
-
-result, err := rt.EvalAs[string](ctx, `lookup(String(add(40, 2)))`)
-// result == "user:42"
-```
-
-호출 변환 규칙:
-- **매개변수**: `Value.As`와 동일한 규칙으로 변환됩니다. 누락된 인자는 제로 값이 되고, 남는 인자는 무시되며, 가변 인자(`...T`)는 나머지를 모아서 받습니다. 변환할 수 없는 인자(예: `int` 자리에 `"x"`)가 들어오면 JavaScript 예외가 발생합니다.
-- **컨텍스트**: 첫 번째 매개변수가 `context.Context`이면 현재 스크립트 호출의 컨텍스트가 전달됩니다.
-- **반환값**: 마지막 반환값인 `error`가 nil이 아니면 JavaScript 예외로 throw되며 원본 Go 에러가 `Error.Cause`로 보존됩니다. 나머지 반환값이 하나면 그대로, 여러 개면 배열로 반환됩니다.
-
-`*qngg.Value`에 직접 접근하거나 특정 JS 에러 타입(`NewTypeError`, `NewRangeError`, `NewReferenceError`, `NewSyntaxError`)을 throw하려면 `SetFunc`로 `qngg.Function`을 등록하세요:
-
-```go
-err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error) {
-	if len(call.Args()) == 0 {
-		return nil, qngg.NewTypeError("describe needs an argument")
-	}
-	return call.Runtime().NewString(call.Arg(0).Type()), nil
-})
-// describe([1, 2]) === "Array"; describe() 호출 시 TypeError 발생
-```
-
-### Go에서 JavaScript 호출
-
-`Invoke`(메서드 호출)나 `Call`(일반 함수 호출)로 직접 실행하거나, `As`로 JS 함수를 타입이 지정된 Go 함수로 변환할 수 있습니다:
-
-```go
-calc, err := rt.Eval(ctx, `({
-	add: (a, b) => a + b,
-	fail: () => { throw new RangeError("out of range") },
-})`)
-if err != nil {
-	return err
-}
-defer calc.Free()
-
-sum, err := calc.Invoke(ctx, "add", 1, 2) // Go 인자는 자동 변환됨
-if err != nil {
-	return err
-}
-defer sum.Free()
-fmt.Println(sum.Int32()) // 3
-
-_, err = calc.Invoke(ctx, "fail")
-var jsErr *qngg.Error
-if errors.As(err, &jsErr) {
-	fmt.Println(jsErr.Name, jsErr.Message) // RangeError out of range
-}
-
-// JS 함수를 타입 지정 Go 함수로 변환 (선택적 선두 context.Context로 취소/타임아웃 전파)
-addFn, _ := calc.Get("add")
-defer addFn.Free()
-add, err := addFn.As[func(context.Context, int, int) (int, error)]()
-n, err := add(ctx, 40, 2) // 42
-```
-
-중간 `*Value`를 직접 `Free()`하지 않고 바로 Go 타입 결과를 얻으려면 `rt.EvalAs[T]`, `v.CallAs[T]`, `v.InvokeAs[T]`를 사용하세요.
-
-### 타입 변환
-
-`Runtime.ToValue`(및 `Set`)는 Go 값을 JavaScript로 변환하고, `Value.As[T]()`는 JavaScript 값을 원하는 Go 타입으로 변환합니다:
-
-| Go | JavaScript |
-| --- | --- |
-| `bool`, 숫자, `string` | boolean, number, string |
-| `nil`, nil 포인터·맵·슬라이스·채널 | `null` |
-| `time.Time` | `Date` |
-| `*big.Int` | `BigInt` (`As`는 범위가 맞는 Go 정수 타입으로도 변환 지원) |
-| `[]byte` | `ArrayBuffer` (`As`는 TypedArray 및 `DataView`도 지원) |
-| 슬라이스 및 배열 | `Array` (`As`는 `Set`도 지원) |
-| 맵 | 객체 (`As`는 `Map`도 지원) |
-| 구조체 | `json` 태그 이름을 따르는 공개 필드와 메서드를 가진 객체 |
-| 함수 | 함수 ([Go 함수 등록](#go-함수-등록), [Go에서 JavaScript 호출](#go에서-javascript-호출) 참고) |
-| 채널 (Go → JS) | 논블로킹 `send`, `receive`, `close`, `length`, `capacity` 메서드를 가진 객체 |
-| `error` | `Error` |
-| `*Value` | 해당 값 자체 (복제됨) |
-| `NewProxyValue`로 감싼 값 | 불투명(opaque) 객체 ([ProxyValue](#proxyvalue) 참고) |
-
-`As[any]()`는 적절한 Go 타입을 자동으로 선택합니다: 객체는 `map[string]any`, 배열은 `[]any`, 숫자는 `int` 또는 `float64`, BigInt는 `*big.Int`가 됩니다.
+`rt.Set`과 `rt.ToValue`는 기본형, 슬라이스/배열, 맵, 구조체, `time.Time`, `[]byte`(`ArrayBuffer`), `*big.Int`, 함수, 에러, 채널을 자동 변환합니다. `qngg.WithFieldNameMapper`로 구조체 필드·메서드 이름을 매핑할 수 있습니다(`TagFieldNameMapper("json", true)`, `UncapFieldNameMapper()` 등).
 
 ```go
 type User struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	FirstName string `json:"firstName"`
 }
+func (u User) Greet(prefix string) string { return prefix + " " + u.FirstName }
 
-type Post struct {
-	ID      int       `json:"id"`
-	Title   string    `json:"title"`
-	Author  User      `json:"author"`
-	Created time.Time `json:"created"`
-}
+rt, _ := qngg.New(qngg.WithFieldNameMapper(qngg.TagFieldNameMapper("json", true)))
+defer rt.Close()
 
-if err := rt.Set("user", User{ID: 1, Name: "Alice"}); err != nil {
-	return err
-}
+_ = rt.Set("user", User{FirstName: "Alice"})
+msg, _ := rt.EvalAs[string](ctx, `user.greet("Hello")`) // "Hello Alice"
 
-post, err := rt.EvalAs[Post](ctx, `({
-	id: 10,
-	title: "Hello from " + user.name,
-	author: user,
-	created: new Date("2026-01-02T03:04:05Z"),
-})`)
-// post.Author.Name == "Alice", post.Created.Year() == 2026
+// JS 함수를 타입 지정 Go 함수로 변환 (선택적 선두 context.Context 지원):
+fnVal, _ := rt.Eval(ctx, `(a, b) => a + b`)
+defer fnVal.Free()
+add, _ := fnVal.As[func(context.Context, int, int) (int, error)]()
+sum, _ := add(ctx, 40, 2) // 42
 ```
 
-구조체 필드·메서드 이름을 camelCase 등으로 매핑하려면 `qngg.WithFieldNameMapper(qngg.TagFieldNameMapper("json", true))` 또는 `qngg.UncapFieldNameMapper()`를 사용하세요. JS `Proxy`처럼 동적 프로퍼티 접근(`get`/`set`/`has`/`delete`/`ownKeys`)을 Go에서 처리하려면 `qngg.DynamicObject`를 구현하고 `rt.NewDynamicObject(d)`를 호출하세요.
+- **저수준 콜백**: `rt.SetFunc("name", func(call *qngg.FunctionCall) (*qngg.Value, error) { ... })`로 리플렉션 없이 `*Value`에 직접 접근하고 타입 지정 JS 에러를 반환할 수 있습니다.
+- **참조 전달**: `rt.NewProxyValue(ptr)`는 Go 값을 복사 없이 불투명 객체로 JS에 전달하며, JS GC 시 자동 해제됩니다.
+- **동적 Proxy & 프로퍼티 디스크립터**: `qngg.DynamicObject`(`Get`/`Set`/`Has`/`Delete`/`Keys`)를 구현해 `rt.NewDynamicObject(d)`로 Go 기반 JS `Proxy`를 만들거나, `obj.DefineProperty("x", qngg.PropertyDescriptor{Getter: ..., Enumerable: true})`로 getter/setter·읽기 전용 속성을 정의할 수 있습니다.
 
-### ProxyValue
+## 결정적 샌드박스 훅
 
-`ToValue`는 값을 복사해서 전달하므로, 변환된 구조체를 Go 함수로 다시 받으면 원본이 아닌 새 복사본이 됩니다. `context.Context`, DB 커넥션, 큰 구조체처럼 Go 값을 JavaScript를 거쳐 **참조로 전달**하려면 `NewProxyValue`로 감싸세요. JavaScript에서는 내부를 들여다보거나 위조할 수 없는 불투명 객체로 보이며, Go 함수나 `As`에서 원본 Go 값을 그대로 되찾습니다.
+`console` 출력을 구조화해 수집하거나 `Date` / `Math.random`을 고정해 결정적 실행·정책 샌드박스·재현 가능한 테스트를 구성할 수 있습니다. 모든 훅은 `Runtime.Restore(snap)` 이후에도 자동 재설치되며, 미설정 시 오버헤드가 전혀 없습니다.
 
 ```go
-type Counter struct{ hits int }
-
-counter := &Counter{}
-if err := rt.Set("bump", func(c *Counter) int { c.hits++; return c.hits }); err != nil {
-	return err
-}
-
-proxy := rt.NewProxyValue(counter)
-defer proxy.Free()
-if err := rt.Global().Set("counter", proxy); err != nil {
-	return err
-}
-
-result, err := rt.EvalAs[int32](ctx, `bump(counter); bump(counter)`)
-// result == 2, counter.hits == 2
+rt, _ := qngg.New(
+	qngg.WithConsoleHandler(func(msg qngg.ConsoleMessage) {
+		log.Printf("[JS %s] %s", msg.Level, msg.Text())
+	}),
+	qngg.WithTimeSource(func() time.Time { return fixedTime }),
+	qngg.WithRandSource(rng.Float64),
+)
+defer rt.Close()
 ```
 
----
+## 비동기, `Pool`, 스냅샷
 
-## 비동기와 동시성
-
-### 비동기 작업
-
-`Eval`은 이벤트 루프(마이크로태스크, 타이머, 비동기 Go 호출)를 자동으로 실행하고 스크립트가 반환한 프로미스를 await합니다.
-
-#### 동시 실행 Go 함수 (`qngg.Async`)
-
-Go 함수를 `qngg.Async`로 감싸면 JavaScript에서 호출할 때마다 `Promise`를 반환하고 별도의 고루틴에서 실행됩니다. 여러 호출과 타이머, JavaScript 코드가 동시에 실행되며, 함수의 반환값으로 resolve되거나 에러·패닉 시 reject됩니다.
+`Eval`은 이벤트 루프(마이크로태스크, 타이머, 비동기 Go 호출)를 자동 구동하고 반환된 Promise를 await합니다. 스크립트 최상위 `await`에는 `qngg.WithTopLevelAwait()`, 비엄격 모드에는 `qngg.WithNonStrict()`, 별도 고루틴에서 동시 실행되는 Promise 반환 함수에는 `qngg.Async(fn)`, 수동 제어에는 `rt.NewPromise()`, Go 측 대기에는 `promise.Await(ctx)`를 사용하세요.
 
 ```go
 rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
-	return db.LoadUser(ctx, id) // 별도 고루틴에서 실행
+	return db.LoadUser(ctx, id) // 별도 고루틴에서 병렬 실행
 }))
 
-result, err := rt.EvalAs[string](ctx, `
-	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // 병렬 실행
-	a.name + " & " + b.name;
+out, _ := rt.EvalAs[string](ctx, `
+	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]);
+	a.firstName + " & " + b.firstName;
 `, qngg.WithTopLevelAwait())
 ```
 
-인자 변환은 고루틴 시작 전에, 결과 변환은 완료 후에 런타임의 고루틴에서 수행됩니다. 감싼 Go 함수 내부에서는 런타임이나 `*Value`에 직접 접근해서는 안 됩니다. 첫 번째 매개변수가 `context.Context`이면 호출의 컨텍스트를 받으며 호출과 함께 취소됩니다.
+### 런타임 풀 + `~31 µs` 스냅샷 격리
 
-#### 수동 프로미스 (`NewPromise` / `Resolver`)
-
-고루틴이나 콜백 흐름을 직접 제어해야 할 때는 `NewPromise`로 JS 프로미스와 스레드 안전한 `Resolver`를 생성할 수 있습니다:
+단일 `Runtime`은 한 고루틴에서만 사용합니다. JS 라이브러리를 한 번 로드해 불변 `Snapshot`을 캡처한 뒤 `WithSnapshotReset()`과 함께 `Pool`에 넘기면, 모든 동시 요청에 **~31 µs** 만에 깨끗하게 격리된 힙을 제공합니다(Wasmtime 스토어 재사용 + 중단된 런타임 자동 복구 포함):
 
 ```go
-rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
-	url := call.Arg(0).String() // 인자는 런타임 고루틴에서 읽기
-	promise, res := call.Runtime().NewPromise()
+// 1. 순수 JS 라이브러리를 한 번 로드하고 불변 Snapshot 캡처
+base, _ := qngg.New()
+v, _ := base.Eval(ctx, `globalThis.render = (name) => prefix() + " " + name;`)
+v.Free()
+snap, _ := base.Snapshot()
+base.Close()
 
-	go func() {
-		body, err := fetch(url)
-		if err != nil {
-			res.Reject(err)
-			return
-		}
-		res.Resolve(body) // 런타임 고루틴에서 ToValue로 변환됨
-	}()
-
-	return promise, nil
-})
-```
-
-- `Eval`과 `Await`은 컨텍스트가 종료될 때까지 대기 중인 모든 `Async` 호출과 `NewPromise` 프로미스를 기다립니다. 생성한 프로미스는 반드시 완료(settle)해야 하며, 미완료 상태로 가비지 컬렉션된 `Resolver`는 프로미스를 자동으로 reject합니다.
-- 더 이상 완료될 수 있는 작업이 남아 있지 않은 프로미스를 await하면 멈추지 않고 즉시 에러를 반환합니다.
-- `SetAsyncFunc`는 JavaScript에서 `async` 함수로 보이지만 런타임 고루틴에서 동기 실행되어 이미 완료된 프로미스를 반환하는 `Function`을 등록합니다.
-
-#### Go에서 프로미스 대기
-
-Go에서 비동기 JavaScript 함수를 호출한 뒤 결과를 기다리려면 `Value.Await`을 사용합니다:
-
-```go
-fn, _ := rt.Eval(ctx, `async (x) => x * 2`)
-defer fn.Free()
-
-promise, _ := fn.Call(ctx, nil, 21)
-defer promise.Free()
-
-doubled, err := promise.Await(ctx)
-if err != nil {
-	return err
-}
-defer doubled.Free()
-// doubled.Int32() == 42
-```
-
-### 런타임 풀
-
-단일 `Runtime`은 동시 사용에 안전하지 않습니다. 여러 고루틴에서 JavaScript를 실행하려면 `Pool`을 사용해 각 호출에 전용 런타임을 할당하고 재사용하세요. `Do` 도중 패닉이 발생했거나, `WithSnapshotReset()` 없는 풀에서 중단된 런타임은 풀로 반환되지 않고 자동 폐기됩니다. `qngg.WithMaxActive(n)`을 전달하면 동시 실행 런타임 수를 제한해 초과 요청이 빈 슬롯을 기다리거나 컨텍스트 취소에 응답하도록 할 수 있습니다.
-
-```go
-pool, err := qngg.NewPool(8,
+// 2. 요청마다 ~31 µs 만에 격리 리셋되는 동시성 풀 생성
+pool, _ := qngg.NewPool(8,
+	qngg.WithRuntimeOptions(qngg.WithSnapshot(snap), qngg.WithMemoryLimit(16<<20)),
 	qngg.WithSetup(func(rt *qngg.Runtime) error {
-		// 새 런타임이 생성될 때 한 번 실행됨
-		v, err := rt.Eval(context.Background(), `globalThis.greet = (name) => "Hello, " + name + "!"`)
-		if err != nil {
-			return err
-		}
-		v.Free()
-		return nil
+		return rt.Set("prefix", func() string { return "[Tenant]" })
 	}),
 	qngg.WithMaxActive(8),
+	qngg.WithSnapshotReset(),
 )
-if err != nil {
-	log.Fatal(err)
-}
 defer pool.Close()
 
-http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
-	defer cancel()
-
-	msg, err := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (string, error) {
-		greet, err := rt.Get("greet")
-		if err != nil {
-			return "", err
-		}
-		defer greet.Free()
-
-		return greet.CallAs[string](ctx, nil, r.URL.Query().Get("name"))
-	})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	_, _ = io.WriteString(w, msg)
+msg, _ := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (string, error) {
+	return rt.EvalAs[string](ctx, `render("Alice")`)
 })
 ```
 
-> [!IMPORTANT]
-> `pool.Do` / `pool.DoAs` 콜백 안에서 생성한 값은 콜백이 반환되기 전에 모두 `Free()`해야 하며, 반환 후에는 사용할 수 없습니다.
-
----
+> [!NOTE]
+> `Snapshot()`은 순수 JS 힙 상태만 캡처합니다(활성 Go 함수/`ProxyValue` 제외). Go 바인딩은 `WithSetup` 또는 `snap.New(...)` 이후에 등록하고, `pool.Do` 안에서 만든 `*Value`는 반환 전 해제하세요(`rt.Scope()` 활용).
 
 ## 모듈, TypeScript, 파일시스템
 
-### ES 모듈
-
-`LoadModule`로 메모리 내 모듈을 등록하고 `qngg.WithModule()` 옵션으로 모듈 코드를 평가합니다:
-
-```go
-err := rt.LoadModule(ctx, "math.js", `
-	export const PI = 3.14159;
-	export default function square(x) { return x * x; }
-`)
-if err != nil {
-	return err
-}
-
-result, err := rt.EvalAs[float64](ctx, `
-	import square, { PI } from "math.js";
-	export default square(2) * PI;
-`, qngg.WithModule())
-// result == 12.56636
-```
-
-`EvalFile`과 `LoadModuleFile`은 `WithDir` 또는 `WithFS`에서 파일을 로드하며, 상대 경로 import는 import하는 모듈 경로(`WithFilename`) 기준으로 해석됩니다.
-
-가상 파일시스템을 구현하지 않고 동적·메모리 모듈 해석이 필요하다면 `qngg.WithModuleLoader`를 설정하세요(`fs.ErrNotExist`를 반환하면 `WithFS`/`WithDir`로 폴백되며, 로드된 소스는 `WithTransform`도 거칩니다):
+- **내장 ES 모듈**: `rt.LoadModule(ctx, "math.js", src)` 또는 `qngg.WithModuleLoader(fn)`로 모듈을 제공하고 `qngg.WithModule()`(상대 경로는 `WithFilename`)로 평가합니다. 파일 실행은 `WithDir`/`WithFS` 기반 `EvalFile`/`EvalFileAs`/`LoadModuleFile`을 사용하세요.
+- **통합 CJS + ESM 레지스트리 (`github.com/ironpark/qngg/registry`)**: `io/fs.FS`, 커스텀 로더, Node 스타일 경로 해석(`node_modules`, `package.json` `exports`/`main`), 네이티브 Go 모듈을 지원하며 CommonJS `require()`와 네이티브 QuickJS ES `import`가 같은 모듈 그래프를 공유합니다(누수 0; `Snapshot()` 전 `ms.Detach()` 호출).
+- **선택적 TypeScript (`github.com/ironpark/qngg/typescript`)**: TypeScript 7의 Go 포트([exits](https://github.com/ironpark/exits)) + LRU 캐시. `qngg.WithTransform(typescript.Transform)`(또는 `registry.WithTransformer`)로 연결합니다. 타입 제거 전용이며 import할 때만 바이너리가 ~19 MB 증가합니다.
+- **가상 파일시스템 (`WithFS` / `WithWritableFS`)**: 임의의 `qngg.FS`를 `/`에 마운트합니다([afero](https://github.com/spf13/afero) 백엔드는 `qngg.AdaptFS(afero.NewMemMapFs())`로 래핑). 기본 읽기 전용이며 심볼릭 링크는 거부됩니다.
 
 ```go
-rt, err := qngg.New(qngg.WithModuleLoader(func(ctx context.Context, name string) (string, error) {
-	if name == "virtual:config" {
-		return `export const env = "prod";`, nil
-	}
-	return "", fs.ErrNotExist
-}))
-```
-
-### 모듈 레지스트리 (CJS + ESM)
-
-여러 런타임이나 `Pool`에서 재사용할 수 있는 Goja 스타일 모듈 레지스트리가 필요하면 외부 의존성이 없는 `github.com/ironpark/qngg/registry` 패키지를 사용하세요. `*registry.Registry`를 한 번 구성(`WithFS`, `WithLoader`, `WithGlobalFolders`, `WithTransformer`, `RegisterNativeModule`)한 뒤 각 런타임에 `reg.Enable(rt)`를 호출하면 **CommonJS `require()`**(`require.cache`, `require.resolve`, 순환 참조, JSON, `package.json` `exports`/`main`)와 **네이티브 QuickJS ES 모듈**(`import`, 동적 `import()`, `with { type: "json" }`)이 동일한 모듈 그래프와 네이티브 Go 모듈을 투명하게 공유합니다:
-
-```go
-import (
-	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/registry"
-	"github.com/ironpark/qngg/typescript"
-)
-
 reg := registry.New(
 	registry.WithFS(appFS),
 	registry.WithGlobalFolders("/node_modules"),
 	registry.WithTransformer(typescript.Transform),
 )
 reg.RegisterNativeModule("env", func(rt *qngg.Runtime, module *qngg.Value) error {
-	exports, err := module.Get("exports")
-	if err != nil {
-		return err
-	}
+	exports, _ := module.Get("exports")
 	defer exports.Free()
 	return exports.Set("version", "1.0.0")
 })
 
-ms, err := reg.Enable(rt)
-if err != nil {
-	return err
-}
-
-// 네이티브 Go 모듈과 JS/TS/JSON 파일 모두 require()와 import 양쪽에서 동작합니다.
-ns, err := ms.Import(ctx, "./app.ts") // import { version } from "env"; ...
+ms, _ := reg.Enable(rt)
+ns, _ := ms.Import(ctx, "./app.ts") // import와 require() 모두 지원
 defer ns.Free()
 ```
 
-런타임별 모듈 캐시는 모두 JS 힙에 저장되어 Go `*qngg.Value` 누수가 없습니다. `Runtime.Snapshot` + `Runtime.Restore`와 함께 사용할 때는 순수 JS 모듈을 미리 로드한 뒤 `ms.Detach()` 후 스냅샷을 찍고, 복원된 런타임에서 `reg.Enable(restored)`로 호스트 콜백만 다시 연결하면 됩니다.
+## 사전 컴파일 `*Program`과 AOT
 
-### TypeScript
+### 사전 컴파일 `*Program` (파싱 생략)
 
-선택 패키지 `github.com/ironpark/qngg/typescript`를 import하고 `qngg.WithTransform(typescript.Transform)`을 설정하면 `Eval`, `EvalFile`/`LoadModuleFile`, 모듈 import 시 `.ts`/`.mts` 소스를 자동으로 JavaScript로 컴파일합니다. import 해석은 TypeScript 규칙을 따르므로 `"./util"`과 `"./util.js"` 모두 `./util.ts`를 찾습니다.
+`Runtime` 생성 없이 스크립트·모듈을 한 번 컴파일해 불변 `*Program`으로 보관하고 여러 런타임이나 `Pool`에서 실행할 수 있습니다(`prog.Bytes()` / `qngg.ProgramFromBytes`로 직렬화 가능):
 
 ```go
-import "github.com/ironpark/qngg/typescript"
-
-rt, err := qngg.New(
-	qngg.WithDir("./scripts"),
-	qngg.WithTransform(typescript.Transform),
-)
-if err != nil {
-	return err
-}
-defer rt.Close()
-
-// main.ts: import { area, type Shape } from "./shapes.js"; ...
-result, err := rt.EvalFile(ctx, "main.ts", qngg.WithModule())
+prog, _ := qngg.Compile(`function fib(n) { return n < 2 ? n : fib(n-1) + fib(n-2); } fib(20)`)
+n, _ := rt.RunAs[int32](ctx, prog) // 6765
 ```
 
-참고 사항:
-- **타입 제거(transpile) 전용**: [exits](https://github.com/ironpark/exits)를 통해 TypeScript 7의 Go 포트를 사용합니다. `tsc --isolatedModules`처럼 각 파일을 독립적으로 컴파일하며 타입 검사는 수행하지 않습니다(타입 검사는 `tsc --noEmit` 사용). 문법 오류는 `SyntaxError`로 throw됩니다.
-- **ES2023 다운레벨링**: 데코레이터 등 QuickJS-NG가 직접 지원하지 않는 문법은 ES2023으로 변환됩니다.
-- **내장 캐시**: 작은 파일은 1ms 미만으로 컴파일되며, `Transform`은 최근 256개 파일의 컴파일 결과를 캐싱해 `Pool`의 여러 런타임이 같은 코드를 한 번만 컴파일하도록 합니다.
-- **줄 번호 및 바이너리 크기**: 에러 스택 트레이스의 줄 번호는 컴파일된 JavaScript 기준이므로 TypeScript 원본과 다를 수 있습니다. `qngg/typescript`를 import하면 바이너리 크기가 약 19 MB 증가하며, import하지 않는 프로젝트에는 영향이 없습니다.
+### 순수 Go 2단계 AOT (`github.com/ironpark/qngg/aot`)
 
-`Config.Transform`은 일반 `func(name, src string) (string, error)` 시그니처를 받으므로 다른 언어 변환기나 소스 전처리기도 같은 방식으로 연결할 수 있습니다.
+QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift 네이티브 코드로 직접 컴파일하며 QuickJS와 비트 일치하는 결과를 보장합니다:
 
-### 가상 파일시스템
-
-`Config.FS`에 `qngg.FS`를 설정하면 모듈 로딩과 `qjs:std`/`qjs:os` 파일 API가 커스텀 파일시스템을 사용합니다. [afero](https://github.com/spf13/afero) 백엔드를 사용하려면(QNGG 자체는 afero에 의존하지 않음) `qngg.AdaptFS`로 감싸면 됩니다:
+- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~2.9배(Octane 2.0 기준 `goja` 대비 **9.1배**) 가속합니다. 콜드 스크립트 컴파일 비용이 없는 `EnableTierUp`과 웜 로드 **21배** 가속을 위한 `CacheDir` 설정을 권장합니다.
+- **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go
-fsys := afero.NewMemMapFs()
-if err := afero.WriteFile(fsys, "/input.txt", []byte("hello"), 0o644); err != nil {
-	return err
-}
-rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(fsys)))
-if err != nil {
-	return err
-}
-defer rt.Close()
-
-result, err := rt.EvalAs[string](ctx, `
-	const file = std.open("/output.txt", "w");
-	file.puts(std.loadFile("/input.txt").toUpperCase());
-	file.close();
-	std.loadFile("/output.txt");
-`)
-// result == "HELLO"; /output.txt는 Go의 fsys에서도 바로 읽을 수 있음
-```
-
-`AdaptFS`는 모든 `qngg.FSBackend[F]`를 수용하며, 파일 타입이 이미 `qngg.File`인 백엔드는 `qngg.FS`를 직접 구현할 수 있습니다.
-
-제약 사항 및 동작:
-- **마운트 및 권한**: `FS`는 `/`에 마운트되며 `WritableFS`가 true가 아니면 읽기 전용입니다. `afero.NewReadOnlyFs` 등 백엔드 자체 권한 제한도 그대로 적용됩니다. `FS`와 `CWD`는 동시에 설정할 수 없으며, 하위 디렉터리만 노출하려면 `afero.NewBasePathFs`를 사용하세요.
-- **심볼릭 링크**: 심볼릭 링크는 지원하지 않으며 백엔드가 감지할 수 있을 때 거부됩니다. OS 기반 파일시스템에서는 경로 구성 요소가 동시에 심볼릭 링크로 교체되지 않도록 주의해야 하며, OS 수준의 엄격한 격리가 필요하면 `CWD`를 사용하세요.
-- **메타데이터 및 폴링**: 일반 파일은 준비 상태(readiness) 핸들러에서 항상 준비됨으로 보고되며, 세 가지 WASI 타임스탬프 모두 수정 시각(mtime)을 반환합니다.
-- **소유권 및 동시성**: `rt.Close()`는 해당 런타임이 연 파일 핸들만 닫고 파일시스템과 출력 writer는 호출자에게 남깁니다. `Pool`에서 공유하는 파일시스템은 동시 접근에 안전해야 합니다(`afero.MemMapFs`는 안전함).
-
----
-
-## 바이트코드, 스냅샷, AOT
-
-### 바이트코드 컴파일
-
-`Runtime`을 만들지 않고도 스크립트를 한 번 컴파일해 동시성 안전한 `*qngg.Program`으로 보관한 뒤, 파싱 단계를 건너뛰어 여러 런타임에서 실행할 수 있습니다:
-
-```go
-prog, err := qngg.Compile(`
-	function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-	fib(20);
-`, qngg.WithFilename("fib.js"))
-if err != nil {
-	return err
-}
-
-result, err := rt.RunAs[int32](ctx, prog)
-// result == 6765
-```
-
-ES 모듈은 `Compile`에 `qngg.WithModule()`을 전달하거나(`Run`은 모듈 여부와 top-level await 여부를 바이트코드에서 자동으로 읽습니다), `LoadModuleProgram`으로 모듈을 등록하세요. 바이트코드 바이트를 직렬화·복원하려면 `prog.Bytes()`와 `qngg.ProgramFromBytes`를 사용합니다.
-
-### 런타임 스냅샷
-
-요청마다 큰 JavaScript 라이브러리나 모듈 그래프가 미리 로드된 **완전 격리 런타임**이 필요할 때, 초기화된 상태를 인메모리 `Snapshot`으로 한 번 캡처해 두고 파싱·초기화 없이 새 런타임으로 즉시 복원할 수 있습니다:
-
-```go
-// JS 번들을 한 번 초기화하고 불변 스냅샷을 캡처합니다.
-base, err := qngg.New()
-if err != nil {
-	return err
-}
-
-v, err := base.Eval(ctx, `
-	globalThis.count = 0;
-	globalThis.greet = (name) => {
-		globalThis.count++;
-		return prefix() + " " + name + " (#" + globalThis.count + ")";
-	};
-`, qngg.WithFilename("bundle.js"))
-if err != nil {
-	return err
-}
-v.Free()
-
-snap, err := base.Snapshot()
-if err != nil {
-	return err
-}
-base.Close()
-
-// 요청마다 격리된 런타임을 복원하고 요청별 Go 바인딩을 등록합니다.
-rt, err := snap.New(qngg.WithMemoryLimit(16 << 20))
-if err != nil {
-	return err
-}
-defer rt.Close()
-
-if err := rt.Set("prefix", func() string { return "[TenantA]" }); err != nil {
-	return err
-}
-
-msg, err := rt.EvalAs[string](ctx, `greet("Alice")`)
-// msg == "[TenantA] Alice (#1)"
-```
-
-`Snapshot`은 `qngg.WithSnapshot(snap)`으로 `qngg.New`와 `qngg.NewPool`에 그대로 전달할 수 있고, `Runtime.Restore(snap)`으로 Wasmtime 스토어를 재생성하지 않고 기존 런타임을 제자리에서 리셋할 수도 있습니다. `NewPool`에 `qngg.WithSnapshotReset()`을 함께 전달하면 매 `Do` 호출마다 유휴 워커를 자동으로 스냅샷 상태로 초기화합니다:
-
-```go
-pool, err := qngg.NewPool(8,
-	qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)),
-	qngg.WithSetup(func(rt *qngg.Runtime) error {
-		return rt.Set("prefix", func() string { return "[Worker]" })
-	}),
-	qngg.WithSnapshotReset(),
-)
-```
-
-동작 및 제약 사항:
-- **동시성 및 격리**: `Snapshot`은 불변이며 여러 고루틴에서 동시에 복원해도 안전합니다. 복원된 각 런타임은 독립된 선형 메모리 복사본을 가지며(`Restore` 시 스냅샷이 저장하지 않는 미사용 C 스택과 확장된 여유 페이지도 0으로 초기화), 상태 변경이 서로 격리되고 원본 런타임도 `Snapshot()` 이후 계속 사용할 수 있습니다. `Restore`는 중단되거나 트랩된 런타임도 복구합니다.
-- **런타임별 독립 설정**: `CWD`, `FS`, `Stdout`, `Stderr`, `Transform`, `ModuleLoader`, `DisableInterruption`, `StrictInterruption`, `LeakCheck`와 0이 아닌 `MemoryLimit`, `MaxStackSize`, `GCThreshold`는 복원된 각 런타임에 독립적으로 적용됩니다.
-- **순수 JS 상태만 캡처**: `Snapshot()`은 메모리 캡처 전 QuickJS GC 실행, 버퍼링된 stdio 플러시, WASI preopen 상태 리셋을 수행합니다. JavaScript 실행 중이거나, 대기 중인 비동기 프로미스가 있거나, GC 후에도 도달 가능한 Go 함수/`ProxyValue`가 남아 있으면 에러를 반환합니다. Go 바인딩은 복원된 각 런타임에 등록하세요.
-- **성능**: 함수 2,000개를 정의하는 125 KB 번들 기준(Apple M5 Ultra), 매번 `New` + `Eval` 시 약 3.6 ms, `EvalBytecode` 시 약 0.93 ms가 걸리는 반면 `snap.New`는 **약 0.20 ms**(약 18배 빠름), 제자리 `rt.Restore(snap)` 및 `WithSnapshotReset()` 풀은 **약 31 µs**(`Eval` 대비 약 117배, 바이트코드 대비 약 30배 빠름)가 소요됩니다.
-
-### AOT 컴파일
-
-`github.com/ironpark/qngg/aot` 패키지는 QuickJS-NG 바이트코드를 순수 Go로 Core WebAssembly로 컴파일해 Wasmtime Cranelift로 실행하는 2단계 AOT 컴파일러를 제공합니다(`CGO_ENABLED=0`, 외부 툴체인 불필요):
-
-- **Tier 1 / 1.5 — 범용 Baseline + 루프 버저닝 + 비동기 배치 스페큘레이션 + RegExp JIT (`EvalBaseline`, `EvalBaselineFile`, `EvalBaselineBytecode`, `EnableTierUp`, `EnableRegExpJIT`)**: 객체·배열·TypedArray·클로저·클래스·`try`/`catch`·`RegExp`를 포함한 일반 동적 JS를 `qjs.wasm`의 선형 메모리와 `__indirect_function_table`에 직접 링크되는 Core Wasm으로 컴파일합니다(~1.2 ns 디스패치, 루프 불변 `fast_array`/TypedArray/Shape 가드 호이스팅 및 `i32`/`f64` 루프 언박싱, 4-way 다형 Shape/전역 IC, 백그라운드 Cranelift 배치 Tier 1.5 및 배치 내 직접 `call`, 2–4-way 다형 소형 메서드·고정 Shape 생성자 인라이닝, SIMD128 가속 RegExp JIT). `EnableTierUp`을 켜면 콜드 스크립트는 인터프리터에 두고 `Threshold` 이상 호출된 핫 함수만 자동 컴파일하며, `CacheDir` 또는 `Cache`로 재시작 간 네이티브 코드를 재사용할 수 있습니다(Octane `richards.js` 웜 로드+실행 **21배 가속**).
-- **Tier 2 — 언박싱 수치 & Wasm SIMD128 TypedArray (`Compile`, `Load`, `Bind`, `Instance`)**: 수치·TypedArray 커널을 QuickJS와 0-ULP 비트 일치하는 언박싱 + 자동 `v128` SIMD128(`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`) Wasm으로 컴파일합니다(스칼라 연산 **15배~71배 가속**, TypedArray 루프 추가 **5배~79배 SIMD 가속**). `BindConfig{SharedMemory: true, TrustedBindings: true}`를 켜면 `qjs.wasm` 공유 메모리로 직접 디스패치(~26–28 ns/호출, 제로카피 `Float64Array`, Go 프록시 없음 — `Runtime.Snapshot` 호환)합니다.
-
-```go
-// Tier 1a: 일반 동적 JS 스크립트를 즉시 Baseline + Shape IC로 컴파일·실행 (디스크 캐시 포함)
-val, baseBind, err := aot.EvalBaseline(ctx, rt, dynamicSrc, aot.BaselineConfig{
-	Filename: "app.js",
-	CacheDir: "/path/to/aot-cache",
-})
-if err != nil {
-	return err
-}
-defer val.Free()
-defer baseBind.Close()
-
-// Tier 1b: 또는 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (콜드 코드 컴파일 비용 0)
-tierCtrl, err := aot.EnableTierUp(rt, aot.TieredConfig{
-	Threshold: 50,
-	CacheDir:  "/path/to/aot-cache",
-})
-if err != nil {
-	return err
-}
+// Tier 1: 일반 rt.Eval 호출에서 핫 함수만 자동 티어업 (콜드 코드 비용 0)
+tierCtrl, _ := aot.EnableTierUp(rt, aot.TieredConfig{Threshold: 50, CacheDir: cacheDir})
 defer tierCtrl.Close()
 
-// Tier 2: 언박싱 수치·Float64Array 커널 (공유 메모리 제로카피 바인딩 또는 Go 직접 호출)
-const src = `
-function factorial(n) { return n <= 1 ? 1 : n * factorial(n - 1); }
-function normalize(a) {
-	let sum = 0;
-	for (let i = 0; i < a.length; i++) sum += a[i];
-	for (let i = 0; i < a.length; i++) a[i] /= sum;
-	return sum;
-}
-function label(n) { return "n = " + n; } // 문자열은 Tier 2 대상이 아니므로 QuickJS에 남음
-`
-
-// 방법 1: 컴파일·1회 평가 후 JavaScript 호출을 공유 메모리로 투명하게 가속
-mod, binding, err := aot.Load(ctx, rt, "kernels.js", src, aot.Config{}, aot.BindConfig{
+// Tier 2: 수치·Float64Array 커널용 공유 메모리 제로카피 AOT
+mod, binding, _ := aot.Load(ctx, rt, "kernels.js", kernelSrc, aot.Config{}, aot.BindConfig{
 	TrustedBindings: true,
 	SharedMemory:    true,
 })
-if err != nil {
-	return err
-}
 defer mod.Close()
 defer binding.Close()
-
-out, err := rt.EvalAs[string](ctx, `
-	const w = new Float64Array([1, 2, 5]);
-	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
-`)
-// out == "8, 0.125 0.25 0.625, 3628800, n = 3, 4"
-// binding.Stats() == {NativeCalls:2 GuardDeclines:1 DeoptBailouts:0}: 일반 배열은 QuickJS로 폴백
-
-// 방법 2: Go에서 컴파일된 함수를 직접 호출 (JS 경계 오버헤드 없음)
-inst, err := mod.Instantiate() // 생성 비용이 작으므로 고루틴마다 하나씩 생성
-if err != nil {
-	return err
-}
-defer inst.Close()
-
-fact, _ := inst.Func("factorial")
-f10, err := fact.CallFloat64(ctx, 10) // 3628800, 할당 없음
-
-w := []float64{1, 2, 5}
-res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w는 이제 [0.125 0.25 0.625]
 ```
 
-- **QuickJS와 비트 일치 시맨틱**: `NaN`, `-0`, `%`, `**`, TypedArray, `Error.stack`, 초월 `Math` 함수(`wasi-libc` 기반 `libm.wasm` 호출)까지 QuickJS-NG와 비트 단위로 동일한 결과를 계산합니다. 트랩이나 관찰 가능한 범위 밖 `undefined` 읽기 시 직접 호출은 `*TrapError`를 반환하고, 바인딩된 호출은 배열을 수정하지 않은 채 QuickJS로 투명하게 폴백합니다.
-- **상세 문서**: Tier 2 상세 레퍼런스는 [docs/aot-reference.ko.md](docs/aot-reference.ko.md)를, 2단계 전체 아키텍처(Baseline + Shape IC, 자동 티어업, Tier 2 공유 메모리 브리지, 네이티브 코드 캐시 보안)는 [docs/aot.md](docs/aot.md)(영문)를 참고하세요.
+> 상세 가이드와 캐시 신뢰 경계는 [docs/aot-reference.ko.md](docs/aot-reference.ko.md) 및 [docs/aot.md](docs/aot.md)(영문)를 참고하세요.
 
----
+## 옵션 레퍼런스
 
-## 설정과 API
-
-`Runtime`, `Scope`, `Value`, `Program`, `Function`, `Error`, `Pool`, `Snapshot` 및 선택 패키지(`registry`, `aot`, `typescript`)의 전체 API 문서는 [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)에서 확인할 수 있습니다.
+`qngg.New(opts...)`, `snap.New(opts...)`, `qngg.WithRuntimeOptions(opts...)`에 원하는 `qngg.Option`을 조합해 전달합니다:
 
 | 옵션 | 설명 |
 | --- | --- |
@@ -833,127 +314,21 @@ res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w는 이�
 | `WithModuleLoader(fn)` | 커스텀 ES 모듈 로더 (`fs.ErrNotExist` 시 `WithFS`/`WithDir`로 폴백) |
 | `WithStdout(w)` / `WithStderr(w)` | `console` 및 `std.out`/`std.err` 출력 대상 지정 (기본값: 버림) |
 | `WithConsoleHandler(fn)` | 구조화된 JS `console.{log,info,warn,error,debug}` 콜백 |
-| `WithTimeSource(fn)` / `WithRandSource(fn)` | 결정적 테스트·샌드박스용 `Date.now()`/`new Date()` 및 `Math.random()` 훅 |
+| `WithTimeSource(fn)` / `WithRandSource(fn)` | 결정적 `Date.now()`/`new Date()` 및 `Math.random()` 훅 |
 | `WithFieldNameMapper(m)` | Go 구조체 필드·메서드 이름 매핑 (`TagFieldNameMapper`, `UncapFieldNameMapper`) |
 | `WithMemoryLimit(n)` / `WithGCThreshold(n)` / `WithMaxStackSize(n)` | QuickJS 힙·GC·호출 스택 상한(바이트) |
 | `WithInterruption(mode)` | `InterruptDefault`, `InterruptStrict`(Wasmtime epoch), `InterruptDisabled` |
 | `WithCacheDir(dir)` / `WithDisableBuildCache()` | 컴파일된 QuickJS Wasm 모듈의 디스크·인메모리 캐시 제어 |
 | `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
-| `WithLeakCheck()` | `*Value` 생성 위치를 기록해 `Close()` 시 누수 보고 |
+| `WithLeakCheck()` | `*Value` 생성 스택을 기록해 `Close()` 시 누수 보고 |
 | `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |
-
----
 
 ## 아키텍처와 보안
 
-### 아키텍처
+각 `Runtime`은 독립된 Wasmtime 인스턴스와 선형 메모리 안에서 QuickJS-NG(`qjs.wasm`)를 실행합니다. 기본적으로 네트워크·환경 변수·파일시스템 접근이 모두 차단되고 stdio 출력도 버려집니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간 공유되며 `WithCacheDir`로 프로세스 재시작 간 캐싱할 수 있습니다.
 
-```text
-Go 애플리케이션
-  │  qngg API: Runtime, Value, Pool
-  ▼
-Wasmtime C API — purego로 런타임 로드 (no cgo)
-  │  Runtime당 독립 Store 및 Instance
-  ▼
-qjs.wasm — wasi-sdk로 컴파일된 QuickJS-NG
-  │  WASI: 선택적 CWD/FS 마운트, stdout/stderr, clocks
-  └─ Go 함수 호출 및 참조 해제를 위한 Go 콜백
+- **Wasmtime 공유 라이브러리, musl / `-tags wasmtime_noembed`, 재현 가능한 `qjs.wasm`/`libm.wasm` 바이너리 검증, 소스 빌드 방법**: [docs/building.md](docs/building.md)(영문)를 참고하세요.
 
-aot 패키지 (선택, 2단계 순수 Go QuickJS 바이트코드 → Core WebAssembly)
-  ├─ Tier 1 Baseline + Shape IC 및 Tier 2 SharedMemory:
-  │   Runtime의 Store에서 qjs.wasm 메모리·__indirect_function_table에 직접 링크 (~1.2 ns 디스패치)
-  └─ Tier 2 격리 모드 (aot.Instance):
-      컴파일된 모듈 + libm.wasm — aot.Instance당 독립 Store·Instance (WASI·호스트 호출 없음)
-```
+## 라이선스 및 감사의 말
 
-각 `Runtime`은 고유한 선형 메모리를 가진 독립 WebAssembly 인스턴스에서 실행되므로 런타임 간 상태를 공유하지 않으며, 하나의 장애가 다른 런타임에 영향을 주지 않습니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간에 공유되며 `Config.CacheDir`로 디스크에 캐싱할 수 있습니다. `aot` 바이트코드→WebAssembly 컴파일러의 내부 아키텍처는 [docs/aot.md](docs/aot.md)를 참고하세요.
-
-### 보안
-
-- **메모리 격리**: QuickJS는 WebAssembly 선형 메모리 안에서만 실행되므로 Go 메모리에 접근할 수 없습니다.
-- **파일시스템 제한**: 기본적으로 접근 불가합니다. `CWD` 설정 시 WASI 격리를 통해 해당 호스트 디렉터리만 `/`로 노출됩니다(`WritableCWD`가 없으면 읽기 전용). `FS`는 커스텀 백엔드를 마운트합니다(`WritableFS`가 없으면 읽기 전용; 경로 및 심볼릭 링크 제약은 [가상 파일시스템](#가상-파일시스템) 참고).
-- **환경 변수 및 출력**: 환경 변수는 전달되지 않으며, `Stdout`/`Stderr`를 지정하지 않으면 출력이 버려집니다.
-- **네트워크 차단**: JavaScript에 어떠한 소켓도 노출되지 않습니다.
-- **위조 불가능한 Go 참조**: `ProxyValue`와 Go 함수는 JavaScript에서 위조할 수 없는 네이티브 객체이며, JavaScript에서 가비지 컬렉션되면 Go 측 참조도 해제됩니다.
-- **중단 가능한 실행**: 무한 루프 도중에도 컨텍스트로 실행을 중단할 수 있습니다. 다만 거대한 문자열에 대한 `JSON.stringify` 같은 내장 함수는 `StrictInterruption`을 켜지 않으면 끝까지 실행된 뒤 멈춥니다([타임아웃과 취소](#타임아웃과-취소) 참고).
-- **테넌트 격리**: `Pool`에서 재사용되는 런타임은 호출 간 전역 상태를 유지합니다. 테넌트를 격리하려면 `WithSnapshotReset()`으로 풀을 만들어 매 `Do` 전에 스냅샷에서 런타임을 복원하거나(약 31 µs), 별도 런타임을 사용하세요.
-- **No cgo**: Wasmtime 네이티브 라이브러리는 `purego`를 통해 동적으로 로드됩니다.
-
-### Wasmtime 네이티브 라이브러리
-
-QNGG는 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)를 통해 [Wasmtime](https://wasmtime.dev/) 위에서 QuickJS-NG를 실행합니다. 대상 플랫폼(macOS, Linux, Windows의 `amd64`/`arm64`)용 Wasmtime C API 공유 라이브러리가 zstd 압축 형태로 바이너리에 내장되어 있으며, 최초 사용 시 `os.UserCacheDir()/wasmtime-pure-go`(불가 시 시스템 임시 디렉터리)에 압축 해제됩니다.
-
-- **외부 라이브러리 지정**: `WASMTIME_PURE_GO_LIB` 환경 변수에 Wasmtime C API 공유 라이브러리 경로를 지정하면 내장 라이브러리 대신 로드합니다(버전은 바인딩과 일치해야 하며 현재 **Wasmtime v51.0.0**).
-- **바이너리 크기 축소**: `-tags wasmtime_noembed`로 빌드하면 내장 라이브러리(플랫폼당 약 6~7 MB)를 제외하고 런타임에 `WASMTIME_PURE_GO_LIB`를 사용할 수 있습니다.
-- **Linux libc**: 내장 Linux 라이브러리는 glibc가 필요합니다. Alpine 같은 musl 환경에서는 musl용 Wasmtime 빌드를 `WASMTIME_PURE_GO_LIB`로 제공하세요.
-
-### 바이너리 검증
-
-QNGG는 `go build`가 직접 컴파일하지 않는 사전 빌드 바이너리(`internal/qjswasm/qjs.wasm`, `aot` 패키지용 같은 libm인 `aot/internal/libm/libm.wasm`, Wasmtime 공유 라이브러리)를 포함합니다. CI가 매 푸시마다 모두 자동 검증하며 로컬에서도 직접 검증할 수 있습니다:
-
-- **재현 가능한 WebAssembly 모듈**: 고정된 툴체인으로 Linux(`amd64` 또는 `arm64`)에서 소스부터 다시 빌드하면 커밋된 `qjs.wasm`, `libm.wasm`과 바이트 단위로 완전히 일치합니다:
-
-  ```bash
-  git submodule update --init
-  scripts/install-wasm-toolchain.sh /tmp/toolchain # wasi-sdk 34, binaryen 133 (SHA-256 검증)
-  make verify-wasm WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt
-  ```
-
-  *macOS용 wasi-sdk 패키지는 내장 라이브러리 빌드가 달라 바이트가 일치하지 않으므로, macOS에서는 `make build-linux`(Docker)를 사용해 정확한 Linux 아티팩트를 빌드하세요.*
-
-- **공식 Wasmtime 라이브러리**: 내장 라이브러리는 `go.sum`과 Go 체크섬 DB로 고정된 `wasmtime-pure-go` 모듈에서 제공합니다. `scripts/verify-wasmtime.sh`(`gh` CLI와 `zstd` 필요)를 실행하면 `go.mod`가 요구하는 버전의 공식 Wasmtime 릴리즈 아카이브를 다운로드해 GitHub 공식 SHA-256 다이제스트와 대조하고, 내장 라이브러리와 바이트 단위로 비교합니다.
-
-사전 빌드된 Wasmtime 라이브러리를 신뢰하지 않으려면 `-tags wasmtime_noembed`로 빌드하고 직접 빌드·감사한 Wasmtime 라이브러리를 `WASMTIME_PURE_GO_LIB`로 지정하세요.
-
----
-
-## 소스에서 빌드하기
-
-### 사전 요구 사항
-
-- Go 1.27+
-- wasi-sdk 34 및 binaryen 133 (`scripts/install-wasm-toolchain.sh`로 설치)
-- CMake 3.16+
-- Make
-
-### 빌드 및 테스트
-
-```bash
-# 서브모듈을 포함해 클론
-git clone --recursive https://github.com/ironpark/qngg.git
-cd qngg
-
-# wasi-sdk 34와 binaryen 133 설치 (고정 SHA-256 다이제스트 검증)
-scripts/install-wasm-toolchain.sh "$HOME/.local/qngg-toolchain"
-
-# qjs.wasm(QuickJS-NG master 6ec2310)과 libm.wasm 빌드. 커밋된 모듈과 바이트 일치 확인은 verify-wasm 사용.
-# macOS에서 C 소스를 수정해 커밋할 때는 CI와 일치하도록 `make build-linux`(Docker)를 사용하세요.
-make build \
-  WASI_SDK="$HOME/.local/qngg-toolchain/wasi-sdk" \
-  WASM_OPT="$HOME/.local/qngg-toolchain/binaryen/bin/wasm-opt"
-
-# 테스트 실행
-go test ./...
-go -C tests/afero test -race ./... # 선택: afero 백엔드 통합 테스트
-```
-
----
-
-## 라이선스
-
-MIT License — [LICENSE](LICENSE) 파일을 참고하세요.
-
-포함된 서드파티 구성 요소는 각자의 라이선스를 따릅니다:
-- `qjs.wasm`에 컴파일된 [QuickJS-NG](https://github.com/quickjs-ng/quickjs) — MIT ([LICENSE](https://github.com/quickjs-ng/quickjs/blob/master/LICENSE))
-- [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)를 경유한 [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go) — Apache-2.0
-- `wasmtime-pure-go`에 내장된 [Wasmtime](https://github.com/bytecodealliance/wasmtime) 공유 라이브러리 — Apache-2.0 WITH LLVM-exception
-
-## 감사의 말
-
-다음 오픈소스 프로젝트 위에 세워졌습니다:
-- **[fastschema/qjs](https://github.com/fastschema/qjs)** — QNGG의 기반이 된 업스트림 프로젝트 ([FORK.md](FORK.md) 참고)
-- **[QuickJS](https://bellard.org/quickjs/)** (Fabrice Bellard) — 우아한 경량 JavaScript 엔진
-- **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** — 유지보수되는 QuickJS 포크
-- **[Wasmtime](https://wasmtime.dev/)** — 빠르고 안전한 WebAssembly 런타임
-- **[wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)** — [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)로 포팅된 Wasmtime Go 바인딩
-- **[purego](https://github.com/ebitengine/purego)** — cgo 없이 Go에서 C 함수 호출
+MIT License — [LICENSE](LICENSE). [QuickJS-NG](https://github.com/quickjs-ng/quickjs)(MIT), [Wasmtime](https://wasmtime.dev/) / [wasmtime-go](https://github.com/bytecodealliance/wasmtime-go)(Apache-2.0, [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) 및 [purego](https://github.com/ebitengine/purego)로 포팅) 위에 만들어졌으며 [fastschema/qjs](https://github.com/fastschema/qjs)에서 포크되었습니다([FORK.md](FORK.md)).
