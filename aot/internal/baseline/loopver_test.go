@@ -111,7 +111,11 @@ function objPropLoop(obj, n) {
 	require.Len(t, fcSum.versionedLoops, 1)
 	for _, lp := range fcSum.versionedLoops {
 		assert.True(t, lp.specUnbox, "sumArr loop should use speculative unboxing")
+		assert.False(t, lp.specI32, "sumArr loop should not speculate i32 without bitwise signal")
+		assert.True(t, lp.coarsenInt, "sumArr loop should coarsen interrupt counter")
 		assert.True(t, lp.wantTAVersion, "sumArr loop should emit TypedArray fast version")
+		require.NotNil(t, lp.bce, "sumArr loop should have BCE plan")
+		assert.Len(t, lp.bce.bceInsts, 1, "sumArr a[i] should be BCE-proven")
 		assert.Len(t, lp.arrays, 1)
 		assert.True(t, lp.arrays[0].hasGet)
 		assert.True(t, lp.arrays[0].hasLen)
@@ -121,6 +125,10 @@ function objPropLoop(obj, n) {
 	require.Len(t, fcLin.versionedLoops, 1)
 	for _, lp := range fcLin.versionedLoops {
 		assert.True(t, lp.specUnbox, "linSolveLike loop should use speculative unboxing")
+		assert.False(t, lp.specI32, "linSolveLike loop should stay f64")
+		assert.True(t, lp.coarsenInt, "linSolveLike loop should coarsen interrupt counter")
+		require.NotNil(t, lp.bce, "linSolveLike loop should have BCE plan")
+		assert.Len(t, lp.bce.bceInsts, 5, "all 5 linSolveLike array accesses should be BCE-proven")
 		assert.Len(t, lp.arrays, 2)
 	}
 
@@ -128,8 +136,16 @@ function objPropLoop(obj, n) {
 	require.Len(t, fcAm3.versionedLoops, 1)
 	for _, lp := range fcAm3.versionedLoops {
 		assert.True(t, lp.specUnbox, "am3Like loop should use speculative unboxing")
+		assert.True(t, lp.specI32, "am3Like loop should use speculative i32 unboxing")
+		assert.True(t, lp.coarsenInt, "am3Like loop should coarsen interrupt counter")
+		require.NotNil(t, lp.bce, "am3Like loop should have BCE plan")
+		assert.Len(t, lp.bce.bceInsts, 4, "all 4 am3Like array accesses should be BCE-proven")
+		assert.Len(t, lp.bce.noOvfStepInsts, 3, "all 3 am3Like IV steps should be BCE-proven overflow-free")
 		assert.Len(t, lp.arrays, 2)
-		assert.Len(t, lp.promotedArgMap, 4, "i, j, c, n should be promoted to unboxed f64")
+		assert.Len(t, lp.promotedArgMap, 4, "i, j, c, n should be promoted to unboxed i32")
+		for _, pIdx := range lp.promotedArgMap {
+			assert.True(t, lp.promoted[pIdx].isI32, "promoted arg in am3Like should be i32")
+		}
 	}
 
 	fcCall := compileJSFuncForLoopVerTest(t, src, "withCall", nil)
@@ -707,6 +723,179 @@ func TestLoopVersioningParityAndBailouts(t *testing.T) {
 					errName = e.name;
 				}
 				return errName;
+			`,
+		},
+		{
+			name: "spec_i32_overflow_negzero_and_shr_bailouts",
+			body: `
+				function bitAdd(a, init) {
+					let acc = init | 0;
+					for (let i = 0; i < a.length; i++) {
+						acc = acc + (a[i] & 0x7fffffff);
+					}
+					return acc;
+				}
+				function bitSub(a, init) {
+					let acc = init | 0;
+					for (let i = 0; i < a.length; i++) {
+						acc = acc - (a[i] & 0x7fffffff);
+					}
+					return acc;
+				}
+				function bitMul(a, b) {
+					let last = 0;
+					for (let i = 0; i < a.length; i++) {
+						let x = a[i] | 0;
+						let y = b[i] | 0;
+						last = x * y;
+					}
+					return [last, Object.is(last, -0)];
+				}
+				function bitNeg(a) {
+					let last = 0;
+					for (let i = 0; i < a.length; i++) {
+						let x = a[i] | 0;
+						last = -x;
+					}
+					return [last, Object.is(last, -0)];
+				}
+				function bitShr(a, shift) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) {
+						let v = (a[i] & -1) >>> shift;
+						s = s + v;
+					}
+					return s;
+				}
+				return JSON.stringify([
+					bitAdd([1, 2, 3], 0x7ffffffe),
+					bitSub([1, 2, 3], -0x7ffffffe),
+					bitMul([100000, 2], [100000, 3]),
+					bitMul([2, 100000], [3, 100000]),
+					bitMul([2, -1], [3, 0]),
+					bitMul([2, 0], [3, -5]),
+					bitMul([2, -0x80000000], [3, -1]),
+					bitNeg([5, 0]),
+					bitNeg([5, -0x80000000]),
+					bitShr([1, -1, 2], 0),
+					bitShr([0x1000, 0x2000], 4),
+				]);
+			`,
+		},
+		{
+			name: "spec_i32_am3_edge_cases_float_nan_oob_alias_typedarrays",
+			body: `
+				function am3(i, x, w, j, c, n) {
+					var this_array = this.array;
+					var w_array = w.array;
+					var xl = x & 0x3fff, xh = x >> 14;
+					while (--n >= 0) {
+						var l = this_array[i] & 0x3fff;
+						var h = this_array[i++] >> 14;
+						var m = xh * l + h * xl;
+						l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+						c = (l >> 28) + (m >> 14) + xh * h;
+						w_array[j++] = l & 0xfffffff;
+					}
+					return c;
+				}
+				// 1. Float/NaN/string/undefined elements mid-loop.
+				const aFloat = { array: [100, 200.5, 300, 400] };
+				const w1 = { array: [1, 2, 3, 4] };
+				const cFloat = am3.call(aFloat, 0, 12345, w1, 0, 0, 4);
+				const aNaN = { array: [100, NaN, 300] };
+				const w2 = { array: [1, 2, 3] };
+				const cNaN = am3.call(aNaN, 0, 12345, w2, 0, 0, 3);
+				const aStr = { array: [100, "200", 300] };
+				const w3 = { array: [1, 2, 3] };
+				const cStr = am3.call(aStr, 0, 12345, w3, 0, 0, 3);
+				// 2. OOB, zero/negative n, INT32_MIN underflow.
+				const aSmall = { array: [11, 22] };
+				const w4 = { array: [1, 2, 3, 4] };
+				const cOob = am3.call(aSmall, 0, 12345, w4, 0, 0, 4);
+				const cZero = am3.call(aSmall, 0, 12345, w4, 0, 77, 0);
+				const cNeg = am3.call(aSmall, 0, 12345, w4, 0, 88, -5);
+				const cMin = am3.call(aSmall, 0, 12345, w4, 0, 99, -0x80000000);
+				// 3. Aliased this.array === w.array.
+				const shared = [12345, 67890, 11111, 22222];
+				const cAlias = am3.call({ array: shared }, 0, 54321, { array: shared }, 0, 3, 4);
+				// 4. TypedArrays (Int32Array, Uint32Array with high bit, Float64Array).
+				const taI32 = new Int32Array([1000, 2000, 3000, 4000]);
+				const twI32 = new Int32Array([1, 2, 3, 4]);
+				const cI32 = am3.call({ array: taI32 }, 0, 77777, { array: twI32 }, 0, 5, 4);
+				const taU32 = new Uint32Array([1000, 0x80000001, 3000, 4000]);
+				const twU32 = new Uint32Array([1, 2, 3, 4]);
+				const cU32 = am3.call({ array: taU32 }, 0, 77777, { array: twU32 }, 0, 5, 4);
+				const taF64 = new Float64Array([1000, 2000.5, 3000, 4000]);
+				const twF64 = new Float64Array([1, 2, 3, 4]);
+				const cF64 = am3.call({ array: taF64 }, 0, 77777, { array: twF64 }, 0, 5, 4);
+				return JSON.stringify([
+					cFloat, w1.array,
+					String(cNaN), w2.array.map(String),
+					cStr, w3.array,
+					cOob, w4.array, cZero, cNeg, cMin,
+					cAlias, shared,
+					cI32, Array.from(twI32),
+					cU32, Array.from(twU32),
+					cF64, Array.from(twF64),
+				]);
+			`,
+		},
+		{
+			name: "countdown_fill_preextend_and_adversarial_edge_cases",
+			body: `
+				function zeroFill(r, n) {
+					var i = n;
+					while (--i >= 0) r[i] = 0;
+					return r;
+				}
+				function revCopy(src, dst, t) {
+					for (var i = t - 1; i >= 0; --i) dst[i] = src[i];
+					return dst;
+				}
+				// 1. Fresh empty arrays filled backwards stay dense and exact.
+				const z1 = zeroFill([], 40);
+				const zZero = zeroFill([], 0);
+				const zNeg = zeroFill([], -3);
+				// 2. Reverse copy with non-number elements mid-loop (bailout must overwrite all slots).
+				const mixedSrc = [1, "mid", { k: 9 }, undefined, 5];
+				const mixedDst = revCopy(mixedSrc, [], 5);
+				// 3. Aliased revCopy (dst === src).
+				const aliasArr = [10, 20, 30, 40];
+				revCopy(aliasArr, aliasArr, 4);
+				// 4. Frozen and non-writable length arrays must preserve exact errors/semantics.
+				const fr = Object.freeze([]);
+				let frErr = "";
+				try { zeroFill(fr, 3); } catch (e) { frErr = e.name; }
+				const nw = [];
+				Object.defineProperty(nw, "length", { writable: false, value: 0 });
+				let nwErr = "";
+				try { zeroFill(nw, 3); } catch (e) { nwErr = e.name; }
+				// 5. Prototype setter on Array.prototype must still fire!
+				const setterHits = [];
+				Object.defineProperty(Array.prototype, 2, {
+					configurable: true,
+					set(v) { setterHits.push(v); }
+				});
+				let protoArr;
+				try {
+					protoArr = zeroFill([], 4);
+				} finally {
+					delete Array.prototype[2];
+				}
+				// 6. BCE dense overwrite of refcounted strings/objects (no RC leak).
+				const rcArr = [];
+				for (let k = 0; k < 32; k++) rcArr.push({ s: "obj_" + k });
+				zeroFill(rcArr, 32);
+				return JSON.stringify([
+					z1.length, z1[0], z1[39],
+					zZero.length, zNeg.length,
+					mixedDst, aliasArr,
+					frErr, fr.length,
+					nwErr, nw.length,
+					setterHits, protoArr.length, 2 in protoArr,
+					rcArr[0], rcArr[31],
+				]);
 			`,
 		},
 	}
