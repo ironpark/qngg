@@ -204,6 +204,8 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 	r.async.close()
 	r.async = newAsyncQueue()
 	r.registry.Clear()
+	r.moduleNormalizer = nil
+	r.moduleLoader = nil
 	r.released.take()
 	r.leaks = newLeakTracker(r.config)
 	r.bulkStrs = r.bulkStrs[:0]

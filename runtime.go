@@ -191,12 +191,14 @@ type Runtime struct {
 	released             *releaseQueue
 	async                *asyncQueue
 	// contents of strings and values fetched in bulk, reused as stacks
-	bulkStrs []string
-	bulkVals []Value
-	builders []*objectBuilder // released, for reuse
-	leaks    *leakTracker     // nil unless leak checking is on
-	draining bool             // freeing the released queue
-	closed   bool
+	bulkStrs         []string
+	bulkVals         []Value
+	builders         []*objectBuilder // released, for reuse
+	moduleNormalizer func(ctx context.Context, base, name string) (string, error)
+	moduleLoader     func(ctx context.Context, name, attrType string) (string, error)
+	leaks            *leakTracker // nil unless leak checking is on
+	draining         bool         // freeing the released queue
+	closed           bool
 }
 
 // New creates a runtime.
@@ -282,6 +284,34 @@ func (r *Runtime) String() string {
 	return fmt.Sprintf("qngg.Runtime(%p)", r)
 }
 
+// SetModuleNormalizer sets a host callback that normalizes ES module
+// specifiers (resolving `name` relative to `base`) before QuickJS looks up or
+// loads the module. Passing nil restores QuickJS's default normalization.
+// Returning an error matching fs.ErrNotExist falls back to default
+// normalization; any other error is thrown into JavaScript.
+func (r *Runtime) SetModuleNormalizer(fn func(ctx context.Context, base, name string) (string, error)) {
+	if r == nil || r.closed {
+		return
+	}
+
+	r.moduleNormalizer = fn
+}
+
+// SetModuleLoader sets a dynamic host ES module loader on the runtime,
+// overriding Config.ModuleLoader while non-nil. attrType is "" for standard
+// code imports and "json" for imports with `{ type: "json" }` (which must
+// return raw JSON text and are parsed strictly as JSON). Passing nil restores
+// Config.ModuleLoader (or default filesystem loading). Returning an error
+// matching fs.ErrNotExist falls back to Config.ModuleLoader and then
+// Config.CWD / Config.FS when configured.
+func (r *Runtime) SetModuleLoader(fn func(ctx context.Context, name, attrType string) (string, error)) {
+	if r == nil || r.closed {
+		return
+	}
+
+	r.moduleLoader = fn
+}
+
 // MemoryUsage reports QuickJS heap statistics from JS_ComputeMemoryUsage.
 type MemoryUsage struct {
 	MallocSize       int64
@@ -362,6 +392,8 @@ func (r *Runtime) Close() (err error) {
 
 	r.qjs = 0
 	r.closed = true
+	r.moduleNormalizer = nil
+	r.moduleLoader = nil
 	r.interrupt.disable()
 	r.async.close()
 	r.release()

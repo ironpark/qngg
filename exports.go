@@ -38,6 +38,7 @@ const (
 	xToBool
 
 	xEval
+	xEvalModuleNS
 	xLoad
 	xCompile
 
@@ -146,9 +147,10 @@ var exportNames = [numExports]string{
 	xGetProperty: "JS_GetProperty",
 	xToBool:      "JS_ToBool",
 
-	xEval:    "QJS_Eval",
-	xLoad:    "QJS_Load",
-	xCompile: "QJS_Compile",
+	xEval:         "QJS_Eval",
+	xEvalModuleNS: "QJS_EvalModuleNS",
+	xLoad:         "QJS_Load",
+	xCompile:      "QJS_Compile",
 
 	xToStringBuf:         "QJS_ToStringBuf",
 	xAtomToStringBuf:     "QJS_AtomToStringBuf",

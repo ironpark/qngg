@@ -68,6 +68,31 @@ func (r *Runtime) Eval(ctx context.Context, name, src string, opts ...EvalOption
 	return r.eval(ctx, evalInput{name: name, source: &src}, newEvalConfig(opts))
 }
 
+// EvalModuleNamespace evaluates src as an ES module named `name`, awaiting
+// top-level await and pending jobs, and returns its module namespace object
+// containing all named exports and any default export.
+func (r *Runtime) EvalModuleNamespace(ctx context.Context, name, src string) (*Value, error) {
+	return r.evalModuleNS(ctx, evalInput{name: name, source: &src}, false)
+}
+
+// EvalModuleNamespaceSync evaluates src as a synchronous ES module named
+// `name` and returns its module namespace object. If the module or any of its
+// dependencies uses top-level await, it fails immediately with a TypeError
+// instead of awaiting the promise.
+func (r *Runtime) EvalModuleNamespaceSync(ctx context.Context, name, src string) (*Value, error) {
+	return r.evalModuleNS(ctx, evalInput{name: name, source: &src}, true)
+}
+
+func (r *Runtime) evalModuleNS(ctx context.Context, in evalInput, syncOnly bool) (result *Value, err error) {
+	err = r.withEvalOptions(ctx, in, jsEvalTypeModule|jsEvalFlagStrict, func(opts uint64) (err error) {
+		result, err = r.result(r.call(xEvalModuleNS, r.jsCtx, opts, boolArg(syncOnly)))
+
+		return err
+	})
+
+	return result, err
+}
+
 // EvalAs evaluates src like Eval, converts the result to T, and frees the
 // intermediate JavaScript value.
 func (r *Runtime) EvalAs[T any](ctx context.Context, name, src string, opts ...EvalOption) (T, error) {

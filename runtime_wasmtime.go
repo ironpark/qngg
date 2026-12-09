@@ -43,15 +43,16 @@ type moduleKey struct {
 }
 
 type proxyFuncTypes struct {
-	call          *wasmtime.FuncType
-	release       *wasmtime.FuncType
-	wait          *wasmtime.FuncType
-	pending       *wasmtime.FuncType
-	transform     *wasmtime.FuncType
-	loadModule    *wasmtime.FuncType
-	tierUp        *wasmtime.FuncType
-	speculate     *wasmtime.FuncType
-	compileRegExp *wasmtime.FuncType
+	call            *wasmtime.FuncType
+	release         *wasmtime.FuncType
+	wait            *wasmtime.FuncType
+	pending         *wasmtime.FuncType
+	transform       *wasmtime.FuncType
+	loadModule      *wasmtime.FuncType
+	normalizeModule *wasmtime.FuncType
+	tierUp          *wasmtime.FuncType
+	speculate       *wasmtime.FuncType
+	compileRegExp   *wasmtime.FuncType
 }
 
 var (
@@ -106,15 +107,16 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 		i64 := wasmtime.NewValType(wasmtime.KindI64)
 
 		proxyTypes[idx] = &proxyFuncTypes{
-			call:          wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
-			release:       wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil),
-			wait:          wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32}),
-			pending:       wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
-			transform:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
-			loadModule:    wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i64}),
-			tierUp:        wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
-			speculate:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
-			compileRegExp: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i32}),
+			call:            wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			release:         wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil),
+			wait:            wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32}),
+			pending:         wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
+			transform:       wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			loadModule:      wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			normalizeModule: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			tierUp:          wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
+			speculate:       wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
+			compileRegExp:   wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i32}),
 		}
 	}
 
@@ -374,7 +376,7 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	int jsHostPending(void);
 //	JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len,
 //	                        const char *src, size_t src_len);
-//	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len);
+//	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len, int is_json);
 func (r *Runtime) defineProxy() error {
 	tys := getProxyTypes(r.config.StrictInterruption)
 
@@ -451,25 +453,45 @@ func (r *Runtime) defineProxy() error {
 		return fmt.Errorf("failed to define jsHostPending: %w", err)
 	}
 
-	transform := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
-		if rt == nil {
-			return wasmtime.NewTrap("qjs runtime has been released")
+	if err := r.defineModuleProxy(tys, weakRuntime); err != nil {
+		return err
+	}
+
+	return r.defineAOTProxy(tys, weakRuntime)
+}
+
+func (r *Runtime) defineModuleProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[Runtime]) error {
+	defineFourArg := func(
+		name string,
+		ty *wasmtime.FuncType,
+		call func(rt *Runtime, a, b, c, d uint32) (uint64, error),
+	) error {
+		handler := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+			rt := weakRuntime.Value()
+			if rt == nil {
+				return wasmtime.NewTrap("qjs runtime has been released")
+			}
+
+			res, err := call(rt, uint32(vals[1].I32()), uint32(vals[2].I32()),
+				uint32(vals[3].I32()), uint32(vals[4].I32()))
+			if err != nil {
+				return wasmtime.NewTrap(err.Error())
+			}
+
+			vals[0] = wasmtime.ValRawI64(int64(res))
+
+			return nil
 		}
 
-		code, err := rt.hostTransform(uint32(vals[1].I32()), uint32(vals[2].I32()),
-			uint32(vals[3].I32()), uint32(vals[4].I32()))
-		if err != nil {
-			return wasmtime.NewTrap(err.Error())
+		if err := r.linker.FuncNewUnchecked("env", name, ty, handler); err != nil {
+			return fmt.Errorf("failed to define %s: %w", name, err)
 		}
-
-		vals[0] = wasmtime.ValRawI64(int64(code))
 
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostTransform", tys.transform, transform); err != nil {
-		return fmt.Errorf("failed to define jsHostTransform: %w", err)
+	if err := defineFourArg("jsHostTransform", tys.transform, (*Runtime).hostTransform); err != nil {
+		return err
 	}
 
 	loadModule := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
@@ -478,7 +500,7 @@ func (r *Runtime) defineProxy() error {
 			return wasmtime.NewTrap("qjs runtime has been released")
 		}
 
-		code, err := rt.hostLoadModule(uint32(vals[1].I32()), uint32(vals[2].I32()))
+		code, err := rt.hostLoadModule(uint32(vals[1].I32()), uint32(vals[2].I32()), vals[3].I32() != 0)
 		if err != nil {
 			return wasmtime.NewTrap(err.Error())
 		}
@@ -492,7 +514,7 @@ func (r *Runtime) defineProxy() error {
 		return fmt.Errorf("failed to define jsHostLoadModule: %w", err)
 	}
 
-	return r.defineAOTProxy(tys, weakRuntime)
+	return defineFourArg("jsHostNormalizeModule", tys.normalizeModule, (*Runtime).hostNormalizeModule)
 }
 
 func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[Runtime]) error {

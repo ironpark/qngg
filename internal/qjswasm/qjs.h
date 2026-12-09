@@ -82,10 +82,12 @@ uint32_t QJS_GetSpeculateThreshold(JSContext *ctx);
 void QJS_SetRegExpThreshold(JSContext *ctx, uint32_t threshold);
 uint32_t QJS_GetRegExpThreshold(JSContext *ctx);
 void QJS_Flush(void);
+char *QJS_ModuleNormalize(JSContext *ctx, const char *base_name, const char *name, void *opaque);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes);
 JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts);
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts);
+JSValue QJS_EvalModuleNS(JSContext *ctx, QJSEvalOptions opts, int sync_only);
 JSValue QJS_EvalLoaded(JSContext *ctx, JSValue obj);
 uint64_t QJS_Compile(JSContext *ctx, QJSEvalOptions opts);
 

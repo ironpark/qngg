@@ -11,18 +11,29 @@
  * instead, or an exception. */
 __attribute__((import_module("env"), import_name("jsHostTransform"))) extern JSValue jsHostTransform(
     JSContext *ctx, const char *name, size_t name_len, const char *src, size_t src_len);
-/* Passes the module name to Config.ModuleLoader.
+/* Passes the module name to Config.ModuleLoader / Runtime.SetModuleLoader.
+ * is_json is 1 when imported with `{ type: "json" }`, 0 for code modules.
  * Returns undefined to fall back to the filesystem loader, a string of the
- * module source to compile, or an exception. */
+ * module source (or raw JSON when is_json != 0), or an exception. */
 __attribute__((import_module("env"), import_name("jsHostLoadModule"))) extern JSValue jsHostLoadModule(
-    JSContext *ctx, const char *name, size_t name_len);
+    JSContext *ctx, const char *name, size_t name_len, int is_json);
+/* Passes base_name and specifier to Runtime.SetModuleNormalizer.
+ * Returns undefined to fall back to default normalization, a normalized module
+ * name string, or an exception. */
+__attribute__((import_module("env"), import_name("jsHostNormalizeModule"))) extern JSValue jsHostNormalizeModule(
+    JSContext *ctx, const char *base_name, size_t base_len, const char *name, size_t name_len);
 #else
 static JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len, const char *src,
                                size_t src_len)
 {
     return JS_UNDEFINED;
 }
-static JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len)
+static JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len, int is_json)
+{
+    return JS_UNDEFINED;
+}
+static JSValue jsHostNormalizeModule(JSContext *ctx, const char *base_name, size_t base_len,
+                                     const char *name, size_t name_len)
 {
     return JS_UNDEFINED;
 }
@@ -156,28 +167,19 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags)
     return module_val;
 }
 
-/* Create a JSON module with the parsed JSON as default export */
-static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_name)
+/* Parse raw JSON text and create a synthetic ES module exporting it as default. */
+static JSModuleDef *compile_json_module(JSContext *ctx, const char *module_name,
+                                        const char *buf, size_t buf_len, bool is_file)
 {
     JSModuleDef *m;
-    size_t buf_len;
-    uint8_t *buf;
     JSValue json_val, func_val;
 
-    buf = js_load_file(ctx, &buf_len, module_name);
-    if (!buf)
-    {
-        JS_ThrowReferenceError(ctx, "could not load JSON module filename '%s'", module_name);
-        return NULL;
-    }
-
-    /* Parse the JSON content */
-    json_val = JS_ParseJSON(ctx, (char *)buf, buf_len, module_name);
-    js_free(ctx, buf);
+    /* Parse and strictly validate the JSON content (never executes JS). */
+    json_val = JS_ParseJSON(ctx, buf, buf_len, module_name);
     if (JS_IsException(json_val))
         return NULL;
 
-    /* Create a synthetic module source that exports the JSON */
+    /* Create a synthetic module source that exports the parsed JSON */
     const char *module_source_template =
         "const __json_data__ = %s;\n"
         "export default __json_data__;\n";
@@ -224,7 +226,7 @@ static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_nam
         return NULL;
 
     /* Set import.meta */
-    if (js_module_set_import_meta(ctx, func_val, true, false) < 0)
+    if (js_module_set_import_meta(ctx, func_val, is_file, false) < 0)
     {
         JS_FreeValue(ctx, func_val);
         return NULL;
@@ -233,6 +235,22 @@ static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_nam
     /* Return the compiled module */
     m = JS_VALUE_GET_PTR(func_val);
     JS_FreeValue(ctx, func_val);
+    return m;
+}
+
+/* Create a JSON module from a file with the parsed JSON as default export */
+static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_name)
+{
+    size_t buf_len;
+    uint8_t *buf = js_load_file(ctx, &buf_len, module_name);
+    if (!buf)
+    {
+        JS_ThrowReferenceError(ctx, "could not load JSON module filename '%s'", module_name);
+        return NULL;
+    }
+
+    JSModuleDef *m = compile_json_module(ctx, module_name, (const char *)buf, buf_len, true);
+    js_free(ctx, buf);
     return m;
 }
 
@@ -247,6 +265,116 @@ static bool imports_code(JSContext *ctx, JSValueConst attributes)
     bool code = JS_IsUndefined(type);
     JS_FreeValue(ctx, type);
     return code;
+}
+
+/* Whether an import with these attributes imports JSON explicitly. */
+static bool imports_json(JSContext *ctx, JSValueConst attributes)
+{
+    if (!JS_IsObject(attributes))
+        return false;
+
+    JSValue type = JS_GetPropertyStr(ctx, attributes, "type");
+    bool is_json = false;
+    if (JS_IsString(type))
+    {
+        const char *str = JS_ToCString(ctx, type);
+        if (str)
+        {
+            is_json = strcmp(str, "json") == 0;
+            JS_FreeCString(ctx, str);
+        }
+    }
+    JS_FreeValue(ctx, type);
+    return is_json;
+}
+
+/* Default QuickJS module filename normalization, matching
+ * js_default_module_normalize_name in quickjs.c. */
+static char *qjs_default_module_normalize_name(JSContext *ctx, const char *base_name, const char *name)
+{
+    char *filename, *p;
+    const char *r;
+    int cap;
+    int len;
+
+    if (name[0] != '.')
+        return js_strdup(ctx, name);
+
+    r = strrchr(base_name, '/');
+    if (r)
+        len = (int)(r - base_name);
+    else
+        len = 0;
+
+    cap = len + (int)strlen(name) + 2;
+    filename = js_malloc(ctx, cap);
+    if (!filename)
+        return NULL;
+    memcpy(filename, base_name, len);
+    filename[len] = '\0';
+
+    r = name;
+    for (;;)
+    {
+        if (r[0] == '.' && r[1] == '/')
+        {
+            r += 2;
+        }
+        else if (r[0] == '.' && r[1] == '.' && r[2] == '/')
+        {
+            if (filename[0] == '\0')
+                break;
+            p = strrchr(filename, '/');
+            if (!p)
+                p = filename;
+            else
+                p++;
+            if (!strcmp(p, ".") || !strcmp(p, ".."))
+                break;
+            if (p > filename)
+                p--;
+            *p = '\0';
+            r += 3;
+        }
+        else
+        {
+            break;
+        }
+    }
+    if (filename[0] != '\0')
+        js__pstrcat(filename, cap, "/");
+    js__pstrcat(filename, cap, r);
+    return filename;
+}
+
+char *QJS_ModuleNormalize(JSContext *ctx, const char *base_name, const char *name, void *opaque)
+{
+    (void)opaque;
+    const char *b = base_name ? base_name : "";
+    const char *n = name ? name : "";
+
+    JSValue res = jsHostNormalizeModule(ctx, b, strlen(b), n, strlen(n));
+    if (JS_IsException(res))
+        return NULL;
+    if (!JS_IsUndefined(res))
+    {
+        size_t len = 0;
+        const char *str = JS_ToCStringLen(ctx, &len, res);
+        JS_FreeValue(ctx, res);
+        if (!str)
+            return NULL;
+        char *out = js_malloc(ctx, len + 1);
+        if (!out)
+        {
+            JS_FreeCString(ctx, str);
+            return NULL;
+        }
+        memcpy(out, str, len + 1);
+        JS_FreeCString(ctx, str);
+        return out;
+    }
+
+    return qjs_default_module_normalize_name(ctx, b, n);
 }
 
 /* Compiles module source code (after Config.Transform) into a JSModuleDef. */
@@ -296,9 +424,11 @@ static JSModuleDef *js_module_loader_code(JSContext *ctx, const char *module_nam
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque,
                               JSValueConst attributes)
 {
-    if (imports_code(ctx, attributes))
+    bool is_code = imports_code(ctx, attributes);
+    bool is_json = !is_code && imports_json(ctx, attributes);
+    if (is_code || is_json)
     {
-        JSValue host_src = jsHostLoadModule(ctx, module_name, strlen(module_name));
+        JSValue host_src = jsHostLoadModule(ctx, module_name, strlen(module_name), is_json ? 1 : 0);
         if (JS_IsException(host_src))
             return NULL;
         if (!JS_IsUndefined(host_src))
@@ -308,7 +438,11 @@ JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opa
             JS_FreeValue(ctx, host_src);
             if (!src)
                 return NULL;
-            JSModuleDef *m = compile_module_code(ctx, module_name, src, src_len, false);
+            JSModuleDef *m;
+            if (is_json)
+                m = compile_json_module(ctx, module_name, src, src_len, false);
+            else
+                m = compile_module_code(ctx, module_name, src, src_len, false);
             JS_FreeCString(ctx, src);
             return m;
         }
@@ -528,6 +662,61 @@ JSValue QJS_EvalLoaded(JSContext *ctx, JSValue obj)
     }
 
     return result;
+}
+
+/* Evaluates a module and returns its module namespace object.
+ * When sync_only is non-zero, throws a TypeError if the module graph uses
+ * top-level await (its evaluation promise remains pending synchronously). */
+JSValue QJS_EvalModuleNS(JSContext *ctx, QJSEvalOptions opts, int sync_only)
+{
+    JSValue module_val = QJS_Load(ctx, opts);
+    if (JS_IsException(module_val))
+        return module_val;
+
+    JSModuleDef *module_def = JS_VALUE_GET_PTR(module_val);
+    JSValue result = JS_EvalFunction(ctx, module_val);
+    if (JS_IsException(result))
+        return JS_Throw(ctx, JS_GetException(ctx));
+
+    if (sync_only)
+    {
+        if (JS_IsPromise(result))
+        {
+            JSPromiseStateEnum state = JS_PromiseState(ctx, result);
+            if (state == JS_PROMISE_REJECTED)
+            {
+                JSValue reason = JS_PromiseResult(ctx, result);
+                JS_PromiseMarkAsHandled(ctx, result);
+                JS_FreeValue(ctx, result);
+                return JS_Throw(ctx, reason);
+            }
+            if (state == JS_PROMISE_PENDING)
+            {
+                JS_PromiseMarkAsHandled(ctx, result);
+                JS_FreeValue(ctx, result);
+                return JS_ThrowTypeError(
+                    ctx,
+                    "ERR_REQUIRE_ASYNC_MODULE: cannot require() an ES module with top-level await");
+            }
+        }
+        JS_FreeValue(ctx, result);
+        return JS_GetModuleNamespace(ctx, module_def);
+    }
+
+    if (JS_IsPromise(result))
+        result = qjs_std_await(ctx, result);
+
+    qjs_std_loop(ctx);
+    if (JS_IsException(result))
+        return JS_Throw(ctx, JS_GetException(ctx));
+    if (JS_HasException(ctx))
+    {
+        JS_FreeValue(ctx, result);
+        return JS_Throw(ctx, JS_GetException(ctx));
+    }
+
+    JS_FreeValue(ctx, result);
+    return JS_GetModuleNamespace(ctx, module_def);
 }
 
 /*

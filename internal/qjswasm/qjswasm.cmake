@@ -125,6 +125,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=JS_GetProperty"
     "LINKER:--export=JS_ToBool"
     "LINKER:--export=QJS_Eval"
+    "LINKER:--export=QJS_EvalModuleNS"
     "LINKER:--export=QJS_EvalLoaded"
     "LINKER:--export=JS_EvalFunction"
     "LINKER:--export=QJS_Load"
