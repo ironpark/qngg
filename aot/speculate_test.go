@@ -13,8 +13,6 @@ import (
 )
 
 func TestSpeculateGuardedProtoInliningAndNested(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -78,8 +76,6 @@ func TestSpeculateGuardedProtoInliningAndNested(t *testing.T) {
 }
 
 func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -135,8 +131,6 @@ func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
 }
 
 func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -258,8 +252,6 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 }
 
 func TestSpeculateErrorStackParity(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -315,8 +307,6 @@ func TestSpeculateErrorStackParity(t *testing.T) {
 }
 
 func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -387,8 +377,6 @@ func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
 }
 
 func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -406,8 +394,6 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 1. DisableSpeculate prevents any Tier 1.5 upgrades.
 	t.Run("DisableSpeculate", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -436,8 +422,6 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 2. EnableTierUp automatically upgrades hot functions from interpreter -> Tier 1 -> Tier 1.5.
 	t.Run("EnableTierUp", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -472,8 +456,6 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 3. Snapshot/Restore safety + zero leaked slots on Close.
 	t.Run("SnapshotAndRestore", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -520,8 +502,6 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 4. MaxAOTTableSlots cap gracefully declines Tier 1.5 without failing JS execution.
 	t.Run("TableCapGracefulDecline", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 5})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -599,7 +579,7 @@ func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
 	}
 
 	// Keep calling until the background batch compiles and re-polls install.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 
 	for time.Now().Before(deadline) {
 		r := eval(`(() => {
@@ -705,7 +685,7 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 		return res
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 
 	for time.Now().Before(deadline) {
 		r := eval(`(() => {

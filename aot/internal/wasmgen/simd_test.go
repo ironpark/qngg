@@ -176,6 +176,7 @@ func TestSIMDEmissionAllTypedArrays(t *testing.T) {
 			// Execute via wrapper and compare bit-for-bit against irinterp.
 			w, k := buildBinWrapper(tc.elem, buildIsolatedBinLoop(tc.elem, tc.op, tc.mathFn))
 			in := instantiate(t, build(t, w, k))
+			checkShape(t, build(t, w, k), in.out.Wasm)
 
 			for _, n := range lengths {
 				va := make([]float64, n)
@@ -294,6 +295,7 @@ func TestSIMDReductionsBitIdentical(t *testing.T) {
 			irtest.Return(done, w.Call(done, k.F, a, initV))
 
 			in := instantiate(t, build(t, w, k))
+			checkShape(t, build(t, w, k), in.out.Wasm)
 
 			for _, n := range []int{0, 1, 3, 4, 5, 7, 8, 17, 33} {
 				vals := make([]float64, n)

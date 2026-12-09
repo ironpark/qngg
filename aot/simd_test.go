@@ -123,8 +123,6 @@ func writeF64Array(t *testing.T, rt *qngg.Runtime, globalName string, vals []flo
 }
 
 func TestSIMDFloat64ElementwiseAndParity(t *testing.T) {
-	t.Parallel()
-
 	const src = `
 function f64_saxpy(k, x, y) {
 	for (let i = 0; i < x.length; i++) y[i] = k * x[i] + y[i];
@@ -328,8 +326,6 @@ func jsFloatExpr(x float64) string {
 }
 
 func TestSIMDAliasingSubarrayGuards(t *testing.T) {
-	t.Parallel()
-
 	const src = `
 function addInto(a, b, dst) {
 	for (let i = 0; i < dst.length; i++) dst[i] = a[i] + b[i];
@@ -469,8 +465,6 @@ function saxpy(k, x, y) {
 }
 
 func TestSIMDAllTypedArraysAndReductionsEndToEnd(t *testing.T) {
-	t.Parallel()
-
 	// Exercise Float32Array (both f32x4 single-op and f64x2 compound!), Int32Array,
 	// Uint32Array, Int16Array, Uint16Array, Int8Array, Uint8Array, Uint8ClampedArray,
 	// bitwise ops, shifts, Math.imul, scalar broadcasts (including fractional/NaN),

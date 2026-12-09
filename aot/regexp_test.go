@@ -94,8 +94,6 @@ func evalString(t *testing.T, rt *qngg.Runtime, src string) string {
 }
 
 func TestRegExpJITDifferentialParity(t *testing.T) {
-	t.Parallel()
-
 	refRT, err := qngg.New(qngg.Config{})
 	if err != nil {
 		t.Fatalf("new ref runtime: %v", err)
@@ -253,8 +251,6 @@ func TestRegExpJITDifferentialParity(t *testing.T) {
 }
 
 func TestRegExpJITMidSurrogateLastIndex(t *testing.T) {
-	t.Parallel()
-
 	script := `
 	(function() {
 		var s = "a😀b";
@@ -301,11 +297,7 @@ func TestRegExpJITMidSurrogateLastIndex(t *testing.T) {
 }
 
 func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
-	t.Parallel()
-
 	t.Run("stack overflow falls back cleanly", func(t *testing.T) {
-		t.Parallel()
-
 		// Deep nested alternation pushes > 8192 stack words on a long input,
 		// triggering QJS_REGEXP_JIT_FALLBACK (-100) and seamless lre_exec fallback.
 		script := `
@@ -336,8 +328,6 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 	})
 
 	t.Run("catastrophic backtracking honors context timeout", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{})
 		if err != nil {
 			t.Fatal(err)
@@ -367,11 +357,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 }
 
 func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
-	t.Parallel()
-
 	t.Run("LRU eviction stays bounded and ABA-safe", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 32})
 		if err != nil {
 			t.Fatal(err)
@@ -416,8 +402,6 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 	})
 
 	t.Run("GC finalization ABA safety", func(t *testing.T) {
-		t.Parallel()
-
 		rt, err := qngg.New(qngg.Config{})
 		if err != nil {
 			t.Fatal(err)
@@ -454,8 +438,6 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 }
 
 func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
-	t.Parallel()
-
 	rt, err := qngg.New(qngg.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -530,8 +512,6 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 }
 
 func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
-	t.Parallel()
-
 	baseBytes, err := os.ReadFile(filepath.Join("..", "benchmarks", "octane", "base.js"))
 	if err != nil {
 		t.Skipf("octane base.js unavailable: %v", err)

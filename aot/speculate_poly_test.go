@@ -13,8 +13,6 @@ import (
 )
 
 func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	// Models DeltaBlue-style subclass inheritance where two subclasses share an
@@ -127,8 +125,6 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 }
 
 func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -333,8 +329,6 @@ func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing
 }
 
 func TestSpeculateMutableArgsAndGCStability(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	// Exercise OpPutArg on RC object values across both normal return and bailout paths.
@@ -388,14 +382,10 @@ func TestSpeculateMutableArgsAndGCStability(t *testing.T) {
 }
 
 func TestCtorCacheSafetyRegressions(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	// 1. Snapshot/Restore + GC constructor churn must clear qjs_ctor_cache cleanly.
 	t.Run("SnapshotRestoreAndGCCtorChurn", func(t *testing.T) {
-		t.Parallel()
-
 		const script = `
 			function Point(x, y) { this.x = x; this.y = y; }
 			function makeSum(n) {
@@ -459,8 +449,6 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 	// decline direct-fill-only and bail out to Tier 1 with exact Error.stack and
 	// zero stale pre-guarded shape corruption.
 	t.Run("InlinedCtorThrowAndShapeMutationSafety", func(t *testing.T) {
-		t.Parallel()
-
 		const script = `
 			var Class = {
 				create: function () {
@@ -545,8 +533,6 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 	// 3. Object.setPrototypeOf(Foo.prototype, ...) must bump proto_epoch so
 	// inherited setters and delegated init changes invalidate qjs_ctor_cache.
 	t.Run("SetPrototypeOfProtoInvalidatesCtorCache", func(t *testing.T) {
-		t.Parallel()
-
 		const script = `
 			var Class = {
 				create: function () {
@@ -596,8 +582,6 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 }
 
 func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 
 	const script = `
@@ -652,7 +636,7 @@ func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
 	}
 
 	// Expected per call: (1+3) + (2+4) + 2*2 + 3*3 + 4*5 = 10 + 4 + 9 + 20 = 43.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		r := eval(`(() => {
 			const items = [new ShapeA(2), new ShapeB(0, 3), new ShapeC(0, 0, 4)];

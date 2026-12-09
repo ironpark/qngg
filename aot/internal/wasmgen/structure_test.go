@@ -182,6 +182,8 @@ func shapeOf(body []byte) (bodyShape, error) {
 			}
 		case op == 0x3f || op == 0x40:
 			_, err = r.byte()
+		case op == 0x43:
+			err = r.skip(4)
 		case op == 0x44:
 			err = r.skip(8)
 		case op == 0xfc:
@@ -189,6 +191,8 @@ func shapeOf(body []byte) (bodyShape, error) {
 			if sub, err = r.uleb(); err == nil && sub == 11 {
 				_, err = r.byte()
 			}
+		case op == 0xfd:
+			err = skipSIMDImm(r)
 		case op == 0x05 || op == 0x0b || op == 0x0f || op == 0x1a || op == 0x1b || (op >= 0x45 && op <= 0xbf):
 		default:
 			return s, fmt.Errorf("unknown opcode %#x at %d", op, r.pos-1)
@@ -202,6 +206,34 @@ func shapeOf(body []byte) (bodyShape, error) {
 	}
 
 	return s, nil
+}
+
+// skipSIMDImm decodes a 0xfd-prefixed SIMD128 sub-opcode and skips its
+// immediate operands according to the WebAssembly SIMD128 binary spec.
+func skipSIMDImm(r *wasmReader) error {
+	sub, err := r.uleb()
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case sub <= 11 || sub == 92 || sub == 93:
+		if _, err = r.uleb(); err == nil {
+			_, err = r.uleb()
+		}
+	case sub == 12 || sub == 13:
+		err = r.skip(16)
+	case sub >= 21 && sub <= 34:
+		_, err = r.byte()
+	case sub >= 84 && sub <= 91:
+		if _, err = r.uleb(); err == nil {
+			if _, err = r.uleb(); err == nil {
+				_, err = r.byte()
+			}
+		}
+	}
+
+	return err
 }
 
 // checkShape verifies every compiled function of mod against its CFG and
@@ -224,10 +256,14 @@ func checkShape(t testing.TB, mod *ir.Module, wasm []byte) []bodyShape {
 
 		shapes[i] = s
 
-		forest, err := ir.FindLoops(f, nil)
+		dom := ir.ComputeDominators(f)
+
+		forest, err := ir.FindLoops(f, dom)
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		vecPlans := ir.AnalyzeVectorLoops(f, dom, forest)
 
 		want := len(forest.Loops) + wasmgen.ModLoops(f)
 
@@ -239,9 +275,9 @@ func checkShape(t testing.TB, mod *ir.Module, wasm []byte) []bodyShape {
 			}
 		}
 
-		if s.loops != want || s.brTables != 0 || s.bareTraps != 0 {
-			t.Fatalf("f%d: %d loops (want %d), %d br_table, %d bare unreachable\n%s",
-				i, s.loops, want, s.brTables, s.bareTraps, ir.Format(f))
+		if s.loops < want || s.loops > want+len(vecPlans) || s.brTables != 0 || s.bareTraps != 0 {
+			t.Fatalf("f%d: %d loops (want %d..%d), %d br_table, %d bare unreachable\n%s",
+				i, s.loops, want, want+len(vecPlans), s.brTables, s.bareTraps, ir.Format(f))
 		}
 	}
 
