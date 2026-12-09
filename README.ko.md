@@ -103,14 +103,14 @@ func main() {
 ## 성능
 
 <p align="center">
-  <img src="docs/benchmarks.svg" alt="QNGG 성능 요약 (Octane 2.0, Tier 2 연산 vs V8/goja, Wasm SIMD128)" width="920" />
+  <img src="docs/benchmarks.svg" alt="QNGG 성능 비교 (v8go/goja 정면 비교, Octane 2.0, Wasm SIMD128)" width="960" />
 </p>
 
 ### 트레이드오프
 
-- **QNGG**: cgo 없이 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#aot-컴파일) 적용 시 **약 9.1배**(QuickJS-NG 대비 **2.89배**) 빠르며, Tier 2 AOT + SIMD128은 QuickJS와 0-ULP 비트 일치를 유지하면서 수치·TypedArray 커널에서 V8과 대등하거나 더 빠릅니다.
-- **v8go**: JIT 컴파일로 범용 동적 JavaScript(Octane 2.0)와 초월함수 속도가 가장 빠르지만, cgo와 플랫폼별 사전 빌드 V8 바이너리가 필요하며 Go↔V8 경계 호출 비용이 큽니다.
-- **goja**: 순수 Go로 기동(~2 µs)과 Go 상호운용 비용이 매우 작지만, 인터프리터 실행이 크게 느리고(Octane 2.0 기준 QNGG `aot` 대비 약 9.1배 느림) Go 힙을 공유해 스크립트별 메모리 제한을 둘 수 없습니다.
+- **QNGG**: cgo 없이 런타임별 WebAssembly 샌드박스·메모리 제한·파일시스템 격리·실행 중단·`~31 µs` 스냅샷 리셋과 빠른 JS→Go 호출(`v8go` 대비 `4.6×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#aot-컴파일) 적용 시 **약 9.1배**(QuickJS-NG 대비 **2.89배**) 빠르며, Tier 2 AOT + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다.
+- **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 18배**, `Trig100k`/`FloatMath100k`에서는 **2.6배~3.3배** 빠릅니다. 대신 cgo와 플랫폼별 V8 바이너리가 필요하며 런타임 기동과 Go↔V8 호출 비용이 큽니다.
+- **goja**: 순수 Go로 기동 속도(**2 µs** vs QNGG 200 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 기준 실행이 약 9.1배 느리고 스크립트별 메모리 제한이 없습니다.
 
 > 상세 벤치마크 수치(기동 시간, Go↔JS 호출, 값 변환, Octane 2.0 8종 세부표, 연산, Tier 2 SIMD128, 콜드 스타트/`CacheDir`)와 재현 방법은 [benchmarks/README.md](benchmarks/README.md)를 참고하세요.
 

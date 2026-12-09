@@ -103,14 +103,14 @@ func main() {
 ## Performance
 
 <p align="center">
-  <img src="docs/benchmarks.svg" alt="QNGG Performance Overview (Octane 2.0, Tier 2 Compute vs V8/goja, and Wasm SIMD128)" width="920" />
+  <img src="docs/benchmarks.svg" alt="QNGG Performance Overview (Head-to-Head vs v8go and goja, Octane 2.0, and Wasm SIMD128)" width="960" />
 </p>
 
 ### Trade-offs
 
-- **QNGG**: no cgo, per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, and interruption. Runs Octane 2.0 **~3.2×** faster than `goja` interpreted and **~9.1×** faster with [`aot`](#aot-compilation) (**2.89×** over QuickJS-NG), while Tier 2 AOT + SIMD128 matches or beats V8 on numeric and TypedArray kernels with 0-ULP QuickJS parity.
-- **v8go**: JIT-compiled and fastest for general dynamic JavaScript (Octane 2.0) and transcendental math, but requires cgo and prebuilt V8 binaries per platform, with higher Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup (~2 µs) and Go interop overhead, but interprets JavaScript significantly slower (~9.1× slower than QNGG `aot` on Octane 2.0) and allocates on the Go heap without per-script memory limits.
+- **QNGG**: no cgo, per-runtime WebAssembly sandboxing, memory limits, filesystem isolation, fast `~31 µs` snapshot resets, and low JS→Go call overhead (`4.6×` faster than `v8go`). Runs Octane 2.0 **~3.2×** faster than `goja` interpreted and **~9.1×** faster with [`aot`](#aot-compilation) (**2.89×** over QuickJS-NG), while Tier 2 AOT + SIMD128 matches or beats V8 on numeric/TypedArray kernels with 0-ULP QuickJS parity.
+- **v8go**: V8's optimizing JIT is still **~18× faster** than QNGG `aot` on general dynamic JS (Octane 2.0) and **2.6×–3.3× faster** on `Trig100k` / `FloatMath100k`, at the cost of cgo, prebuilt V8 binaries per platform, slower runtime creation, and higher Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup (**2 µs** vs. 200 µs for QNGG) and direct Go heap interop, at the cost of ~9.1× slower JS execution on Octane 2.0 and no per-script memory limits.
 
 > For full benchmark tables (runtime startup, Go↔JS calls, conversions, Octane 2.0 8-suite breakdown, compute, Tier 2 SIMD128, cold start / `CacheDir`) and reproduction steps, see [benchmarks/README.md](benchmarks/README.md).
 
