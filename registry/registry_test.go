@@ -1004,9 +1004,10 @@ func TestPoolConcurrencyAndRaceSafety(t *testing.T) {
 
 			got, doErr := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
 				return rt.EvalAs[int](ctx, fmt.Sprintf("job-%d.js", id), fmt.Sprintf(`
-					const c = require("./lib/cjs.cjs");
-					const v = c.run(%d);
-					v;
+					(() => {
+						const c = require("./lib/cjs.cjs");
+						return c.run(%d);
+					})();
 				`, id))
 			})
 			if doErr != nil {

@@ -616,3 +616,38 @@ func TestEvalBytecodeErrorsIgnoreKindOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalLookaheadRegexpClearsException(t *testing.T) {
+	t.Parallel()
+
+	// QuickJS's js_parse_skip_parens_token lookahead can speculatively invoke
+	// js_parse_regexp and fail before rewinding; it must clear the pending
+	// exception so subsequent evaluation does not fail with a stale SyntaxError.
+	const src = `function f_top0(fv1, fv2) {` +
+		`lbl: while (({a: fv1, "b-c": fv1, [fv1]: 1, m() { return ((-(fv1)) & (fv1)); }})) {` +
+		` if (fv1(fv1([fv1(null), ({a: null, "b-c": null, [null]: 1, m() { return null; }})]))) continue lbl; break lbl; }` +
+		`if (fv1) {lbl: while ((function (fv3, fv4) {try {void 0;} catch (fv5) {void 0;} finally { }/é(?:x|y)*/u;}))` +
+		` { if (0) continue lbl; break lbl; }} else {var fv6 = 0;}}`
+
+	ctx := context.Background()
+
+	rt := must(New(Config{}))
+	defer rt.Close()
+
+	bc, err := rt.Compile("gen.js", src)
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	v, err := rt.EvalBytecode(ctx, bc)
+	if !assert.NoError(t, err) {
+		return
+	}
+	v.Free()
+
+	v2, err := rt.Eval(ctx, "gen.js", src)
+	if !assert.NoError(t, err) {
+		return
+	}
+	v2.Free()
+}
