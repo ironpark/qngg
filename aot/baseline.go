@@ -53,6 +53,13 @@ type BaselineConfig struct {
 	// DefaultSpeculateThreshold unless DisableSpeculate is true.
 	SpeculateThreshold uint32
 
+	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
+	// synchronously on the Runtime goroutine instead of compiling coalesced
+	// batches asynchronously in a background goroutine. Small thresholds
+	// (SpeculateThreshold <= 16) also run synchronously for deterministic
+	// warmup in short loops.
+	SyncSpeculate bool
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -270,10 +277,13 @@ func (b *BaselineBinding) Close() error {
 	return nil
 }
 
-func (b *BaselineBinding) addSpecArtifact(mod *wasmtime.Module, slot uint32, gen uint64, inlined, unboxed int) {
+func (b *BaselineBinding) addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64) {
 	b.specMods = append(b.specMods, mod)
-	b.specSlots = append(b.specSlots, slot)
+	b.specSlots = append(b.specSlots, slots...)
 	b.gen = gen
+}
+
+func (b *BaselineBinding) recordSpecFunc(inlined, unboxed int) {
 	b.stats.SpeculatedFunctions++
 	b.stats.InlinedCallSites += inlined
 	b.stats.SpecUnboxedFields += unboxed
@@ -468,7 +478,8 @@ func compileAndBindBaseline(
 	binding.stats.ICSites = icSites
 
 	if specMgr != nil {
-		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, slots)
+		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, slots, syncSpec)
 	}
 
 	return binding, nil

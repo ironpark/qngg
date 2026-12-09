@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -13,22 +14,42 @@ import (
 
 // DefaultSpeculateThreshold is the default number of Tier 1 calls a function
 // with inline cache sites executes before triggering automatic Tier 1.5
-// speculative recompilation (guarded small-method inlining and speculative
-// numeric property unboxing).
+// speculative recompilation (guarded small-method inlining, speculative
+// numeric property unboxing, and intra-batch direct Wasm calls).
 const DefaultSpeculateThreshold uint32 = 256
 
-// maxSpecCallerInsts and maxSpecCallerICs bound synchronous Tier 1.5
-// recompilation to small and medium hot functions so Cranelift latency stays
-// in the low-millisecond range during normal execution.
 const (
-	maxSpecCallerInsts = 128
-	maxSpecCallerICs   = 24
+	// syncSpeculateThresholdCutoff runs small-threshold configurations (such as
+	// unit tests with SpeculateThreshold <= 16) synchronously so short test
+	// loops upgrade deterministically without racing a background worker.
+	syncSpeculateThresholdCutoff uint32 = 16
+
+	// maxSpecCallerInsts and maxSpecCallerICs bound Tier 1.5 recompilation.
+	// With Cranelift running off the JS thread in coalesced batches, larger hot
+	// callers (such as RayTrace.rayTrace) can be specialized without stalling JS.
+	maxSpecCallerInsts = 512
+	maxSpecCallerICs   = 96
+
+	// Async batch coalescing and re-poll tuning.
+	batchQuietWindow       = 2 * time.Millisecond
+	batchMaxCoalesceWindow = 6 * time.Millisecond
+	workerIdleTimeout      = 2 * time.Second
+	maxSpecBatchSize       = 48
+	specJobQueueCap        = 96
+	specReadyQueueCap      = 32
+	initialRePollBudget    = uint32(16)
+	maxRePollBudget        = uint32(256)
 )
+
+func shouldUseSyncSpeculate(syncFlag bool, threshold uint32) bool {
+	return syncFlag || (threshold > 0 && threshold <= syncSpeculateThresholdCutoff)
+}
 
 // specOwner receives newly compiled Tier 1.5 modules, slots, and metrics so
 // Close() releases all Tier 1 and Tier 1.5 resources together.
 type specOwner interface {
-	addSpecArtifact(mod *wasmtime.Module, slot uint32, gen uint64, inlined, unboxed int)
+	addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64)
+	recordSpecFunc(inlined, unboxed int)
 	isClosed() bool
 }
 
@@ -81,17 +102,34 @@ func (s *specScript) funcAt(preIdx int) *qjsbc.Func {
 	return funcs[preIdx]
 }
 
+type specState uint8
+
+const (
+	specIdle specState = iota
+	specQueued
+	specReady
+	specDone
+)
+
 type specEntry struct {
-	owner      specOwner
-	script     *specScript
-	preIdx     int
-	tier1Slot  uint32
-	specSlot   uint32
-	icCount    uint32
-	opt        baseline.Options
-	siteMap    *baseline.FuncSiteMap
-	siteErr    bool
-	speculated bool
+	owner     specOwner
+	script    *specScript
+	preIdx    int
+	tier1Slot uint32
+	specSlot  uint32
+	icCount   uint32
+	opt       baseline.Options
+	syncMode  bool
+	siteMap   *baseline.FuncSiteMap
+	siteErr   bool
+
+	state           specState
+	rePollBudget    uint32
+	readyInlined    int
+	readyUnboxed    int
+	readyInlinedBCs []uint32
+	readyChecks     []liveTargetCheck
+	readyProtoEpoch uint32
 }
 
 func (e *specEntry) fn() *qjsbc.Func {
@@ -122,15 +160,83 @@ func (e *specEntry) ensureSiteMap() *baseline.FuncSiteMap {
 	return sm
 }
 
+// liveTargetCheckKind identifies how a resolved callee JSObject* is re-verified
+// on the JS thread before installing an asynchronously compiled Tier 1.5 slot
+// and passing its CalleeBC pointers to C for aot_inlined marking.
+type liveTargetCheckKind uint8
+
+const (
+	checkProtoMethod liveTargetCheckKind = iota + 1
+	checkGlobalFunc
+	checkGlobalChain
+)
+
+type liveTargetCheck struct {
+	kind           liveTargetCheckKind
+	holderPtr      uint32
+	slotOffset     uint32
+	shapeID        uint32
+	globalObjShape uint32
+	chain          []rawICEntry
+	expectedFunc   uint64
+	calleeBC       uint32
+	calleeEntry    *specEntry
+}
+
+// specJob is an immutable compilation request sent from the JS goroutine to
+// the background Cranelift worker. The worker never reads linear memory, never
+// touches wasmtime.Store/Table, and never mutates entry or owner.
+type specJob struct {
+	owner      specOwner
+	entry      *specEntry
+	bcPtr      uint32
+	tier1Slot  uint32
+	fn         *qjsbc.Func
+	opt        baseline.Options
+	fb         *baseline.SpecFeedback
+	checks     []liveTargetCheck
+	protoEpoch uint32
+}
+
+type specBatchItemResult struct {
+	entry             *specEntry
+	exportName        string
+	inlinedSites      int
+	specUnboxedFields int
+	directBatchCalls  int
+	inlinedCalleeBCs  []uint32
+	checks            []liveTargetCheck
+	protoEpoch        uint32
+}
+
+type specBatchResult struct {
+	owner    specOwner
+	mod      *wasmtime.Module
+	items    []specBatchItemResult
+	declined []*specEntry
+}
+
 // specManager coordinates Tier 1 -> Tier 1.5 speculative recompilation for one
-// qngg.Runtime. All methods follow the Runtime's single-goroutine discipline.
+// qngg.Runtime. All Store, Table, Memory, and entry mutations run exclusively
+// on the Runtime's JS goroutine; Cranelift compilation of coalesced batches
+// runs on a lazy background worker goroutine using only the thread-safe Engine.
 type specManager struct {
 	host      aotbridge.Host
+	engine    *wasmtime.Engine
 	abi       baseline.ABI
 	gen       uint64
 	threshold uint32
 	bySlot    map[uint32]*specEntry
 	owners    map[specOwner]bool
+
+	jobCh   chan specJob
+	readyCh chan *specBatchResult
+	stopCh  chan struct{}
+
+	workerMu      sync.Mutex
+	workerRunning bool
+	stopped       bool
+	workerDone    chan struct{}
 }
 
 var (
@@ -150,23 +256,30 @@ func getOrCreateSpecManager(
 	tbl := host.Table()
 	gen := tbl.Generation()
 
+	var staleMgr *specManager
+
 	specManagersMu.Lock()
 
 	mgr := specManagers[tbl]
 	if mgr != nil && mgr.gen != gen {
 		delete(specManagers, tbl)
 
+		staleMgr = mgr
 		mgr = nil
 	}
 
 	if mgr == nil {
 		mgr = &specManager{
 			host:      host,
+			engine:    host.Engine(),
 			abi:       abi,
 			gen:       gen,
 			threshold: threshold,
 			bySlot:    make(map[uint32]*specEntry),
 			owners:    make(map[specOwner]bool),
+			jobCh:     make(chan specJob, specJobQueueCap),
+			readyCh:   make(chan *specBatchResult, specReadyQueueCap),
+			stopCh:    make(chan struct{}),
 		}
 		specManagers[tbl] = mgr
 	} else if threshold < mgr.threshold {
@@ -174,6 +287,10 @@ func getOrCreateSpecManager(
 	}
 
 	specManagersMu.Unlock()
+
+	if staleMgr != nil {
+		staleMgr.shutdown()
+	}
 
 	if err := host.Loader().SetSpeculate(mgr.threshold, mgr.handleSpeculate); err != nil {
 		return nil, fmt.Errorf("aot: set speculate threshold: %w", err)
@@ -190,10 +307,16 @@ func (m *specManager) register(
 	opt baseline.Options,
 	funcs []baseline.CompiledFunc,
 	slots []uint32,
+	syncMode bool,
 ) {
 	if m == nil || len(funcs) == 0 || len(funcs) != len(slots) {
 		return
 	}
+
+	// Copy options without SkipPreorder so background compilation never shares
+	// a mutable map with the JS goroutine.
+	opt.SkipPreorder = nil
+	opt.EnableSpeculate = false
 
 	m.owners[owner] = true
 	script := &specScript{bcBytes: bcBytes, limits: limits, detached: detached}
@@ -211,6 +334,7 @@ func (m *specManager) register(
 			tier1Slot: slot,
 			icCount:   cf.ICCount,
 			opt:       opt,
+			syncMode:  syncMode,
 		}
 	}
 }
@@ -229,6 +353,8 @@ func (m *specManager) unregisterOwner(owner specOwner) {
 	}
 
 	if len(m.owners) == 0 {
+		m.shutdown()
+
 		if m.host != nil && m.host.Table().Generation() == m.gen {
 			_ = m.host.Loader().SetSpeculate(0, nil)
 		}
@@ -241,14 +367,490 @@ func (m *specManager) unregisterOwner(owner specOwner) {
 	}
 }
 
+func (m *specManager) ensureWorker() {
+	m.workerMu.Lock()
+	if !m.stopped && !m.workerRunning {
+		done := make(chan struct{})
+		m.workerRunning = true
+		m.workerDone = done
+
+		go m.workerLoop(done)
+	}
+	m.workerMu.Unlock()
+}
+
+func (m *specManager) shutdown() {
+	m.workerMu.Lock()
+	if !m.stopped {
+		m.stopped = true
+		close(m.stopCh)
+	}
+
+	done := m.workerDone
+	m.workerMu.Unlock()
+
+	if done != nil {
+		<-done
+	}
+
+	// Drain and close any unclaimed compiled modules left in readyCh.
+	for {
+		select {
+		case res := <-m.readyCh:
+			if res != nil && res.mod != nil {
+				res.mod.Close()
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (m *specManager) workerLoop(done chan struct{}) {
+	defer func() {
+		m.workerMu.Lock()
+		if m.workerRunning && m.workerDone == done {
+			m.workerRunning = false
+
+			close(done)
+		}
+		m.workerMu.Unlock()
+	}()
+
+	for {
+		first, ok := m.waitForFirstJob(done)
+		if !ok {
+			return
+		}
+
+		batch := m.coalesceJobs(first)
+		for _, group := range partitionJobsByOwner(batch) {
+			if m.isStopping() {
+				return
+			}
+
+			res := m.compileBatchAsync(group)
+			if res == nil {
+				continue
+			}
+
+			select {
+			case m.readyCh <- res:
+			case <-m.stopCh:
+				if res.mod != nil {
+					res.mod.Close()
+				}
+
+				return
+			}
+		}
+	}
+}
+
+func (m *specManager) waitForFirstJob(done chan struct{}) (specJob, bool) {
+	idle := time.NewTimer(workerIdleTimeout)
+	defer idle.Stop()
+
+	select {
+	case <-m.stopCh:
+		return specJob{}, false
+	case first := <-m.jobCh:
+		return first, true
+	case <-idle.C:
+		m.workerMu.Lock()
+		select {
+		case first := <-m.jobCh:
+			m.workerMu.Unlock()
+
+			return first, true
+		default:
+			if m.workerRunning && m.workerDone == done {
+				m.workerRunning = false
+
+				close(done)
+			}
+			m.workerMu.Unlock()
+
+			return specJob{}, false
+		}
+	}
+}
+
+func (m *specManager) coalesceJobs(first specJob) []specJob {
+	batch := make([]specJob, 1, min(maxSpecBatchSize, 16))
+	batch[0] = first
+
+	quietTimer := time.NewTimer(batchQuietWindow)
+	defer quietTimer.Stop()
+
+	maxTimer := time.NewTimer(batchMaxCoalesceWindow)
+	defer maxTimer.Stop()
+
+	for len(batch) < maxSpecBatchSize {
+		select {
+		case <-m.stopCh:
+			return batch
+		case next := <-m.jobCh:
+			batch = append(batch, next)
+
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+
+			quietTimer.Reset(batchQuietWindow)
+		case <-quietTimer.C:
+			return batch
+		case <-maxTimer.C:
+			return batch
+		}
+	}
+
+	return batch
+}
+
+func (m *specManager) isStopping() bool {
+	select {
+	case <-m.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func partitionJobsByOwner(batch []specJob) [][]specJob {
+	if len(batch) <= 1 {
+		return [][]specJob{batch}
+	}
+
+	var (
+		groups [][]specJob
+		index  = make(map[specOwner]int, 2)
+	)
+
+	for _, job := range batch {
+		if gIdx, ok := index[job.owner]; ok {
+			groups[gIdx] = append(groups[gIdx], job)
+
+			continue
+		}
+
+		index[job.owner] = len(groups)
+		groups = append(groups, []specJob{job})
+	}
+
+	return groups
+}
+
+func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
+	if len(group) == 0 {
+		return nil
+	}
+
+	owner := group[0].owner
+
+	items := buildBatchItems(group)
+
+	batchOut, err := baseline.CompileSpeculativeBatch(items, m.abi)
+	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
+		return declineAllJobs(owner, group)
+	}
+
+	keptJobs, declined := selectProfitableBatchJobs(group, batchOut)
+	if len(keptJobs) == 0 {
+		return &specBatchResult{owner: owner, declined: declined}
+	}
+
+	if len(keptJobs) < len(group) {
+		group = keptJobs
+		items = buildBatchItems(group)
+
+		batchOut, err = baseline.CompileSpeculativeBatch(items, m.abi)
+		if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
+			return &specBatchResult{
+				owner:    owner,
+				declined: append(declined, jobEntries(group)...),
+			}
+		}
+	}
+
+	if len(batchOut.Wasm) == 0 || m.isStopping() {
+		return &specBatchResult{
+			owner:    owner,
+			declined: append(declined, jobEntries(group)...),
+		}
+	}
+
+	mod, err := wasmtime.NewModule(m.engine, batchOut.Wasm)
+	if err != nil {
+		return &specBatchResult{
+			owner:    owner,
+			declined: append(declined, jobEntries(group)...),
+		}
+	}
+
+	compiled := make(map[int]bool, len(batchOut.Items))
+	results := make([]specBatchItemResult, 0, len(batchOut.Items))
+
+	for _, outItem := range batchOut.Items {
+		job := group[outItem.ItemIndex]
+		compiled[outItem.ItemIndex] = true
+
+		results = append(results, specBatchItemResult{
+			entry:             job.entry,
+			exportName:        outItem.ExportName,
+			inlinedSites:      outItem.InlinedSites,
+			specUnboxedFields: outItem.SpecUnboxedFields,
+			directBatchCalls:  outItem.DirectBatchCalls,
+			inlinedCalleeBCs:  outItem.InlinedCalleeBCs,
+			checks:            filterLiveChecks(job.checks, outItem.InlinedCalleeBCs),
+			protoEpoch:        job.protoEpoch,
+		})
+	}
+
+	for i, job := range group {
+		if !compiled[i] {
+			declined = append(declined, job.entry)
+		}
+	}
+
+	return &specBatchResult{
+		owner:    owner,
+		mod:      mod,
+		items:    results,
+		declined: declined,
+	}
+}
+
+func buildBatchItems(group []specJob) []baseline.SpecBatchItem {
+	items := make([]baseline.SpecBatchItem, len(group))
+	for i, job := range group {
+		items[i] = baseline.SpecBatchItem{
+			BC:        job.bcPtr,
+			Tier1Slot: job.tier1Slot,
+			Func:      job.fn,
+			Opt:       job.opt,
+			Feedback:  job.fb,
+		}
+	}
+
+	return items
+}
+
+func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutput) ([]specJob, []*specEntry) {
+	keepIdx := make([]bool, len(group))
+	bcToIdx := make(map[uint32]int, len(group))
+
+	for i, job := range group {
+		if job.bcPtr != 0 {
+			bcToIdx[job.bcPtr] = i
+		}
+	}
+
+	for _, outItem := range batchOut.Items {
+		if outItem.InlinedSites > 0 || outItem.SpecUnboxedFields >= 2 || outItem.DirectBatchCalls > 0 {
+			keepIdx[outItem.ItemIndex] = true
+		}
+	}
+
+	// Keep any batch member that is directly called by another kept member so
+	// the caller's intra-batch direct Wasm `call` hits at runtime.
+	changed := true
+	for changed {
+		changed = false
+
+		for i, job := range group {
+			if !keepIdx[i] || job.fb == nil {
+				continue
+			}
+
+			for _, dt := range job.fb.DirectCalls {
+				if targetIdx, ok := bcToIdx[dt.CalleeBC]; ok && !keepIdx[targetIdx] {
+					keepIdx[targetIdx] = true
+					changed = true
+				}
+			}
+		}
+	}
+
+	kept := make([]specJob, 0, len(group))
+
+	var declined []*specEntry
+
+	for i, job := range group {
+		if keepIdx[i] {
+			kept = append(kept, job)
+		} else {
+			declined = append(declined, job.entry)
+		}
+	}
+
+	return kept, declined
+}
+
+func declineAllJobs(owner specOwner, group []specJob) *specBatchResult {
+	return &specBatchResult{
+		owner:    owner,
+		declined: jobEntries(group),
+	}
+}
+
+func jobEntries(group []specJob) []*specEntry {
+	out := make([]*specEntry, len(group))
+	for i, j := range group {
+		out[i] = j.entry
+	}
+
+	return out
+}
+
+func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32) []liveTargetCheck {
+	if len(usedBCs) == 0 || len(checks) == 0 {
+		return nil
+	}
+
+	used := make(map[uint32]bool, len(usedBCs))
+	for _, bc := range usedBCs {
+		used[bc] = true
+	}
+
+	filtered := make([]liveTargetCheck, 0, len(usedBCs))
+
+	for _, chk := range checks {
+		if used[chk.calleeBC] {
+			filtered = append(filtered, chk)
+		}
+	}
+
+	return filtered
+}
+
+func (m *specManager) drainReadyBatches() {
+	for {
+		select {
+		case res := <-m.readyCh:
+			m.applyBatchResult(res)
+		default:
+			return
+		}
+	}
+}
+
+func (m *specManager) applyBatchResult(res *specBatchResult) {
+	if res == nil {
+		return
+	}
+
+	for _, entry := range res.declined {
+		if entry != nil && entry.state == specQueued {
+			entry.state = specDone
+		}
+	}
+
+	if res.mod == nil {
+		return
+	}
+
+	if res.owner.isClosed() || m.host.Table().Generation() != m.gen {
+		res.mod.Close()
+		markBatchItemsDone(res.items)
+
+		return
+	}
+
+	avail := m.host.Table().Available()
+	if avail == 0 {
+		res.mod.Close()
+		markBatchItemsDone(res.items)
+
+		return
+	}
+
+	toInstall := make([]specBatchItemResult, 0, min(len(res.items), avail))
+	for _, it := range res.items {
+		if it.entry == nil || it.entry.state != specQueued || it.entry.owner.isClosed() {
+			continue
+		}
+
+		if len(toInstall) >= avail {
+			it.entry.state = specDone
+
+			continue
+		}
+
+		toInstall = append(toInstall, it)
+	}
+
+	if len(toInstall) == 0 {
+		res.mod.Close()
+
+		return
+	}
+
+	inst, err := m.host.Instantiate(res.mod)
+	if err != nil {
+		res.mod.Close()
+		markBatchItemsDone(toInstall)
+
+		return
+	}
+
+	st := m.host.Store()
+	wasmFuncs := make([]*wasmtime.Func, len(toInstall))
+
+	for i, it := range toInstall {
+		fn := inst.GetFunc(st, it.exportName)
+		if fn == nil {
+			res.mod.Close()
+			markBatchItemsDone(toInstall)
+
+			return
+		}
+
+		wasmFuncs[i] = fn
+	}
+
+	slots, gen, err := m.host.Table().InstallFuncs(wasmFuncs)
+	if err != nil {
+		res.mod.Close()
+		markBatchItemsDone(toInstall)
+
+		return
+	}
+
+	res.owner.addSpecModule(res.mod, slots, gen)
+
+	for i, it := range toInstall {
+		slot := slots[i]
+		entry := it.entry
+		entry.specSlot = slot
+		entry.readyInlined = it.inlinedSites
+		entry.readyUnboxed = it.specUnboxedFields
+		entry.readyInlinedBCs = it.inlinedCalleeBCs
+		entry.readyChecks = it.checks
+		entry.readyProtoEpoch = it.protoEpoch
+		entry.state = specReady
+		m.bySlot[slot] = entry
+	}
+}
+
+func markBatchItemsDone(items []specBatchItemResult) {
+	for _, it := range items {
+		if it.entry != nil && it.entry.state == specQueued {
+			it.entry.state = specDone
+		}
+	}
+}
+
 func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 	if m == nil || m.host.Table().Generation() != m.gen {
 		return 0, nil
 	}
 
-	if m.host.Table().Available() == 0 {
-		return 0, nil
-	}
+	// Always drain completed background batches first on the JS goroutine.
+	m.drainReadyBatches()
 
 	slot, ok := m.readU32(bcPtr + m.abi.OffFuncBCAOTSlot)
 	if !ok || slot == 0 {
@@ -256,59 +858,143 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 	}
 
 	entry := m.bySlot[slot]
-	if entry == nil || entry.speculated || entry.owner.isClosed() || entry.tier1Slot != slot {
+	if entry == nil || entry.owner.isClosed() || entry.tier1Slot != slot {
 		return 0, nil
 	}
 
-	entry.speculated = true
+	switch entry.state {
+	case specDone:
+		return 0, nil
+	case specReady:
+		return m.installReadyEntry(ctxPtr, entry)
+	case specQueued:
+		m.bumpRePollBudget(bcPtr, entry)
+
+		return 0, nil
+	default:
+		return m.startSpeculate(ctxPtr, bcPtr, entry)
+	}
+}
+
+func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32, []uint32) {
+	entry.state = specDone
+	checks := entry.readyChecks
+	inlinedBCs := entry.readyInlinedBCs
+	entry.readyChecks = nil
+	entry.readyInlinedBCs = nil
+
+	if len(inlinedBCs) > 0 && !m.verifyLiveTargets(ctxPtr, entry.readyProtoEpoch, checks, inlinedBCs) {
+		return 0, nil
+	}
+
+	entry.owner.recordSpecFunc(entry.readyInlined, entry.readyUnboxed)
+
+	return entry.specSlot, inlinedBCs
+}
+
+func (m *specManager) bumpRePollBudget(bcPtr uint32, entry *specEntry) {
+	if entry.rePollBudget == 0 {
+		entry.rePollBudget = initialRePollBudget
+	} else if entry.rePollBudget < maxRePollBudget {
+		entry.rePollBudget = min(entry.rePollBudget*2, maxRePollBudget)
+	}
+
+	_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, entry.rePollBudget)
+}
+
+func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (uint32, []uint32) {
+	if m.host.Table().Available() == 0 {
+		entry.state = specDone
+
+		return 0, nil
+	}
 
 	fn := entry.fn()
 	if fn == nil || len(fn.Insts) > maxSpecCallerInsts || entry.icCount > maxSpecCallerICs {
+		entry.state = specDone
+
 		return 0, nil
 	}
 
-	rtPtr, ok := m.readU32(ctxPtr + m.abi.OffCtxRuntime)
-	if !ok || rtPtr == 0 {
-		return 0, nil
-	}
-
-	curEpoch, ok := m.readU32(rtPtr + m.abi.OffRTProtoEpoch)
+	rctx, ok := m.newReadCtx(ctxPtr, entry.owner)
 	if !ok {
+		entry.state = specDone
+
 		return 0, nil
 	}
 
-	globalObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalObj)
-	if !ok || globalObjVal < baseline.ObjectTagThreshold {
+	fb, checks := rctx.extractFeedback(bcPtr, entry, 0, make(map[uint32]bool))
+	if fb == nil {
+		entry.state = specDone
+
 		return 0, nil
 	}
 
-	globalVarObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalVarObj)
-	if !ok || globalVarObjVal < baseline.ObjectTagThreshold {
+	if entry.syncMode {
+		return m.compileSync(bcPtr, entry, fn, fb)
+	}
+
+	if !isAsyncCandidate(fb) {
+		entry.state = specDone
+
 		return 0, nil
 	}
 
-	rctx := specReadCtx{
-		m:               m,
-		curEpoch:        curEpoch,
-		globalObjPtr:    uint32(globalObjVal),
-		globalVarObjPtr: uint32(globalVarObjVal),
+	job := specJob{
+		owner:      entry.owner,
+		entry:      entry,
+		bcPtr:      bcPtr,
+		tier1Slot:  entry.tier1Slot,
+		fn:         fn,
+		opt:        entry.opt,
+		fb:         fb,
+		checks:     checks,
+		protoEpoch: rctx.curEpoch,
 	}
 
-	fb := rctx.extractFeedback(bcPtr, entry, 0, make(map[uint32]bool))
-	if fb == nil || !isFeedbackProfitable(fb) {
+	select {
+	case m.jobCh <- job:
+		entry.state = specQueued
+		entry.rePollBudget = initialRePollBudget
+		_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, entry.rePollBudget)
+		m.ensureWorker()
+	default:
+		// Queue temporarily saturated: re-poll after a short budget.
+		_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, initialRePollBudget)
+	}
+
+	return 0, nil
+}
+
+func (m *specManager) compileSync(
+	bcPtr uint32,
+	entry *specEntry,
+	fn *qjsbc.Func,
+	fb *baseline.SpecFeedback,
+) (uint32, []uint32) {
+	entry.state = specDone
+
+	if !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) {
 		return 0, nil
 	}
 
-	specOut, err := baseline.CompileSpeculative(fn, m.abi, entry.opt, fb)
-	if err != nil {
+	batchOut, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{{
+		BC:        bcPtr,
+		Tier1Slot: entry.tier1Slot,
+		Func:      fn,
+		Opt:       entry.opt,
+		Feedback:  fb,
+	}}, m.abi)
+	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return 0, nil
 	}
 
-	if specOut.InlinedSites == 0 && specOut.SpecUnboxedFields < 2 {
+	item := batchOut.Items[0]
+	if item.InlinedSites == 0 && item.SpecUnboxedFields < 2 && item.DirectBatchCalls == 0 {
 		return 0, nil
 	}
 
-	mod, err := m.host.CompileModule(specOut.Wasm)
+	mod, err := m.host.CompileModule(batchOut.Wasm)
 	if err != nil {
 		return 0, nil
 	}
@@ -320,7 +1006,7 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 		return 0, nil
 	}
 
-	wasmFn := inst.GetFunc(m.host.Store(), "f0")
+	wasmFn := inst.GetFunc(m.host.Store(), item.ExportName)
 	if wasmFn == nil {
 		mod.Close()
 
@@ -337,9 +1023,193 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 	newSlot := slots[0]
 	entry.specSlot = newSlot
 	m.bySlot[newSlot] = entry
-	entry.owner.addSpecArtifact(mod, newSlot, gen, specOut.InlinedSites, specOut.SpecUnboxedFields)
+	entry.owner.addSpecModule(mod, slots, gen)
+	entry.owner.recordSpecFunc(item.InlinedSites, item.SpecUnboxedFields)
 
-	return newSlot, specOut.InlinedCalleeBCs
+	return newSlot, item.InlinedCalleeBCs
+}
+
+func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, bool) {
+	rtPtr, ok := m.readU32(ctxPtr + m.abi.OffCtxRuntime)
+	if !ok || rtPtr == 0 {
+		return specReadCtx{}, false
+	}
+
+	curEpoch, ok := m.readU32(rtPtr + m.abi.OffRTProtoEpoch)
+	if !ok {
+		return specReadCtx{}, false
+	}
+
+	globalObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalObj)
+	if !ok || globalObjVal < baseline.ObjectTagThreshold {
+		return specReadCtx{}, false
+	}
+
+	globalVarObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalVarObj)
+	if !ok || globalVarObjVal < baseline.ObjectTagThreshold {
+		return specReadCtx{}, false
+	}
+
+	return specReadCtx{
+		m:               m,
+		ctxPtr:          ctxPtr,
+		callerOwner:     owner,
+		curEpoch:        curEpoch,
+		globalObjPtr:    uint32(globalObjVal),
+		globalVarObjPtr: uint32(globalVarObjVal),
+	}, true
+}
+
+func (m *specManager) verifyLiveTargets(
+	ctxPtr uint32,
+	expectedEpoch uint32,
+	checks []liveTargetCheck,
+	inlinedBCs []uint32,
+) bool {
+	rctx, ok := m.newReadCtx(ctxPtr, nil)
+	if !ok || rctx.curEpoch != expectedEpoch {
+		return false
+	}
+
+	verifiedBCs := make(map[uint32]bool, len(checks))
+
+	for _, chk := range checks {
+		if !rctx.verifyOneTarget(chk) {
+			return false
+		}
+
+		verifiedBCs[chk.calleeBC] = true
+	}
+
+	for _, bc := range inlinedBCs {
+		if !verifiedBCs[bc] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
+	if chk.calleeEntry == nil || chk.calleeEntry.owner.isClosed() {
+		return false
+	}
+
+	var (
+		fnVal uint64
+		ok    bool
+	)
+
+	switch chk.kind {
+	case checkProtoMethod:
+		fnVal, ok = rc.readObjPropValue(chk.holderPtr, chk.slotOffset)
+	case checkGlobalFunc:
+		fnVal, ok = rc.verifyGlobalTarget(chk)
+	case checkGlobalChain:
+		fnVal, ok = rc.walkSavedChain(chk.chain)
+	default:
+		return false
+	}
+
+	if !ok || fnVal != chk.expectedFunc || fnVal < baseline.ObjectTagThreshold {
+		return false
+	}
+
+	fnObj := uint32(fnVal)
+
+	classID, ok := rc.m.readU16(fnObj + rc.m.abi.OffObjClassID)
+	if !ok || uint32(classID) != rc.m.abi.ClassBytecodeFunction {
+		return false
+	}
+
+	calleeBC, ok := rc.m.readU32(fnObj + rc.m.abi.OffObjFuncBytecode)
+	if !ok || calleeBC != chk.calleeBC {
+		return false
+	}
+
+	calleeSlot, ok := rc.m.readU32(calleeBC + rc.m.abi.OffFuncBCAOTSlot)
+	if !ok || calleeSlot == 0 {
+		return false
+	}
+
+	return calleeSlot == chk.calleeEntry.tier1Slot || calleeSlot == chk.calleeEntry.specSlot
+}
+
+func (rc *specReadCtx) verifyGlobalTarget(chk liveTargetCheck) (uint64, bool) {
+	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
+	if !ok || gvShape != chk.shapeID {
+		return 0, false
+	}
+
+	targetObj := rc.globalVarObjPtr
+	if chk.holderPtr == 0 {
+		gShape, ok := rc.readObjShapeID(rc.globalObjPtr)
+		if !ok || gShape != chk.globalObjShape {
+			return 0, false
+		}
+
+		targetObj = rc.globalObjPtr
+	}
+
+	return rc.readObjPropValue(targetObj, chk.slotOffset)
+}
+
+func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
+	if len(chain) < 2 {
+		return 0, false
+	}
+
+	gvIC := chain[0]
+
+	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
+	if !ok || gvShape != gvIC.shapeID {
+		return 0, false
+	}
+
+	rootObj := rc.globalVarObjPtr
+	if gvIC.holderPtr == 0 {
+		gShape, ok := rc.readObjShapeID(rc.globalObjPtr)
+		if !ok || gShape != gvIC.protoEpoch {
+			return 0, false
+		}
+
+		rootObj = rc.globalObjPtr
+	}
+
+	curVal, ok := rc.readObjPropValue(rootObj, gvIC.slotOffset)
+	if !ok {
+		return 0, false
+	}
+
+	for _, stepIC := range chain[1:] {
+		if curVal < baseline.ObjectTagThreshold {
+			return 0, false
+		}
+
+		objPtr := uint32(curVal)
+
+		sid, ok := rc.readObjShapeID(objPtr)
+		if !ok || sid != stepIC.shapeID {
+			return 0, false
+		}
+
+		holder := objPtr
+
+		if stepIC.holderPtr != 0 {
+			if stepIC.protoEpoch != rc.curEpoch {
+				return 0, false
+			}
+
+			holder = stepIC.holderPtr
+		}
+
+		curVal, ok = rc.readObjPropValue(holder, stepIC.slotOffset)
+		if !ok {
+			return 0, false
+		}
+	}
+
+	return curVal, true
 }
 
 func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
@@ -347,6 +1217,24 @@ func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
 		return true
 	}
 
+	return hasAtLeastTwoNumericFields(fb)
+}
+
+func isAsyncCandidate(fb *baseline.SpecFeedback) bool {
+	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || hasAtLeastTwoNumericFields(fb)
+}
+
+func hasSelfDirectCall(bcPtr uint32, fb *baseline.SpecFeedback) bool {
+	for _, dt := range fb.DirectCalls {
+		if dt.CalleeBC == bcPtr {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasAtLeastTwoNumericFields(fb *baseline.SpecFeedback) bool {
 	numFields := 0
 
 	for _, f := range fb.Fields {
@@ -365,6 +1253,8 @@ func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
 
 type specReadCtx struct {
 	m               *specManager
+	ctxPtr          uint32
+	callerOwner     specOwner
 	curEpoch        uint32
 	globalObjPtr    uint32
 	globalVarObjPtr uint32
@@ -403,9 +1293,9 @@ func (rc *specReadCtx) extractFeedback(
 	entry *specEntry,
 	depth int,
 	visiting map[uint32]bool,
-) *baseline.SpecFeedback {
+) (*baseline.SpecFeedback, []liveTargetCheck) {
 	if visiting[bcPtr] {
-		return nil
+		return nil, nil
 	}
 
 	visiting[bcPtr] = true
@@ -413,24 +1303,27 @@ func (rc *specReadCtx) extractFeedback(
 
 	sm := entry.ensureSiteMap()
 	if sm == nil || sm.ICCount == 0 {
-		return nil
+		return nil, nil
 	}
 
 	icPtr, ok := rc.m.readU32(bcPtr + rc.m.abi.OffFuncBCAOTIC)
 	if !ok || icPtr == 0 {
-		return nil
+		return nil, nil
 	}
 
 	icBytes, err := rc.m.host.Memory().Read(icPtr, uint32(sm.ICCount)*baseline.PropICSize)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
 	fb := &baseline.SpecFeedback{
-		Fields:     make(map[int]baseline.SpecFieldFeedback),
-		Inlines:    make(map[int]baseline.SpecInlineTarget),
-		ProtoEpoch: rc.curEpoch,
+		Fields:      make(map[int]baseline.SpecFieldFeedback),
+		Inlines:     make(map[int]baseline.SpecInlineTarget),
+		DirectCalls: make(map[int]baseline.SpecDirectCallTarget),
+		ProtoEpoch:  rc.curEpoch,
 	}
+
+	var checks []liveTargetCheck
 
 	for _, site := range sm.Sites {
 		e0, ok := readMonoICEntry(icBytes, site.ICIndex)
@@ -438,14 +1331,15 @@ func (rc *specReadCtx) extractFeedback(
 			continue
 		}
 
-		rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
+		siteChecks := rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
+		checks = append(checks, siteChecks...)
 	}
 
-	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 {
-		return nil
+	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.DirectCalls) == 0 {
+		return nil, nil
 	}
 
-	return fb
+	return fb, checks
 }
 
 func (rc *specReadCtx) recordSiteFeedback(
@@ -455,7 +1349,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 	e0 rawICEntry,
 	depth int,
 	visiting map[uint32]bool,
-) {
+) []liveTargetCheck {
 	switch site.Kind {
 	case baseline.SiteGetField:
 		if e0.holderPtr == 0 {
@@ -490,9 +1384,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 		}
 
 		if site.CallInstIdx >= 0 && depth < 2 {
-			if target, ok := rc.resolveGlobalInline(site, e0, depth, visiting); ok {
-				fb.Inlines[site.CallInstIdx] = target
-			}
+			return rc.recordGlobalCallSite(fb, site, e0, depth, visiting)
 		}
 
 	case baseline.SiteGetField2:
@@ -511,60 +1403,86 @@ func (rc *specReadCtx) recordSiteFeedback(
 		}
 
 		if site.CallInstIdx >= 0 && depth < 2 {
-			if target, ok := rc.resolveMethodInline(icBytes, site, e0, depth, visiting); ok {
-				fb.Inlines[site.CallInstIdx] = target
-			}
+			return rc.recordMethodCallSite(fb, icBytes, site, e0, depth, visiting)
 		}
 	}
+
+	return nil
 }
 
-func (rc *specReadCtx) resolveMethodInline(
+type resolvedCallee struct {
+	fnVal          uint64
+	calleeBC       uint32
+	calleeEntry    *specEntry
+	calleeFn       *qjsbc.Func
+	globalObjShape uint32
+	check          liveTargetCheck
+}
+
+func (rc *specReadCtx) recordMethodCallSite(
+	fb *baseline.SpecFeedback,
 	icBytes []byte,
 	site baseline.FuncSite,
 	e0 rawICEntry,
 	depth int,
 	visiting map[uint32]bool,
-) (baseline.SpecInlineTarget, bool) {
-	if e0.holderPtr != 0 {
-		// Prototype method lookup: read *(holder->prop + slot_offset).
-		if e0.protoEpoch != rc.curEpoch {
-			return baseline.SpecInlineTarget{}, false
-		}
-
-		fnVal, ok := rc.readObjPropValue(e0.holderPtr, e0.slotOffset)
-		if !ok {
-			return baseline.SpecInlineTarget{}, false
-		}
-
-		return rc.buildInlineTarget(
-			baseline.InlineProtoMethod, site, e0, fnVal, 0, depth, visiting,
-		)
-	}
-
-	// Own/static method lookup: walk global receiver chain (e.g. Strength.stronger).
-	if len(site.ChainICs) < 2 {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	fnVal, ok := rc.walkGlobalChain(icBytes, site.ChainICs)
-	if !ok {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	return rc.buildInlineTarget(
-		baseline.InlineOwnMethod, site, e0, fnVal, 0, depth, visiting,
+) []liveTargetCheck {
+	var (
+		kind baseline.SpecInlineKind
+		res  resolvedCallee
+		ok   bool
 	)
+
+	if e0.holderPtr != 0 {
+		if e0.protoEpoch != rc.curEpoch {
+			return nil
+		}
+
+		fnVal, readOK := rc.readObjPropValue(e0.holderPtr, e0.slotOffset)
+		if !readOK {
+			return nil
+		}
+
+		kind = baseline.InlineProtoMethod
+		res, ok = rc.resolveCalleeFunc(fnVal, liveTargetCheck{
+			kind:       checkProtoMethod,
+			holderPtr:  e0.holderPtr,
+			slotOffset: e0.slotOffset,
+		})
+	} else {
+		if len(site.ChainICs) < 2 {
+			return nil
+		}
+
+		fnVal, chain, walkOK := rc.walkGlobalChain(icBytes, site.ChainICs)
+		if !walkOK {
+			return nil
+		}
+
+		kind = baseline.InlineOwnMethod
+		res, ok = rc.resolveCalleeFunc(fnVal, liveTargetCheck{
+			kind:  checkGlobalChain,
+			chain: chain,
+		})
+	}
+
+	if !ok {
+		return nil
+	}
+
+	return rc.attachResolvedCall(fb, kind, site, e0, res, depth, visiting)
 }
 
-func (rc *specReadCtx) resolveGlobalInline(
+func (rc *specReadCtx) recordGlobalCallSite(
+	fb *baseline.SpecFeedback,
 	site baseline.FuncSite,
 	e0 rawICEntry,
 	depth int,
 	visiting map[uint32]bool,
-) (baseline.SpecInlineTarget, bool) {
+) []liveTargetCheck {
 	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
 	if !ok || gvShape != e0.shapeID {
-		return baseline.SpecInlineTarget{}, false
+		return nil
 	}
 
 	targetObj := rc.globalVarObjPtr
@@ -573,7 +1491,7 @@ func (rc *specReadCtx) resolveGlobalInline(
 	if e0.holderPtr == 0 {
 		gShape, ok := rc.readObjShapeID(rc.globalObjPtr)
 		if !ok || gShape != e0.protoEpoch {
-			return baseline.SpecInlineTarget{}, false
+			return nil
 		}
 
 		targetObj = rc.globalObjPtr
@@ -582,31 +1500,160 @@ func (rc *specReadCtx) resolveGlobalInline(
 
 	fnVal, ok := rc.readObjPropValue(targetObj, e0.slotOffset)
 	if !ok {
-		return baseline.SpecInlineTarget{}, false
+		return nil
 	}
 
-	return rc.buildInlineTarget(
-		baseline.InlineGlobalFunc, site, e0, fnVal, globalObjShape, depth, visiting,
-	)
+	res, ok := rc.resolveCalleeFunc(fnVal, liveTargetCheck{
+		kind:           checkGlobalFunc,
+		holderPtr:      e0.holderPtr,
+		slotOffset:     e0.slotOffset,
+		shapeID:        e0.shapeID,
+		globalObjShape: globalObjShape,
+	})
+	if !ok {
+		return nil
+	}
+
+	res.globalObjShape = globalObjShape
+
+	return rc.attachResolvedCall(fb, baseline.InlineGlobalFunc, site, e0, res, depth, visiting)
 }
 
-func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, bool) {
-	// Link 0 is OpGetVar.
+func (rc *specReadCtx) resolveCalleeFunc(fnVal uint64, baseCheck liveTargetCheck) (resolvedCallee, bool) {
+	if fnVal < baseline.ObjectTagThreshold {
+		return resolvedCallee{}, false
+	}
+
+	fnObj := uint32(fnVal)
+
+	classID, ok := rc.m.readU16(fnObj + rc.m.abi.OffObjClassID)
+	if !ok || uint32(classID) != rc.m.abi.ClassBytecodeFunction {
+		return resolvedCallee{}, false
+	}
+
+	calleeBC, ok := rc.m.readU32(fnObj + rc.m.abi.OffObjFuncBytecode)
+	if !ok || calleeBC == 0 {
+		return resolvedCallee{}, false
+	}
+
+	calleeSlot, ok := rc.m.readU32(calleeBC + rc.m.abi.OffFuncBCAOTSlot)
+	if !ok || calleeSlot == 0 {
+		return resolvedCallee{}, false
+	}
+
+	calleeEntry := rc.m.bySlot[calleeSlot]
+	if calleeEntry == nil || calleeEntry.owner.isClosed() {
+		return resolvedCallee{}, false
+	}
+
+	calleeFn := calleeEntry.fn()
+	if calleeFn == nil {
+		return resolvedCallee{}, false
+	}
+
+	baseCheck.expectedFunc = fnVal
+	baseCheck.calleeBC = calleeBC
+	baseCheck.calleeEntry = calleeEntry
+
+	return resolvedCallee{
+		fnVal:       fnVal,
+		calleeBC:    calleeBC,
+		calleeEntry: calleeEntry,
+		calleeFn:    calleeFn,
+		check:       baseCheck,
+	}, true
+}
+
+func (rc *specReadCtx) attachResolvedCall(
+	fb *baseline.SpecFeedback,
+	kind baseline.SpecInlineKind,
+	site baseline.FuncSite,
+	e0 rawICEntry,
+	res resolvedCallee,
+	depth int,
+	visiting map[uint32]bool,
+) []liveTargetCheck {
+	var checks []liveTargetCheck
+
+	addedCheck := false
+
+	// Record candidate for guarded small-method inlining (acyclic only).
+	if !visiting[res.calleeBC] && baseline.IsInlineEligible(res.calleeFn) {
+		calleeFB, nestedChecks := rc.extractFeedback(res.calleeBC, res.calleeEntry, depth+1, visiting)
+		fb.Inlines[site.CallInstIdx] = baseline.SpecInlineTarget{
+			Kind:           kind,
+			CallInstIdx:    site.CallInstIdx,
+			LookupInstIdx:  site.InstIdx,
+			ShapeID:        e0.shapeID,
+			SlotOffset:     e0.slotOffset,
+			ProtoEpoch:     rc.curEpoch,
+			HolderPtr:      e0.holderPtr,
+			GlobalObjShape: res.globalObjShape,
+			ExpectedFunc:   res.fnVal,
+			CalleeBC:       res.calleeBC,
+			Callee:         res.calleeFn,
+			CalleeFeedback: calleeFB,
+		}
+		checks = append(checks, res.check)
+		checks = append(checks, nestedChecks...)
+		addedCheck = true
+	}
+
+	// At top level (depth == 0), also record as an intra-batch direct Wasm
+	// `call` candidate (including self-recursion and callees rejected by the
+	// inliner) when the callee belongs to the same owner, has no captured
+	// var_refs, and lives in the same realm.
+	if depth == 0 &&
+		rc.callerOwner != nil &&
+		res.calleeEntry.owner == rc.callerOwner &&
+		res.calleeEntry.tier1Slot != 0 &&
+		res.calleeFn.VarRefCount == 0 &&
+		rc.calleeInRealm(res.calleeBC) {
+		fb.DirectCalls[site.CallInstIdx] = baseline.SpecDirectCallTarget{
+			CallInstIdx:  site.CallInstIdx,
+			ExpectedFunc: res.fnVal,
+			CalleeBC:     res.calleeBC,
+			Tier1Slot:    res.calleeEntry.tier1Slot,
+			ProtoEpoch:   rc.curEpoch,
+		}
+
+		if !addedCheck {
+			checks = append(checks, res.check)
+		}
+	}
+
+	return checks
+}
+
+func (rc *specReadCtx) calleeInRealm(calleeBC uint32) bool {
+	if rc.m.abi.OffFuncBCRealm == 0 {
+		return false
+	}
+
+	realm, ok := rc.m.readU32(calleeBC + rc.m.abi.OffFuncBCRealm)
+
+	return ok && realm == rc.ctxPtr
+}
+
+func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, []rawICEntry, bool) {
 	gvIC, ok := readMonoICEntry(icBytes, chainICs[0])
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
+
+	chain := make([]rawICEntry, 0, len(chainICs))
+	chain = append(chain, gvIC)
 
 	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
 	if !ok || gvShape != gvIC.shapeID {
-		return 0, false
+		return 0, nil, false
 	}
 
 	rootObj := rc.globalVarObjPtr
 	if gvIC.holderPtr == 0 {
 		gShape, ok := rc.readObjShapeID(rc.globalObjPtr)
 		if !ok || gShape != gvIC.protoEpoch {
-			return 0, false
+			return 0, nil, false
 		}
 
 		rootObj = rc.globalObjPtr
@@ -614,31 +1661,33 @@ func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, 
 
 	curVal, ok := rc.readObjPropValue(rootObj, gvIC.slotOffset)
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
 
 	for _, icIdx := range chainICs[1:] {
 		if curVal < baseline.ObjectTagThreshold {
-			return 0, false
+			return 0, nil, false
 		}
 
 		objPtr := uint32(curVal)
 
 		stepIC, ok := readMonoICEntry(icBytes, icIdx)
 		if !ok {
-			return 0, false
+			return 0, nil, false
 		}
+
+		chain = append(chain, stepIC)
 
 		sid, ok := rc.readObjShapeID(objPtr)
 		if !ok || sid != stepIC.shapeID {
-			return 0, false
+			return 0, nil, false
 		}
 
 		holder := objPtr
 
 		if stepIC.holderPtr != 0 {
 			if stepIC.protoEpoch != rc.curEpoch {
-				return 0, false
+				return 0, nil, false
 			}
 
 			holder = stepIC.holderPtr
@@ -646,69 +1695,11 @@ func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, 
 
 		curVal, ok = rc.readObjPropValue(holder, stepIC.slotOffset)
 		if !ok {
-			return 0, false
+			return 0, nil, false
 		}
 	}
 
-	return curVal, true
-}
-
-func (rc *specReadCtx) buildInlineTarget(
-	kind baseline.SpecInlineKind,
-	site baseline.FuncSite,
-	e0 rawICEntry,
-	fnVal uint64,
-	globalObjShape uint32,
-	depth int,
-	visiting map[uint32]bool,
-) (baseline.SpecInlineTarget, bool) {
-	if fnVal < baseline.ObjectTagThreshold {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	fnObj := uint32(fnVal)
-
-	classID, ok := rc.m.readU16(fnObj + rc.m.abi.OffObjClassID)
-	if !ok || uint32(classID) != rc.m.abi.ClassBytecodeFunction {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	calleeBC, ok := rc.m.readU32(fnObj + rc.m.abi.OffObjFuncBytecode)
-	if !ok || calleeBC == 0 || visiting[calleeBC] {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	calleeSlot, ok := rc.m.readU32(calleeBC + rc.m.abi.OffFuncBCAOTSlot)
-	if !ok || calleeSlot == 0 {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	calleeEntry := rc.m.bySlot[calleeSlot]
-	if calleeEntry == nil || calleeEntry.owner.isClosed() {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	calleeFn := calleeEntry.fn()
-	if !baseline.IsInlineEligible(calleeFn) {
-		return baseline.SpecInlineTarget{}, false
-	}
-
-	calleeFB := rc.extractFeedback(calleeBC, calleeEntry, depth+1, visiting)
-
-	return baseline.SpecInlineTarget{
-		Kind:           kind,
-		CallInstIdx:    site.CallInstIdx,
-		LookupInstIdx:  site.InstIdx,
-		ShapeID:        e0.shapeID,
-		SlotOffset:     e0.slotOffset,
-		ProtoEpoch:     rc.curEpoch,
-		HolderPtr:      e0.holderPtr,
-		GlobalObjShape: globalObjShape,
-		ExpectedFunc:   fnVal,
-		CalleeBC:       calleeBC,
-		Callee:         calleeFn,
-		CalleeFeedback: calleeFB,
-	}, true
+	return curVal, chain, true
 }
 
 func (rc *specReadCtx) readObjShapeID(objPtr uint32) (uint32, bool) {
@@ -745,6 +1736,19 @@ func (m *specManager) readU32(addr uint32) (uint32, bool) {
 	}
 
 	return binary.LittleEndian.Uint32(b), true
+}
+
+func (m *specManager) writeU32(addr, val uint32) bool {
+	// Read first via Memory().Read (which uses storelike()/Caller) so the
+	// runtime's cached linear-memory slice is up-to-date before Write.
+	if _, ok := m.readU32(addr); !ok {
+		return false
+	}
+
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], val)
+
+	return m.host.Memory().Write(addr, buf[:]) == nil
 }
 
 func (m *specManager) readU64(addr uint32) (uint64, bool) {

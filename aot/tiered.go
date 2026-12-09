@@ -40,6 +40,13 @@ type TieredConfig struct {
 	// DefaultSpeculateThreshold unless DisableSpeculate is true.
 	SpeculateThreshold uint32
 
+	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
+	// synchronously on the Runtime goroutine instead of compiling coalesced
+	// batches asynchronously in a background goroutine. Small thresholds
+	// (SpeculateThreshold <= 16) also run synchronously for deterministic
+	// warmup in short loops.
+	SyncSpeculate bool
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -243,10 +250,13 @@ func (c *TieredController) Close() error {
 	return nil
 }
 
-func (c *TieredController) addSpecArtifact(mod *wasmtime.Module, slot uint32, gen uint64, inlined, unboxed int) {
+func (c *TieredController) addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64) {
 	c.mods = append(c.mods, mod)
-	c.slots = append(c.slots, slot)
+	c.slots = append(c.slots, slots...)
 	c.gen = gen
+}
+
+func (c *TieredController) recordSpecFunc(inlined, unboxed int) {
 	c.stats.SpeculatedFunctions++
 	c.stats.InlinedCallSites += inlined
 	c.stats.SpecUnboxedFields += unboxed
@@ -352,7 +362,8 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 	c.gen = gen
 
 	if c.specMgr != nil {
-		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots)
+		syncSpec := shouldUseSyncSpeculate(c.cfg.SyncSpeculate, c.cfg.SpeculateThreshold)
+		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec)
 	}
 
 	outSlots := make([]uint32, len(existingSlots))

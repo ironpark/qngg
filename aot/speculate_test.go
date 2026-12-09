@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
@@ -542,5 +543,350 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 			assert.Equal(t, int64(120), r.Int64())
 			r.Free()
 		}
+	})
+}
+
+func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
+	ctx := context.Background()
+
+	const script = `
+		function Acc(x, y) {
+			this.x = x;
+			this.y = y;
+		}
+		Acc.prototype.pairSum = function () {
+			return this.x + this.y;
+		};
+		// Cyclic callee (contains a loop -> not inlined, exercises intra-batch direct call).
+		Acc.prototype.loopAdd = function (n) {
+			let total = 0;
+			for (let i = 0; i < n; i++) {
+				total += this.pairSum();
+			}
+			return total;
+		};
+		// Self-recursive callee (exercises self direct Wasm call).
+		function sumDown(n) {
+			if (n <= 0) return 0;
+			return n + sumDown(n - 1);
+		}
+		function work(a, n) {
+			return a.loopAdd(n) + sumDown(n);
+		}
+	`
+
+	rt, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	// Threshold 32 (> syncSpeculateThresholdCutoff) exercises the async
+	// background coalescing worker and batched multi-function module compilation.
+	v, binding, err := aot.EvalBaseline(ctx, rt, "async_batch.js", script, aot.BaselineConfig{
+		NonStrict:          true,
+		SpeculateThreshold: 32,
+	})
+	require.NoError(t, err)
+	v.Free()
+	defer func() { require.NoError(t, binding.Close()) }()
+
+	eval := func(code string) *qngg.Value {
+		t.Helper()
+
+		res, err := rt.Eval(ctx, "run.js", code)
+		require.NoError(t, err)
+
+		return res
+	}
+
+	// Keep calling until the background batch compiles and re-polls install.
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		r := eval(`(() => {
+			const a = new Acc(3, 4);
+			let s = 0;
+			for (let i = 0; i < 64; i++) {
+				s += work(a, 5);
+			}
+			return s;
+		})()`)
+		assert.Equal(t, int64(64*(5*7+15)), r.Int64())
+		r.Free()
+
+		if st := binding.Stats(); st.SpeculatedFunctions >= 2 && st.InlinedCallSites > 0 {
+			break
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	st := binding.Stats()
+	assert.GreaterOrEqual(t, st.SpeculatedFunctions, 2, "expected async batch to upgrade multiple hot functions")
+	assert.Positive(t, st.InlinedCallSites, "expected loopAdd to inline pairSum")
+
+	// Execute more iterations directly on the installed Tier 1.5 batch with
+	// intra-batch direct Wasm calls active.
+	r := eval(`(() => {
+		const a = new Acc(10, 20);
+		let s = 0;
+		for (let i = 0; i < 100; i++) {
+			s += work(a, 6);
+		}
+		return s;
+	})()`)
+	assert.Equal(t, int64(100*(6*30+21)), r.Int64())
+	r.Free()
+}
+
+func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
+	ctx := context.Background()
+
+	const script = `
+		let sideEffects = 0;
+		function Item(x, y) {
+			this.x = x;
+			this.y = y;
+		}
+		// Non-inlinable cyclic callee with pure-prefix numeric unboxing + side effect.
+		Item.prototype.compute = function (n) {
+			const base = this.x + this.y;
+			sideEffects++;
+			let s = base;
+			for (let i = 0; i < n; i++) {
+				s = s + base;
+			}
+			return s;
+		};
+		function callerFn(it, n) {
+			return it.compute(n);
+		}
+		function throwViaDirect(it) {
+			try {
+				return callerFn(it, 1);
+			} catch (e) {
+				return e.name + "|" + String(e.stack).trim();
+			}
+		}
+	`
+
+	// Reference interpreter for Error.stack parity.
+	rtInterp, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+
+	vi, err := rtInterp.Eval(ctx, "deopt_batch.js", script)
+	require.NoError(t, err)
+	vi.Free()
+
+	wantStackVal, err := rtInterp.Eval(ctx, "boom.js", `throwViaDirect(new Item(10, 1n))`)
+	require.NoError(t, err)
+	wantStack := wantStackVal.String()
+	wantStackVal.Free()
+	rtInterp.Close()
+
+	// Async batched Baseline AOT.
+	rt, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	v, binding, err := aot.EvalBaseline(ctx, rt, "deopt_batch.js", script, aot.BaselineConfig{
+		NonStrict:          true,
+		SpeculateThreshold: 32,
+	})
+	require.NoError(t, err)
+	v.Free()
+	defer func() { require.NoError(t, binding.Close()) }()
+
+	eval := func(code string) *qngg.Value {
+		t.Helper()
+
+		res, err := rt.Eval(ctx, "step.js", code)
+		require.NoError(t, err)
+
+		return res
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		r := eval(`(() => {
+			const it = new Item(2, 3);
+			let acc = 0;
+			for (let i = 0; i < 64; i++) {
+				acc += callerFn(it, 2);
+			}
+			return acc;
+		})()`)
+		assert.Equal(t, int64(64*15), r.Int64())
+		r.Free()
+
+		if binding.Stats().SpeculatedFunctions >= 2 {
+			break
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	require.GreaterOrEqual(t, binding.Stats().SpeculatedFunctions, 2)
+
+	// 1. Error.stack parity when exception is thrown inside a batch direct-called callee.
+	r, err := rt.Eval(ctx, "boom.js", `throwViaDirect(new Item(10, 1n))`)
+	require.NoError(t, err)
+	assert.Equal(t, wantStack, r.String())
+	r.Free()
+
+	// 2. Callee deopts cleanly on string property with zero duplicate side effects;
+	//    subsequent calls through callerFn fall back cleanly to Tier 1.
+	r = eval(`(() => {
+		const before = sideEffects;
+		const out = callerFn(new Item("a", "b"), 1);
+		return [out, sideEffects - before].join(":");
+	})()`)
+	assert.Equal(t, "abab:1", r.String())
+	r.Free()
+
+	// 3. Subsequent numeric calls still work cleanly after callee deopt.
+	r = eval(`callerFn(new Item(4, 5), 2)`)
+	assert.Equal(t, int64(27), r.Int64())
+	r.Free()
+
+	// 4. Prototype method overwrite invalidates direct call guard cleanly.
+	r = eval(`
+		Item.prototype.compute = function (n) { return (this.x * this.y) + n; };
+		callerFn(new Item(4, 5), 7);
+	`)
+	assert.Equal(t, int64(27), r.Int64())
+	r.Free()
+
+	// 5. GC + ephemeral prototype churn stays sound.
+	rt.GC()
+	r = eval(`callerFn(new Item(6, 7), 1)`)
+	assert.Equal(t, int64(43), r.Int64())
+	r.Free()
+}
+
+func TestSpeculateAsyncBatchCloseAndSnapshotRaceFree(t *testing.T) {
+	ctx := context.Background()
+
+	const script = `
+		function Pair(a, b) { this.a = a; this.b = b; }
+		Pair.prototype.sum = function () { return this.a + this.b; };
+		function run(n) {
+			const p = new Pair(1, 2);
+			let s = 0;
+			for (let i = 0; i < n; i++) {
+				s += p.sum();
+			}
+			return s;
+		}
+	`
+
+	// Rapidly enqueue async compilation and immediately Close or Snapshot while
+	// Cranelift compilation may still be in flight. Must be 100% race- and leak-free.
+	for iter := range 6 {
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+
+		v, binding, err := aot.EvalBaseline(ctx, rt, "race.js", script, aot.BaselineConfig{
+			NonStrict:          true,
+			SpeculateThreshold: 32,
+		})
+		require.NoError(t, err)
+		v.Free()
+
+		runFn, err := rt.Get("run")
+		require.NoError(t, err)
+
+		for range 40 {
+			r, err := runFn.Call(ctx, nil, 5)
+			require.NoError(t, err)
+			assert.Equal(t, int64(15), r.Int64())
+			r.Free()
+		}
+
+		runFn.Free()
+
+		if iter%2 == 0 {
+			snap, err := rt.Snapshot()
+			require.NoError(t, err)
+			require.NotEmpty(t, snap)
+		}
+
+		require.NoError(t, binding.Close())
+		rt.Close()
+	}
+}
+
+func TestSpeculateSyncFlagOverride(t *testing.T) {
+	ctx := context.Background()
+
+	const script = `
+		function Box(v) { this.v = v; }
+		Box.prototype.get = function () { return this.v; };
+		function readBox(b) { return b.get(); }
+		function driver(n) {
+			const b = new Box(9);
+			let s = 0;
+			for (let i = 0; i < n; i++) {
+				s += readBox(b);
+			}
+			return s;
+		}
+	`
+
+	t.Run("Baseline", func(t *testing.T) {
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, binding, err := aot.EvalBaseline(ctx, rt, "sync_flag.js", script, aot.BaselineConfig{
+			NonStrict:          true,
+			SpeculateThreshold: 32,
+			SyncSpeculate:      true,
+		})
+		require.NoError(t, err)
+		v.Free()
+		defer func() { require.NoError(t, binding.Close()) }()
+
+		driver, err := rt.Get("driver")
+		require.NoError(t, err)
+		defer driver.Free()
+
+		r, err := driver.Call(ctx, nil, 40)
+		require.NoError(t, err)
+		assert.Equal(t, int64(360), r.Int64())
+		r.Free()
+
+		assert.Positive(t, binding.Stats().SpeculatedFunctions)
+		assert.Positive(t, binding.Stats().InlinedCallSites)
+	})
+
+	t.Run("Tiered", func(t *testing.T) {
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		tu, err := aot.EnableTierUp(rt, aot.TieredConfig{
+			Threshold:          4,
+			SpeculateThreshold: 32,
+			SyncSpeculate:      true,
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tu.Close()) }()
+
+		v, err := rt.Eval(ctx, "sync_tiered.js", script)
+		require.NoError(t, err)
+		v.Free()
+
+		driver, err := rt.Get("driver")
+		require.NoError(t, err)
+		defer driver.Free()
+
+		r, err := driver.Call(ctx, nil, 50)
+		require.NoError(t, err)
+		assert.Equal(t, int64(450), r.Int64())
+		r.Free()
+
+		assert.Positive(t, tu.Stats().SpeculatedFunctions)
+		assert.Positive(t, tu.Stats().InlinedCallSites)
 	})
 }

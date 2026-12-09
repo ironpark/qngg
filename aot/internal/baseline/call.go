@@ -108,24 +108,7 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 	emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
 
 	if argc > 0 {
-		c.localGet(lNewSP)
-		c.i32Const(int32(sfAligned))
-		c.op(opI32Add)
-		c.localSet(lPtr)
-
-		c.localGet(lNewSP)
-		c.localGet(lPtr)
-		c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
-
-		c.localGet(lNewSP)
-		c.i32Const(int32(argc))
-		c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
-
-		for i := range argc {
-			c.localGet(lPtr)
-			c.localGet(pArgBase + uint32(i))
-			c.mem(opI64Store, 3, uint32(i)*8)
-		}
+		emitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
 	}
 
 	emitDirectCallLinkAndInvoke(
@@ -428,8 +411,19 @@ func (fc *funcCompiler) emitCallDirect(
 		fc.mod.useHelper(hid, fc.buildDirectCallVarHelper)
 	}
 
+	invokeCall := func() {
+		fc.c.callHelper(hid)
+	}
+
+	if dc, ok := fc.batchDirectCalls[fc.curInstIdx]; ok {
+		extraIdx := fc.getOrCreateBatchDirectCallHelper(dc, argc, hid)
+		invokeCall = func() {
+			fc.c.callExtraHelper(extraIdx)
+		}
+	}
+
 	fc.emitUpdateCurPC()
-	fc.emitCallDirectInvoke(hid, funcSlot, thisSlot, hasThis, argc, argSlots, &info)
+	fc.emitCallDirectInvoke(invokeCall, funcSlot, thisSlot, hasThis, argc, argSlots, &info)
 
 	// Check if direct call declined (JSUninitialized -> fallback to qjs_rt_call*).
 	fc.c.u64Const(JSUninitialized)
@@ -479,7 +473,7 @@ func (fc *funcCompiler) emitPushThisBorrowed(thisSlot uint32, hasThis bool, info
 }
 
 func (fc *funcCompiler) emitCallDirectInvoke(
-	hid helperID,
+	invokeCall func(),
 	funcSlot, thisSlot uint32,
 	hasThis bool,
 	argc int,
@@ -509,7 +503,7 @@ func (fc *funcCompiler) emitCallDirectInvoke(
 			}
 		}
 
-		fc.c.callHelper(hid)
+		invokeCall()
 		fc.c.localTee(fc.tmpRes)
 
 		return
@@ -536,7 +530,7 @@ func (fc *funcCompiler) emitCallDirectInvoke(
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 	fc.c.i32Const(int32(argc))
 	fc.c.localGet(fc.tmpPtr)
-	fc.c.callHelper(hid)
+	invokeCall()
 	fc.c.localSet(fc.tmpRes)
 	fc.emitRestoreTempSP()
 	fc.c.localGet(fc.tmpRes)
@@ -703,4 +697,393 @@ func (fc *funcCompiler) emitCallSlow(
 func isDirectCallOp(op qjsbc.Op) bool {
 	return op == qjsbc.OpCall || op == qjsbc.OpTailCall ||
 		op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
+}
+
+func emitDirectCallStoreArgs(
+	c *wasmCode,
+	abi *ABI,
+	lNewSP, lPtr, sfAligned, pArgBase uint32,
+	argc int,
+) {
+	c.localGet(lNewSP)
+	c.i32Const(int32(sfAligned))
+	c.op(opI32Add)
+	c.localSet(lPtr)
+
+	c.localGet(lNewSP)
+	c.localGet(lPtr)
+	c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+
+	c.localGet(lNewSP)
+	c.i32Const(int32(argc))
+	c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+
+	for i := range argc {
+		c.localGet(lPtr)
+		c.localGet(pArgBase + uint32(i))
+		c.mem(opI64Store, 3, uint32(i)*8)
+	}
+}
+
+// getOrCreateBatchDirectCallHelper returns the module-internal extra helper
+// index for a guarded intra-batch direct Wasm `call` to dc.targetFuncIdx.
+// Helpers are deduplicated across all callers in the batch.
+func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
+	dc resolvedBatchDirectCall,
+	argc int,
+	fallbackHID helperID,
+) uint32 {
+	argcKey := argc
+	if argcKey > 3 {
+		argcKey = -1
+	}
+
+	key := batchDirectCallKey{
+		targetFuncIdx: dc.targetFuncIdx,
+		expectedFunc:  dc.target.ExpectedFunc,
+		calleeBC:      dc.target.CalleeBC,
+		tier1Slot:     dc.tier1Slot,
+		protoEpoch:    dc.target.ProtoEpoch,
+		argcKey:       argcKey,
+	}
+
+	if idx, ok := fc.batchCtx.helperCache[key]; ok {
+		return idx
+	}
+
+	var wf wasmFunc
+	if argc <= 3 {
+		wf = fc.buildBatchDirectCallFixedHelper(dc, argc, fallbackHID)
+	} else {
+		wf = fc.buildBatchDirectCallVarHelper(dc, fallbackHID)
+	}
+
+	idx := fc.mod.addExtraHelper(wf)
+	fc.batchCtx.helperCache[key] = idx
+
+	return idx
+}
+
+func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
+	dc resolvedBatchDirectCall,
+	argc int,
+	fallbackHID helperID,
+) wasmFunc {
+	abi := fc.abi
+
+	fc.mod.needMemory = true
+	fc.mod.needSP = true
+	fc.mod.useRT(rtOnCallException)
+
+	params := make([]ValType, 0, 5+argc)
+	params = append(params, I32, I32, I32, I64, I64)
+
+	for range argc {
+		params = append(params, I64)
+	}
+
+	const (
+		pCtx      uint32 = 0
+		pCallerSF uint32 = 1
+		pCallerRT uint32 = 2
+		pFn       uint32 = 3
+		pThis     uint32 = 4
+		pArgBase  uint32 = 5
+	)
+
+	base := pArgBase + uint32(argc)
+	lPtr := base + 0
+	lSlot := base + 1
+	lSavedSP := base + 2
+	lNewSP := base + 3
+	lPrevNT := base + 4
+	lRet := base + 5
+
+	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
+	c := &wasmCode{}
+
+	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
+	frameBytes := max((sfAligned+uint32(argc)*8+15)&^15, 96)
+
+	c.block(tVoid) // $fallback (label 0)
+
+	emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
+	emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
+
+	if argc > 0 {
+		emitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
+	}
+
+	emitBatchDirectCallLinkAndInvoke(
+		c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
+		func() {
+			c.i32Const(int32(argc))
+
+			if argc > 0 {
+				c.localGet(lPtr)
+			} else {
+				c.i32Const(0)
+			}
+		})
+
+	c.end() // $fallback
+
+	// Guard miss (polymorphic target, stale epoch, callee still Tier 1 or
+	// deopted, or stack limit): delegate to generic $callK AOT->AOT helper.
+	c.localGet(pCtx)
+	c.localGet(pCallerSF)
+	c.localGet(pCallerRT)
+	c.localGet(pFn)
+	c.localGet(pThis)
+
+	for i := range argc {
+		c.localGet(pArgBase + uint32(i))
+	}
+
+	c.callHelper(fallbackHID)
+
+	return wasmFunc{
+		sig:    FuncSig{Params: params, Results: []ValType{I64}},
+		locals: locals,
+		body:   c,
+	}
+}
+
+func (fc *funcCompiler) buildBatchDirectCallVarHelper(
+	dc resolvedBatchDirectCall,
+	fallbackHID helperID,
+) wasmFunc {
+	abi := fc.abi
+
+	fc.mod.needMemory = true
+	fc.mod.needSP = true
+	fc.mod.useRT(rtOnCallException)
+
+	const (
+		pCtx      uint32 = 0
+		pCallerSF uint32 = 1
+		pCallerRT uint32 = 2
+		pFn       uint32 = 3
+		pThis     uint32 = 4
+		pArgc     uint32 = 5
+		pArgv     uint32 = 6
+
+		lPtr     uint32 = 7
+		lSlot    uint32 = 8
+		lSavedSP uint32 = 9
+		lNewSP   uint32 = 10
+		lPrevNT  uint32 = 11
+		lRet     uint32 = 12
+	)
+
+	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
+	c := &wasmCode{}
+
+	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
+
+	c.block(tVoid) // $fallback (label 0)
+
+	emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
+	emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
+
+	c.localGet(lNewSP)
+	c.localGet(pArgv)
+	c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+
+	c.localGet(lNewSP)
+	c.localGet(pArgc)
+	c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+
+	emitBatchDirectCallLinkAndInvoke(
+		c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
+		func() {
+			c.localGet(pArgc)
+			c.localGet(pArgv)
+		})
+
+	c.end() // $fallback
+
+	c.localGet(pCtx)
+	c.localGet(pCallerSF)
+	c.localGet(pCallerRT)
+	c.localGet(pFn)
+	c.localGet(pThis)
+	c.localGet(pArgc)
+	c.localGet(pArgv)
+	c.callHelper(fallbackHID)
+
+	return wasmFunc{
+		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64, I64, I32, I32}, Results: []ValType{I64}},
+		locals: locals,
+		body:   c,
+	}
+}
+
+func emitBatchDirectCallGuards(
+	c *wasmCode,
+	abi *ABI,
+	dc resolvedBatchDirectCall,
+	pCtx, pCallerRT, pFn uint32,
+	lSlot, lSavedSP, lNewSP uint32,
+	frameBytes uint32,
+) {
+	// 1. fn == ExpectedFunc (1 i64 compare proves JS_TAG_OBJECT, class_id,
+	//    CalleeBC, and var_ref_count == 0 when paired with proto_epoch).
+	c.localGet(pFn)
+	c.u64Const(dc.target.ExpectedFunc)
+	c.op(opI64Ne)
+	c.brIf(0)
+
+	// 2. rt->proto_epoch == ProtoEpoch (CalleeBC has aot_inlined = 1 so freeing
+	//    either fn or CalleeBC bumps proto_epoch before any memory reuse).
+	c.localGet(pCallerRT)
+	c.mem(opI32Load, 2, abi.OffRTProtoEpoch)
+	c.i32Const(int32(dc.target.ProtoEpoch))
+	c.op(opI32Ne)
+	c.brIf(0)
+
+	// 3. slot = CalleeBC->aot_slot; require slot != 0 && slot != Tier1Slot
+	//    so we only bypass call_indirect once CalleeBC's Tier 1.5 slot is
+	//    installed (and stop immediately if CalleeBC deopts or unbinds).
+	c.i32Const(int32(dc.target.CalleeBC))
+	c.mem(opI32Load, 2, abi.OffFuncBCAOTSlot)
+	c.localTee(lSlot)
+	c.op(opI32Eqz)
+	c.localGet(lSlot)
+	c.i32Const(int32(dc.tier1Slot))
+	c.op(opI32Eq)
+	c.op(opI32Or)
+	c.brIf(0)
+
+	// 4. CalleeBC->realm == ctx.
+	c.i32Const(int32(dc.target.CalleeBC))
+	c.mem(opI32Load, 2, abi.OffFuncBCRealm)
+	c.localGet(pCtx)
+	c.op(opI32Ne)
+	c.brIf(0)
+
+	// 5. Stack check: newSP = savedSP - frameBytes >= rt->stack_limit (no underflow).
+	c.globalGet(0)
+	c.localTee(lSavedSP)
+	c.i32Const(int32(frameBytes))
+	c.op(opI32Sub)
+	c.localTee(lNewSP)
+	c.localGet(pCallerRT)
+	c.mem(opI32Load, 2, abi.OffRTStackLimit)
+	c.op(opI32LtU)
+	c.localGet(lNewSP)
+	c.localGet(lSavedSP)
+	c.op(opI32GeU)
+	c.op(opI32Or)
+	c.brIf(0)
+}
+
+func emitBatchDirectCallSetupFrame(
+	c *wasmCode,
+	abi *ABI,
+	dc resolvedBatchDirectCall,
+	pCallerSF, pFn uint32,
+	lPtr, lNewSP uint32,
+) {
+	c.localGet(lNewSP)
+	c.globalSet(0)
+
+	var off uint32
+	for ; off+8 <= abi.SizeofStackFrame; off += 8 {
+		c.localGet(lNewSP)
+		c.i64Const(0)
+		c.mem(opI64Store, 3, off)
+	}
+
+	if off+4 <= abi.SizeofStackFrame {
+		c.localGet(lNewSP)
+		c.i32Const(0)
+		c.mem(opI32Store, 2, off)
+	}
+
+	c.localGet(lNewSP)
+	c.localGet(pCallerSF)
+	c.mem(opI32Store, 2, abi.OffStackFramePrevFrame)
+
+	c.localGet(lNewSP)
+	c.localGet(pFn)
+	c.mem(opI64Store, 3, abi.OffStackFrameCurFunc)
+
+	c.i32Const(int32(dc.target.CalleeBC))
+	c.mem(opI32Load, 2, abi.OffFuncBCByteCodeBuf)
+	c.localTee(lPtr)
+	c.ifOpen(tVoid)
+	c.localGet(lNewSP)
+	c.localGet(lPtr)
+	c.i32Const(1)
+	c.op(opI32Add)
+	c.mem(opI32Store, 2, abi.OffStackFrameCurPC)
+	c.end()
+
+	if dc.strict {
+		c.localGet(lNewSP)
+		c.i32Const(int32(abi.MaskStackFrameIsStrict))
+		c.mem(opI32Store8, 0, abi.OffStackFrameIsStrictByte)
+	}
+}
+
+func emitBatchDirectCallLinkAndInvoke(
+	c *wasmCode,
+	abi *ABI,
+	dc resolvedBatchDirectCall,
+	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,
+	lSavedSP, lNewSP, lPrevNT, lRet uint32,
+	pushArgcArgv func(),
+) {
+	c.localGet(pCallerRT)
+	c.localGet(lNewSP)
+	c.mem(opI32Store, 2, abi.OffRTCurStackFrame)
+
+	c.localGet(pCallerRT)
+	c.mem(opI64Load, 3, abi.OffRTAOTNewTarget)
+	c.localTee(lPrevNT)
+	c.u64Const(JSUndefined)
+	c.op(opI64Ne)
+	c.ifOpen(tVoid)
+	c.localGet(pCallerRT)
+	c.u64Const(JSUndefined)
+	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
+	c.end()
+
+	// Direct intra-module Wasm `call` (skips call_indirect + table lookup + VMContext switch).
+	c.localGet(pCtx)
+	c.localGet(pFn)
+	c.localGet(pThis)
+	pushArgcArgv()
+	c.i32Const(int32(dc.target.CalleeBC))
+	c.mem(opI32Load, 2, abi.OffFuncBCAOTIC)
+	c.callModuleFunc(dc.targetFuncIdx)
+	c.localSet(lRet)
+
+	c.localGet(lRet)
+	c.u64Const(JSException)
+	c.op(opI64Eq)
+	c.ifOpen(tVoid)
+	c.localGet(pCtx)
+	c.callRT(rtOnCallException)
+	c.end()
+
+	c.localGet(lPrevNT)
+	c.u64Const(JSUndefined)
+	c.op(opI64Ne)
+	c.ifOpen(tVoid)
+	c.localGet(pCallerRT)
+	c.localGet(lPrevNT)
+	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
+	c.end()
+
+	c.localGet(pCallerRT)
+	c.localGet(pCallerSF)
+	c.mem(opI32Store, 2, abi.OffRTCurStackFrame)
+
+	c.localGet(lSavedSP)
+	c.globalSet(0)
+
+	c.localGet(lRet)
+	c.op(opReturn)
 }

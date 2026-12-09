@@ -61,10 +61,11 @@ type SpecInlineTarget struct {
 // SpecFeedback supplies live runtime IC observations for speculative Tier 1.5
 // compilation of one hot function.
 type SpecFeedback struct {
-	Fields     map[int]SpecFieldFeedback // icIndex -> monomorphic field/global feedback
-	Inlines    map[int]SpecInlineTarget  // CallInstIdx -> guarded inline target
-	ProtoEpoch uint32                    // live rt->proto_epoch when feedback was sampled
-	MaxDepth   int                       // max nested inline depth (<=0 selects defaultMaxInlineDepth)
+	Fields      map[int]SpecFieldFeedback    // icIndex -> monomorphic field/global feedback
+	Inlines     map[int]SpecInlineTarget     // CallInstIdx -> guarded inline target
+	DirectCalls map[int]SpecDirectCallTarget // CallInstIdx -> monomorphic AOT callee for intra-batch direct call
+	ProtoEpoch  uint32                       // live rt->proto_epoch when feedback was sampled
+	MaxDepth    int                          // max nested inline depth (<=0 selects defaultMaxInlineDepth)
 }
 
 // SiteKind classifies one IC-bearing bytecode instruction for runtime feedback
@@ -335,6 +336,7 @@ type specCompileMetrics struct {
 	inlinedSites      int
 	specUnboxedFields int
 	specMonoSites     int
+	directBatchCalls  int
 	inlinedBCs        []uint32
 }
 

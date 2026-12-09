@@ -247,6 +247,8 @@ type funcCompiler struct {
 	specInlines      map[int]*preparedInline
 	skipInlineLookup map[int]bool
 	inlinePool       inlineLocalPool
+	batchCtx         *batchCompileCtx
+	batchDirectCalls map[int]resolvedBatchDirectCall
 
 	// Control and epilogue locals.
 	retVal   uint32
@@ -284,6 +286,18 @@ func compileFuncSpec(
 	exportName string,
 	spec *SpecFeedback,
 ) (wasmFunc, specCompileMetrics, error) {
+	return compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, spec, nil)
+}
+
+func compileFuncSpecWithBatch(
+	mod *wasmModule,
+	cfg *funcCFG,
+	abi *ABI,
+	opt Options,
+	exportName string,
+	spec *SpecFeedback,
+	batchCtx *batchCompileCtx,
+) (wasmFunc, specCompileMetrics, error) {
 	fc := &funcCompiler{
 		mod:       mod,
 		cfg:       cfg,
@@ -294,6 +308,7 @@ func compileFuncSpec(
 		argVarRef: make(map[int]int),
 		locVarRef: make(map[int]int),
 		spec:      spec,
+		batchCtx:  batchCtx,
 	}
 
 	var metrics specCompileMetrics
@@ -306,6 +321,7 @@ func compileFuncSpec(
 		metrics.inlinedSites = len(fc.specInlines)
 		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
 		metrics.specMonoSites = len(spec.Fields)
+		metrics.inlinedBCs, metrics.directBatchCalls = fc.prepareBatchDirectCalls(metrics.inlinedBCs)
 	}
 
 	fc.analyzePrologueNeeds()
