@@ -17,11 +17,13 @@ func containsSIMD(wasm []byte) bool {
 }
 
 // buildTypedBinLoop builds a 2-function module:
-//   f0(inA f64[], inB f64[], outD f64[]):
-//     allocates local a, b, d of type `elem` with length inA.length,
-//     copies inA -> a and inB -> b (via scalar loops with a break-free init),
-//     calls f1(a, b, d) which runs the target vectorized loop,
-//     then copies d -> outD.
+//
+//	f0(inA f64[], inB f64[], outD f64[]):
+//	  allocates local a, b, d of type `elem` with length inA.length,
+//	  copies inA -> a and inB -> b (via scalar loops with a break-free init),
+//	  calls f1(a, b, d) which runs the target vectorized loop,
+//	  then copies d -> outD.
+//
 // Keeping the target loop isolated in f1 lets us assert containsSIMD specifically
 // on the target kernel's module too.
 func buildIsolatedBinLoop(elem ir.Elem, op ir.Op, mathFn ir.MathFn) *irtest.Builder {

@@ -37,7 +37,7 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 			mod:       &wasmModule{},
 			cfg:       cfg,
 			fn:        cfg.fn,
-			abi:       ptrABI(DefaultABI()),
+			abi:       new(DefaultABI()),
 			opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
 			c:         &wasmCode{},
 			argVarRef: make(map[int]int),
@@ -53,8 +53,6 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 
 	return nil
 }
-
-func ptrABI(a ABI) *ABI { return &a }
 
 func TestLoopVersioningAnalysis_DenseAndTypedArrayAndObj(t *testing.T) {
 	t.Parallel()
@@ -197,7 +195,7 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 				mod:       &wasmModule{},
 				cfg:       cfg,
 				fn:        cfg.fn,
-				abi:       ptrABI(DefaultABI()),
+				abi:       new(DefaultABI()),
 				opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
 				c:         &wasmCode{},
 				argVarRef: make(map[int]int),

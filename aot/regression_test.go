@@ -50,9 +50,6 @@ func nums(xs ...float64) func() []Arg {
 	}
 }
 
-//go:fix inline
-func pin(x float64) *float64 { return new(x) }
-
 func numCalls(sets ...[]float64) []regCall {
 	out := make([]regCall, len(sets))
 	for i, s := range sets {
@@ -185,21 +182,21 @@ var regressionTable = []regCase{
 
 	// P0-2: array identity across a control-flow merge.
 	{id: "P0-2", name: "ternary array selection", src: srcPick, fn: "pick", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2}), Num(1)} }, num: pin(1)},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2}), Num(0)} }, num: pin(2)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2}), Num(1)} }, num: new(float64(1))},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2}), Num(0)} }, num: new(float64(2))},
 	}},
 
 	// P0-3: temporaries and argument evaluation order.
-	{id: "P0-3", name: "two allocations as arguments", src: srcTemps, fn: "t3", calls: []regCall{{args: nums(), num: pin(305)}}},
+	{id: "P0-3", name: "two allocations as arguments", src: srcTemps, fn: "t3", calls: []regCall{{args: nums(), num: new(float64(305))}}},
 	{id: "P0-3", name: "argument reassigned while evaluating the next", src: srcTemps, fn: "h", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2})} }, num: pin(12)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1}), Float64s([]float64{2})} }, num: new(float64(12))},
 	}},
 
 	// P0-4: a variable changing type.
 	{id: "P0-4", name: "number then array in one local", src: srcRetype, fn: "conf",
-		calls: []regCall{{args: nums(1), num: pin(2)}, {args: nums(60), num: pin(7)}}},
+		calls: []regCall{{args: nums(1), num: new(float64(2))}, {args: nums(60), num: new(float64(7))}}},
 	{id: "P0-4", name: "array parameter reassigned to a number", src: srcRetype, fn: "sa", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2, 3}), Num(4)} }, num: pin(8)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2, 3}), Num(4)} }, num: new(float64(8))},
 	}},
 	{id: "P0-4", name: "neighbour of retyped functions", src: srcRetype, fn: "nb", calls: numCalls([]float64{1})},
 
@@ -219,21 +216,21 @@ var regressionTable = []regCase{
 	{id: "P0-6", name: "const with a conditional initializer", src: srcConsts, fn: "getX2", skip: SkipDynamicBinding},
 	{id: "P0-6", name: "const with a short-circuit initializer", src: srcConsts, fn: "getX3", skip: SkipDynamicBinding},
 	{id: "P0-6", name: "block-scoped const is not a global", src: srcConsts, fn: "getK", skip: SkipDynamicBinding},
-	{id: "P0-6", name: "plain const is folded", src: srcConsts, fn: "getOK", calls: []regCall{{args: nums(), num: pin(5)}}},
+	{id: "P0-6", name: "plain const is folded", src: srcConsts, fn: "getOK", calls: []regCall{{args: nums(), num: new(float64(5))}}},
 
 	// P0-7: write-back through aliases and callees; aliasing arguments.
 	{id: "P0-7", name: "write through a local alias", src: srcWriteBack, fn: "alias", calls: []regCall{{args: slices1(1, 2, 3)}}},
 	{id: "P0-7", name: "write through a callee", src: srcWriteBack, fn: "fillTwice", calls: []regCall{{args: slices1(4, 5, 6)}}},
 	{id: "P0-7", name: "same slice passed twice", src: srcWriteBack, fn: "two", calls: []regCall{
-		{args: func() []Arg { x := []float64{1, 2, 3}; return []Arg{Float64s(x), Float64s(x)} }, num: pin(7)},
+		{args: func() []Arg { x := []float64{1, 2, 3}; return []Arg{Float64s(x), Float64s(x)} }, num: new(float64(7))},
 	}},
 	{id: "P0-7", name: "overlapping subslices", src: srcWriteBack, fn: "two", calls: []regCall{
-		{args: func() []Arg { x := []float64{1, 2, 3, 4, 5, 6}; return []Arg{Float64s(x[2:6]), Float64s(x[:4])} }, num: pin(1)},
-		{args: func() []Arg { x := []float64{1, 2, 3, 4, 5, 6}; return []Arg{Float64s(x[:4]), Float64s(x[:2])} }, num: pin(7)},
+		{args: func() []Arg { x := []float64{1, 2, 3, 4, 5, 6}; return []Arg{Float64s(x[2:6]), Float64s(x[:4])} }, num: new(float64(1))},
+		{args: func() []Arg { x := []float64{1, 2, 3, 4, 5, 6}; return []Arg{Float64s(x[:4]), Float64s(x[:2])} }, num: new(float64(7))},
 	}},
 	{id: "P0-7", name: "distinct slices stay distinct", src: srcWriteBack, fn: "two", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Float64s([]float64{3, 4})} }, num: pin(3)},
-		{args: func() []Arg { x := []float64{1, 2, 3, 4}; return []Arg{Float64s(x[:2]), Float64s(x[2:])} }, num: pin(3)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Float64s([]float64{3, 4})} }, num: new(float64(3))},
+		{args: func() []Arg { x := []float64{1, 2, 3, 4}; return []Arg{Float64s(x[:2]), Float64s(x[2:])} }, num: new(float64(3))},
 	}},
 	{id: "P0-7", name: "read-only parameter", src: srcWriteBack, fn: "ro", calls: []regCall{{args: slices1(1, 2, 3.5)}}},
 
@@ -243,11 +240,11 @@ var regressionTable = []regCase{
 	{id: "P0-8", name: "negative length", src: srcAlloc, fn: "big",
 		calls: []regCall{{args: nums(-1), trap: TrapRangeError, qjs: "throw:RangeError"}}},
 	{id: "P0-8", name: "fractional, NaN and huge lengths", src: srcAlloc, fn: "big", calls: []regCall{
-		{args: nums(1.5), num: pin(1)},
+		{args: nums(1.5), num: new(float64(1))},
 		{args: nums(inf), trap: TrapRangeError, qjs: "throw:RangeError"},
 		{args: nums(1e300), trap: TrapRangeError, qjs: "throw:RangeError"},
-		{args: nums(nan), num: pin(0)},
-		{args: nums(1000), num: pin(1000)},
+		{args: nums(nan), num: new(float64(0))},
+		{args: nums(1000), num: new(float64(1000))},
 	}},
 
 	// P1-2: unreachable code.
@@ -255,15 +252,15 @@ var regressionTable = []regCase{
 	{id: "P1-2", name: "unreachable loop exit", src: srcDead, fn: "dead2", calls: numCalls([]float64{1}, []float64{9})},
 
 	// P1-3: names that used to break the whole module.
-	{id: "P1-3", name: "function named memory", src: srcNames, fn: "memory", calls: []regCall{{args: nums(), num: pin(1)}}},
-	{id: "P1-3", name: "function named __heap", src: srcNames, fn: "__heap", calls: []regCall{{args: nums(), num: pin(2)}}},
-	{id: "P1-3", name: "function named $mem", src: srcNames, fn: "$mem", calls: []regCall{{args: nums(), num: pin(3)}}},
-	{id: "P1-3", name: "function named f0", src: srcNames, fn: "f0", calls: []regCall{{args: nums(), num: pin(4)}}},
+	{id: "P1-3", name: "function named memory", src: srcNames, fn: "memory", calls: []regCall{{args: nums(), num: new(float64(1))}}},
+	{id: "P1-3", name: "function named __heap", src: srcNames, fn: "__heap", calls: []regCall{{args: nums(), num: new(float64(2))}}},
+	{id: "P1-3", name: "function named $mem", src: srcNames, fn: "$mem", calls: []regCall{{args: nums(), num: new(float64(3))}}},
+	{id: "P1-3", name: "function named f0", src: srcNames, fn: "f0", calls: []regCall{{args: nums(), num: new(float64(4))}}},
 	{id: "P1-3", name: "function declared three times is skipped", src: srcNames, fn: "d", skip: SkipDynamicBinding},
 	{id: "P1-3", name: "its neighbour survives", src: srcNames, fn: "nb", calls: numCalls([]float64{1})},
 
 	// P1-4: memory budget.
-	{id: "P1-4", name: "short-lived arrays in a loop", src: srcLoopAlloc, fn: "loopAlloc", calls: []regCall{{args: nums(20000), num: pin(20000)}}},
+	{id: "P1-4", name: "short-lived arrays in a loop", src: srcLoopAlloc, fn: "loopAlloc", calls: []regCall{{args: nums(20000), num: new(float64(20000))}}},
 	{id: "P1-4", name: "allocation above the instance limit", src: srcAlloc, fn: "big",
 		calls: []regCall{{args: nums(16 << 20), trap: TrapMemoryLimit}}},
 
@@ -301,7 +298,7 @@ var regressionTable = []regCase{
 	{id: "P2-5", name: "uninitialized var returned", src: srcUndef, fn: "ux", calls: []regCall{{args: nums()}}},
 	{id: "P2-5", name: "TDZ read", src: srcUndef, fn: "tdz", calls: []regCall{
 		{args: nums(1), trap: TrapUninitialized, qjs: "throw:ReferenceError"},
-		{args: nums(-1), num: pin(-1)},
+		{args: nums(-1), num: new(float64(-1))},
 	}},
 	{id: "P2-5", name: "undefined === undefined", src: srcUndef, fn: "uu", calls: []regCall{{args: nums()}}},
 
@@ -311,15 +308,15 @@ var regressionTable = []regCase{
 		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(-0.5)} }},
 		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(-1)} }},
 		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(2)} }},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(negZero)} }, num: pin(2)},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1)} }, num: pin(3)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(negZero)} }, num: new(float64(2))},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1)} }, num: new(float64(3))},
 		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(4294967296)} }},
 	}},
 	{id: "P2-6", name: "non-integer index write is ignored", src: srcIndex, fn: "wr", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1.5), Num(9)} }, num: pin(3)},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(-0.5), Num(9)} }, num: pin(3)},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(2), Num(9)} }, num: pin(3)},
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1), Num(9)} }, num: pin(10)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1.5), Num(9)} }, num: new(float64(3))},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(-0.5), Num(9)} }, num: new(float64(3))},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(2), Num(9)} }, num: new(float64(3))},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2}), Num(1), Num(9)} }, num: new(float64(10))},
 	}},
 	{id: "P2-6", name: "NaN index bails out", src: srcIndex, fn: "nanw", calls: []regCall{
 		// QuickJS-NG stores a["NaN"] as an ordinary property; compiled
@@ -331,8 +328,8 @@ var regressionTable = []regCase{
 	}},
 	{id: "P2-6", name: "negative length", src: srcIndex, fn: "neg", calls: []regCall{
 		{args: nums(-1), trap: TrapRangeError, qjs: "throw:RangeError"},
-		{args: nums(-0.5), num: pin(0)},
-		{args: nums(3), num: pin(3)},
+		{args: nums(-0.5), num: new(float64(0))},
+		{args: nums(3), num: new(float64(3))},
 	}},
 
 	// P2-9: transcendentals and stack overflow.
@@ -348,14 +345,14 @@ var regressionTable = []regCase{
 		fn: "plain", calls: numCalls([]float64{2}, []float64{10.5})},
 	{id: "P2-9", name: "stack overflow is a typed trap", src: srcRec, cfg: Config{MaxWasmStackBytes: 256 << 10}, fn: "rec", calls: []regCall{
 		{args: nums(20000), trap: TrapStackOverflow},
-		{args: nums(100), num: pin(100)},
+		{args: nums(100), num: new(float64(100))},
 	}},
 
 	// P3-1: inference and coverage.
 	{id: "P3-1", name: "computed indexes", src: srcCoverage, fn: "nxt", calls: []regCall{
-		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2, 4}), Num(0)} }, num: pin(6)},
+		{args: func() []Arg { return []Arg{Float64s([]float64{1, 2, 4}), Num(0)} }, num: new(float64(6))},
 	}},
-	{id: "P3-1", name: "array forwarded to a callee", src: srcCoverage, fn: "w", calls: []regCall{{args: slices1(1, 2, 4), num: pin(7)}}},
+	{id: "P3-1", name: "array forwarded to a callee", src: srcCoverage, fn: "w", calls: []regCall{{args: slices1(1, 2, 4), num: new(float64(7))}}},
 	{id: "P3-1", name: "const arrow function", src: srcCoverage, fn: "sq", calls: numCalls([]float64{3}, []float64{negZero})},
 	{id: "P3-1", name: "call of a const arrow function", src: srcCoverage, fn: "useSq", calls: numCalls([]float64{3})},
 	{id: "P3-1", name: "variadic min/max", src: srcCoverage, fn: "mm",
@@ -375,7 +372,7 @@ var regressionTable = []regCase{
 	// NEW-1: out-of-bounds reads.
 	{id: "NEW-1", name: "returned out-of-bounds read bails out", src: srcOOB, fn: "r5", calls: []regCall{
 		{args: slices1(1, 2), trap: TrapOutOfBounds, qjs: "undefined"},
-		{args: slices1(1, 2, 3, 4, 5, 6), num: pin(6)},
+		{args: slices1(1, 2, 3, 4, 5, 6), num: new(float64(6))},
 	}},
 	{id: "NEW-1", name: "out-of-bounds read compared with undefined", src: srcOOB, fn: "e5", calls: []regCall{
 		{args: slices1(1, 2), trap: TrapOutOfBounds, qjs: "boolean"},
@@ -383,7 +380,7 @@ var regressionTable = []regCase{
 	}},
 	{id: "NEW-1", name: "out-of-bounds read used as a number", src: srcOOB, fn: "p5", calls: []regCall{
 		{args: slices1(1, 2)},
-		{args: slices1(1, 2, 3, 4, 5, 6), num: pin(7)},
+		{args: slices1(1, 2, 3, 4, 5, 6), num: new(float64(7))},
 	}},
 
 	// P2-8 (the part that does not need Bind): what is compiled, and under
