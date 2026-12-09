@@ -6,14 +6,65 @@ import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
 
+// CtorFieldSrcKind identifies how a fixed-shape constructor initializes one own
+// property slot.
+type CtorFieldSrcKind uint8
+
+const (
+	// CtorFieldConst stores a constant non-RC NaN-boxed JSValue.
+	CtorFieldConst CtorFieldSrcKind = iota + 1
+	// CtorFieldArg stores formal argument ArgIdx (or JSUndefined if omitted).
+	CtorFieldArg
+	// CtorFieldArgOrConst stores formal argument ArgIdx when truthy, else
+	// ConstVal (matching `if (!a) a = c; this.p = a;`, `this.p = a ? a : c;`,
+	// and `this.p = a || c;`).
+	CtorFieldArgOrConst
+)
+
+// CtorFieldSpec describes one own property written by a fixed-shape constructor
+// in property slot order (slot 0 -> byte offset 0, slot 1 -> byte offset 8, ...).
+type CtorFieldSpec struct {
+	Atom     qjsbc.AtomID
+	SrcKind  CtorFieldSrcKind
+	ArgIdx   int
+	ConstVal uint64
+}
+
+// CtorTemplate describes a statically verified fixed-shape constructor whose
+// body only initializes own properties `this.<prop> = <expr>` and returns `this`.
+type CtorTemplate struct {
+	Fields []CtorFieldSpec
+}
+
 // SpecCtorTarget describes a monomorphic constructor observed at an
 // OpCallConstructor site inside an inlineable callee (such as Vector.add /
 // Vector.subtract / Vector.multiplyScalar / Vector.cross), enabling the callee
-// to be inlined into its caller with a fast constructor identity guard.
+// to be inlined into its caller with a fast constructor identity guard and
+// optional escape-analysis scalar replacement.
 type SpecCtorTarget struct {
 	ExpectedCtor uint64 // expected NaN-boxed JSValue of the constructor function object
 	ProtoEpoch   uint32 // expected rt->proto_epoch
 	CtorBC       uint32 // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
+
+	// Optional verified fixed-shape constructor metadata enabling zero-allocation
+	// escape analysis & scalar replacement when the constructed object does not
+	// escape the caller.
+	CtorFn          *qjsbc.Func   // decoded direct constructor or delegated initialize bytecode
+	Template        *CtorTemplate // optional pre-extracted template (derived from CtorFn if nil)
+	ResultShapeID   uint32        // expected final instance shape_id (0 if matched by atom)
+	CtorShapeID     uint32        // expected fn_p->shape->shape_id (guards fn_p.prototype)
+	ProtoSlotOffset uint32        // byte offset of `prototype` in fn_p->prop (when CtorShapeID != 0)
+	ExpectedProto   uint64        // expected NaN-boxed JSValue of fn_p.prototype
+
+	// Optional delegated constructor (Class.create / this.initialize.apply) guards.
+	Delegated       bool
+	InitHolder      uint32
+	InitSlotOffset  uint32
+	ExpectedInit    uint64
+	InitShapeID     uint32
+	FnProto         uint32
+	ApplySlotOffset uint32
+	ExpectedApply   uint64
 }
 
 // InspectCtorChains scans fn's CFG and returns a map from OpCallConstructor
@@ -195,10 +246,93 @@ func (p *preparedInline) usesCtorCall() bool {
 // decline so inline callers abort cleanly to Tier 1.
 const ctorDirectFillOnlyFlag int32 = 0x40000000
 
+// emitInlineCtorGuards checks constructor identity, new.target, rt->proto_epoch,
+// and (when fullVirtual is true) optional prototype and delegated initializer
+// guards matching qjs_ctor_cache_hit in aot_rt.c.
+func (fc *funcCompiler) emitInlineCtorGuards(
+	ct SpecCtorTarget,
+	ctorReg, newTargetReg uint32,
+	bailDepth uint32,
+	fullVirtual bool,
+) {
+	// Guard: ctor == ExpectedCtor && new.target == ExpectedCtor.
+	fc.c.localGet(ctorReg)
+	fc.c.u64Const(ct.ExpectedCtor)
+	fc.c.op(opI64Ne)
+	fc.c.localGet(newTargetReg)
+	fc.c.u64Const(ct.ExpectedCtor)
+	fc.c.op(opI64Ne)
+	fc.c.op(opI32Or)
+	fc.c.brIf(bailDepth)
+
+	// Guard: rt->proto_epoch == ProtoEpoch.
+	fc.c.localGet(fc.fnRT)
+	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+	fc.c.i32Const(int32(ct.ProtoEpoch))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(bailDepth)
+
+	if !fullVirtual {
+		return
+	}
+
+	// Guard: fn_p->shape->shape_id == CtorShapeID && *(fn_p->prop + ProtoSlotOffset) == ExpectedProto.
+	if ct.CtorShapeID != 0 {
+		fc.c.localGet(ctorReg)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.i32Const(int32(ct.CtorShapeID))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(bailDepth)
+
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.mem(opI64Load, 3, ct.ProtoSlotOffset+fc.abi.OffPropValue)
+		fc.c.u64Const(ct.ExpectedProto)
+		fc.c.op(opI64Ne)
+		fc.c.brIf(bailDepth)
+	}
+
+	// Guard delegated Class.create() invariants:
+	// *(InitHolder->prop + InitSlotOffset) == ExpectedInit,
+	// init_p->shape->shape_id == InitShapeID,
+	// *(FnProto->prop + ApplySlotOffset) == ExpectedApply.
+	if ct.Delegated {
+		fc.c.i32Const(int32(ct.InitHolder))
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.mem(opI64Load, 3, ct.InitSlotOffset+fc.abi.OffPropValue)
+		fc.c.localTee(fc.tmpA)
+		fc.c.u64Const(ct.ExpectedInit)
+		fc.c.op(opI64Ne)
+		fc.c.brIf(bailDepth)
+
+		if ct.InitShapeID != 0 {
+			fc.c.localGet(fc.tmpA)
+			fc.c.op(opI32WrapI64)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+			fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+			fc.c.i32Const(int32(ct.InitShapeID))
+			fc.c.op(opI32Ne)
+			fc.c.brIf(bailDepth)
+		}
+
+		fc.c.i32Const(int32(ct.FnProto))
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.mem(opI64Load, 3, ct.ApplySlotOffset+fc.abi.OffPropValue)
+		fc.c.u64Const(ct.ExpectedApply)
+		fc.c.op(opI64Ne)
+		fc.c.brIf(bailDepth)
+	}
+}
+
 // emitInlineCallCtor lowers a guarded OpCallConstructor inside an inlined
-// callee. On constructor identity, proto_epoch, or direct-fill-only decline it
-// aborts cleanly to $inline_abort before any mutation or user JS execution,
-// preserving exact Error.stack and pre-guarded shape invariants.
+// callee. When the callee is executing in virtual-producer mode (scalar
+// replacement), it bypasses qjs_rt_call_ctor completely and writes field values
+// straight into the virtual object's per-field Wasm locals. Otherwise it
+// invokes qjs_rt_call_ctor in direct-fill-only mode and aborts cleanly to
+// $inline_abort on any guard miss or decline.
 func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	fc := em.fc
 	d := ci.depth
@@ -208,21 +342,19 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	abort := em.frameDepth(ctrlInlineAbort, -1)
 	ct := em.prep.target.CalleeFeedback.Ctors[em.curInstIdx]
 
-	// Guard: ctor == ExpectedCtor && new.target == ExpectedCtor && rt->proto_epoch == ProtoEpoch.
-	fc.c.localGet(s[base])
-	fc.c.u64Const(ct.ExpectedCtor)
-	fc.c.op(opI64Ne)
-	fc.c.localGet(s[base+1])
-	fc.c.u64Const(ct.ExpectedCtor)
-	fc.c.op(opI64Ne)
-	fc.c.op(opI32Or)
-	fc.c.brIf(abort)
+	// Box any unboxed f64 constructor arguments before guarding/calling.
+	for k := base; k < d; k++ {
+		em.ensureSlotBoxed(k)
+	}
 
-	fc.c.localGet(fc.fnRT)
-	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-	fc.c.i32Const(int32(ct.ProtoEpoch))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(abort)
+	// Virtual-object scalar replacement fast path: ZERO C allocation calls!
+	if em.vobjOut != nil && em.curInstIdx == em.vobjOut.prod.ctorInstIdx {
+		em.emitVirtualCallCtor(ci, ct, base, argc, abort)
+
+		return
+	}
+
+	fc.emitInlineCtorGuards(ct, s[base], s[base+1], abort, false)
 
 	// Invoke qjs_rt_call_ctor in direct-fill-only mode: borrows operands and
 	// returns JS_UNINITIALIZED on any non-direct-fill decline; consumes
@@ -288,4 +420,30 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 
 	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(s[base])
+
+	// If this constructor creates a tracked fresh-object local (e.g. Color.add:
+	// `var result = new Color(0,0,0); result.red = ...;`), verify its shape ONCE
+	// and cache result->prop in freshProp so subsequent PutFields emit zero
+	// tag/shape checks and zero prop pointer reloads.
+	if em.prep.freshObj != nil && em.curInstIdx == em.prep.freshObj.ctorInstIdx {
+		abortAfter := em.frameDepth(ctrlInlineAbort, -1)
+
+		fc.c.localGet(s[base])
+		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.op(opI64LtU)
+		fc.c.brIf(abortAfter)
+
+		fc.c.localGet(s[base])
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.i32Const(int32(em.prep.freshObj.shapeID))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(abortAfter)
+
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.localSet(em.freshProp)
+	}
 }

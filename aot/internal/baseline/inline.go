@@ -17,24 +17,24 @@ const (
 )
 
 // inlineLocalPool holds reusable Wasm locals sized to the exact maximum stack,
-// var, and arg counts actually required across active inline call sites.
+// var, arg, and virtual-object counts actually required across active inline call sites.
 type inlineLocalPool struct {
-	ready   bool
-	stack   [][]uint32 // [depth][slot] i64 slots
-	vars    [][]uint32 // [depth][varIdx] i64 slots
-	args    [][]uint32 // [depth][argIdx] i64 slots
-	thisReg []uint32   // [depth] i64 borrowed receiver
-	thisP   []uint32   // [depth] i32 cached JSObject* of inlined receiver
-	thisSID []uint32   // [depth] i32 cached receiver shape_id for polymorphic dispatch
+	ready      bool
+	stack      [][]uint32 // [depth][slot] i64 slots
+	stackF64   [][]uint32 // [depth][slot] unboxed f64 slots
+	vars       [][]uint32 // [depth][varIdx] i64 slots
+	args       [][]uint32 // [depth][argIdx] i64 slots
+	argProp    [][]uint32 // [depth][argIdx] i32 cached JSObject->prop pointer
+	thisReg    []uint32   // [depth] i64 borrowed receiver
+	thisP      []uint32   // [depth] i32 cached JSObject* of inlined receiver
+	thisProp   []uint32   // [depth] i32 cached this->prop pointer
+	thisSID    []uint32   // [depth] i32 cached receiver shape_id for polymorphic dispatch
+	freshProp  []uint32   // [depth] i32 cached freshObj->prop pointer
+	vobjFields [][]uint32 // [vobjID][fieldIdx] i64 virtual object field locals
+	vobjLive   []uint32   // [vobjID] i32 live flag (1 = virtual, 0 = materialized/dead)
 }
 
-func (fc *funcCompiler) ensureInlinePool() {
-	if fc.inlinePool.ready {
-		return
-	}
-
-	var stackCaps, varCaps, argCaps []int
-
+func (fc *funcCompiler) measureInlinePoolCaps() (stackCaps, varCaps, argCaps, vobjFieldCounts []int) {
 	var measure func(p *preparedInline, d int)
 
 	measure = func(p *preparedInline, d int) {
@@ -56,6 +56,10 @@ func (fc *funcCompiler) ensureInlinePool() {
 		varCaps[d] = max(varCaps[d], p.cfg.fn.VarCount)
 		argCaps[d] = max(argCaps[d], p.cfg.fn.ArgCount)
 
+		if d == 0 && p.vobjOut != nil {
+			vobjFieldCounts = fc.measureVirtualObjPool(p.vobjOut, vobjFieldCounts, &stackCaps[0])
+		}
+
 		for _, n := range p.nestedInlines {
 			measure(n, d+1)
 		}
@@ -65,26 +69,68 @@ func (fc *funcCompiler) ensureInlinePool() {
 		measure(p, 0)
 	}
 
+	return stackCaps, varCaps, argCaps, vobjFieldCounts
+}
+
+func (fc *funcCompiler) measureVirtualObjPool(
+	v *virtualObjSpec,
+	vobjFieldCounts []int,
+	stackCap0 *int,
+) []int {
+	for len(vobjFieldCounts) <= v.id {
+		vobjFieldCounts = append(vobjFieldCounts, 0)
+	}
+
+	vobjFieldCounts[v.id] = max(vobjFieldCounts[v.id], len(v.prod.template.Fields))
+
+	if v.fusedRet != nil {
+		for i := v.fusedRet.startIdx + 1; i <= v.fusedRet.retIdx; i++ {
+			ci := &fc.cfg.insts[i]
+			*stackCap0 = max(*stackCap0, ci.depth+1, ci.afterDepth+1)
+		}
+	}
+
+	return vobjFieldCounts
+}
+
+func (fc *funcCompiler) ensureInlinePool() {
+	if fc.inlinePool.ready {
+		return
+	}
+
+	stackCaps, varCaps, argCaps, vobjFieldCounts := fc.measureInlinePoolCaps()
+
 	depth := max(len(stackCaps), 1)
 	fc.inlinePool = inlineLocalPool{
-		ready:   true,
-		stack:   make([][]uint32, depth),
-		vars:    make([][]uint32, depth),
-		args:    make([][]uint32, depth),
-		thisReg: make([]uint32, depth),
-		thisP:   make([]uint32, depth),
-		thisSID: make([]uint32, depth),
+		ready:      true,
+		stack:      make([][]uint32, depth),
+		stackF64:   make([][]uint32, depth),
+		vars:       make([][]uint32, depth),
+		args:       make([][]uint32, depth),
+		argProp:    make([][]uint32, depth),
+		thisReg:    make([]uint32, depth),
+		thisP:      make([]uint32, depth),
+		thisProp:   make([]uint32, depth),
+		thisSID:    make([]uint32, depth),
+		freshProp:  make([]uint32, depth),
+		vobjFields: make([][]uint32, len(vobjFieldCounts)),
+		vobjLive:   make([]uint32, len(vobjFieldCounts)),
 	}
 
 	for d := range depth {
 		fc.inlinePool.thisReg[d] = fc.allocLocal(tI64)
 		fc.inlinePool.thisP[d] = fc.allocLocal(tI32)
+		fc.inlinePool.thisProp[d] = fc.allocLocal(tI32)
 		fc.inlinePool.thisSID[d] = fc.allocLocal(tI32)
+		fc.inlinePool.freshProp[d] = fc.allocLocal(tI32)
 
 		if d < len(stackCaps) && stackCaps[d] > 0 {
 			fc.inlinePool.stack[d] = make([]uint32, stackCaps[d])
+			fc.inlinePool.stackF64[d] = make([]uint32, stackCaps[d])
+
 			for i := range stackCaps[d] {
 				fc.inlinePool.stack[d][i] = fc.allocLocal(tI64)
+				fc.inlinePool.stackF64[d][i] = fc.allocLocal(tF64)
 			}
 		}
 
@@ -97,9 +143,21 @@ func (fc *funcCompiler) ensureInlinePool() {
 
 		if d < len(argCaps) && argCaps[d] > 0 {
 			fc.inlinePool.args[d] = make([]uint32, argCaps[d])
+			fc.inlinePool.argProp[d] = make([]uint32, argCaps[d])
+
 			for i := range argCaps[d] {
 				fc.inlinePool.args[d][i] = fc.allocLocal(tI64)
+				fc.inlinePool.argProp[d][i] = fc.allocLocal(tI32)
 			}
+		}
+	}
+
+	for vid, nFields := range vobjFieldCounts {
+		fc.inlinePool.vobjLive[vid] = fc.allocLocal(tI32)
+		fc.inlinePool.vobjFields[vid] = make([]uint32, nFields)
+
+		for f := range nFields {
+			fc.inlinePool.vobjFields[vid][f] = fc.allocLocal(tI64)
 		}
 	}
 }
@@ -108,20 +166,26 @@ func (fc *funcCompiler) ensureInlinePool() {
 // eligible inline call target, or (when polyArms has >=2 elements) a 2-4-way
 // polymorphic dispatch site sharing a single receiver shape_id load.
 type preparedInline struct {
-	target          SpecInlineTarget
-	cfg             *funcCFG
-	thisLoc         int            // >=0 if block 0 starts with immutable `push_this; put_loc k`
-	deferLookup     bool           // true if lookup (OpGetField2/OpGetVar) can be skipped on fast path
-	preGuardArg     map[int]uint32 // argIdx -> required shape_id guarded before any mutation
-	putPreGuarded   map[int]bool   // instIdx -> PutField receiver already guarded before mutation
-	coldThrowBlocks map[int]bool   // blockID -> unconditional throw leaf block (emits br $inline_abort)
-	mutatedArgs     []bool         // [argIdx] true if OpPutArg/OpSetArg mutates this formal arg
-	nestedInlines   map[int]*preparedInline
-	nestedSkipLkup  map[int]bool
-	hasMutation     bool
-	hasCtorCall     bool
-	ctorBCs         []uint32
-	polyArms        []*preparedInline // non-empty (>=2) for polymorphic method dispatch sites
+	target               SpecInlineTarget
+	cfg                  *funcCFG
+	thisLoc              int            // >=0 if block 0 starts with immutable `push_this; put_loc k`
+	deferLookup          bool           // true if lookup (OpGetField2/OpGetVar) can be skipped on fast path
+	preGuardArg          map[int]uint32 // argIdx -> required shape_id guarded before any mutation
+	putPreGuarded        map[int]bool   // instIdx -> PutField receiver already guarded before mutation
+	coldThrowBlocks      map[int]bool   // blockID -> unconditional throw leaf block (emits br $inline_abort)
+	mutatedArgs          []bool         // [argIdx] true if OpPutArg/OpSetArg mutates this formal arg
+	nestedInlines        map[int]*preparedInline
+	nestedSkipLkup       map[int]bool
+	hasMutation          bool
+	mutatesOnlyThis      bool // true if callee's only external mutations are PutFields on `this`
+	hasCtorCall          bool
+	ctorBCs              []uint32
+	freshObj             *inlineFreshObjInfo  // private ctor-allocated local mutated before return
+	preGuardThisNumSlots []uint32             // `this` own-property slot offsets verified numeric before mutation
+	vprod                *virtualProducer     // non-nil if callee returns a fixed-shape ctor object
+	vobjOut              *virtualObjSpec      // non-nil when this call site produces a non-escaping virtual object
+	vobjCons             *virtualConsumerPlan // non-nil when this call site consumes one or more virtual objects
+	polyArms             []*preparedInline    // non-empty (>=2) for polymorphic method dispatch sites
 }
 
 // prepareSpecInlines validates every SpecInlineTarget arm in fb against the
@@ -174,6 +238,8 @@ func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline
 	if len(byCall) == 0 {
 		return nil, nil
 	}
+
+	analyzeCallerEscape(cfg, byCall, skipLookup, fb)
 
 	return byCall, skipLookup
 }
@@ -437,11 +503,54 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 		prepareNestedInlines(prep, target.CalleeFeedback, depth, maxDepth)
 	}
 
+	// Detect private ctor-allocated local objects (e.g. Color.add / multiply /
+	// addScalar) whose own-field mutations do not taint external heap state.
+	prep.freshObj = detectInlineFreshObj(prep, target.CalleeFeedback, depth)
+
 	if !checkInlineBodySafety(prep, target, depth) {
-		return nil, false
+		if slots, ok := analyzePostMutSafeNumeric(prep, target); ok {
+			prep.preGuardThisNumSlots = slots
+			prep.hasMutation = true
+			prep.mutatesOnlyThis = true
+		} else {
+			return nil, false
+		}
+	} else {
+		prep.mutatesOnlyThis = computeMutatesOnlyThis(prep, target)
 	}
 
+	hoistBlock0ArgGuards(prep)
+	prep.vprod = analyzeVirtualProducer(prep)
+
 	return prep, true
+}
+
+func computeMutatesOnlyThis(prep *preparedInline, target *SpecInlineTarget) bool {
+	if prep.hasCtorCall || (target.Kind != InlineProtoMethod && target.Kind != InlineOwnMethod) {
+		return false
+	}
+
+	for _, nPrep := range prep.nestedInlines {
+		if nPrep.hasMutation && !nPrep.mutatesOnlyThis {
+			return false
+		}
+	}
+
+	cfg := prep.cfg
+	for _, b := range cfg.blocks {
+		for i := b.start; i < b.end; i++ {
+			if cfg.insts[i].inst.Op != qjsbc.OpPutField {
+				continue
+			}
+
+			objIdx := findPutFieldReceiverInst(cfg, b, i)
+			if objIdx < 0 || !isInlineThisPush(prep, cfg.insts[objIdx].inst) {
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 func isAcyclicCFG(cfg *funcCFG) bool {
@@ -587,7 +696,9 @@ func checkInlineBlockSafety(
 				return false, false
 			}
 
-			if nPrep.hasMutation {
+			// A nested this-only method call on a private fresh object (e.g.
+			// `result.limit()` in Color.addScalar) does not mutate external state.
+			if nPrep.hasMutation && (prep.freshObj == nil || !prep.freshObj.nestedCalls[i]) {
 				mutated = true
 				prep.hasMutation = true
 			}
@@ -649,6 +760,12 @@ func checkInlineInst(
 		return checkInlineGetField(prep, b, instIdx, ci, fb, target, mutated), false
 
 	case qjsbc.OpPutField:
+		if prep.freshObj != nil {
+			if _, isFreshPut := prep.freshObj.putInsts[instIdx]; isFreshPut {
+				return true, false
+			}
+		}
+
 		return checkInlinePutField(prep, b, instIdx, ci, fb, target, mutated), true
 
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
@@ -661,7 +778,14 @@ func checkInlineInst(
 		return found && f.ShapeID != 0 && f.ShapeID != 0xFFFFFFFF, false
 
 	case qjsbc.OpCallConstructor:
-		return checkInlineCallCtor(prep, instIdx, ci, fb, depth, mutated), true
+		ok := checkInlineCallCtor(prep, instIdx, ci, fb, depth, mutated)
+		if ok && prep.freshObj != nil && instIdx == prep.freshObj.ctorInstIdx {
+			// Fresh private direct-fill object has zero external side effects;
+			// aborting before return frees em.vars[freshObj.locIdx] cleanly.
+			return true, false
+		}
+
+		return ok, true
 
 	default:
 		return false, false
@@ -961,46 +1085,194 @@ func (fc *funcCompiler) emitGuardedInlineCall(
 			prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, &info, unwindDepth, catches,
 		)
 	} else {
-		// Monomorphic / global fast path.
-		fc.emitInlineTargetGuard(&prep.target, thisReg, funcSlot, prep.deferLookup, &info, fc.inlinePool.thisP[0])
-		fc.emitInlinePreGuardArgs(prep, argRegs, 0)
-
-		em := &inlineEmitter{
-			fc:      fc,
-			prep:    prep,
-			depth:   0,
-			thisReg: thisReg,
-			thisPtr: fc.inlinePool.thisP[0],
-			argRegs: argRegs,
-			stack:   fc.inlinePool.stack[0],
-			vars:    fc.inlinePool.vars[0],
-		}
-		em.emit(1)
-
-		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, &info)
-
-		if prep.usesCtorCall() {
-			fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
-		}
-
-		fc.c.br(1) // -> $inline_done
+		fc.emitMonoGuardedInlineCall(
+			prep, thisReg, argRegs, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, &info, unwindDepth, catches,
+		)
 	}
 
 	fc.popFrame()
 	fc.c.end() // $inline_bailout
 
-	// Fallback: materialize deferred lookup if skipped, then run normal Tier 1 call.
+	// Fallback: materialize any live consumed virtual objects, then materialize
+	// deferred lookup if skipped, then run normal Tier 1 call.
+	if prep.vobjCons != nil {
+		fc.emitVirtualConsumerBailMaterialize(prep, thisSlot, hasThis, argc, argSlots, &info, unwindDepth, catches)
+	}
+
 	if prep.deferLookup {
 		fc.emitDeferredInlineLookup(prep, thisSlot, funcSlot, &info, unwindDepth, catches)
 	}
 
 	fc.emitCallHelper(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
 
+	// For fusedGet (`call().prop`), replay the skipped OpGetField on the real returned object.
+	if prep.vobjOut != nil && prep.vobjOut.fusedGet != nil {
+		fg := prep.vobjOut.fusedGet
+		gfCI := &fc.cfg.insts[fg.getFieldIdx]
+		savedIdx := fc.curInstIdx
+		savedPC := fc.curPC
+		savedIn := fc.curInTypes
+		savedOut := fc.curOutTypes
+		savedUnwind := fc.curUnwindTypes
+		savedBorrow := fc.hasBorrowedObj
+		savedCallBorrow := fc.activeCallBorrow
+		types := fc.curTypes()
+
+		fc.c.localGet(fc.tmpRes)
+		fc.c.localSet(fc.stackSlot[unwindDepth])
+
+		fc.curInstIdx = fg.getFieldIdx
+		fc.curPC = gfCI.inst.PC
+		fc.curInTypes = types.instIn[fg.getFieldIdx]
+		fc.curOutTypes = types.instOut[fg.getFieldIdx]
+		fc.curUnwindTypes = fc.curInTypes
+		fc.hasBorrowedObj = false
+		fc.activeCallBorrow = borrowedCallInfo{}
+
+		fc.emitInst(gfCI)
+
+		fc.c.localGet(fc.stackSlot[unwindDepth])
+		fc.c.localSet(fc.tmpRes)
+
+		fc.curInstIdx = savedIdx
+		fc.curPC = savedPC
+		fc.curInTypes = savedIn
+		fc.curOutTypes = savedOut
+		fc.curUnwindTypes = savedUnwind
+		fc.hasBorrowedObj = savedBorrow
+		fc.activeCallBorrow = savedCallBorrow
+	}
+
 	fc.popFrame()
 	fc.c.end() // $inline_done
 }
 
-func (fc *funcCompiler) emitInlinePreGuardArgs(prep *preparedInline, argRegs []uint32, bailDepth uint32) {
+func (fc *funcCompiler) emitMonoGuardedInlineCall(
+	prep *preparedInline,
+	thisReg uint32,
+	argRegs []uint32,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc, argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	// If this call consumes virtual objects, verify all are currently live;
+	// if any producer already bailed out (vobjLive == 0 -> real JSObject),
+	// branch straight to $inline_bailout (which skips materialization when 0).
+	if prep.vobjCons != nil {
+		for _, vobj := range prep.vobjCons.allVObjs {
+			fc.c.localGet(fc.inlinePool.vobjLive[vobj.id])
+			fc.c.op(opI32Eqz)
+			fc.c.brIf(0) // -> $inline_bailout
+		}
+	}
+
+	skipThisShape := prep.vobjCons != nil && prep.vobjCons.thisBind != nil
+
+	// Monomorphic / global fast path.
+	fc.emitInlineTargetGuard(
+		&prep.target, thisReg, funcSlot, prep.deferLookup, info,
+		fc.inlinePool.thisP[0], fc.inlinePool.thisProp[0], skipThisShape,
+	)
+	fc.emitInlinePreGuardArgs(prep, argRegs, fc.inlinePool.argProp[0], 0)
+	fc.emitInlinePreGuardThisNumSlots(prep, fc.inlinePool.thisProp[0], 0)
+
+	em := &inlineEmitter{
+		fc:        fc,
+		prep:      prep,
+		depth:     0,
+		thisReg:   thisReg,
+		thisPtr:   fc.inlinePool.thisP[0],
+		thisProp:  fc.inlinePool.thisProp[0],
+		argRegs:   argRegs,
+		argProp:   fc.inlinePool.argProp[0],
+		freshProp: fc.inlinePool.freshProp[0],
+		stack:     fc.inlinePool.stack[0],
+		stackF64:  fc.inlinePool.stackF64[0],
+		vars:      fc.inlinePool.vars[0],
+		vobjOut:   prep.vobjOut,
+		vobjCons:  prep.vobjCons,
+	}
+	em.emit(1)
+
+	// Release consumed virtual objects on their final use.
+	if prep.vobjCons != nil {
+		if prep.vobjCons.thisBind != nil && prep.vobjCons.thisBind.isLastUse {
+			fc.emitFreeVirtualObjFields(prep.vobjCons.thisBind.vobj)
+		}
+
+		for _, ab := range prep.vobjCons.argBinds {
+			if ab.isLastUse {
+				fc.emitFreeVirtualObjFields(ab.vobj)
+			}
+		}
+	}
+
+	if prep.vobjOut != nil {
+		fc.emitVirtualProducerCompletion(
+			prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, info,
+		)
+
+		return
+	}
+
+	fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+
+	if prep.usesCtorCall() {
+		fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+	}
+
+	fc.c.br(1) // -> $inline_done
+}
+
+func (fc *funcCompiler) emitVirtualProducerCompletion(
+	prep *preparedInline,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc, argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	vobj := prep.vobjOut
+
+	switch {
+	case vobj.fusedRet != nil:
+		fc.emitVirtualFusedReturnTail(
+			vobj, funcSlot, thisSlot, hasThis, prep.deferLookup,
+			argc, argStackBase, argSlots, info, 0,
+		)
+	case vobj.fusedGet != nil:
+		fields := fc.inlinePool.vobjFields[vobj.id]
+		fc.c.localGet(fields[vobj.fusedGet.fieldIdx])
+		fc.c.localSet(fc.tmpRes)
+		fc.emitDupIfRC(fc.tmpRes)
+		fc.emitFreeVirtualObjFields(vobj)
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+		fc.c.br(1) // -> $inline_done
+	case vobj.isDeadDrop:
+		fc.emitFreeVirtualObjFields(vobj)
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(fc.tmpRes)
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+		fc.c.br(1) // -> $inline_done
+	default:
+		fc.c.i32Const(1)
+		fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(fc.tmpRes)
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+		fc.c.br(1) // -> $inline_done
+	}
+}
+
+func (fc *funcCompiler) emitInlinePreGuardArgs(
+	prep *preparedInline,
+	argRegs, argProp []uint32,
+	bailDepth uint32,
+) {
 	if len(prep.preGuardArg) == 0 {
 		return
 	}
@@ -1011,6 +1283,11 @@ func (fc *funcCompiler) emitInlinePreGuardArgs(prep *preparedInline, argRegs []u
 			continue
 		}
 
+		// Skip heap tag/shape guard when argIdx is backed by a virtual object.
+		if prep.vobjCons != nil && prep.vobjCons.argBinds[argIdx] != nil {
+			continue
+		}
+
 		fc.c.localGet(argRegs[argIdx])
 		fc.c.u64Const(ObjectTagThreshold)
 		fc.c.op(opI64LtU)
@@ -1018,10 +1295,37 @@ func (fc *funcCompiler) emitInlinePreGuardArgs(prep *preparedInline, argRegs []u
 
 		fc.c.localGet(argRegs[argIdx])
 		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
 		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
 		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
 		fc.c.i32Const(int32(wantShape))
 		fc.c.op(opI32Ne)
+		fc.c.brIf(bailDepth)
+
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.localSet(argProp[argIdx])
+	}
+}
+
+func (fc *funcCompiler) emitInlinePreGuardThisNumSlots(
+	prep *preparedInline,
+	thisProp uint32,
+	bailDepth uint32,
+) {
+	if len(prep.preGuardThisNumSlots) == 0 {
+		return
+	}
+
+	for _, slotOff := range prep.preGuardThisNumSlots {
+		fc.c.localGet(thisProp)
+		fc.c.mem(opI64Load, 3, slotOff+fc.abi.OffPropValue)
+		fc.c.localTee(fc.tmpA)
+		fc.c.u64Const(1 << 32)
+		fc.c.op(opI64LtU)
+		fc.emitIsFloat64(fc.tmpA)
+		fc.c.op(opI32Or)
+		fc.c.op(opI32Eqz)
 		fc.c.brIf(bailDepth)
 	}
 }
@@ -1038,6 +1342,7 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 ) {
 	thisReg := fc.inlinePool.thisReg[0]
 	thisPtr := fc.inlinePool.thisP[0]
+	thisProp := fc.inlinePool.thisProp[0]
 	thisSID := fc.inlinePool.thisSID[0]
 	argRegs := fc.inlinePool.args[0]
 
@@ -1072,17 +1377,26 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 
 		// Inside `if`: depth 1 = $inline_bailout, depth 2 = $inline_done.
 		fc.emitPolyArmFuncGuard(&arm.target, thisPtr, funcSlot, prep.deferLookup, hasSharedEpoch, 1)
-		fc.emitInlinePreGuardArgs(arm, argRegs, 1)
+		fc.emitInlinePreGuardArgs(arm, argRegs, fc.inlinePool.argProp[0], 1)
+
+		fc.c.localGet(thisPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.localSet(thisProp)
+		fc.emitInlinePreGuardThisNumSlots(arm, thisProp, 1)
 
 		em := &inlineEmitter{
-			fc:      fc,
-			prep:    arm,
-			depth:   0,
-			thisReg: thisReg,
-			thisPtr: thisPtr,
-			argRegs: argRegs,
-			stack:   fc.inlinePool.stack[0],
-			vars:    fc.inlinePool.vars[0],
+			fc:        fc,
+			prep:      arm,
+			depth:     0,
+			thisReg:   thisReg,
+			thisPtr:   thisPtr,
+			thisProp:  thisProp,
+			argRegs:   argRegs,
+			argProp:   fc.inlinePool.argProp[0],
+			freshProp: fc.inlinePool.freshProp[0],
+			stack:     fc.inlinePool.stack[0],
+			stackF64:  fc.inlinePool.stackF64[0],
+			vars:      fc.inlinePool.vars[0],
 		}
 		em.emit(2) // abort jumps past $inline_exit(0) and if(1) -> $inline_bailout(2)
 
@@ -1136,25 +1450,29 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 	thisReg, funcSlot uint32,
 	deferLookup bool,
 	info *borrowedCallInfo,
-	thisPtrLocal uint32,
+	thisPtrLocal, thisPropLocal uint32,
+	skipThisShape bool,
 ) {
 	switch target.Kind {
 	case InlineProtoMethod:
-		// Guard: this is JS_TAG_OBJECT, this->shape->shape_id == ShapeID,
-		// rt->proto_epoch == ProtoEpoch, *(HolderPtr->prop + SlotOffset) == ExpectedFunc.
-		fc.c.localGet(thisReg)
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(0)
+		// Guard: this is JS_TAG_OBJECT, this->shape->shape_id == ShapeID (skipped
+		// when receiver is a known-shape virtual object), rt->proto_epoch == ProtoEpoch,
+		// *(HolderPtr->prop + SlotOffset) == ExpectedFunc.
+		if !skipThisShape {
+			fc.c.localGet(thisReg)
+			fc.c.u64Const(ObjectTagThreshold)
+			fc.c.op(opI64LtU)
+			fc.c.brIf(0)
 
-		fc.c.localGet(thisReg)
-		fc.c.op(opI32WrapI64)
-		fc.c.localTee(thisPtrLocal)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(target.ShapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(0)
+			fc.c.localGet(thisReg)
+			fc.c.op(opI32WrapI64)
+			fc.c.localTee(thisPtrLocal)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+			fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+			fc.c.i32Const(int32(target.ShapeID))
+			fc.c.op(opI32Ne)
+			fc.c.brIf(0)
+		}
 
 		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
@@ -1173,6 +1491,12 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.u64Const(target.ExpectedFunc)
 		fc.c.op(opI64Ne)
 		fc.c.brIf(0)
+
+		if !skipThisShape {
+			fc.c.localGet(thisPtrLocal)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+			fc.c.localSet(thisPropLocal)
+		}
 
 	case InlineOwnMethod:
 		fc.c.localGet(thisReg)
@@ -1195,9 +1519,12 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.op(opI32Ne)
 		fc.c.brIf(0)
 
+		fc.c.localGet(thisPtrLocal)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.localSet(thisPropLocal)
+
 		if deferLookup {
-			fc.c.localGet(thisPtrLocal)
-			fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+			fc.c.localGet(thisPropLocal)
 			fc.c.mem(opI64Load, 3, target.SlotOffset+fc.abi.OffPropValue)
 		} else {
 			fc.c.localGet(funcSlot)
@@ -1371,6 +1698,7 @@ const (
 	inlineBorrowNone inlineBorrowKind = iota
 	inlineBorrowThis
 	inlineBorrowArg
+	inlineBorrowFresh
 )
 
 type inlineBorrowSrc struct {
@@ -1385,17 +1713,27 @@ type inlineBorrowPlan struct {
 
 // inlineEmitter lowers one validated acyclic callee CFG directly into fc.c.
 type inlineEmitter struct {
-	fc      *funcCompiler
-	prep    *preparedInline
-	depth   int
-	thisReg uint32
-	thisPtr uint32
-	argRegs []uint32
-	stack   []uint32
-	vars    []uint32
+	fc        *funcCompiler
+	prep      *preparedInline
+	depth     int
+	thisReg   uint32
+	thisPtr   uint32
+	thisProp  uint32
+	argRegs   []uint32
+	argProp   []uint32
+	freshProp uint32
+	stack     []uint32
+	stackF64  []uint32
+	vars      []uint32
 
-	curInstIdx int
-	curBorrow  inlineBorrowSrc
+	vobjOut  *virtualObjSpec
+	vobjCons *virtualConsumerPlan
+
+	curBlock      *cfgBlock
+	curInstIdx    int
+	curBorrow     inlineBorrowSrc
+	slotIsF64     []bool
+	blockArgShape []uint32
 
 	// Inline frame nesting: $inline_exit (normal return) and $inline_abort
 	// (bailout after freeing any dirty inline stack/var slots).
@@ -1427,9 +1765,39 @@ func (em *inlineEmitter) frameDepth(kind ctrlKind, block int) uint32 {
 	panic("baseline: missing inline control frame")
 }
 
+func (em *inlineEmitter) ensureSlotBoxed(slot int) {
+	if slot < len(em.slotIsF64) && em.slotIsF64[slot] {
+		em.fc.emitBoxNumberF64(em.stackF64[slot])
+		em.fc.c.localSet(em.stack[slot])
+		em.slotIsF64[slot] = false
+	}
+}
+
+func (em *inlineEmitter) boxAllF64Slots(maxSlot int) {
+	n := min(maxSlot, len(em.slotIsF64))
+	for k := range n {
+		em.ensureSlotBoxed(k)
+	}
+}
+
 func (em *inlineEmitter) emit(abortBailDepth uint32) {
 	fc := em.fc
 	cfg := em.prep.cfg
+
+	em.slotIsF64 = make([]bool, cfg.maxStack)
+	em.blockArgShape = make([]uint32, cfg.fn.ArgCount)
+
+	// Initialize virtual output fields to JSUndefined so abort cleanup is always safe.
+	if em.vobjOut != nil {
+		fields := fc.inlinePool.vobjFields[em.vobjOut.id]
+		for i := range len(em.vobjOut.prod.template.Fields) {
+			fc.c.u64Const(JSUndefined)
+			fc.c.localSet(fields[i])
+		}
+
+		fc.c.i32Const(0)
+		fc.c.localSet(fc.inlinePool.vobjLive[em.vobjOut.id])
+	}
 
 	// Promote mutated formal arguments from borrowed to owned so OpPutArg /
 	// OpSetArg can safely replace them without disturbing caller's copies.
@@ -1474,10 +1842,14 @@ func (em *inlineEmitter) emit(abortBailDepth uint32) {
 	em.popFrame()
 	fc.c.end() // $inline_abort
 
-	// Bailout cleanup: free any owned RC values left on inline stack/vars and
+	// Bailout cleanup: free any owned RC values left on inline stack/vars/vobj and
 	// branch out to caller's $inline_bailout.
 	for i := range cfg.maxStack {
 		fc.emitFreeIfRC(em.stack[i])
+	}
+
+	if em.vobjOut != nil {
+		fc.emitFreeVirtualObjFields(em.vobjOut)
 	}
 
 	em.emitFreeVars()
@@ -1527,12 +1899,32 @@ func (em *inlineEmitter) emitNodeWithin(x int, ys []int) {
 	em.emitBlock(em.prep.cfg.blocks[x])
 }
 
+func (em *inlineEmitter) resetBlockArgShapes() {
+	for i := range em.blockArgShape {
+		em.blockArgShape[i] = 0
+	}
+
+	for argIdx, sid := range em.prep.preGuardArg {
+		if argIdx >= 0 && argIdx < len(em.blockArgShape) {
+			if em.vobjCons != nil && em.vobjCons.argBinds[argIdx] != nil {
+				continue
+			}
+
+			em.blockArgShape[argIdx] = sid
+		}
+	}
+}
+
 func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 	if em.prep.coldThrowBlocks[b.id] {
 		em.fc.c.br(em.frameDepth(ctrlInlineAbort, -1))
 
 		return
 	}
+
+	em.curBlock = b
+	clear(em.slotIsF64)
+	em.resetBlockArgShapes()
 
 	cfg := em.prep.cfg
 	start := b.start
@@ -1550,7 +1942,17 @@ func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 
 		ci := &cfg.insts[i]
 
+		// When emitting a vprodCtorWithPuts producer in virtual mode, skip
+		// `put_loc freshLoc` right after OpCallConstructor since fields live in vobjFields.
+		if em.vobjOut != nil && em.vobjOut.prod.kind == vprodCtorWithPuts &&
+			i == em.vobjOut.prod.ctorInstIdx+1 && ci.inst.Op == qjsbc.OpPutLoc &&
+			int(ci.inst.A) == em.vobjOut.prod.freshLoc {
+			continue
+		}
+
 		if nPrep, ok := em.prep.nestedInlines[i]; ok {
+			em.curInstIdx = i
+			em.boxAllF64Slots(ci.depth)
 			em.emitNestedInline(ci, nPrep)
 
 			continue
@@ -1559,11 +1961,15 @@ func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 		if i == b.end-1 {
 			switch ci.inst.Op {
 			case qjsbc.OpGoto:
+				em.boxAllF64Slots(ci.depth)
 				em.emitTransfer(b.succs[0])
 
 				return
 			case qjsbc.OpIfTrue, qjsbc.OpIfFalse:
+				em.curInstIdx = i
+				em.curBorrow = plan.borrow[i]
 				em.emitBranch(b, ci)
+				em.curBorrow = inlineBorrowSrc{}
 
 				return
 			}
@@ -1578,6 +1984,7 @@ func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 	if len(b.succs) == 1 {
 		last := &cfg.insts[b.end-1]
 		if !isTerminatorOp(last.inst.Op) {
+			em.boxAllF64Slots(last.afterDepth)
 			em.emitTransfer(b.succs[0])
 		}
 	}
@@ -1604,6 +2011,8 @@ func (em *inlineEmitter) analyzeInlineBorrows(b *cfgBlock, start int) inlineBorr
 			src = inlineBorrowSrc{kind: inlineBorrowThis}
 		case ci.inst.Op == qjsbc.OpGetArg && isInlineArgReadOnly(cfg, int(ci.inst.A)):
 			src = inlineBorrowSrc{kind: inlineBorrowArg, argIdx: int(ci.inst.A)}
+		case em.prep.freshObj != nil && ci.inst.Op == qjsbc.OpGetLoc && int(ci.inst.A) == em.prep.freshObj.locIdx:
+			src = inlineBorrowSrc{kind: inlineBorrowFresh}
 		default:
 			continue
 		}
@@ -1636,34 +2045,26 @@ func (em *inlineEmitter) matchInlineBorrow(
 ) {
 	cfg := em.prep.cfg
 
+	// Virtual-object consumers also borrow receiver/arg for truthiness & null checks.
+	var vbind *virtualArgBinding
+
+	if em.vobjCons != nil {
+		switch src.kind {
+		case inlineBorrowThis:
+			vbind = em.vobjCons.thisBind
+		case inlineBorrowArg:
+			vbind = em.vobjCons.argBinds[src.argIdx]
+		}
+	}
+
 	for k := start + 1; k < b.end; k++ {
 		if em.prep.nestedSkipLkup[k] || em.prep.nestedInlines[k] != nil {
 			return
 		}
 
 		ck := &cfg.insts[k]
-
-		switch ck.inst.Op {
-		case qjsbc.OpGetField, qjsbc.OpGetLength:
-			if ck.depth-1 == slotD {
-				plan.record(start, src, k)
-
-				return
-			}
-		case qjsbc.OpPutField, qjsbc.OpGetArrayEl:
-			if ck.depth-2 == slotD {
-				plan.record(start, src, k)
-
-				return
-			}
-		case qjsbc.OpGetField2:
-			if ck.depth-1 == slotD {
-				if putIdx := em.findPairedInlinePutField(b, k, slotD); putIdx >= 0 {
-					plan.record(start, src, k, putIdx)
-				}
-
-				return
-			}
+		if em.matchInlineBorrowAt(b, ck, k, start, slotD, src, vbind, plan) {
+			return
 		}
 
 		pop, _, err := opStackDelta(ck.inst, ck.depth, ck.catches)
@@ -1671,6 +2072,52 @@ func (em *inlineEmitter) matchInlineBorrow(
 			return
 		}
 	}
+}
+
+func (em *inlineEmitter) matchInlineBorrowAt(
+	b *cfgBlock,
+	ck *cfgInst,
+	k, start, slotD int,
+	src inlineBorrowSrc,
+	vbind *virtualArgBinding,
+	plan *inlineBorrowPlan,
+) bool {
+	switch ck.inst.Op {
+	case qjsbc.OpGetField, qjsbc.OpGetLength:
+		if ck.depth-1 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
+	case qjsbc.OpPutField, qjsbc.OpGetArrayEl:
+		if ck.depth-2 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
+	case qjsbc.OpGetField2:
+		if ck.depth-1 == slotD {
+			if putIdx := em.findPairedInlinePutField(b, k, slotD); putIdx >= 0 {
+				plan.record(start, src, k, putIdx)
+			}
+
+			return true
+		}
+	case qjsbc.OpIfTrue, qjsbc.OpIfFalse, qjsbc.OpLnot:
+		if vbind != nil && vbind.truthyInsts[k] && ck.depth-1 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
+	case qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull:
+		if vbind != nil && vbind.isNullInsts[k] && ck.depth-1 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
+	}
+
+	return false
 }
 
 func (em *inlineEmitter) findPairedInlinePutField(b *cfgBlock, gf2Idx, slotD int) int {
@@ -1708,12 +2155,41 @@ func (em *inlineEmitter) emitTransfer(target *cfgBlock) {
 func (em *inlineEmitter) emitBranch(b *cfgBlock, ci *cfgInst) {
 	fc := em.fc
 	s := em.stack
-	condSlot := s[ci.depth-1]
+	condIdx := ci.depth - 1
 
-	em.emitToBoolInline(condSlot)
-	fc.emitFreeIfRC(condSlot)
-	fc.c.u64Const(JSUndefined)
-	fc.c.localSet(condSlot)
+	// Box any other live f64 slots before branching so target blocks see uniform i64.
+	em.boxAllF64Slots(condIdx)
+
+	// Virtual-object truthiness fast path (`if (!w || !v) throw ...`): a JS object is always truthy!
+	if em.curBorrow.kind != inlineBorrowNone && em.isVirtualTruthyAt(em.curInstIdx) {
+		taken := b.succs[0]
+		fall := b.succs[1]
+
+		if ci.inst.Op == qjsbc.OpIfTrue {
+			em.emitTransfer(taken)
+		} else {
+			em.emitTransfer(fall)
+		}
+
+		return
+	}
+
+	if condIdx < len(em.slotIsF64) && em.slotIsF64[condIdx] {
+		em.slotIsF64[condIdx] = false
+		fc.c.localGet(em.stackF64[condIdx])
+		fc.c.localGet(em.stackF64[condIdx])
+		fc.c.op(opF64Eq)
+		fc.c.localGet(em.stackF64[condIdx])
+		fc.c.f64Const(0)
+		fc.c.op(opF64Ne)
+		fc.c.op(opI32And)
+	} else {
+		condSlot := s[condIdx]
+		em.emitToBoolInline(condSlot)
+		fc.emitFreeIfRC(condSlot)
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(condSlot)
+	}
 
 	if ci.inst.Op == qjsbc.OpIfFalse {
 		fc.c.op(opI32Eqz)
@@ -1736,6 +2212,23 @@ func (em *inlineEmitter) emitBranch(b *cfgBlock, ci *cfgInst) {
 	fc.c.end()
 
 	em.emitTransfer(fall)
+}
+
+func (em *inlineEmitter) isVirtualTruthyAt(instIdx int) bool {
+	if em.vobjCons == nil {
+		return false
+	}
+
+	switch em.curBorrow.kind {
+	case inlineBorrowThis:
+		return em.vobjCons.thisBind != nil && em.vobjCons.thisBind.truthyInsts[instIdx]
+	case inlineBorrowArg:
+		ab := em.vobjCons.argBinds[em.curBorrow.argIdx]
+
+		return ab != nil && ab.truthyInsts[instIdx]
+	default:
+		return false
+	}
 }
 
 func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
@@ -1821,10 +2314,43 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 	if len(nPrep.polyArms) >= 2 {
 		em.emitNestedPolyArms(nPrep, nd, nThisReg, nArgRegs)
 	} else {
+		// Check if nested receiver's shape & prop pointer are already verified by outer frame.
+		skipNestedShape := false
+		knownProp := uint32(0)
+		lkIdx := nPrep.target.LookupInstIdx
+
+		if hasThis && lkIdx > 0 && (nPrep.target.Kind == InlineProtoMethod || nPrep.target.Kind == InlineOwnMethod) {
+			prevIn := em.prep.cfg.insts[lkIdx-1].inst
+			if (em.prep.target.Kind == InlineProtoMethod || em.prep.target.Kind == InlineOwnMethod) &&
+				isInlineThisPush(em.prep, prevIn) && nPrep.target.ShapeID == em.prep.target.ShapeID &&
+				(em.vobjCons == nil || em.vobjCons.thisBind == nil) {
+				skipNestedShape = true
+				knownProp = em.thisProp
+				fc.c.localGet(em.thisPtr)
+				fc.c.localSet(fc.inlinePool.thisP[nd])
+			} else if em.prep.freshObj != nil && em.prep.freshObj.nestedCalls[em.curInstIdx] &&
+				nPrep.target.ShapeID == em.prep.freshObj.shapeID {
+				skipNestedShape = true
+				knownProp = em.freshProp
+
+				fc.c.localGet(nThisReg)
+				fc.c.op(opI32WrapI64)
+				fc.c.localSet(fc.inlinePool.thisP[nd])
+			}
+		}
+
 		// Monomorphic / global nested call.
-		em.emitNestedTargetGuard(&nPrep.target, nThisReg, fc.inlinePool.thisP[nd])
-		fc.emitInlinePreGuardArgs(nPrep, nArgRegs, em.frameDepth(ctrlInlineAbort, -1))
-		em.emitNestedSubBody(nPrep, nd, nThisReg, fc.inlinePool.thisP[nd], nArgRegs, em.frameDepth(ctrlInlineAbort, -1)+1)
+		abortDepth := em.frameDepth(ctrlInlineAbort, -1)
+		em.emitNestedTargetGuard(
+			&nPrep.target, nThisReg, fc.inlinePool.thisP[nd],
+			fc.inlinePool.thisProp[nd], knownProp, skipNestedShape,
+		)
+		fc.emitInlinePreGuardArgs(nPrep, nArgRegs, fc.inlinePool.argProp[nd], abortDepth)
+		fc.emitInlinePreGuardThisNumSlots(nPrep, fc.inlinePool.thisProp[nd], abortDepth)
+		em.emitNestedSubBody(
+			nPrep, nd, nThisReg, fc.inlinePool.thisP[nd],
+			fc.inlinePool.thisProp[nd], nArgRegs, abortDepth+1,
+		)
 	}
 
 	// Free consumed receiver & argument slots on outer inline stack, place result at s[base].
@@ -1859,6 +2385,7 @@ func (em *inlineEmitter) emitNestedPolyArms(
 ) {
 	fc := em.fc
 	nThisPtr := fc.inlinePool.thisP[nd]
+	nThisProp := fc.inlinePool.thisProp[nd]
 	nThisSID := fc.inlinePool.thisSID[nd]
 
 	fc.c.block(tVoid) // $sub_done
@@ -1896,8 +2423,14 @@ func (em *inlineEmitter) emitNestedPolyArms(
 
 		armAbort := em.frameDepth(ctrlInlineAbort, -1)
 		fc.emitPolyArmFuncGuard(&arm.target, nThisPtr, 0, true, hasSharedEpoch, armAbort)
-		fc.emitInlinePreGuardArgs(arm, nArgRegs, armAbort)
-		em.emitNestedSubBody(arm, nd, nThisReg, nThisPtr, nArgRegs, armAbort+1)
+		fc.emitInlinePreGuardArgs(arm, nArgRegs, fc.inlinePool.argProp[nd], armAbort)
+
+		fc.c.localGet(nThisPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.localSet(nThisProp)
+		fc.emitInlinePreGuardThisNumSlots(arm, nThisProp, armAbort)
+
+		em.emitNestedSubBody(arm, nd, nThisReg, nThisPtr, nThisProp, nArgRegs, armAbort+1)
 
 		fc.c.br(1) // -> $sub_done
 
@@ -1915,44 +2448,62 @@ func (em *inlineEmitter) emitNestedPolyArms(
 func (em *inlineEmitter) emitNestedSubBody(
 	arm *preparedInline,
 	nd int,
-	nThisReg, nThisPtr uint32,
+	nThisReg, nThisPtr, nThisProp uint32,
 	nArgRegs []uint32,
 	outerAbortDepth uint32,
 ) {
 	fc := em.fc
 
 	sub := &inlineEmitter{
-		fc:      fc,
-		prep:    arm,
-		depth:   nd,
-		thisReg: nThisReg,
-		thisPtr: nThisPtr,
-		argRegs: nArgRegs,
-		stack:   fc.inlinePool.stack[nd],
-		vars:    fc.inlinePool.vars[nd],
+		fc:        fc,
+		prep:      arm,
+		depth:     nd,
+		thisReg:   nThisReg,
+		thisPtr:   nThisPtr,
+		thisProp:  nThisProp,
+		argRegs:   nArgRegs,
+		argProp:   fc.inlinePool.argProp[nd],
+		freshProp: fc.inlinePool.freshProp[nd],
+		stack:     fc.inlinePool.stack[nd],
+		stackF64:  fc.inlinePool.stackF64[nd],
+		vars:      fc.inlinePool.vars[nd],
 	}
 	sub.emit(outerAbortDepth)
 }
 
-func (em *inlineEmitter) emitNestedTargetGuard(target *SpecInlineTarget, thisReg, thisPtrLocal uint32) {
+func (em *inlineEmitter) emitNestedObjShapeGuard(
+	thisReg, thisPtrLocal, shapeID, abort uint32,
+) {
+	fc := em.fc
+
+	fc.c.localGet(thisReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(abort)
+
+	fc.c.localGet(thisReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(thisPtrLocal)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.i32Const(int32(shapeID))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(abort)
+}
+
+func (em *inlineEmitter) emitNestedTargetGuard(
+	target *SpecInlineTarget,
+	thisReg, thisPtrLocal, thisPropLocal, knownProp uint32,
+	skipShapeCheck bool,
+) {
 	fc := em.fc
 	abort := em.frameDepth(ctrlInlineAbort, -1)
 
 	switch target.Kind {
 	case InlineProtoMethod:
-		fc.c.localGet(thisReg)
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(abort)
-
-		fc.c.localGet(thisReg)
-		fc.c.op(opI32WrapI64)
-		fc.c.localTee(thisPtrLocal)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(target.ShapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(abort)
+		if !skipShapeCheck {
+			em.emitNestedObjShapeGuard(thisReg, thisPtrLocal, target.ShapeID, abort)
+		}
 
 		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
@@ -1967,20 +2518,19 @@ func (em *inlineEmitter) emitNestedTargetGuard(target *SpecInlineTarget, thisReg
 		fc.c.op(opI64Ne)
 		fc.c.brIf(abort)
 
-	case InlineOwnMethod:
-		fc.c.localGet(thisReg)
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(abort)
+		if skipShapeCheck {
+			fc.c.localGet(knownProp)
+			fc.c.localSet(thisPropLocal)
+		} else {
+			fc.c.localGet(thisPtrLocal)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+			fc.c.localSet(thisPropLocal)
+		}
 
-		fc.c.localGet(thisReg)
-		fc.c.op(opI32WrapI64)
-		fc.c.localTee(thisPtrLocal)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(target.ShapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(abort)
+	case InlineOwnMethod:
+		if !skipShapeCheck {
+			em.emitNestedObjShapeGuard(thisReg, thisPtrLocal, target.ShapeID, abort)
+		}
 
 		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
@@ -1988,8 +2538,16 @@ func (em *inlineEmitter) emitNestedTargetGuard(target *SpecInlineTarget, thisReg
 		fc.c.op(opI32Ne)
 		fc.c.brIf(abort)
 
-		fc.c.localGet(thisPtrLocal)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+		if skipShapeCheck {
+			fc.c.localGet(knownProp)
+			fc.c.localSet(thisPropLocal)
+		} else {
+			fc.c.localGet(thisPtrLocal)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+			fc.c.localSet(thisPropLocal)
+		}
+
+		fc.c.localGet(thisPropLocal)
 		fc.c.mem(opI64Load, 3, target.SlotOffset+fc.abi.OffPropValue)
 		fc.c.u64Const(target.ExpectedFunc)
 		fc.c.op(opI64Ne)
