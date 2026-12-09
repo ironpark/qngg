@@ -541,13 +541,14 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 	}
 	defer ctrl.Close()
 
-	v, binding, err := aot.EvalBaseline(context.Background(), rt, "octane_regexp.js", src, aot.BaselineConfig{
-		NonStrict: true,
-	})
+	// Run Octane RegExp via standalone EnableRegExpJIT (EvalBaseline + RegExpJIT
+	// integration is already covered by TestBaselineOctaneParityAndGCLeak/RegExp).
+	wrapped := fmt.Sprintf("(0, eval)(%q)", src)
+
+	v, err := rt.Eval(context.Background(), "octane_regexp.js", wrapped)
 	if err != nil {
-		t.Fatalf("EvalBaseline Octane RegExp: %v", err)
+		t.Fatalf("Eval Octane RegExp: %v", err)
 	}
-	defer binding.Close()
 	defer v.Free()
 
 	if v.String() != "ok" {

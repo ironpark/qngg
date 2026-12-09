@@ -224,8 +224,6 @@ func assertParity(t *testing.T, vInterp *qngg.Value, errInterp error, vAOT *qngg
 }
 
 func TestBaselineOctaneParityAndGCLeak(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	octaneDir := filepath.Join("..", "benchmarks", "octane")
 
@@ -268,8 +266,6 @@ function tearDown() {
 
 	for _, suite := range suites {
 		t.Run(suite.name, func(t *testing.T) {
-			t.Parallel()
-
 			suiteBytes, err := os.ReadFile(filepath.Join(octaneDir, suite.file))
 			require.NoError(t, err)
 
