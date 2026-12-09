@@ -82,10 +82,17 @@ type resolvedBatchDirectCall struct {
 }
 
 type batchCompileCtx struct {
-	bcToFuncIdx   map[uint32]uint32
-	bcToTier1Slot map[uint32]uint32
-	bcToStrict    map[uint32]bool
-	helperCache   map[batchDirectCallKey]uint32
+	bcToFuncIdx     map[uint32]uint32
+	bcToTier1Slot   map[uint32]uint32
+	bcToStrict      map[uint32]bool
+	bcToFastABI     map[uint32]fastABISpec
+	helperCache     map[batchDirectCallKey]uint32
+	lazyFrameHelper lazyFrameHelperCache
+}
+
+type preparedFastTarget struct {
+	prepIdx int
+	spec    fastABISpec
 }
 
 // CompileSpeculativeBatch compiles a batch of hot functions into ONE shared
@@ -148,13 +155,48 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi ABI) (*SpecBatchOutput, 
 	return &SpecBatchOutput{}, nil
 }
 
+func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem) map[uint32]bool {
+	targetedBCs := make(map[uint32]bool, len(prepared))
+
+	for _, p := range prepared {
+		if p.item.Feedback == nil || len(p.item.Feedback.DirectCalls) == 0 {
+			continue
+		}
+
+		var inlinedSites map[int]*preparedInline
+		if len(p.item.Feedback.Inlines) > 0 {
+			inlinedSites, _ = prepareSpecInlines(p.cfg, p.item.Feedback)
+		}
+
+		for callIdx, dt := range p.item.Feedback.DirectCalls {
+			if dt.CalleeBC == 0 {
+				continue
+			}
+
+			if _, alreadyInlined := inlinedSites[callIdx]; alreadyInlined {
+				continue
+			}
+
+			targetedBCs[dt.CalleeBC] = true
+		}
+	}
+
+	return targetedBCs
+}
+
 func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatchOutput, int) {
 	bctx := &batchCompileCtx{
 		bcToFuncIdx:   make(map[uint32]uint32, len(prepared)),
 		bcToTier1Slot: make(map[uint32]uint32, len(prepared)),
 		bcToStrict:    make(map[uint32]bool, len(prepared)),
+		bcToFastABI:   make(map[uint32]fastABISpec, len(prepared)),
 		helperCache:   make(map[batchDirectCallKey]uint32),
 	}
+
+	targetedBCs := collectNonInlinedDirectCallBCs(prepared)
+
+	mod := &wasmModule{}
+	fastTargets := make([]preparedFastTarget, 0, len(prepared))
 
 	for idx, p := range prepared {
 		if p.item.BC == 0 || p.item.Tier1Slot == 0 || p.item.Func.VarRefCount != 0 {
@@ -166,10 +208,18 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			bctx.bcToFuncIdx[p.item.BC] = uint32(idx)
 			bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 			bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
+
+			if targetedBCs[p.item.BC] {
+				spec := analyzeFastABI(p.cfg, abi, p.item.BC)
+				if spec.eligible {
+					spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+					bctx.bcToFastABI[p.item.BC] = spec
+					fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec})
+				}
+			}
 		}
 	}
 
-	mod := &wasmModule{}
 	out := &SpecBatchOutput{
 		Items: make([]SpecBatchFuncOutput, 0, len(prepared)),
 	}
@@ -180,7 +230,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 		opt.EnableSpeculate = false
 		exportName := fmt.Sprintf("f%d", idx)
 
-		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx)
+		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)
 		if err != nil {
 			return nil, idx
 		}
@@ -203,6 +253,19 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			DirectBatchCalls:  metrics.directBatchCalls,
 			InlinedCalleeBCs:  metrics.inlinedBCs,
 		})
+	}
+
+	for _, ft := range fastTargets {
+		p := prepared[ft.prepIdx]
+		opt := p.item.Opt
+		opt.EnableSpeculate = false
+
+		wfFast, err := compileFuncFastABI(mod, p.cfg, abi, opt, p.item.Feedback, bctx, ft.spec, &bctx.lazyFrameHelper)
+		if err != nil {
+			return nil, ft.prepIdx
+		}
+
+		mod.extraHelpers[ft.spec.extraIdx] = wfFast
 	}
 
 	wasmBytes, imports := mod.encode()

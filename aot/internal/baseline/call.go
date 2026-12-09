@@ -93,10 +93,11 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 	lSlot := base + 2
 	lSavedSP := base + 3
 	lNewSP := base + 4
-	lPrevNT := base + 5
-	lRet := base + 6
+	lBCBuf := base + 5
+	lPrevNT := base + 6
+	lRet := base + 7
 
-	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI64, tI64}
+	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI32, tI64, tI64}
 	c := &wasmCode{}
 
 	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
@@ -105,10 +106,70 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 	c.block(tVoid) // $decline (label 0)
 
 	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
-	emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
 
-	if argc > 0 {
-		emitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
+	if abi.hasPackedStackFrameLayout() {
+		c.localGet(lNewSP)
+		c.globalSet(0)
+
+		if argc > 0 {
+			c.localGet(lNewSP)
+			c.i32Const(int32(sfAligned))
+			c.op(opI32Add)
+			c.localSet(lPtr)
+		}
+
+		emitPackedStackFrame(c, abi, lNewSP, packedSFSource{
+			pushPrevFrame: func() {
+				c.localGet(pCallerSF)
+				c.op(opI64ExtendI32U)
+			},
+			pushCurFunc: func() {
+				c.localGet(pFn)
+			},
+			pushArgBuf: func() {
+				if argc > 0 {
+					c.localGet(lPtr)
+					c.op(opI64ExtendI32U)
+				} else {
+					c.i64Const(0)
+				}
+			},
+			pushCurPC: func() {
+				c.localGet(lBC)
+				c.mem(opI32Load, 2, abi.OffFuncBCByteCodeBuf)
+				c.localTee(lBCBuf)
+				c.i32Const(1)
+				c.op(opI32Add)
+				c.i32Const(0)
+				c.localGet(lBCBuf)
+				c.op(opSelect)
+				c.op(opI64ExtendI32U)
+			},
+			pushArgCount: func() {
+				c.i64Const(int64(uint16(argc)))
+			},
+			pushStrict: func() {
+				c.i64Const(int64(abi.MaskStackFrameIsStrict))
+				c.i64Const(0)
+				c.localGet(lBC)
+				c.mem(opI32Load8U, 0, abi.OffFuncBCIsStrictByte)
+				c.i32Const(int32(abi.MaskFuncBCIsStrict))
+				c.op(opI32And)
+				c.op(opSelect)
+			},
+		})
+
+		for i := range argc {
+			c.localGet(lPtr)
+			c.localGet(pArgBase + uint32(i))
+			c.mem(opI64Store, 3, uint32(i)*8)
+		}
+	} else {
+		emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
+
+		if argc > 0 {
+			emitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
+		}
 	}
 
 	emitDirectCallLinkAndInvoke(
@@ -171,15 +232,61 @@ func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
 	c.block(tVoid) // $decline (label 0)
 
 	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
-	emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
 
-	c.localGet(lNewSP)
-	c.localGet(pArgv)
-	c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+	if abi.hasPackedStackFrameLayout() {
+		c.localGet(lNewSP)
+		c.globalSet(0)
 
-	c.localGet(lNewSP)
-	c.localGet(pArgc)
-	c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+		emitPackedStackFrame(c, abi, lNewSP, packedSFSource{
+			pushPrevFrame: func() {
+				c.localGet(pCallerSF)
+				c.op(opI64ExtendI32U)
+			},
+			pushCurFunc: func() {
+				c.localGet(pFn)
+			},
+			pushArgBuf: func() {
+				c.localGet(pArgv)
+				c.op(opI64ExtendI32U)
+			},
+			pushCurPC: func() {
+				c.localGet(lBC)
+				c.mem(opI32Load, 2, abi.OffFuncBCByteCodeBuf)
+				c.localTee(lPtr)
+				c.i32Const(1)
+				c.op(opI32Add)
+				c.i32Const(0)
+				c.localGet(lPtr)
+				c.op(opSelect)
+				c.op(opI64ExtendI32U)
+			},
+			pushArgCount: func() {
+				c.localGet(pArgc)
+				c.i32Const(0xffff)
+				c.op(opI32And)
+				c.op(opI64ExtendI32U)
+			},
+			pushStrict: func() {
+				c.i64Const(int64(abi.MaskStackFrameIsStrict))
+				c.i64Const(0)
+				c.localGet(lBC)
+				c.mem(opI32Load8U, 0, abi.OffFuncBCIsStrictByte)
+				c.i32Const(int32(abi.MaskFuncBCIsStrict))
+				c.op(opI32And)
+				c.op(opSelect)
+			},
+		})
+	} else {
+		emitDirectCallSetupFrame(c, abi, pCallerSF, pFn, lPtr, lBC, lNewSP)
+
+		c.localGet(lNewSP)
+		c.localGet(pArgv)
+		c.mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+
+		c.localGet(lNewSP)
+		c.localGet(pArgc)
+		c.mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+	}
 
 	emitDirectCallLinkAndInvoke(
 		c, abi, pCtx, pCallerSF, pCallerRT, pFn, pThis, lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet,
@@ -265,9 +372,13 @@ func emitDirectCallSetupFrame(
 	c.localGet(lNewSP)
 	c.globalSet(0)
 
-	// Zero JSStackFrame (48 bytes on wasm32 -> 6 i64.stores).
+	// Zero JSStackFrame (skipping the 8-byte cur_func slot overwritten below).
 	var off uint32
 	for ; off+8 <= abi.SizeofStackFrame; off += 8 {
+		if off == abi.OffStackFrameCurFunc {
+			continue
+		}
+
 		c.localGet(lNewSP)
 		c.i64Const(0)
 		c.mem(opI64Store, 3, off)
@@ -402,6 +513,17 @@ func (fc *funcCompiler) emitCallDirect(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
+	if targetSpec, dc, isSelf, ok := fc.fastDirectCallTarget(); ok {
+		fc.emitCallFastDirect(
+			targetSpec, dc, isSelf,
+			funcSlot, thisSlot, hasThis,
+			argc, argStackBase, argSlots,
+			unwindDepth, catches,
+		)
+
+		return
+	}
+
 	info := fc.activeCallBorrow
 	hid := directCallHelperID(argc)
 
@@ -990,6 +1112,10 @@ func emitBatchDirectCallSetupFrame(
 
 	var off uint32
 	for ; off+8 <= abi.SizeofStackFrame; off += 8 {
+		if off == abi.OffStackFrameCurFunc {
+			continue
+		}
+
 		c.localGet(lNewSP)
 		c.i64Const(0)
 		c.mem(opI64Store, 3, off)

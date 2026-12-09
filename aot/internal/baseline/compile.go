@@ -91,6 +91,7 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 
 	mod := &wasmModule{}
 	out := &Output{}
+	lazyCache := &lazyFrameHelperCache{}
 
 	for preIdx, fn := range file.Funcs() {
 		if opt.SkipPreorder[preIdx] {
@@ -128,7 +129,7 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 
 		exportName := fmt.Sprintf("f%d", len(mod.funcs))
 
-		wf, err := compileFunc(mod, cfg, &abi, opt, exportName)
+		wf, err := compileFuncTier1(mod, cfg, &abi, opt, exportName, lazyCache)
 		if err != nil {
 			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
 		}
@@ -195,7 +196,8 @@ type funcCompiler struct {
 	opt Options
 	c   *wasmCode
 
-	locals []byte
+	locals     []byte
+	paramCount uint32
 
 	// Storage mapping for formal args, locals, operand stack, and captured var_refs.
 	types          *funcTypeInfo
@@ -216,18 +218,31 @@ type funcCompiler struct {
 	curUnwindTypes []valType
 
 	// Cached prologue pointers.
-	needBytecode   bool
-	needCPool      bool
-	needBCBuf      bool
-	needOuterVRs   bool
-	needRT         bool
-	needStackFrame bool
-	fnBytecode     uint32
-	fnCPool        uint32
-	fnBCBuf        uint32
-	outerVarRefs   uint32
-	fnRT           uint32
-	fnStackFrame   uint32
+	needBytecode      bool
+	needCPool         bool
+	needBCBuf         bool
+	needBCBufForAtoms bool
+	needOuterVRs      bool
+	needRT            bool
+	needStackFrame    bool
+	hasDirectCallOps  bool
+	deferColdPCState  bool
+	fnBytecode        uint32
+	fnCPool           uint32
+	fnBCBuf           uint32
+	outerVarRefs      uint32
+	fnRT              uint32
+	fnStackFrame      uint32
+
+	// Lightweight direct-ABI & lazy JSStackFrame state.
+	curBC           uint32
+	fastABI         *fastABISpec
+	tier1SelfFast   *fastABISpec
+	lazyFrame       bool
+	eagerFastFrame  bool
+	lazyReserveSP   bool
+	lazyBaseSP      uint32
+	lazyFrameHelper *lazyFrameHelperCache
 
 	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
 	curPC int
@@ -286,6 +301,48 @@ func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportNam
 	return wf, err
 }
 
+func compileFuncTier1(
+	mod *wasmModule,
+	cfg *funcCFG,
+	abi *ABI,
+	opt Options,
+	exportName string,
+	lazyCache *lazyFrameHelperCache,
+) (wasmFunc, error) {
+	var tier1Self *fastABISpec
+
+	if (!opt.EnableSpeculate || cfg.icCount == 0) && cfgHasDirectCallOp(cfg) {
+		spec := analyzeFastABI(cfg, abi, 0)
+		if spec.eligible {
+			spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+
+			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache)
+			if err == nil {
+				mod.extraHelpers[spec.extraIdx] = wfFast
+				tier1Self = &spec
+			} else {
+				// Roll back placeholder if fast variant exceeded local cap.
+				mod.extraHelpers = mod.extraHelpers[:spec.extraIdx]
+			}
+		}
+	}
+
+	wf, _, err := compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, nil, nil, 0, tier1Self)
+
+	return wf, err
+}
+
+func cfgHasDirectCallOp(cfg *funcCFG) bool {
+	for i := range cfg.insts {
+		ci := &cfg.insts[i]
+		if ci.depth >= 0 && isDirectCallOp(ci.inst.Op) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func compileFuncSpec(
 	mod *wasmModule,
 	cfg *funcCFG,
@@ -294,7 +351,7 @@ func compileFuncSpec(
 	exportName string,
 	spec *SpecFeedback,
 ) (wasmFunc, specCompileMetrics, error) {
-	return compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, spec, nil)
+	return compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, spec, nil, 0, nil)
 }
 
 func compileFuncSpecWithBatch(
@@ -305,18 +362,29 @@ func compileFuncSpecWithBatch(
 	exportName string,
 	spec *SpecFeedback,
 	batchCtx *batchCompileCtx,
+	curBC uint32,
+	tier1SelfFast *fastABISpec,
 ) (wasmFunc, specCompileMetrics, error) {
+	var lazyCache *lazyFrameHelperCache
+	if batchCtx != nil {
+		lazyCache = &batchCtx.lazyFrameHelper
+	}
+
 	fc := &funcCompiler{
-		mod:       mod,
-		cfg:       cfg,
-		fn:        cfg.fn,
-		abi:       abi,
-		opt:       opt,
-		c:         &wasmCode{},
-		argVarRef: make(map[int]int),
-		locVarRef: make(map[int]int),
-		spec:      spec,
-		batchCtx:  batchCtx,
+		mod:             mod,
+		cfg:             cfg,
+		fn:              cfg.fn,
+		abi:             abi,
+		opt:             opt,
+		c:               &wasmCode{},
+		paramCount:      numParams,
+		argVarRef:       make(map[int]int),
+		locVarRef:       make(map[int]int),
+		spec:            spec,
+		batchCtx:        batchCtx,
+		curBC:           curBC,
+		tier1SelfFast:   tier1SelfFast,
+		lazyFrameHelper: lazyCache,
 	}
 
 	var metrics specCompileMetrics
@@ -335,9 +403,9 @@ func compileFuncSpecWithBatch(
 	fc.analyzePrologueNeeds()
 	fc.assignLocals()
 
-	if len(fc.locals)+int(numParams) > maxBaselineLocals {
+	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
 		return wasmFunc{}, specCompileMetrics{}, fmt.Errorf(
-			"allocated %d locals exceeding %d", len(fc.locals)+int(numParams), maxBaselineLocals,
+			"allocated %d locals exceeding %d", len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
 	}
 
@@ -352,7 +420,7 @@ func compileFuncSpecWithBatch(
 }
 
 func (fc *funcCompiler) allocLocal(typ byte) uint32 {
-	idx := numParams + uint32(len(fc.locals))
+	idx := fc.paramCount + uint32(len(fc.locals))
 	fc.locals = append(fc.locals, typ)
 
 	return idx
@@ -387,7 +455,7 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.mod.needMemory = true
 	}
 
-	if !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() {
+	if !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() && (fc.fastABI == nil || !fc.fastABI.isLeaf) {
 		fc.needRT = true
 		fc.mod.needSP = true
 		fc.mod.needMemory = true
@@ -410,6 +478,48 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 	}
 
 	fc.analyzeVersionedLoops()
+	fc.analyzeDirectABIPrologueNeeds()
+}
+
+func (fc *funcCompiler) wantsSpecBudget() bool {
+	return fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate()
+}
+
+func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
+	if fc.fastABI == nil {
+		if fc.needStackFrame && !fc.hasDirectCallOps && !fc.needBCBufForAtoms &&
+			!fc.needCPool && !fc.wantsSpecBudget() {
+			// Standard leaf function that only needs fnBytecode/fnBCBuf/fnStackFrame
+			// for cold throwing emitUpdateCurPC(): defer all three loads out of the
+			// hot prologue into emitUpdateCurPC().
+			fc.deferColdPCState = true
+			fc.needRT = true
+		}
+
+		return
+	}
+
+	if !fc.fastABI.isLeaf && !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() {
+		fc.lazyReserveSP = true
+		fc.needRT = true
+		fc.mod.needSP = true
+		fc.mod.needMemory = true
+	}
+
+	if fc.needStackFrame {
+		fc.needRT = true
+		fc.needBCBuf = true
+
+		if fc.lazyReserveSP && fc.block0HasNonInlinedCall() {
+			fc.eagerFastFrame = true
+		} else {
+			fc.lazyFrame = true
+		}
+	}
+
+	if fc.fastABI.bcPtr == 0 && fc.fastABI.usesIC && !fc.fastABI.icInParam5 {
+		fc.needBytecode = true
+	}
 }
 
 func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
@@ -434,6 +544,7 @@ func (fc *funcCompiler) scanInstPrologueNeeds(ci *cfgInst) {
 
 	if in.Atom >= qjsbc.FirstLocalAtom && in.Atom&qjsbc.AtomTagInt == 0 {
 		fc.needBCBuf = true
+		fc.needBCBufForAtoms = true
 		fc.needBytecode = true
 	}
 
@@ -449,8 +560,11 @@ func (fc *funcCompiler) scanInstPrologueNeeds(ci *cfgInst) {
 	}
 
 	if isDirectCallOp(in.Op) && fc.directCallEnabled() {
+		fc.hasDirectCallOps = true
 		fc.needRT = true
 		fc.needStackFrame = true
+		fc.needBCBuf = true
+		fc.needBytecode = true
 	}
 
 	switch in.Op {
@@ -465,15 +579,36 @@ func (fc *funcCompiler) scanInstPrologueNeeds(ci *cfgInst) {
 	}
 }
 
-func (fc *funcCompiler) assignLocals() {
+func (fc *funcCompiler) assignArgLocals() {
 	fn := fc.fn
 
+	if fc.fastABI != nil && fc.fastABI.usesIC && !fc.fastABI.icInParam5 {
+		// Pad declared locals up to index 5 so local 5 (paramICData) is i32.
+		for fc.paramCount+uint32(len(fc.locals)) <= paramICData {
+			fc.locals = append(fc.locals, tI32)
+		}
+	}
+
 	fc.argLocal = make([]uint32, fn.ArgCount)
+	if fc.fastABI != nil {
+		for i := range fn.ArgCount {
+			fc.argLocal[i] = fc.fastABI.argParamIdx[i]
+		}
+
+		return
+	}
+
 	for i := range fn.ArgCount {
 		if _, isCap := fc.argVarRef[i]; !isCap {
 			fc.argLocal[i] = fc.allocLocal(tI64)
 		}
 	}
+}
+
+func (fc *funcCompiler) assignLocals() {
+	fn := fc.fn
+
+	fc.assignArgLocals()
 
 	fc.varLocal = make([]uint32, fn.VarCount)
 	fc.varI32 = make([]uint32, fn.VarCount)
@@ -541,6 +676,10 @@ func (fc *funcCompiler) assignLocals() {
 		fc.fnStackFrame = fc.allocLocal(tI32)
 	}
 
+	if fc.lazyReserveSP {
+		fc.lazyBaseSP = fc.allocLocal(tI32)
+	}
+
 	fc.retVal = fc.allocLocal(tI64)
 	fc.errDepth = fc.allocLocal(tI32)
 
@@ -566,6 +705,63 @@ func (fc *funcCompiler) assignLocals() {
 	}
 
 	fc.assignLoopVerLocals()
+}
+
+func (fc *funcCompiler) emitPrologueCachedPtrs() {
+	if fc.needBytecode && !fc.deferColdPCState {
+		fc.mod.needMemory = true
+
+		if fc.curBC != 0 {
+			fc.c.i32Const(int32(fc.curBC))
+		} else {
+			fc.c.localGet(paramFuncObj)
+			fc.c.op(opI32WrapI64)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
+		}
+
+		fc.c.localSet(fc.fnBytecode)
+	}
+
+	if fc.needCPool {
+		fc.mod.needMemory = true
+
+		if fc.curBC != 0 {
+			fc.c.i32Const(int32(fc.curBC))
+		} else {
+			fc.c.localGet(fc.fnBytecode)
+		}
+
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
+		fc.c.localSet(fc.fnCPool)
+	}
+
+	if fc.needBCBuf && !fc.deferColdPCState {
+		fc.mod.needMemory = true
+
+		if fc.curBC != 0 {
+			fc.c.i32Const(int32(fc.curBC))
+		} else {
+			fc.c.localGet(fc.fnBytecode)
+		}
+
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
+		fc.c.localSet(fc.fnBCBuf)
+	}
+
+	if fc.needOuterVRs {
+		fc.mod.needMemory = true
+		fc.c.localGet(paramFuncObj)
+		fc.c.op(opI32WrapI64)
+		fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
+		fc.c.localSet(fc.outerVarRefs)
+	}
+
+	if fc.needStackFrame && !fc.deferColdPCState {
+		fc.mod.needMemory = true
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
+		fc.c.localSet(fc.fnStackFrame)
+	}
 }
 
 func (fc *funcCompiler) emitPrologue() {
@@ -604,43 +800,7 @@ func (fc *funcCompiler) emitPrologue() {
 		}
 	}
 
-	if fc.needBytecode {
-		fc.mod.needMemory = true
-		fc.c.localGet(paramFuncObj)
-		fc.c.op(opI32WrapI64)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
-		fc.c.localSet(fc.fnBytecode)
-	}
-
-	if fc.needCPool {
-		fc.mod.needMemory = true
-		fc.c.localGet(fc.fnBytecode)
-		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
-		fc.c.localSet(fc.fnCPool)
-	}
-
-	if fc.needBCBuf {
-		fc.mod.needMemory = true
-		fc.c.localGet(fc.fnBytecode)
-		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-		fc.c.localSet(fc.fnBCBuf)
-	}
-
-	if fc.needOuterVRs {
-		fc.mod.needMemory = true
-		fc.c.localGet(paramFuncObj)
-		fc.c.op(opI32WrapI64)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
-		fc.c.localSet(fc.outerVarRefs)
-	}
-
-	if fc.needStackFrame {
-		fc.mod.needMemory = true
-		fc.c.localGet(fc.fnRT)
-		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
-		fc.c.localSet(fc.fnStackFrame)
-	}
-
+	fc.emitPrologueCachedPtrs()
 	fc.emitSpecBudgetCheck()
 
 	// Initialize owned non-captured vars and args to JS_UNDEFINED first so that any
@@ -753,6 +913,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 
 	fc.emitStackWaterfall()
 	fc.emitFreeVarsAndArgs()
+	fc.emitLazyFrameEpilogue(true)
 	fc.c.u64Const(JSException)
 	fc.c.op(opReturn)
 
@@ -766,6 +927,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 		fc.c.callRT(rtDeopt)
 		fc.emitStackWaterfall()
 		fc.emitFreeVarsAndArgs()
+		fc.emitLazyFrameEpilogue(false)
 		fc.c.u64Const(JSUninitialized)
 		fc.c.op(opReturn)
 	}
@@ -775,6 +937,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 
 	fc.emitStackWaterfall()
 	fc.emitFreeVarsAndArgs()
+	fc.emitLazyFrameEpilogue(false)
 	fc.c.localGet(fc.retVal)
 }
 
@@ -1566,7 +1729,34 @@ func (fc *funcCompiler) emitUpdateCurPC() {
 		return
 	}
 
+	if fc.lazyFrame {
+		fc.emitLazyUpdateCurPC()
+
+		return
+	}
+
 	fc.mod.needMemory = true
+
+	if fc.deferColdPCState {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
+
+		if fc.curBC != 0 {
+			fc.c.i32Const(int32(fc.curBC))
+		} else {
+			fc.c.localGet(paramFuncObj)
+			fc.c.op(opI32WrapI64)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
+		}
+
+		fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
+		fc.c.i32Const(int32(fc.curPC + 1))
+		fc.c.op(opI32Add)
+		fc.c.mem(opI32Store, 2, fc.abi.OffStackFrameCurPC)
+
+		return
+	}
+
 	fc.c.localGet(fc.fnStackFrame)
 	fc.c.localGet(fc.fnBCBuf)
 	fc.c.i32Const(int32(fc.curPC + 1))
