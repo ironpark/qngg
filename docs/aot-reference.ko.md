@@ -69,6 +69,7 @@ defer pool.Close()
 - **연산**: `%`와 `**`를 포함한 `number` 산술, 비트·시프트 연산, 비교, `let`/`const`/`var` 지역 변수, `if`/`switch`/반복문, 재귀와 상호 재귀, 꼬리 호출(상수 스택), 컴파일된 함수 간 호출을 지원합니다.
 - **내장 객체**: `Math` 메서드 `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `fround`, `imul`, `clz32`, `min`/`max`(인자 수 무관), `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `log10`, `cbrt`, `pow`, 인자 두 개의 `hypot`을 지원합니다. 또한 `Math`·`Number` 상수, `Number.isNaN`/`isFinite`, 상수 숫자 값을 가진 전역 `const`를 지원합니다.
 - **배열**: `Float64Array` 매개변수의 원소와 `length`, 그리고 `Int8`, `Uint8`, `Uint8Clamped`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float32`, `Float64` 배열을 `new T(length)`로 만든 지역 TypedArray를 지원합니다.
+- **SIMD128 자동 벡터화**: 단위 보폭 원소별 TypedArray 루프(`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`)와 결합법칙이 보장되는 정수 리덕션(`| 0`, `>>> 0`, `&`, `|`, `^`)은 런타임 경계·64비트 앨리어싱 가드와 스칼라 꼬리 루프를 갖춘 WebAssembly `v128` SIMD 명령으로 자동 컴파일되며, QuickJS-NG와 0-ULP 비트 일치 시맨틱을 유지합니다(부동소수점 리덕션은 결합법칙 오차를 막기 위해 스칼라로 유지).
 - **컴파일되지 않는 것**: 문자열, 객체와 일반 배열, `this`와 `arguments`, 클로저와 중첩 함수, `try`/`catch`와 `throw`, `async` 함수와 제너레이터, 기본값·나머지·구조 분해 매개변수, 재할당 가능한 전역(`let`/`var`), 그리고 `eval`이나 `with`를 쓰는 파일의 모든 함수. 이런 함수를 호출하는 함수도 컴파일되지 않습니다.
 
 ## 컴파일된 함수와 SkipCode

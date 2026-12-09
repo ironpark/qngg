@@ -38,7 +38,7 @@ CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkOctane$' -count 8
 
 ## Workloads
 
-All benchmarks live in [bench_test.go](bench_test.go) and [octane_test.go](octane_test.go):
+All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_test.go), and [simd_bench_test.go](simd_bench_test.go):
 
 | Benchmark | What It Measures | Variants |
 | --- | --- | --- |
@@ -51,7 +51,8 @@ All benchmarks live in [bench_test.go](bench_test.go) and [octane_test.go](octan
 | `BenchmarkCompute/Trig100k` | 100,000-iteration loop of `Math.sin`, `Math.cos`, `Math.pow`, and `Math.log` | same 6 variants |
 | `BenchmarkGoCall` | 10,000 calls from JavaScript into a Go `add(a, b)` callback | `qngg` (typed reflection), `qngg-function` (`qngg.Function`), `goja`, `v8go` |
 | `BenchmarkConvert` | Pass a nested Go `order` struct into JavaScript, transform it, and read back a `map[string]any` | `qngg`, `goja`, `v8go` (via JSON) |
-| `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `qngg-aot` (Baseline + Shape IC), `goja`, `v8go` |
+| `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `qngg-aot` (Tier 1/1.5 + RegExp JIT), `goja`, `v8go` |
+| `BenchmarkSIMD/*` | 16,384-element × 64-rep TypedArray numeric kernels (`F64Saxpy16k`, `F32Add16k`, `I32Add16k`, `I32Sum16k`) | `qngg`, `qngg-aot` (Tier 2 SIMD128), `qngg-aot-nointerrupt`, `goja`, `v8go` |
 
 ## Latest Results
 
@@ -70,20 +71,35 @@ Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, 
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), shared-memory Baseline AOT with local `i32`/`f64` unboxing + direct AOT→AOT calls + 4-way Shape/Global IC + Tier 1.5 feedback-guided guarded small-method inlining & speculative numeric unboxing (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), Tier 1/1.5 shared-memory Baseline AOT with loop versioning (LICM) + async batched speculation + 2–4-way polymorphic/constructor inlining + dedicated WebAssembly RegExp JIT (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.67 ms | **690 µs** | 7.11 ms | **52.2 µs** | **3.87×** | **10.3×** |
-| `DeltaBlue` | 4.85 ms | **1.66 ms** | 10.9 ms | **29.8 µs** | **2.92×** | **6.6×** |
-| `Crypto` | 78.1 ms | **45.4 ms** | 390 ms | **1.03 ms** | **1.72×** | **8.6×** |
-| `RayTrace` | 31.4 ms | **27.0 ms** | 122 ms | **296 µs** | **1.17×** | **4.5×** |
-| `EarleyBoyer` | 85.2 ms | **67.1 ms** | 223 ms | **1.69 ms** | **1.27×** | **3.3×** |
-| `RegExp` | 143 ms | **134 ms** | 195 ms | **3.66 ms** | **1.06×** | **1.5×** |
-| `Splay` | 1.55 ms | **1.26 ms** | 3.58 ms | **115 µs** | **1.23×** | **2.8×** |
-| `NavierStokes` | 37.2 ms | **18.6 ms** | 293 ms | **1.89 ms** | **2.01×** | **15.8×** |
+| `Richards` | 2.66 ms | **599 µs** | 7.29 ms | **52.2 µs** | **4.44×** | **12.2×** |
+| `DeltaBlue` | 4.72 ms | **1.24 ms** | 11.6 ms | **29.8 µs** | **3.79×** | **9.3×** |
+| `Crypto` | 78.1 ms | **45.5 ms** | 398 ms | **1.03 ms** | **1.72×** | **8.8×** |
+| `RayTrace` | 31.6 ms | **8.85 ms** | 128 ms | **296 µs** | **3.57×** | **14.5×** |
+| `EarleyBoyer` | 86.7 ms | **44.0 ms** | 233 ms | **1.69 ms** | **1.97×** | **5.3×** |
+| `RegExp` | 137 ms | **65.7 ms** | 201 ms | **3.66 ms** | **2.09×** | **3.1×** |
+| `Splay` | 1.53 ms | **1.20 ms** | 3.59 ms | **115 µs** | **1.27×** | **3.0×** |
+| `NavierStokes` | 37.2 ms | **4.12 ms** | 281 ms | **1.89 ms** | **9.05×** | **68.3×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline) is 1.72× faster than QuickJS-NG and 5.24× faster than `goja`** (interpreter-only QNGG is 3.05× faster than `goja`).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline + Tier 1.5 + RegExp JIT) is 2.89× faster than QuickJS-NG and 9.11× faster than `goja`** (interpreter-only QNGG is ~3.15× faster than `goja`).
+
+### Tier 2 Wasm SIMD128 Auto-Vectorization (`v128`)
+
+Tier 2 automatically vectorizes unit-stride TypedArray elementwise loops (`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`) and associative integer reductions while preserving **0-ULP bit-identical IEEE-754 parity** with QuickJS-NG (Apple M5 Ultra, `n = 16,384 × 64` reps, `-benchtime=500ms`):
+
+| Kernel (`go test -run '^$' -bench '^BenchmarkSIMD' ./aot`) | Tier 2 SIMD128 | Throughput | Speedup vs. Scalar Tier 2 |
+| --- | --- | --- | --- |
+| `SharedMemory/F64_SAXPY` (`f64x2`) | **173.1 µs** | 48.5 GB/s | **5.2×** |
+| `SharedMemory/F64_Add` (`f64x2`) | **210.0 µs** | 39.9 GB/s | **4.8×** |
+| `SharedMemory/F64_Scale` (`f64x2`) | **148.3 µs** | 56.6 GB/s | **4.9×** |
+| `DirectAOT/f32_add` (`f32x4`) | **102.4 µs** | 41.0 GB/s | **9.3×** |
+| `DirectAOT/i32_add` (`i32x4`) | **105.3 µs** | 39.8 GB/s | **12.4×** |
+| `DirectAOT/i32_sum` (`i32x4` reduction) | **128.2 µs** | 32.7 GB/s | **29.5×** |
+| `DirectAOT/i32_imul_dot` (`i32x4` reduction) | **132.7 µs** | 31.6 GB/s | **31.4×** |
+| `DirectAOT/u8_xor` (`i8x16`) | **21.2 µs** | 49.4 GB/s | **78.9×** |
 
 ### Tier 2 Shared-Memory Dispatch & Baseline Caching
 
@@ -127,6 +143,9 @@ go test -run '^$' -bench 'BenchmarkBindCallOverhead|BenchmarkBindLargeFloat64Arr
 
 # Baseline AOT cold compile vs. warm DirCache load+eval (Octane richards.js)
 go test -run '^$' -bench BenchmarkBaselineCacheHitVsCold -count 6 ./aot
+
+# Tier 2 Wasm SIMD128 TypedArray kernels (Float64/Float32/Int32/Uint8)
+go test -run '^$' -bench '^BenchmarkSIMD' -benchtime 500ms ./aot
 
 # TypeScript transpilation and EvalFile
 go test -run '^$' -bench . -count 6 ./typescript
