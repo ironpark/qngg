@@ -29,7 +29,8 @@ QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeSc
 | --- | :---: | :---: | :---: |
 | `CGO_ENABLED=0` & cross-compile | ✅ | ❌ (cgo + V8 lib) | ✅ |
 | ES2023, ESM, `async`/`await`, TLA | ✅ | ✅ | ES5.1 / partial ES6 |
-| Unified CJS + ESM registry & TypeScript | ✅ (`registry`, `typescript`) | DIY | `goja_nodejs` (CJS) |
+| Unified CJS + ESM module registry | ✅ (`registry`) | DIY | `goja_nodejs` (CJS) |
+| Built-in TypeScript support | ✅ (`typescript`) | ❌ (external transpile) | ❌ (external transpile) |
 | Per-runtime memory & stack limits | ✅ (Wasm isolation) | ✅ | ❌ |
 | Interrupt `for (;;) {}` via `context.Context` | ✅ | Manual `Terminate` | Manual `Interrupt` |
 | Isolated heap snapshot reset | ✅ (**~31 µs**) | ❌ | ❌ |
