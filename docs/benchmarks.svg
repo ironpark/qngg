@@ -1,10 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" role="img" aria-label="QNGG Honest Performance Comparison vs v8go and goja">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="23 14 914 584" width="914" height="584" role="img" aria-label="QNGG Honest Performance Comparison vs v8go and goja">
   <title>QNGG Performance Comparison — Honest Breakdown vs. v8go &amp; goja (Apple M5 Ultra)</title>
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1017"/>
-      <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
     <linearGradient id="aotGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0ea5e9"/>
       <stop offset="100%" stop-color="#38bdf8"/>
@@ -26,14 +22,13 @@
       <stop offset="50%" stop-color="#ffffff" stop-opacity="0.24"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <clipPath id="cardClip">
-      <rect x="0" y="0" width="960" height="600" rx="14"/>
-    </clipPath>
     <style>
       .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
       .title { font-size: 19px; font-weight: 700; fill: #f8fafc; }
       .subtitle { font-size: 12px; fill: #94a3b8; }
+      .hdr-divider { stroke: #30363d; }
+      .footnote { font-size: 10.5px; fill: #94a3b8; }
       .sec-title { font-size: 13px; font-weight: 700; fill: #f1f5f9; letter-spacing: 0.03em; }
       .sec-sub { font-size: 11px; fill: #94a3b8; }
       .row-lbl { font-size: 12.5px; fill: #e2e8f0; font-weight: 600; }
@@ -47,6 +42,14 @@
       .card-hdr { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
       .card-body { font-size: 11px; fill: #cbd5e1; }
       .card-hi { font-weight: 700; fill: #f8fafc; }
+
+      @media (prefers-color-scheme: light) {
+        .title { fill: #0f172a; }
+        .subtitle { fill: #475569; }
+        .legend { fill: #1e293b; }
+        .footnote { fill: #475569; }
+        .hdr-divider { stroke: #cbd5e1; }
+      }
 
       .bar-l {
         transform-box: fill-box;
@@ -108,28 +111,24 @@
     </style>
   </defs>
 
-  <g clip-path="url(#cardClip)">
-    <rect x="0" y="0" width="960" height="600" rx="14" fill="url(#bgGrad)"/>
-    <rect x="0.75" y="0.75" width="958.5" height="598.5" rx="13.5" fill="none" stroke="#30363d" stroke-width="1.5"/>
+  <!-- Header -->
+  <circle cx="29" cy="30" r="5" fill="#38bdf8" class="pulse"/>
+  <text x="42" y="36" class="font title">QNGG Performance Overview</text>
+  <text x="24" y="56" class="font subtitle">Apple M5 Ultra (darwin/arm64) · Go 1.27 · Direct head-to-head comparison including where V8 / goja win</text>
 
-    <!-- Header -->
-    <circle cx="30" cy="30" r="5" fill="#38bdf8" class="pulse"/>
-    <text x="44" y="36" class="font title">QNGG Performance Overview</text>
-    <text x="30" y="56" class="font subtitle">Apple M5 Ultra (darwin/arm64) · Go 1.27 · Direct head-to-head comparison including where V8 / goja win</text>
+  <!-- Legend -->
+  <g transform="translate(578, 25)">
+    <rect x="0" y="0" width="11" height="11" rx="3" fill="url(#aotGrad)"/>
+    <text x="17" y="10" class="font legend">QNGG (aot)</text>
+    <rect x="108" y="0" width="11" height="11" rx="3" fill="url(#v8Grad)"/>
+    <text x="125" y="10" class="font legend">v8go (cgo)</text>
+    <rect x="218" y="0" width="11" height="11" rx="3" fill="url(#gojaGrad)"/>
+    <text x="235" y="10" class="font legend">goja</text>
+    <rect x="282" y="0" width="11" height="11" rx="3" fill="url(#simdGrad)"/>
+    <text x="299" y="10" class="font legend">SIMD128</text>
+  </g>
 
-    <!-- Legend -->
-    <g transform="translate(570, 25)">
-      <rect x="0" y="0" width="11" height="11" rx="3" fill="url(#aotGrad)"/>
-      <text x="17" y="10" class="font legend">QNGG (aot)</text>
-      <rect x="108" y="0" width="11" height="11" rx="3" fill="url(#v8Grad)"/>
-      <text x="125" y="10" class="font legend">v8go (cgo)</text>
-      <rect x="218" y="0" width="11" height="11" rx="3" fill="url(#gojaGrad)"/>
-      <text x="235" y="10" class="font legend">goja</text>
-      <rect x="282" y="0" width="11" height="11" rx="3" fill="url(#simdGrad)"/>
-      <text x="299" y="10" class="font legend">SIMD128</text>
-    </g>
-
-    <line x1="24" y1="72" x2="936" y2="72" stroke="#1f2937" stroke-width="1"/>
+  <line x1="24" y1="72" x2="936" y2="72" class="hdr-divider" stroke-width="1"/>
 
     <!-- ===================================================================== -->
     <!-- LEFT PANEL: Head-to-Head vs v8go (Diverging Center-Axis Ratio Chart) -->
@@ -361,6 +360,5 @@
     </g>
 
     <!-- Footnote -->
-    <text x="480" y="593" class="font row-sub" text-anchor="middle">*DisableInterruption mode · See benchmarks/README.md for all raw numbers &amp; reproduction steps</text>
-  </g>
+    <text x="480" y="593" class="font footnote" text-anchor="middle">*InterruptDisabled mode · See benchmarks/README.md for all raw numbers &amp; reproduction steps</text>
 </svg>
