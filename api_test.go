@@ -1572,3 +1572,295 @@ func ExampleSnapshot_pool() {
 	// Output:
 	// 41
 }
+
+func TestBootSnapshotRandomnessAndTimeOrigin(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// Warm up the cached boot snapshot, then sleep briefly so WASI monotonic
+	// clock differences between snapshot capture and restore are exercised.
+	warm, err := qngg.New()
+	require.NoError(t, err)
+	require.NoError(t, warm.Close())
+
+	time.Sleep(15 * time.Millisecond)
+
+	const numRuntimes = 20
+	seen := make(map[string]struct{}, numRuntimes)
+
+	for range numRuntimes {
+		rt, err := qngg.New()
+		require.NoError(t, err)
+
+		res, err := rt.EvalAs[map[string]any](ctx, `({
+			r: [Math.random(), Math.random(), Math.random(), Math.random()],
+			t0: performance.now(),
+			t1: performance.now(),
+		})`)
+		require.NoError(t, err)
+		require.NoError(t, rt.Close())
+
+		vals, ok := res["r"].([]any)
+		require.True(t, ok)
+		require.Len(t, vals, 4)
+
+		for _, v := range vals {
+			f, ok := v.(float64)
+			require.True(t, ok)
+			assert.GreaterOrEqual(t, f, 0.0)
+			assert.Less(t, f, 1.0)
+		}
+
+		key := fmt.Sprintf("%.17g,%.17g,%.17g,%.17g", vals[0], vals[1], vals[2], vals[3])
+		_, dup := seen[key]
+		assert.False(t, dup, "separate qngg.New() runtimes produced identical Math.random() sequence: %s", key)
+		seen[key] = struct{}{}
+
+		t0, ok := res["t0"].(float64)
+		require.True(t, ok)
+		t1, ok := res["t1"].(float64)
+		require.True(t, ok)
+		assert.GreaterOrEqual(t, t0, 0.0, "performance.now() must never be negative on a fresh runtime")
+		assert.GreaterOrEqual(t, t1, t0, "performance.now() must be monotonically non-decreasing")
+	}
+}
+
+func TestBootSnapshotOptionsAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// Ensure boot snapshot is active.
+	warm, err := qngg.New()
+	require.NoError(t, err)
+	require.NoError(t, warm.Close())
+
+	t.Run("LimitsDoNotLeakAcrossRuntimes", func(t *testing.T) {
+		// Tight memory limit (>= 1 MiB, uses boot snapshot + QJS_Configure).
+		rtMem, err := qngg.New(qngg.WithMemoryLimit(2 << 20))
+		require.NoError(t, err)
+		defer rtMem.Close()
+
+		_, err = rtMem.Eval(ctx, `const a = []; for (let i = 0; i < 1000000; i++) a.push("x".repeat(64));`)
+		require.Error(t, err)
+
+		// Tiny memory limit (< 1 MiB, falls back to direct initialization).
+		rtTiny, err := qngg.New(qngg.WithMemoryLimit(1024))
+		if err == nil {
+			_, evalErr := rtTiny.Eval(ctx, `const a = new Array(10000).fill("abc"); a.length`)
+			assert.Error(t, evalErr)
+			_ = rtTiny.Close()
+		}
+
+		// Tight stack limit + GC threshold.
+		rtStack, err := qngg.New(qngg.WithMaxStackSize(16<<10), qngg.WithGCThreshold(64<<10))
+		require.NoError(t, err)
+		defer rtStack.Close()
+
+		_, err = rtStack.Eval(ctx, `function f(n) { return n <= 0 ? 0 : 1 + f(n - 1); } f(500);`)
+		require.Error(t, err)
+
+		// Subsequent default runtime must keep default limits (no leakage).
+		rtDefault, err := qngg.New()
+		require.NoError(t, err)
+		defer rtDefault.Close()
+
+		got, err := rtDefault.EvalAs[int](ctx, `
+			const a = [];
+			for (let i = 0; i < 10000; i++) a.push("x".repeat(64));
+			a.length;
+		`)
+		require.NoError(t, err)
+		assert.Equal(t, 10000, got)
+	})
+
+	t.Run("StdoutStderrDirFS", func(t *testing.T) {
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dirA, "id.txt"), []byte("A"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dirB, "id.txt"), []byte("B"), 0o600))
+
+		var outA, errA, outB, errB bytes.Buffer
+
+		rtA, err := qngg.New(qngg.WithDir(dirA), qngg.WithStdout(&outA), qngg.WithStderr(&errA))
+		require.NoError(t, err)
+		rtB, err := qngg.New(qngg.WithDir(dirB), qngg.WithStdout(&outB), qngg.WithStderr(&errB))
+		require.NoError(t, err)
+
+		gotA, err := rtA.EvalAs[string](ctx, `
+			import * as std from "qjs:std";
+			console.log("out-A");
+			std.err.puts("err-A");
+			export default std.loadFile("/id.txt");
+		`, qngg.WithModule())
+		require.NoError(t, err)
+
+		gotB, err := rtB.EvalAs[string](ctx, `
+			import * as std from "qjs:std";
+			console.log("out-B");
+			std.err.puts("err-B");
+			export default std.loadFile("/id.txt");
+		`, qngg.WithModule())
+		require.NoError(t, err)
+
+		require.NoError(t, rtA.Close())
+		require.NoError(t, rtB.Close())
+
+		assert.Equal(t, "A", gotA)
+		assert.Equal(t, "B", gotB)
+		assert.Equal(t, "out-A\n", outA.String())
+		assert.Equal(t, "err-A", errA.String())
+		assert.Equal(t, "out-B\n", outB.String())
+		assert.Equal(t, "err-B", errB.String())
+	})
+
+	t.Run("HooksLeakCheckExtensionAndNestedSnapshot", func(t *testing.T) {
+		fixedTime := time.Date(2035, 6, 7, 8, 9, 10, 0, time.UTC)
+		var logs []string
+		extSetup, extCleaned := false, false
+
+		rt, err := qngg.New(
+			qngg.WithLeakCheck(),
+			qngg.WithConsoleHandler(func(msg qngg.ConsoleMessage) {
+				logs = append(logs, string(msg.Level)+":"+msg.Text())
+			}),
+			qngg.WithTimeSource(func() time.Time { return fixedTime }),
+			qngg.WithRandSource(func() float64 { return 0.42 }),
+			qngg.WithExtension(func(r *qngg.Runtime) (func() error, error) {
+				extSetup = true
+
+				return func() error {
+					extCleaned = true
+
+					return nil
+				}, r.Set("extVal", 99)
+			}),
+		)
+		require.NoError(t, err)
+
+		res, err := rt.EvalAs[map[string]any](ctx, `
+			console.log("hi");
+			({ now: Date.now(), r: Math.random(), extVal })
+		`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"log:hi"}, logs)
+		assert.Equal(t, fixedTime.UnixMilli(), res["now"])
+		assert.Equal(t, 0.42, res["r"])
+		assert.Equal(t, int64(99), res["extVal"])
+		assert.True(t, extSetup)
+		assert.Empty(t, rt.UnfreedValues())
+		require.NoError(t, rt.Close())
+		assert.True(t, extCleaned)
+
+		// Snapshot taken from a boot-snapshot-restored runtime must work cleanly.
+		srcRT, err := qngg.New()
+		require.NoError(t, err)
+		v, err := srcRT.Eval(ctx, `globalThis.seeded = 1234`)
+		require.NoError(t, err)
+		v.Free()
+		snap, err := srcRT.Snapshot()
+		require.NoError(t, err)
+		require.NoError(t, srcRT.Close())
+
+		restored, err := snap.New()
+		require.NoError(t, err)
+		defer restored.Close()
+
+		got, err := restored.EvalAs[int](ctx, `seeded`)
+		require.NoError(t, err)
+		assert.Equal(t, 1234, got)
+
+		v2, err := restored.Eval(ctx, `globalThis.seeded = 9999`)
+		require.NoError(t, err)
+		v2.Free()
+		require.NoError(t, restored.Restore(snap))
+
+		got, err = restored.EvalAs[int](ctx, `seeded`)
+		require.NoError(t, err)
+		assert.Equal(t, 1234, got)
+	})
+
+	t.Run("InterruptionModes", func(t *testing.T) {
+		for _, mode := range []qngg.InterruptionMode{qngg.InterruptDefault, qngg.InterruptStrict} {
+			rt, err := qngg.New(qngg.WithInterruption(mode))
+			require.NoError(t, err)
+
+			tctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+			_, err = rt.Eval(tctx, `for (;;) {}`)
+			cancel()
+			require.ErrorIs(t, err, qngg.ErrInterrupted)
+			require.NoError(t, rt.Close())
+		}
+	})
+}
+
+func TestBootSnapshotConcurrentNewAndSharedLinker(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	const workers = 16
+	const iters = 10
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters)
+
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iters {
+				var opts []qngg.Option
+				switch (w + i) % 4 {
+				case 1:
+					opts = append(opts, qngg.WithInterruption(qngg.InterruptStrict))
+				case 2:
+					opts = append(opts, qngg.WithMemoryLimit(4<<20))
+				case 3:
+					opts = append(opts, qngg.WithMaxStackSize(64<<10))
+				}
+
+				rt, err := qngg.New(opts...)
+				if err != nil {
+					errs <- err
+
+					return
+				}
+
+				expected := w*100 + i
+				if err := rt.SetFunc("id", func(*qngg.FunctionCall) (*qngg.Value, error) {
+					return rt.NewInt32(int32(expected)), nil
+				}); err != nil {
+					_ = rt.Close()
+					errs <- err
+
+					return
+				}
+
+				got, err := rt.EvalAs[int](ctx, `id() + (Math.random() >= 0 ? 0 : -1)`)
+				closeErr := rt.Close()
+				if err != nil {
+					errs <- err
+
+					return
+				}
+				if closeErr != nil {
+					errs <- closeErr
+
+					return
+				}
+				if got != expected {
+					errs <- fmt.Errorf("worker %d iter %d: got %d, want %d", w, i, got, expected)
+
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}

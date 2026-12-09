@@ -2100,7 +2100,8 @@ func TestSnapshotLeavesOutUnusedStack(t *testing.T) {
 	rt := must(New())
 	defer rt.Close()
 
-	require.NotNil(t, rt.stack.pointer, "qjs.wasm exports its stack")
+	require.True(t, rt.stack.valid, "qjs.wasm exports its stack")
+	require.NotNil(t, rt.stackPointer(), "qjs.wasm exports its stack")
 
 	snap := must(rt.Snapshot())
 	assert.Equal(t, rt.stack.low, snap.holeLow)
@@ -2648,4 +2649,71 @@ func setupRuntime(t *testing.T) (*Runtime, *Runtime) {
 	rt := must(New())
 	t.Cleanup(func() { _ = rt.Close() })
 	return rt, rt
+}
+
+func TestBootSnapshotSparseRestoreMatchesFullCopy(t *testing.T) {
+	// Ensure defaultBootSnapshot is populated.
+	rt1 := must(New())
+	require.NoError(t, rt1.Close())
+
+	bootSnap := defaultBootSnapshot.Load()
+	require.NotNil(t, bootSnap, "defaultBootSnapshot should be cached after first New()")
+	require.NotEmpty(t, bootSnap.freshSpans, "bootSnapshot should have sparse freshSpans")
+	require.NotZero(t, bootSnap.randomStateAddr, "bootSnapshot should record JSContext.random_state address")
+
+	// Verify sparse restore produces bit-for-bit identical linear memory to a
+	// full snapshot copy (modulo the intentionally re-seeded 8-byte random_state).
+	rt2 := must(New())
+	defer rt2.Close()
+
+	got := slices.Clone(rt2.mem.mem.UnsafeData(rt2.store))
+	want := make([]byte, bootSnap.pages*wasmPageSize)
+	copy(want[:bootSnap.holeLow], bootSnap.memory[:bootSnap.holeLow])
+	copy(want[bootSnap.holeHigh:], bootSnap.memory[bootSnap.holeLow:])
+
+	require.Equal(t, len(want), len(got))
+
+	// Zero out the 8-byte random_state slot in both images before comparing,
+	// and verify the restored runtime received a fresh seed.
+	randOff := bootSnap.randomStateAddr
+	origSeed := binary.LittleEndian.Uint64(want[randOff : randOff+8])
+	gotSeed := binary.LittleEndian.Uint64(got[randOff : randOff+8])
+	assert.NotZero(t, gotSeed)
+	assert.NotEqual(t, origSeed, gotSeed)
+
+	clear(want[randOff : randOff+8])
+	clear(got[randOff : randOff+8])
+	assert.Equal(t, want, got, "sparse freshSpans restore must match full memory copy byte-for-byte")
+}
+
+func TestRuntimeWithGoFuncCollectedWithoutClose(t *testing.T) {
+	collected := make(chan struct{})
+	var slot uint32
+
+	func() {
+		rt := must(New())
+		require.NoError(t, rt.SetFunc("ping", func(*FunctionCall) (*Value, error) {
+			return rt.NewInt32(1), nil
+		}))
+		slot = rt.funcSlot
+		require.NotZero(t, slot)
+		assert.Equal(t, int32(1), evalInt(t, rt, "ping()"))
+		runtime.AddCleanup(rt, func(ch chan struct{}) { close(ch) }, collected)
+	}()
+
+	for range 50 {
+		runtime.GC()
+		select {
+		case <-collected:
+			// Wait briefly for slot cleanup to also clear the table entry.
+			require.Eventually(t, func() bool {
+				return lookupRuntimeSlot(slot) == nil
+			}, time.Second, 5*time.Millisecond)
+
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	t.Fatal("runtime with registered Go function dropped without Close was never collected")
 }

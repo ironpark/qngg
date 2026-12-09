@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"weak"
 
 	"github.com/ironpark/qngg/internal/hoststack"
@@ -59,12 +60,55 @@ type proxyFuncTypes struct {
 	compileRegExp   *wasmtime.FuncType
 }
 
+type exportMeta struct {
+	slots     int
+	hasResult bool
+	result32  bool
+	found     bool
+}
+
+type cStackInfo struct {
+	valid     bool
+	low, high uint32
+	initialSP uint32
+}
+
+type freshMemImage struct {
+	pages uint64
+	data  []byte
+}
+
+// moduleMeta caches immutable metadata derived from a compiled QuickJS module
+// so every Runtime instance skips redundant Wasmtime FFI queries.
+type moduleMeta struct {
+	exports [numExports]exportMeta
+
+	stackOnce sync.Once
+	stack     cStackInfo
+
+	fresh atomic.Pointer[freshMemImage]
+}
+
+type compiledModule struct {
+	module *wasmtime.Module
+	meta   *moduleMeta
+}
+
 var (
 	compilationMutex sync.Mutex
-	compiledModules  = map[moduleKey]*wasmtime.Module{}
+	compiledModules  = map[moduleKey]compiledModule{}
 	engines          [2]*wasmtime.Engine
 	proxyTypes       [2]*proxyFuncTypes
+	sharedLinkers    [2]atomic.Pointer[wasmtime.Linker]
 	embeddedHash     = sync.OnceValue(func() uint64 { return hashBytes(wasmBytes) })
+	exportIndexByStr = sync.OnceValue(func() map[string]export {
+		m := make(map[string]export, numExports)
+		for i, name := range exportNames {
+			m[name] = export(i)
+		}
+
+		return m
+	})
 )
 
 func engineIndex(interruptible bool) int {
@@ -105,6 +149,12 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
+	return getProxyTypesLocked(interruptible)
+}
+
+// getProxyTypesLocked returns the cached FuncTypes for the given engine.
+// Caller must hold compilationMutex.
+func getProxyTypesLocked(interruptible bool) *proxyFuncTypes {
 	idx := engineIndex(interruptible)
 	if proxyTypes[idx] == nil {
 		i32 := wasmtime.NewValType(wasmtime.KindI32)
@@ -127,9 +177,106 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 	return proxyTypes[idx]
 }
 
-// getCompiledModule returns the compiled QuickJS module for the given wasm
-// bytes, whose hash is `hash`, reusing an in-memory or on-disk compilation
-// when allowed.
+// getSharedLinker returns a process-wide Linker for the given engine with WASI
+// and all QuickJS host proxy imports defined once. Host callbacks locate the
+// calling Runtime via the weak.Pointer[Runtime] stored in each Store's data,
+// allowing concurrent instantiation across independent stores without
+// rebuilding or closing a Linker on every New() call.
+func getSharedLinker(interruptible bool) (*wasmtime.Linker, error) {
+	idx := engineIndex(interruptible)
+	if linker := sharedLinkers[idx].Load(); linker != nil {
+		return linker, nil
+	}
+
+	compilationMutex.Lock()
+	defer compilationMutex.Unlock()
+
+	if linker := sharedLinkers[idx].Load(); linker != nil {
+		return linker, nil
+	}
+
+	linker := wasmtime.NewLinker(getEngine(interruptible))
+	if err := linker.DefineWasi(); err != nil {
+		linker.Close()
+
+		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
+	}
+
+	if err := defineProxyFuncs(linker, getProxyTypesLocked(interruptible)); err != nil {
+		linker.Close()
+
+		return nil, fmt.Errorf("failed to setup host module: %w", err)
+	}
+
+	sharedLinkers[idx].Store(linker)
+
+	return linker, nil
+}
+
+// buildModuleMeta inspects a compiled module's exported function signatures
+// once so per-runtime export lookups avoid querying Wasmtime FuncTypes.
+func buildModuleMeta(module *wasmtime.Module) *moduleMeta {
+	meta := &moduleMeta{}
+	indices := exportIndexByStr()
+
+	for _, exp := range module.Exports() {
+		idx, ok := indices[exp.Name()]
+		if !ok {
+			continue
+		}
+
+		ft := exp.Type().FuncType()
+		if ft == nil {
+			continue
+		}
+
+		params, results := ft.Params(), ft.Results()
+		em := exportMeta{
+			slots:     max(len(params), len(results)),
+			hasResult: len(results) > 0,
+			found:     true,
+		}
+
+		if len(results) == 1 {
+			kind := results[0].Kind()
+			em.result32 = kind == wasmtime.KindI32 || kind == wasmtime.KindF32
+		}
+
+		meta.exports[idx] = em
+	}
+
+	return meta
+}
+
+// captureFreshMem records the initial linear memory image of a freshly
+// instantiated module before QuickJS initialization writes to it.
+func (m *moduleMeta) captureFreshMem(instance *wasmtime.Instance, store *wasmtime.Store) {
+	if m == nil || m.fresh.Load() != nil {
+		return
+	}
+
+	ext := instance.GetExport(store, "memory")
+	if ext == nil {
+		return
+	}
+
+	mem := ext.Memory()
+	pages := mem.Size(store)
+
+	raw := mem.UnsafeData(store)
+	if uint64(len(raw)) != pages*wasmPageSize || len(raw) == 0 {
+		return
+	}
+
+	m.fresh.CompareAndSwap(nil, &freshMemImage{
+		pages: pages,
+		data:  slices.Clone(raw),
+	})
+}
+
+// getCompiledModule returns the compiled QuickJS module and its cached
+// metadata for the given wasm bytes, whose hash is `hash`, reusing an
+// in-memory or on-disk compilation when allowed.
 func getCompiledModule(
 	interruptible bool,
 	disableBuildCache bool,
@@ -137,15 +284,15 @@ func getCompiledModule(
 	cacheDir string,
 	qjsBytes []byte,
 	hash uint64,
-) (*wasmtime.Engine, *wasmtime.Module, error) {
+) (*wasmtime.Engine, *wasmtime.Module, *moduleMeta, error) {
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
 	engine := getEngine(interruptible)
 
 	key := moduleKey{hash: hash, interruptible: interruptible}
-	if module, ok := compiledModules[key]; ok && !disableBuildCache {
-		return engine, module, nil
+	if entry, ok := compiledModules[key]; ok && !disableBuildCache {
+		return engine, entry.module, entry.meta, nil
 	}
 
 	var (
@@ -164,11 +311,11 @@ func getCompiledModule(
 			Magic: "QQJS1",
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+			return nil, nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 		}
 
 		if err := store.EnsureDir(); err != nil {
-			return nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+			return nil, nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 		}
 
 		cacheKey = qjsCacheKey(qjsBytes, interruptible)
@@ -176,12 +323,13 @@ func getCompiledModule(
 
 	module, err := loadOrCompileModule(engine, qjsBytes, cache, store, cacheKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	compiledModules[key] = module
+	meta := buildModuleMeta(module)
+	compiledModules[key] = compiledModule{module: module, meta: meta}
 
-	return engine, module, nil
+	return engine, module, meta, nil
 }
 
 // qjsCacheKey derives a domain-separated SHA-256 key over the Wasmtime
@@ -261,7 +409,9 @@ func loadOrCompileModule(
 // instantiate creates the store, links WASI and the JS function proxy, and
 // instantiates the QuickJS module.
 func (r *Runtime) instantiate(module *wasmtime.Module) error {
-	r.store = wasmtime.NewStore(r.engine)
+	// Store a weak reference to r in the store's data so shared Linker
+	// callbacks can locate r without keeping an unclosed Runtime alive.
+	r.store = wasmtime.NewStoreWithData(r.engine, weak.Make(r))
 
 	if r.config.strictInterruption() {
 		// Wasm reaches its epoch deadline whenever the shared engine epoch is
@@ -279,37 +429,95 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 
 	r.store.SetWasi(wasi)
 
-	r.linker = wasmtime.NewLinker(r.engine)
-	if err := r.linker.DefineWasi(); err != nil {
-		return fmt.Errorf("failed to instantiate WASI: %w", err)
-	}
-
+	var linker *wasmtime.Linker
 	if r.config.fs != nil {
+		linker = wasmtime.NewLinker(r.engine)
+		r.linker = linker
+
+		if err := linker.DefineWasi(); err != nil {
+			return fmt.Errorf("failed to instantiate WASI: %w", err)
+		}
+
 		if err := r.defineFilesystem(module); err != nil {
 			return fmt.Errorf("failed to setup filesystem: %w", err)
 		}
+
+		if err := defineProxyFuncs(linker, getProxyTypes(r.config.strictInterruption())); err != nil {
+			return fmt.Errorf("failed to setup host module: %w", err)
+		}
+	} else {
+		linker, err = getSharedLinker(r.config.strictInterruption())
+		if err != nil {
+			return err
+		}
 	}
 
-	if err := r.defineProxy(); err != nil {
-		return fmt.Errorf("failed to setup host module: %w", err)
-	}
-
-	if r.instance, err = r.linker.Instantiate(r.store, module); err != nil {
+	if r.instance, err = linker.Instantiate(r.store, module); err != nil {
 		return fmt.Errorf("failed to instantiate module: %w", err)
 	}
 
-	r.stack = r.findStack()
+	r.stack = r.resolveStack()
 
 	return nil
 }
 
 // cStack locates the C stack of the QuickJS module in linear memory: the
-// mutable __stack_pointer global and the bounds of the stack, which wasm-ld
-// exports as immutable globals holding the addresses __stack_low and
-// __stack_high. The zero value means the module does not export them.
+// mutable __stack_pointer global (resolved lazily on first use) and the bounds
+// of the stack, which wasm-ld exports as immutable globals holding the
+// addresses __stack_low and __stack_high. valid is false when the module does
+// not export them.
 type cStack struct {
 	pointer   *wasmtime.Global
 	low, high uint32
+	initialSP uint32
+	valid     bool
+}
+
+func (r *Runtime) resolveStack() cStack {
+	if r.meta == nil {
+		return r.findStack()
+	}
+
+	var firstPtr *wasmtime.Global
+
+	r.meta.stackOnce.Do(func() {
+		s := r.findStack()
+		firstPtr = s.pointer
+		r.meta.stack = cStackInfo{
+			valid:     s.valid,
+			low:       s.low,
+			high:      s.high,
+			initialSP: s.initialSP,
+		}
+	})
+
+	info := r.meta.stack
+	if !info.valid {
+		return cStack{}
+	}
+
+	return cStack{
+		pointer:   firstPtr,
+		low:       info.low,
+		high:      info.high,
+		initialSP: info.initialSP,
+		valid:     true,
+	}
+}
+
+// stackPointer lazily resolves and caches the instance's __stack_pointer global.
+func (r *Runtime) stackPointer() *wasmtime.Global {
+	if !r.stack.valid {
+		return nil
+	}
+
+	if r.stack.pointer == nil {
+		if ext := r.instance.GetExport(r.store, "__stack_pointer"); ext != nil {
+			r.stack.pointer = ext.Global()
+		}
+	}
+
+	return r.stack.pointer
 }
 
 func (r *Runtime) findStack() cStack {
@@ -331,9 +539,14 @@ func (r *Runtime) findStack() cStack {
 		low:     uint32(low.Get(r.store).I32()),
 		high:    uint32(high.Get(r.store).I32()),
 	}
-	if sp := s.sp(r.store); s.low >= s.high || sp < s.low || sp > s.high {
+
+	sp := s.sp(r.store)
+	if s.low >= s.high || sp < s.low || sp > s.high {
 		return cStack{}
 	}
+
+	s.initialSP = sp
+	s.valid = true
 
 	return s
 }
@@ -384,7 +597,112 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 	return wasi, nil
 }
 
-// defineProxy links the imports through which QuickJS calls Go:
+// Fast lock-free Runtime dispatch for Go functions registered on a shared
+// Linker. Instead of querying Wasmtime's Caller.Data() (two FFI calls plus a
+// global mutex) on every jsFunctionProxy / jsReleaseProxy callback, a Runtime
+// lazily claims a 1-based slot on its first registerFunction call and packs
+// (slot, localID) into the uint32 opaque ID passed to QJS_NewGoFunction:
+//
+//	bit 31      : packedFuncTag (1 = packed function ID, 0 = raw ID)
+//	bits 16..30 : 15-bit slot index (1..maxRuntimeSlots-1)
+//	bits 0..15  : 16-bit local proxyRegistry ID (1..packedFuncIDMask)
+//
+// If a Runtime has more than packedFuncIDMask functions or all slots are in
+// use, packFuncID returns the raw ID and callbacks fall back to Caller.Data().
+const (
+	packedFuncTag    = uint32(1) << 31
+	packedFuncIDBits = 16
+	packedFuncIDMask = (uint32(1) << packedFuncIDBits) - 1
+	packedSlotBits   = 12
+	packedSlotMask   = (uint32(1) << packedSlotBits) - 1
+	maxRuntimeSlots  = 1 << packedSlotBits // 4096 slots (1..4095)
+)
+
+var (
+	runtimeSlots   [maxRuntimeSlots]atomic.Pointer[weak.Pointer[Runtime]]
+	runtimeSlotMu  sync.Mutex
+	runtimeSlotTop uint32
+	runtimeSlotFre []uint32
+)
+
+func (r *Runtime) ensureFuncSlot() uint32 {
+	if r.funcSlot != 0 {
+		return r.funcSlot
+	}
+
+	runtimeSlotMu.Lock()
+
+	var slot uint32
+	if n := len(runtimeSlotFre); n > 0 {
+		slot = runtimeSlotFre[n-1]
+		runtimeSlotFre = runtimeSlotFre[:n-1]
+	} else if runtimeSlotTop+1 < maxRuntimeSlots {
+		runtimeSlotTop++
+		slot = runtimeSlotTop
+	}
+
+	runtimeSlotMu.Unlock()
+
+	if slot == 0 {
+		return 0
+	}
+
+	wp := weak.Make(r)
+	runtimeSlots[slot].Store(&wp)
+	r.funcSlot = slot
+	r.slotClean = runtime.AddCleanup(r, releaseRuntimeSlot, slot)
+
+	return slot
+}
+
+func releaseRuntimeSlot(slot uint32) {
+	if slot == 0 || slot >= maxRuntimeSlots {
+		return
+	}
+
+	runtimeSlots[slot].Store(nil)
+
+	runtimeSlotMu.Lock()
+	defer runtimeSlotMu.Unlock()
+
+	runtimeSlotFre = append(runtimeSlotFre, slot)
+}
+
+func lookupRuntimeSlot(slot uint32) *Runtime {
+	if slot == 0 || slot >= maxRuntimeSlots {
+		return nil
+	}
+
+	if wp := runtimeSlots[slot].Load(); wp != nil {
+		return wp.Value()
+	}
+
+	return nil
+}
+
+func (r *Runtime) packFuncID(id uint32) uint32 {
+	if id == 0 || id > packedFuncIDMask {
+		return id
+	}
+
+	slot := r.ensureFuncSlot()
+	if slot == 0 {
+		return id
+	}
+
+	return packedFuncTag | (slot << packedFuncIDBits) | id
+}
+
+// runtimeFromCaller extracts the *Runtime from the calling Store's weak data.
+func runtimeFromCaller(caller *wasmtime.Caller) *Runtime {
+	if wp, ok := caller.Data().(weak.Pointer[Runtime]); ok {
+		return wp.Value()
+	}
+
+	return nil
+}
+
+// defineProxyFuncs links the imports through which QuickJS calls Go:
 //
 //	JSValue jsFunctionProxy(JSContext *ctx, JSValueConst this, int argc, JSValueConst *argv,
 //	                        uint32_t id, JSValue *resolvers);
@@ -394,23 +712,29 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len,
 //	                        const char *src, size_t src_len);
 //	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len, int is_json);
-func (r *Runtime) defineProxy() error {
-	tys := getProxyTypes(r.config.strictInterruption())
+func defineProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
+	call := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rawID := uint32(vals[4].I32())
 
-	// The handlers live in a process-wide registry until the linker is
-	// freed, so they must not keep the runtime alive: a runtime that is
-	// dropped without Close is then still collected, and its finalizers
-	// free the linker.
-	weakRuntime := weak.Make(r)
+		var (
+			rt *Runtime
+			id uint32
+		)
 
-	call := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+		if rawID&packedFuncTag != 0 {
+			rt = lookupRuntimeSlot((rawID >> packedFuncIDBits) & packedSlotMask)
+			id = rawID & packedFuncIDMask
+		} else {
+			rt = runtimeFromCaller(caller)
+			id = rawID
+		}
+
 		if rt == nil {
 			return wasmtime.NewTrap("qjs runtime has been released")
 		}
 
 		rs, err := rt.callGoFunction(uint64(vals[1].I64()),
-			uint32(vals[2].I32()), uint32(vals[3].I32()), uint32(vals[4].I32()), uint32(vals[5].I32()))
+			uint32(vals[2].I32()), uint32(vals[3].I32()), id, uint32(vals[5].I32()))
 		if err != nil {
 			return wasmtime.NewTrap(err.Error())
 		}
@@ -420,24 +744,33 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsFunctionProxy", tys.call, call); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsFunctionProxy", tys.call, call); err != nil {
 		return fmt.Errorf("failed to define jsFunctionProxy: %w", err)
 	}
 
-	release := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		if rt := weakRuntime.Value(); rt != nil {
-			rt.registry.Unregister(uint32(vals[0].I32()))
+	release := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rawID := uint32(vals[0].I32())
+		if rawID&packedFuncTag != 0 {
+			if rt := lookupRuntimeSlot((rawID >> packedFuncIDBits) & packedSlotMask); rt != nil {
+				rt.registry.Unregister(rawID & packedFuncIDMask)
+			}
+
+			return nil
+		}
+
+		if rt := runtimeFromCaller(caller); rt != nil {
+			rt.registry.Unregister(rawID)
 		}
 
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsReleaseProxy", tys.release, release); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsReleaseProxy", tys.release, release); err != nil {
 		return fmt.Errorf("failed to define jsReleaseProxy: %w", err)
 	}
 
-	wait := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+	wait := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := runtimeFromCaller(caller)
 		if rt == nil {
 			return wasmtime.NewTrap("qjs runtime has been released")
 		}
@@ -452,12 +785,12 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostWait", tys.wait, wait); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostWait", tys.wait, wait); err != nil {
 		return fmt.Errorf("failed to define jsHostWait: %w", err)
 	}
 
-	pending := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		if rt := weakRuntime.Value(); rt != nil {
+	pending := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		if rt := runtimeFromCaller(caller); rt != nil {
 			vals[0] = wasmtime.ValRawI32(rt.hostPending())
 		} else {
 			vals[0] = wasmtime.ValRawI32(0)
@@ -466,25 +799,25 @@ func (r *Runtime) defineProxy() error {
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostPending", tys.pending, pending); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostPending", tys.pending, pending); err != nil {
 		return fmt.Errorf("failed to define jsHostPending: %w", err)
 	}
 
-	if err := r.defineModuleProxy(tys, weakRuntime); err != nil {
+	if err := defineModuleProxyFuncs(linker, tys); err != nil {
 		return err
 	}
 
-	return r.defineAOTProxy(tys, weakRuntime)
+	return defineAOTProxyFuncs(linker, tys)
 }
 
-func (r *Runtime) defineModuleProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[Runtime]) error {
+func defineModuleProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
 	defineFourArg := func(
 		name string,
 		ty *wasmtime.FuncType,
 		call func(rt *Runtime, a, b, c, d uint32) (uint64, error),
 	) error {
-		handler := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-			rt := weakRuntime.Value()
+		handler := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+			rt := runtimeFromCaller(caller)
 			if rt == nil {
 				return wasmtime.NewTrap("qjs runtime has been released")
 			}
@@ -500,7 +833,7 @@ func (r *Runtime) defineModuleProxy(tys *proxyFuncTypes, weakRuntime weak.Pointe
 			return nil
 		}
 
-		if err := r.linker.FuncNewUnchecked("env", name, ty, handler); err != nil {
+		if err := linker.FuncNewUnchecked("env", name, ty, handler); err != nil {
 			return fmt.Errorf("failed to define %s: %w", name, err)
 		}
 
@@ -511,8 +844,8 @@ func (r *Runtime) defineModuleProxy(tys *proxyFuncTypes, weakRuntime weak.Pointe
 		return err
 	}
 
-	loadModule := func(_ *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+	loadModule := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := runtimeFromCaller(caller)
 		if rt == nil {
 			return wasmtime.NewTrap("qjs runtime has been released")
 		}
@@ -527,16 +860,16 @@ func (r *Runtime) defineModuleProxy(tys *proxyFuncTypes, weakRuntime weak.Pointe
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostLoadModule", tys.loadModule, loadModule); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostLoadModule", tys.loadModule, loadModule); err != nil {
 		return fmt.Errorf("failed to define jsHostLoadModule: %w", err)
 	}
 
 	return defineFourArg("jsHostNormalizeModule", tys.normalizeModule, (*Runtime).hostNormalizeModule)
 }
 
-func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[Runtime]) error {
+func defineAOTProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
 	tierUp := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+		rt := runtimeFromCaller(caller)
 		if rt == nil {
 			vals[0] = wasmtime.ValRawI32(0)
 
@@ -554,12 +887,12 @@ func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[R
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostTierUp", tys.tierUp, tierUp); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostTierUp", tys.tierUp, tierUp); err != nil {
 		return fmt.Errorf("failed to define jsHostTierUp: %w", err)
 	}
 
 	speculate := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+		rt := runtimeFromCaller(caller)
 		if rt == nil {
 			vals[0] = wasmtime.ValRawI32(0)
 
@@ -576,12 +909,12 @@ func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[R
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostSpeculate", tys.speculate, speculate); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostSpeculate", tys.speculate, speculate); err != nil {
 		return fmt.Errorf("failed to define jsHostSpeculate: %w", err)
 	}
 
 	compileRegExp := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
-		rt := weakRuntime.Value()
+		rt := runtimeFromCaller(caller)
 		if rt == nil {
 			vals[0] = wasmtime.ValRawI32(0)
 
@@ -597,7 +930,7 @@ func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[R
 		return nil
 	}
 
-	if err := r.linker.FuncNewUnchecked("env", "jsHostCompileRegExp", tys.compileRegExp, compileRegExp); err != nil {
+	if err := linker.FuncNewUnchecked("env", "jsHostCompileRegExp", tys.compileRegExp, compileRegExp); err != nil {
 		return fmt.Errorf("failed to define jsHostCompileRegExp: %w", err)
 	}
 
@@ -624,6 +957,14 @@ func (r *Runtime) release() {
 	if r.store != nil {
 		r.store.Close()
 		r.store = nil
+	}
+
+	// Release the function slot only after r.store.Close(), so no wasm call
+	// from this instance can still observe or recycle this slot.
+	if r.funcSlot != 0 {
+		r.slotClean.Stop()
+		releaseRuntimeSlot(r.funcSlot)
+		r.funcSlot = 0
 	}
 
 	if r.linker != nil {
@@ -884,7 +1225,25 @@ func (r *Runtime) export(x export) *wasmFunc {
 		return f
 	}
 
-	f := r.lookup(x.String())
+	var f *wasmFunc
+
+	if r.meta != nil && r.meta.exports[x].found {
+		fn := r.instance.GetFunc(r.store, x.String())
+		if fn == nil {
+			panic(fmt.Errorf("WASM function %s not found", x))
+		}
+
+		em := r.meta.exports[x]
+		f = &wasmFunc{
+			fn:        fn,
+			slots:     em.slots,
+			hasResult: em.hasResult,
+			result32:  em.result32,
+		}
+	} else {
+		f = r.lookup(x.String())
+	}
+
 	r.funcs[x] = f
 
 	return f

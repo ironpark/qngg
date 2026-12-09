@@ -3,14 +3,39 @@ package qngg
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
-const wasmPageSize = 64 << 10
+const (
+	wasmPageSize = 64 << 10
+
+	// minBootSnapMemoryLimit is the minimum non-zero MemoryLimit that uses
+	// the cached default boot snapshot. Smaller limits fall back to fresh
+	// QuickJS initialization so limits too small to boot fail identically.
+	minBootSnapMemoryLimit = 1 << 20
+
+	// freshSpanChunkSize is the page granularity used to diff snapshot linear
+	// memory against a freshly instantiated wasm module's initial memory.
+	// 4 KiB aligns with both 4 KiB (x86_64/Linux/Windows) and 16 KiB (macOS
+	// arm64) OS pages, skipping clean COW and zero pages without faulting them.
+	freshSpanChunkSize = 4 << 10
+)
+
+var defaultBootSnapshot atomic.Pointer[Snapshot]
+
+// memSpan is a contiguous slice of snapshot linear memory that differs from a
+// freshly instantiated module's initial linear memory.
+type memSpan struct {
+	offset uint32
+	data   []byte // sub-slice of Snapshot.memory
+}
 
 var (
 	errSnapshotEmpty     = errors.New("snapshot is empty")
@@ -35,8 +60,10 @@ var (
 // Go bindings on each restored runtime instead.
 type Snapshot struct {
 	wasmHash             uint64
-	wasmBytes            []byte // nil when captured from the embedded qjs.wasm
-	memory               []byte // immutable copy of linear memory, less [holeLow, holeHigh)
+	wasmBytes            []byte    // nil when captured from the embedded qjs.wasm
+	memory               []byte    // immutable copy of linear memory, less [holeLow, holeHigh)
+	freshSpans           []memSpan // dirty spans vs fresh instance memory, nil if not computed
+	freshPages           uint64    // expected initial page count of a fresh instance for freshSpans
 	pages                uint64
 	holeLow, holeHigh    uint32 // the unused C stack, which memory leaves out
 	stackPointer         uint32 // __stack_pointer at capture; 0 if not exported
@@ -45,6 +72,7 @@ type Snapshot struct {
 	jsCtx                uint64 // JSContext*
 	interruptFlagAddr    uint32 // wasm address of QJSRuntime.interrupt_flag
 	interruptCounterAddr uint32 // wasm address of JSContext.interrupt_counter
+	randomStateAddr      uint32 // non-zero on cached boot snapshots: re-seed JSContext.random_state on restore
 	globalRef            uint64 // unowned JSValue of the global object
 }
 
@@ -102,6 +130,19 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 		return nil, errSnapshotPending
 	}
 
+	snap, err := r.captureRawSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	snap.populateFreshSpans(r.meta)
+
+	return snap, nil
+}
+
+// captureRawSnapshot prepares the runtime for snapshotting and copies its
+// linear memory image without computing sparse fresh-instance spans.
+func (r *Runtime) captureRawSnapshot() (*Snapshot, error) {
 	// Free queued Go-side values, then run GC and unbind all AOT slots in C
 	// before checking the proxy registry or capturing linear memory.
 	r.freeReleased()
@@ -122,7 +163,7 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 	// Between calls the whole C stack below the stack pointer is unused:
 	// leave it out, and zero it when restoring.
 	var holeLow, holeHigh, sp uint32
-	if r.stack.pointer != nil {
+	if ptr := r.stackPointer(); ptr != nil {
 		sp = r.stack.sp(r.store)
 		if sp >= r.stack.low && uint64(sp) <= uint64(len(raw)) {
 			holeLow, holeHigh = r.stack.low, sp
@@ -158,6 +199,200 @@ func (r *Runtime) Snapshot() (*Snapshot, error) {
 	}, nil
 }
 
+// canUseBootSnapshot reports whether a Runtime configured by config can be
+// initialized by restoring the process-wide default boot snapshot instead of
+// running QuickJS's full JS_NewRuntime / JS_NewContext bootstrap.
+func canUseBootSnapshot(config runtimeConfig) bool {
+	if len(config.quickJSWasm) > 0 {
+		return false
+	}
+
+	if config.memoryLimit < 0 || (config.memoryLimit > 0 && config.memoryLimit < minBootSnapMemoryLimit) {
+		return false
+	}
+
+	if config.gcThreshold < 0 {
+		return false
+	}
+
+	return true
+}
+
+// initFromBootSnapshot initializes a fresh Runtime from the cached process-wide
+// default boot snapshot, capturing and caching it on the first call.
+func (r *Runtime) initFromBootSnapshot() error {
+	if bootSnap := defaultBootSnapshot.Load(); bootSnap != nil {
+		return r.restoreSnapshot(bootSnap, true)
+	}
+
+	// Capture the module's pristine initial linear memory before QuickJS
+	// writes to it so fresh restores can skip unmodified COW and zero pages.
+	r.meta.captureFreshMem(r.instance, r.store)
+
+	// Initialize with default limits so the captured boot snapshot is reusable
+	// by every subsequent New() call regardless of this caller's limits.
+	r.initializeRuntimeWithLimits(0, uint64(defaultMaxStackSize), 0)
+
+	if bootSnap, err := r.captureBootSnapshot(); err == nil {
+		defaultBootSnapshot.CompareAndSwap(nil, bootSnap)
+	}
+
+	r.applyRuntimeLimits()
+
+	return nil
+}
+
+// captureBootSnapshot captures an immutable default boot snapshot from a
+// freshly initialized Runtime, zeroing JSContext.time_origin (so
+// performance.now() starts non-negative on every restored store) and recording
+// JSContext.random_state's address so each restored Runtime receives a fresh
+// PRNG seed.
+func (r *Runtime) captureBootSnapshot() (*Snapshot, error) {
+	// In QuickJS's wasm32 struct JSContext layout:
+	//   double   time_origin;       // interruptCounterAddr - 16
+	//   uint64_t random_state;      // interruptCounterAddr - 8
+	//   int      interrupt_counter; // interruptCounterAddr
+	icAddr := r.interruptCounterAddr
+	if icAddr < 16 || uint64(icAddr) <= r.jsCtx || uint64(icAddr)-r.jsCtx >= 1024 {
+		return nil, errors.New("unexpected JSContext interrupt counter layout")
+	}
+
+	snap, err := r.captureRawSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	timeOriginAddr := icAddr - 16
+	randomStateAddr := icAddr - 8
+
+	memSize := uint32(snap.pages * wasmPageSize)
+	if timeOriginAddr < snap.holeHigh || icAddr > memSize {
+		return nil, errors.New("JSContext state falls outside snapshot heap")
+	}
+
+	holeSize := snap.holeHigh - snap.holeLow
+	randOff := randomStateAddr - holeSize
+	timeOff := timeOriginAddr - holeSize
+
+	// Sanity check: QuickJS guarantees JSContext.random_state is non-zero.
+	if binary.LittleEndian.Uint64(snap.memory[randOff:randOff+8]) == 0 {
+		return nil, errors.New("unexpected zero JSContext.random_state")
+	}
+
+	// Reset time_origin to 0.0 so performance.now() in every restored store
+	// (whose WASI monotonic clock starts at 0) is always >= 0.
+	clear(snap.memory[timeOff : timeOff+8])
+	snap.randomStateAddr = randomStateAddr
+	snap.populateFreshSpans(r.meta)
+
+	return snap, nil
+}
+
+// populateFreshSpans computes the sparse dirty spans of snap.memory relative
+// to a freshly instantiated module's initial linear memory image.
+func (s *Snapshot) populateFreshSpans(meta *moduleMeta) {
+	if meta == nil {
+		return
+	}
+
+	fresh := meta.fresh.Load()
+	if fresh == nil || len(fresh.data) == 0 {
+		return
+	}
+
+	size := uint32(s.pages * wasmPageSize)
+	holeSize := s.holeHigh - s.holeLow
+
+	var spans []memSpan
+
+	appendRange := func(rangeStart, rangeEnd, memBase uint32) {
+		var (
+			inSpan    bool
+			spanStart uint32
+			memStart  uint32
+		)
+
+		flush := func(endMem uint32) {
+			if !inSpan {
+				return
+			}
+
+			spans = append(spans, memSpan{
+				offset: spanStart,
+				data:   s.memory[memStart:endMem],
+			})
+			inSpan = false
+		}
+
+		for off := rangeStart; off < rangeEnd; {
+			chunkEnd := min((off&^uint32(freshSpanChunkSize-1))+freshSpanChunkSize, rangeEnd)
+			chunkLen := chunkEnd - off
+			memIdx := memBase + (off - rangeStart)
+			chunk := s.memory[memIdx : memIdx+chunkLen]
+
+			if chunkMatchesFresh(chunk, off, fresh.data) {
+				flush(memIdx)
+			} else if !inSpan {
+				inSpan = true
+				spanStart = off
+				memStart = memIdx
+			}
+
+			off = chunkEnd
+		}
+
+		flush(memBase + (rangeEnd - rangeStart))
+	}
+
+	if s.holeLow > 0 {
+		appendRange(0, s.holeLow, 0)
+	}
+
+	if s.holeHigh < size {
+		appendRange(s.holeHigh, size, s.holeHigh-holeSize)
+	}
+
+	s.freshSpans = spans
+	s.freshPages = fresh.pages
+}
+
+// chunkMatchesFresh reports whether chunk at linear memory offset `off` is
+// identical to a fresh instance's initial memory (freshData for offsets below
+// len(freshData), and zeros for grown pages beyond len(freshData)).
+func chunkMatchesFresh(chunk []byte, off uint32, freshData []byte) bool {
+	freshLen := uint32(len(freshData))
+	if off >= freshLen {
+		return isAllZero(chunk)
+	}
+
+	end := off + uint32(len(chunk))
+	if end <= freshLen {
+		return bytes.Equal(chunk, freshData[off:end])
+	}
+
+	split := freshLen - off
+
+	return bytes.Equal(chunk[:split], freshData[off:]) && isAllZero(chunk[split:])
+}
+
+func isAllZero(b []byte) bool {
+	for len(b) >= 8 {
+		if binary.LittleEndian.Uint64(b) != 0 {
+			return false
+		}
+
+		b = b[8:]
+	}
+
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Restore resets the runtime in place to the JavaScript state captured in snap,
 // reusing the existing WebAssembly store and instance. This avoids creating a
 // new Wasmtime store and linker on every request while still providing full
@@ -182,7 +417,7 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 	// A runtime that stopped mid-call can only run again once its memory
 	// and stack pointer are those of the snapshot.
 	dead := r.interrupt.err != nil
-	if dead && (r.stack.pointer == nil || snap == nil || snap.stackPointer == 0) {
+	if dead && (!r.stack.valid || snap == nil || snap.stackPointer == 0) {
 		return r.interrupt.err
 	}
 
@@ -239,7 +474,7 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 // recoverable reports whether Restore can recover the runtime after an
 // interruption or a trap.
 func (r *Runtime) recoverable() bool {
-	return !r.closed && r.stack.pointer != nil
+	return !r.closed && r.stack.valid
 }
 
 // resolveWasmBytes returns the QuickJS wasm bytes and hash for config,
@@ -282,7 +517,12 @@ func resolveWasmBytes(config runtimeConfig) ([]byte, uint64, error) {
 // freshly instantiated runtime and for an existing runtime reset via Restore,
 // which may have been interrupted or trapped mid-call.
 func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
-	mem := r.instance.GetExport(r.store, "memory").Memory()
+	var mem *wasmtime.Memory
+	if !fresh && r.mem != nil && r.mem.mem != nil {
+		mem = r.mem.mem
+	} else {
+		mem = r.instance.GetExport(r.store, "memory").Memory()
+	}
 
 	curPages := mem.Size(r.store)
 	if snap.pages > curPages {
@@ -298,25 +538,10 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 		return fmt.Errorf("restored memory size %d is smaller than snapshot size %d", len(dst), size)
 	}
 
-	low, high := int(snap.holeLow), int(snap.holeHigh)
-	copy(dst[:low], snap.memory[:low])
-	copy(dst[high:size], snap.memory[low:])
+	restoreSnapshotMemory(dst, snap, curPages, size, fresh)
 
-	// Zero the unused stack, which a fresh instance has not used yet, and
-	// any extra pages grown by a previous workload, so no data leaks
-	// across Restore.
-	if !fresh {
-		clear(dst[low:high])
-	}
-
-	if len(dst) > size {
-		clear(dst[size:])
-	}
-
-	if r.stack.pointer != nil && snap.stackPointer != 0 {
-		if err := r.stack.pointer.Set(r.store, wasmtime.ValI32(int32(snap.stackPointer))); err != nil {
-			return fmt.Errorf("failed to reset the stack pointer: %w", err)
-		}
+	if err := r.resetRestoredStackPointer(snap, fresh); err != nil {
+		return err
 	}
 
 	// The memory and stack pointer are now those of a runtime between
@@ -334,15 +559,59 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 	r.interruptCounterAddr = snap.interruptCounterAddr
 	r.global = r.borrowValue(snap.globalRef)
 	r.bindInterruptFlag()
+	r.applyRuntimeLimits()
 
-	if r.config.memoryLimit > 0 || r.config.maxStackSize > 0 || r.config.gcThreshold > 0 {
-		r.call(
-			xConfigure,
-			r.qjs,
-			uint64(r.config.memoryLimit),
-			r.config.stackSizeArg(),
-			uint64(r.config.gcThreshold),
-		)
+	return nil
+}
+
+func restoreSnapshotMemory(dst []byte, snap *Snapshot, curPages uint64, size int, fresh bool) {
+	if fresh && len(snap.freshSpans) > 0 && curPages == snap.freshPages {
+		for _, span := range snap.freshSpans {
+			copy(dst[span.offset:], span.data)
+		}
+	} else {
+		low, high := int(snap.holeLow), int(snap.holeHigh)
+		copy(dst[:low], snap.memory[:low])
+		copy(dst[high:size], snap.memory[low:])
+
+		// Zero the unused stack, which a fresh instance has not used yet, and
+		// any extra pages grown by a previous workload, so no data leaks
+		// across Restore.
+		if !fresh {
+			clear(dst[low:high])
+		}
+	}
+
+	if len(dst) > size {
+		clear(dst[size:])
+	}
+
+	if snap.randomStateAddr != 0 {
+		seed := rand.Uint64() //nolint:gosec // QuickJS Math.random() is a non-cryptographic xorshift64* PRNG
+		if seed == 0 {
+			seed = 1
+		}
+
+		binary.LittleEndian.PutUint64(dst[snap.randomStateAddr:snap.randomStateAddr+8], seed)
+	}
+}
+
+func (r *Runtime) resetRestoredStackPointer(snap *Snapshot, fresh bool) error {
+	if !r.stack.valid || snap.stackPointer == 0 {
+		return nil
+	}
+
+	if fresh && snap.stackPointer == r.stack.initialSP {
+		return nil
+	}
+
+	ptr := r.stackPointer()
+	if ptr == nil {
+		return nil
+	}
+
+	if err := ptr.Set(r.store, wasmtime.ValI32(int32(snap.stackPointer))); err != nil {
+		return fmt.Errorf("failed to reset the stack pointer: %w", err)
 	}
 
 	return nil

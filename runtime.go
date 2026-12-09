@@ -36,7 +36,10 @@ type Runtime struct {
 	aotLinker  *wasmtime.Linker
 	instance   *wasmtime.Instance
 	engine     *wasmtime.Engine
+	meta       *moduleMeta
 	funcs      [numExports]*wasmFunc
+	funcSlot   uint32
+	slotClean  runtime.Cleanup
 	mem        *wasmMemory
 	filesystem *wasifs.WASI
 	scratch    scratch
@@ -104,7 +107,7 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 		return nil, err
 	}
 
-	engine, module, err := getCompiledModule(
+	engine, module, meta, err := getCompiledModule(
 		config.strictInterruption(),
 		config.disableBuildCache,
 		config.cache,
@@ -124,6 +127,7 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 	runtime = &Runtime{
 		config:    config,
 		engine:    engine,
+		meta:      meta,
 		wasmHash:  hash,
 		interrupt: &interrupter{},
 		aot:       aotState{cap: aotTableCap, gen: 1},
@@ -139,13 +143,20 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 		return nil, err
 	}
 
-	if config.snapshot != nil {
+	switch {
+	case config.snapshot != nil:
 		if err := runtime.restoreSnapshot(config.snapshot, true); err != nil {
 			runtime.release()
 
 			return nil, err
 		}
-	} else {
+	case canUseBootSnapshot(config):
+		if err := runtime.initFromBootSnapshot(); err != nil {
+			runtime.release()
+
+			return nil, err
+		}
+	default:
 		runtime.initializeRuntime()
 	}
 
@@ -608,25 +619,45 @@ func (r *Runtime) flushQJS() (err error) {
 
 // initializeRuntime sets up the runtime components after module instantiation.
 func (r *Runtime) initializeRuntime() {
-	r.mem = &wasmMemory{store: r.store, mem: r.instance.GetExport(r.store, "memory").Memory()}
-	r.scratch.base = uint32(r.malloc(scratchSize))
-
 	stackSize := r.config.stackSizeArg()
 	if stackSize == 0 {
 		stackSize = uint64(defaultMaxStackSize)
 	}
 
+	r.initializeRuntimeWithLimits(uint64(r.config.memoryLimit), stackSize, uint64(r.config.gcThreshold))
+}
+
+// initializeRuntimeWithLimits initializes QuickJS with explicit heap, stack,
+// and GC limits.
+func (r *Runtime) initializeRuntimeWithLimits(memoryLimit, stackSize, gcThreshold uint64) {
+	r.mem = &wasmMemory{store: r.store, mem: r.instance.GetExport(r.store, "memory").Memory()}
+	r.scratch.base = uint32(r.malloc(scratchSize))
+
 	r.qjs = r.call(
 		xNewQJS,
-		uint64(r.config.memoryLimit),
+		memoryLimit,
 		stackSize,
-		uint64(r.config.gcThreshold),
+		gcThreshold,
 	)
 	r.jsCtx = r.call(xGetContext, r.qjs)
 	r.interruptFlagAddr = uint32(r.call(xGetInterruptFlag, r.qjs))
 	r.interruptCounterAddr = uint32(r.call(xGetInterruptCounter, r.qjs))
 	r.global = r.borrowValue(r.call(xGetGlobalObject, r.jsCtx))
 	r.bindInterruptFlag()
+}
+
+// applyRuntimeLimits applies any configured memory, stack, or GC limits to an
+// already initialized QuickJS runtime.
+func (r *Runtime) applyRuntimeLimits() {
+	if r.config.memoryLimit > 0 || r.config.maxStackSize > 0 || r.config.gcThreshold > 0 {
+		r.call(
+			xConfigure,
+			r.qjs,
+			uint64(r.config.memoryLimit),
+			r.config.stackSizeArg(),
+			uint64(r.config.gcThreshold),
+		)
+	}
 }
 
 // bindInterruptFlag points the interrupter at QJSRuntime.interrupt_flag and
@@ -1176,8 +1207,9 @@ func (r *Runtime) registerFunction(name string, entry any, async bool) *Value {
 	defer r.drop(cname)
 
 	id := r.registry.Register(entry)
+	wireID := r.packFuncID(id)
 
-	raw := r.call(xNewGoFunction, r.jsCtx, uint64(id), uint64(cname.ptr), boolArg(async))
+	raw := r.call(xNewGoFunction, r.jsCtx, uint64(wireID), uint64(cname.ptr), boolArg(async))
 	if tagOf(raw) == tagException {
 		r.registry.Unregister(id)
 		panic(r.takeException())
