@@ -33,8 +33,8 @@ QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeSc
 | Per-runtime memory & stack limits | ✅ (Wasm isolation) | ✅ | ❌ |
 | Interrupt `for (;;) {}` via `context.Context` | ✅ | Manual `Terminate` | Manual `Interrupt` |
 | Isolated heap snapshot reset | ✅ (**~31 µs**) | ❌ | ❌ |
-| Dynamic JS speed (Octane 2.0) | **9.1×** `goja` (`aot`) | **~18×** QNGG `aot` | 1× baseline |
-| Startup latency | ~200 µs (`~31 µs` restore) | ~1.5 ms | **~2 µs** |
+| Dynamic JS speed (Octane 2.0, vs. `goja`) | `3.2×` (**`9.1×`** with `aot`) | **`~154×`** (V8 JIT) | `1×` (baseline) |
+| Startup latency | ~200 µs (`~31 µs` restore) | ~540 µs | **~2 µs** |
 
 QNGG is built for **plugin systems, multi-tenant user scripts, rule/formula engines, and untrusted code** where you want modern JS + sandboxing without shipping cgo/V8.
 
