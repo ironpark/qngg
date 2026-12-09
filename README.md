@@ -49,10 +49,10 @@ go get github.com/ironpark/qngg
 
 ```ts
 // scripts/checkout.ts
-export type Item = { sku: string; qty: number };
+export type Item = { name: string; price: number; qty: number };
 
 export function checkout(items: Item[]): number {
-	return items.reduce((sum, it) => sum + price(it.sku) * it.qty, 0);
+	return items.reduce((sum, it) => sum + it.price * it.qty, 0);
 }
 ```
 
@@ -62,7 +62,6 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -93,35 +92,17 @@ func main() {
 	}
 	defer rt.Close()
 
-	// Go functions become JS functions; Go error causes survive across JS throw/catch.
-	errUnknownSKU := errors.New("unknown SKU")
-	prices := map[string]float64{"apple": 1.25, "pear": 2}
-	if err := rt.Set("price", func(sku string) (float64, error) {
-		if p, ok := prices[sku]; ok {
-			return p, nil
-		}
-		return 0, fmt.Errorf("%w: %q", errUnknownSKU, sku)
-	}); err != nil {
-		log.Fatal(err)
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	// Import and call an ES module directly from the embedded in-memory FS.
 	total, err := rt.EvalAs[float64](ctx, `
 		import { checkout } from "./scripts/checkout.ts";
-		export default checkout([{ sku: "apple", qty: 3 }, { sku: "pear", qty: 1 }]);
+		export default checkout([
+			{ name: "apple", price: 1.25, qty: 3 },
+			{ name: "pear",  price: 2.00, qty: 1 },
+		]);
 	`, qngg.WithModule())
 	fmt.Println(total, err) // 5.75 <nil>
-
-	_, err = rt.Eval(ctx, `price("kiwi")`)
-	var jsErr *qngg.Error
-	fmt.Println(errors.As(err, &jsErr), errors.Is(err, errUnknownSKU), jsErr.Message)
-	// true true unknown SKU: "kiwi"
-
-	_, err = rt.Eval(ctx, `for (;;) {}`)
-	fmt.Println(errors.Is(err, qngg.ErrInterrupted)) // true
 }
 ```
 
