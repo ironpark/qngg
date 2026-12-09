@@ -182,6 +182,7 @@ const (
 	ctrlDispatchLoop
 	ctrlBlock
 	ctrlLoop
+	ctrlLoopBail
 	ctrlIf
 )
 
@@ -249,6 +250,13 @@ type funcCompiler struct {
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
 	batchDirectCalls map[int]resolvedBatchDirectCall
+
+	// Loop versioning & loop-wide speculative unboxing state.
+	versionedLoops   map[int]*versionedLoop
+	activeLoop       *versionedLoop
+	activeLoopKind   loopVerKind
+	emittingLoopBody []bool
+	versionedExit    []bool
 
 	// Control and epilogue locals.
 	retVal   uint32
@@ -400,6 +408,8 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 
 		fc.scanInstPrologueNeeds(ci)
 	}
+
+	fc.analyzeVersionedLoops()
 }
 
 func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
@@ -554,6 +564,8 @@ func (fc *funcCompiler) assignLocals() {
 	if len(fc.specInlines) > 0 {
 		fc.ensureInlinePool()
 	}
+
+	fc.assignLoopVerLocals()
 }
 
 func (fc *funcCompiler) emitPrologue() {
@@ -838,6 +850,14 @@ func (fc *funcCompiler) emitStructuredTree(x int) {
 		return
 	}
 
+	if fc.emittingLoopBody == nil {
+		if lp := fc.versionedLoops[x]; lp != nil {
+			fc.emitVersionedLoop(lp)
+
+			return
+		}
+	}
+
 	fc.c.loop(tVoid)
 	fc.pushFrame(ctrlLoop, x)
 
@@ -850,6 +870,11 @@ func (fc *funcCompiler) emitStructuredTree(x int) {
 func (fc *funcCompiler) emitStructuredNodeWithin(x int, ys []int) {
 	if len(ys) > 0 {
 		y := ys[0]
+		if fc.emittingLoopBody != nil && !fc.emittingLoopBody[y] {
+			fc.emitStructuredNodeWithin(x, ys[1:])
+
+			return
+		}
 
 		fc.c.block(tVoid)
 		fc.pushFrame(ctrlBlock, y)
@@ -907,19 +932,24 @@ type borrowedSource struct {
 
 // emitBlockBody emits all instructions and the outgoing transfer of block b.
 func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
+	if fc.activeLoop != nil && fc.activeLoop.specUnbox && b.id == fc.activeLoop.header {
+		fc.emitLoopHeaderSaves()
+	}
+
+	types := fc.curTypes()
 	plan := fc.analyzeBorrowedObjs(b)
 
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]
 		fc.curPC = ci.inst.PC
 		fc.curInstIdx = i
-		fc.curInTypes = fc.types.instIn[i]
-		fc.curOutTypes = fc.types.instOut[i]
+		fc.curInTypes = types.instIn[i]
+		fc.curOutTypes = types.instOut[i]
 		fc.curUnwindTypes = fc.curInTypes
 
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
-		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) {
+		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) && !fc.loopL1OpMayCallJS(ci) {
 			nextCI := &fc.cfg.insts[i+1]
 			if nextCI.inst.Op == qjsbc.OpIfFalse || nextCI.inst.Op == qjsbc.OpIfTrue {
 				fc.activeBinBorrow = plan.borrowedBin[i]
@@ -956,42 +986,57 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			continue
 		}
 
-		if src, ok := plan.borrowedObjs[i]; ok {
-			fc.hasBorrowedObj = true
-			fc.borrowedIsThis = src.isThis
-			fc.borrowedObj = src.localReg
+		fc.applyBlockBorrows(plan, i)
+
+		if fc.activeLoop == nil || !fc.emitLoopVerInst(ci) {
+			needL1Refresh := fc.emitLoopL1PreCheck(ci)
+			fc.emitInst(ci)
+
+			if needL1Refresh {
+				fc.emitLoopL1PostRefresh()
+			}
 		}
 
-		if cinfo, ok := plan.borrowedCalls[i]; ok {
-			fc.activeCallBorrow = cinfo
-		}
-
-		if uinfo, ok := plan.borrowedUnary[i]; ok {
-			fc.activeUnaryBorrow = uinfo
-		}
-
-		if binfo, ok := plan.borrowedBin[i]; ok {
-			fc.activeBinBorrow = binfo
-		}
-
-		fc.emitInst(ci)
-
-		fc.hasBorrowedObj = false
-		fc.borrowedIsThis = false
-		fc.activeCallBorrow = borrowedCallInfo{}
-		fc.activeUnaryBorrow = borrowedUnaryInfo{}
-		fc.activeBinBorrow = borrowedBinaryInfo{}
+		fc.clearBlockBorrows()
 	}
 
 	// Implicit fallthrough to b.succs[0] if not terminated.
 	if len(b.succs) == 1 {
 		last := &fc.cfg.insts[b.end-1]
 		if !isTerminatorOp(last.inst.Op) {
-			fc.curOutTypes = fc.types.instOut[b.end-1]
+			fc.curOutTypes = types.instOut[b.end-1]
 			fc.curUnwindTypes = fc.curOutTypes
 			fc.emitTransfer(b, b.succs[0], last.afterDepth, b.succs[0].entryCatches, structured)
 		}
 	}
+}
+
+func (fc *funcCompiler) applyBlockBorrows(plan blockBorrowPlan, i int) {
+	if src, ok := plan.borrowedObjs[i]; ok {
+		fc.hasBorrowedObj = true
+		fc.borrowedIsThis = src.isThis
+		fc.borrowedObj = src.localReg
+	}
+
+	if cinfo, ok := plan.borrowedCalls[i]; ok {
+		fc.activeCallBorrow = cinfo
+	}
+
+	if uinfo, ok := plan.borrowedUnary[i]; ok {
+		fc.activeUnaryBorrow = uinfo
+	}
+
+	if binfo, ok := plan.borrowedBin[i]; ok {
+		fc.activeBinBorrow = binfo
+	}
+}
+
+func (fc *funcCompiler) clearBlockBorrows() {
+	fc.hasBorrowedObj = false
+	fc.borrowedIsThis = false
+	fc.activeCallBorrow = borrowedCallInfo{}
+	fc.activeUnaryBorrow = borrowedUnaryInfo{}
+	fc.activeBinBorrow = borrowedBinaryInfo{}
 }
 
 // analyzeBorrowedObjs identifies non-captured OpGetLoc/OpGetArg/OpPushThis
@@ -1175,16 +1220,26 @@ func (fc *funcCompiler) borrowableLoad(
 	ci *cfgInst,
 ) (isArg, isThis bool, idx int, localReg uint32, ok bool) {
 	in := ci.inst
+	types := fc.curTypes()
+
 	switch in.Op {
 	case qjsbc.OpGetLoc:
 		idx = int(in.A)
+		if fc.isLoopPromotedVar(false, idx) {
+			return false, false, 0, 0, false
+		}
+
 		if _, isCap := fc.locVarRef[idx]; !isCap && fc.varRepOf(idx) == repAny {
-			if out := fc.types.instOut[instIdx]; ci.depth < len(out) && out[ci.depth] == vtAny {
+			if out := types.instOut[instIdx]; ci.depth < len(out) && out[ci.depth] == vtAny {
 				return false, false, idx, fc.varLocal[idx], true
 			}
 		}
 	case qjsbc.OpGetArg:
 		idx = int(in.A)
+		if fc.isLoopPromotedVar(true, idx) {
+			return false, false, 0, 0, false
+		}
+
 		if _, isCap := fc.argVarRef[idx]; !isCap {
 			return true, false, idx, fc.argLocal[idx], true
 		}
@@ -1356,18 +1411,19 @@ func isFusableCmpOp(op qjsbc.Op) bool {
 // emitFusedCmpBranch lowers a trailing comparison + conditional branch without
 // boxing and unboxing the intermediate boolean JSValue.
 func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpIdx int, cmpCI, brCI *cfgInst, structured bool) {
+	types := fc.curTypes()
 	fc.curPC = cmpCI.inst.PC
 	fc.curInstIdx = cmpIdx
-	fc.curInTypes = fc.types.instIn[cmpIdx]
-	fc.curOutTypes = fc.types.instOut[cmpIdx]
+	fc.curInTypes = types.instIn[cmpIdx]
+	fc.curOutTypes = types.instOut[cmpIdx]
 	fc.curUnwindTypes = fc.curInTypes
 	fc.emitCmpBoolI32(cmpCI)
 	fc.activeBinBorrow = borrowedBinaryInfo{}
 
 	fc.curPC = brCI.inst.PC
 	fc.curInstIdx = cmpIdx + 1
-	fc.curInTypes = fc.types.instIn[cmpIdx+1]
-	fc.curOutTypes = fc.types.instOut[cmpIdx+1]
+	fc.curInTypes = types.instIn[cmpIdx+1]
+	fc.curOutTypes = types.instOut[cmpIdx+1]
 	fc.curUnwindTypes = fc.curOutTypes
 
 	if brCI.inst.Op == qjsbc.OpIfFalse {
@@ -1381,13 +1437,17 @@ func (fc *funcCompiler) emitFusedCmpBranch(b *cfgBlock, cmpIdx int, cmpCI, brCI 
 // loop-backedge interrupt poll whenever target.id <= b.id and widening any
 // unboxed stack slots whose representation differs at target's entry.
 func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []catchFrame, structured bool) {
-	outTypes := fc.types.instOut[b.end-1]
+	outTypes := fc.curTypes().instOut[b.end-1]
 	if target.id <= b.id {
 		fc.curUnwindTypes = outTypes
 		fc.emitInterruptCheck(depth, catches)
 	}
 
-	fc.emitCoerceStack(outTypes[:depth], fc.types.blockEntry[target.id])
+	fc.emitCoerceStack(outTypes[:depth], fc.edgeTargetEntryTypes(target))
+
+	if fc.activeLoopNeedsExitSync(target) {
+		fc.emitLoopExitSync()
+	}
 
 	if !structured {
 		fc.c.i32Const(int32(target.id))
@@ -1400,7 +1460,7 @@ func (fc *funcCompiler) emitTransfer(b, target *cfgBlock, depth int, catches []c
 	switch {
 	case target.id <= b.id:
 		fc.c.br(fc.frameDepth(ctrlLoop, target.id))
-	case target.fwdPreds >= 2 || target.isCatchEntry:
+	case fc.isBlockTarget(target):
 		fc.c.br(fc.frameDepth(ctrlBlock, target.id))
 	default:
 		fc.emitStructuredTree(target.id)
@@ -1426,11 +1486,12 @@ func (fc *funcCompiler) emitCondBranch(b *cfgBlock, ci *cfgInst, structured bool
 func (fc *funcCompiler) emitBranchOnI32(b *cfgBlock, ci *cfgInst, structured bool) {
 	taken := b.succs[0]
 	fall := b.succs[1]
-	outTypes := fc.types.instOut[b.end-1]
+	outTypes := fc.curTypes().instOut[b.end-1]
 
 	// Check if taken is a bare br with no backedge interrupt check or stack coercion.
-	if structured && taken.id > b.id && (taken.fwdPreds >= 2 || taken.isCatchEntry) &&
-		!needsStackCoercion(outTypes[:ci.afterDepth], fc.types.blockEntry[taken.id]) {
+	if structured && taken.id > b.id && fc.isBlockTarget(taken) &&
+		!fc.activeLoopNeedsExitSync(taken) &&
+		!needsStackCoercion(outTypes[:ci.afterDepth], fc.edgeTargetEntryTypes(taken)) {
 		fc.c.brIf(fc.frameDepth(ctrlBlock, taken.id))
 		fc.emitTransfer(b, fall, ci.afterDepth, ci.catches, structured)
 

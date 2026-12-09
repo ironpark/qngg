@@ -29,6 +29,10 @@ func (a *ABI) hasContiguousTypedArrays() bool {
 // emitGetArrayEl lowers OpGetArrayEl (keepObj == false) and OpGetArrayEl2
 // (keepObj == true).
 func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
+	if fc.emitLoopVerGetArrayEl(ci, keepObj) {
+		return
+	}
+
 	objIdx := ci.depth - 2
 	keyIdx := ci.depth - 1
 	keyT := fc.inType(keyIdx)
@@ -241,6 +245,10 @@ func (fc *funcCompiler) emitGetArrayElSlow(ci *cfgInst, keepObj bool) {
 // JS_CLASS_ARRAY overwrites and internal Wasm helpers for fast-array append and
 // TypedArray stores.
 func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
+	if fc.emitLoopVerPutArrayEl(ci) {
+		return
+	}
+
 	objIdx := ci.depth - 3
 	keyIdx := ci.depth - 2
 	valIdx := ci.depth - 1
@@ -391,6 +399,10 @@ func (fc *funcCompiler) emitPutArrayElSlow(ci *cfgInst) {
 // JS_CLASS_ARRAY (fast_array == 1), where p->prop[0].u.value is always the own
 // non-configurable length (int32 or float64, never refcounted).
 func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
+	if fc.emitLoopVerGetLength(ci) {
+		return
+	}
+
 	stackObjSlot := fc.stackSlot[ci.depth-1]
 	borrowed := fc.hasBorrowedObj
 

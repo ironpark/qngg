@@ -89,6 +89,10 @@ func (fc *funcCompiler) emitGetField(ci *cfgInst, keepObj bool, forcedAtom uint3
 		}
 	}
 
+	if !keepObj && forcedAtom == 0 && fc.emitLoopVerGetField(ci) {
+		return
+	}
+
 	if fc.icFastEnabled(ci) {
 		fc.emitGetFieldIC(ci, keepObj, forcedAtom)
 

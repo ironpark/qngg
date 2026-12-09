@@ -1,0 +1,752 @@
+package baseline
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecFeedback) *funcCompiler {
+	t.Helper()
+
+	rt, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	bc, err := rt.Compile("loopver_test.js", src)
+	require.NoError(t, err)
+
+	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	require.NoError(t, err)
+
+	for preIdx, fn := range file.Funcs() {
+		if funcDebugName(file, fn, preIdx) != funcName {
+			continue
+		}
+
+		cfg, err := buildCFG(fn)
+		require.NoError(t, err)
+
+		fc := &funcCompiler{
+			mod:       &wasmModule{},
+			cfg:       cfg,
+			fn:        cfg.fn,
+			abi:       ptrABI(DefaultABI()),
+			opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
+			c:         &wasmCode{},
+			argVarRef: make(map[int]int),
+			locVarRef: make(map[int]int),
+			spec:      spec,
+		}
+		fc.analyzePrologueNeeds()
+
+		return fc
+	}
+
+	t.Fatalf("function %q not found in compiled script", funcName)
+
+	return nil
+}
+
+func ptrABI(a ABI) *ABI { return &a }
+
+func TestLoopVersioningAnalysis_DenseAndTypedArrayAndObj(t *testing.T) {
+	t.Parallel()
+
+	src := `
+function sumArr(a) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) {
+		s += a[i];
+	}
+	return s;
+}
+
+function linSolveLike(x, x0, a, invC, width) {
+	let lastX = x[0];
+	let cur = 1, last = 0, next = 2;
+	for (let i = 1; i <= width; i++) {
+		lastX = x[cur] = (x0[cur] + a * (lastX + x[++cur] + x[++last] + x[++next])) * invC;
+	}
+	return lastX;
+}
+
+function am3Like(i, x, w, j, c, n) {
+	var this_array = this.array;
+	var w_array = w.array;
+	var xl = x & 0x3fff, xh = x >> 14;
+	while (--n >= 0) {
+		var l = this_array[i] & 0x3fff;
+		var h = this_array[i++] >> 14;
+		var m = xh * l + h * xl;
+		l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+		c = (l >> 28) + (m >> 14) + xh * h;
+		w_array[j++] = l & 0xfffffff;
+	}
+	return c;
+}
+
+function withCall(a) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) {
+		s += Math.abs(a[i]);
+	}
+	return s;
+}
+
+function objPropLoop(obj, n) {
+	let s = 0;
+	for (let i = 0; i < n; i++) {
+		s += obj.x + obj.y;
+	}
+	return s;
+}
+`
+
+	fcSum := compileJSFuncForLoopVerTest(t, src, "sumArr", nil)
+	require.Len(t, fcSum.versionedLoops, 1)
+	for _, lp := range fcSum.versionedLoops {
+		assert.True(t, lp.specUnbox, "sumArr loop should use speculative unboxing")
+		assert.True(t, lp.wantTAVersion, "sumArr loop should emit TypedArray fast version")
+		assert.Len(t, lp.arrays, 1)
+		assert.True(t, lp.arrays[0].hasGet)
+		assert.True(t, lp.arrays[0].hasLen)
+	}
+
+	fcLin := compileJSFuncForLoopVerTest(t, src, "linSolveLike", nil)
+	require.Len(t, fcLin.versionedLoops, 1)
+	for _, lp := range fcLin.versionedLoops {
+		assert.True(t, lp.specUnbox, "linSolveLike loop should use speculative unboxing")
+		assert.Len(t, lp.arrays, 2)
+	}
+
+	fcAm3 := compileJSFuncForLoopVerTest(t, src, "am3Like", nil)
+	require.Len(t, fcAm3.versionedLoops, 1)
+	for _, lp := range fcAm3.versionedLoops {
+		assert.True(t, lp.specUnbox, "am3Like loop should use speculative unboxing")
+		assert.Len(t, lp.arrays, 2)
+		assert.Len(t, lp.promotedArgMap, 4, "i, j, c, n should be promoted to unboxed f64")
+	}
+
+	fcCall := compileJSFuncForLoopVerTest(t, src, "withCall", nil)
+	assert.Empty(t, fcCall.versionedLoops, "loop with call must not be versioned")
+
+	// Tier 1 hoisted object property loop.
+	fcObj := compileJSFuncForLoopVerTest(t, src, "objPropLoop", nil)
+	require.Len(t, fcObj.versionedLoops, 1)
+	for _, lp := range fcObj.versionedLoops {
+		assert.Len(t, lp.objs, 1)
+		assert.Len(t, lp.objs[0].sites, 2, "obj.x and obj.y should share one hoistedObj guard")
+	}
+
+	// Tier 1.5 hoisted monomorphic object property loop with ValHint -> specUnbox!
+	fb := &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: 77, SlotOffset: 0, ValHint: ValHintInt},
+			1: {ShapeID: 77, SlotOffset: 8, ValHint: ValHintFloat64},
+		},
+	}
+	fcObjSpec := compileJSFuncForLoopVerTest(t, src, "objPropLoop", fb)
+	require.Len(t, fcObjSpec.versionedLoops, 1)
+	for _, lp := range fcObjSpec.versionedLoops {
+		assert.True(t, lp.specUnbox, "Tier 1.5 monomorphic numeric objPropLoop should use specUnbox")
+		require.Len(t, lp.objs, 1)
+		assert.Equal(t, uint32(77), lp.objs[0].shapeID)
+	}
+}
+
+func TestLoopVersioningOctaneInspection(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"navier-stokes.js", "crypto.js"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "benchmarks", "octane", name))
+		if err != nil {
+			t.Skipf("octane file %s not found: %v", name, err)
+		}
+
+		rt, err := qngg.New(qngg.Config{})
+		require.NoError(t, err)
+
+		bc, err := rt.Compile(name, string(data))
+		require.NoError(t, err)
+		require.NoError(t, rt.Close())
+
+		file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+		require.NoError(t, err)
+
+		versionedCount := 0
+		specUnboxCount := 0
+
+		for preIdx, fn := range file.Funcs() {
+			if reason, _ := unsupportedReason(fn); reason != "" {
+				continue
+			}
+
+			cfg, err := buildCFG(fn)
+			if err != nil {
+				continue
+			}
+
+			fc := &funcCompiler{
+				mod:       &wasmModule{},
+				cfg:       cfg,
+				fn:        cfg.fn,
+				abi:       ptrABI(DefaultABI()),
+				opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
+				c:         &wasmCode{},
+				argVarRef: make(map[int]int),
+				locVarRef: make(map[int]int),
+			}
+			fc.analyzePrologueNeeds()
+
+			for _, lp := range fc.versionedLoops {
+				versionedCount++
+				if lp.specUnbox {
+					specUnboxCount++
+				}
+
+				t.Logf("%s func=%s header=%d specUnbox=%v arrays=%d objs=%d numSrc=%d promoted=%d",
+					name, funcDebugName(file, fn, preIdx), lp.header, lp.specUnbox,
+					len(lp.arrays), len(lp.objs), len(lp.numSources), len(lp.promoted))
+			}
+		}
+
+		assert.Greater(t, versionedCount, 0, "%s should have versioned loops", name)
+		assert.Greater(t, specUnboxCount, 0, "%s should have specUnbox loops", name)
+	}
+}
+
+func TestLoopVersioningParityAndBailouts(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "dense_array_numeric_and_midloop_string_bailout",
+			body: `
+				function sum(a) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) s += a[i];
+					return s;
+				}
+				const nums = [1, 2.5, 3, 4.5, -2, 0];
+				const mixed = [1, 2, "oops", 4, 5];
+				const withObj = [10, 20, { valueOf() { return 7; } }, 3];
+				const withUndef = [1, undefined, 2];
+				return JSON.stringify([sum(nums), sum(mixed), sum(withObj), String(sum(withUndef)), sum([])]);
+			`,
+		},
+		{
+			name: "dense_array_midloop_oob_and_rollback_no_double_inc",
+			body: `
+				function step(x, x0, n) {
+					let cur = 0;
+					let acc = 1;
+					for (let i = 0; i < n; i++) {
+						acc = x[cur] = x0[cur] + x[++cur] + acc;
+					}
+					return [acc, cur, x[0], x[1], x[2], x[3], x.length];
+				}
+				// Normal in-bounds run.
+				const a1 = [1, 2, 3, 4, 5];
+				const b1 = [10, 20, 30, 40, 50];
+				const r1 = step(a1, b1, 4);
+				// Mid-loop OOB at i=2: cur must not double-increment on bailout!
+				const a2 = [1, 2, 3];
+				const b2 = [10, 20, 30];
+				const r2 = step(a2, b2, 3);
+				// Mid-loop string element at b3[2]: must rollback ++cur cleanly!
+				const a3 = [1, 2, 3, 4];
+				const b3 = [10, 20, "hi", 40];
+				const r3 = step(a3, b3, 3);
+				return JSON.stringify([r1, r2, r3]);
+			`,
+		},
+		{
+			name: "dense_array_aliasing_same_array",
+			body: `
+				function prefix(a, b) {
+					for (let i = 1; i < a.length; i++) {
+						a[i] = a[i] + b[i - 1];
+					}
+					return a;
+				}
+				const arr = [1, 2, 3, 4, 5];
+				prefix(arr, arr);
+				return JSON.stringify(arr);
+			`,
+		},
+		{
+			name: "dense_array_overwrite_rc_elements_no_leak",
+			body: `
+				function overwriteWithNums(a) {
+					for (let i = 0; i < a.length; i++) {
+						a[i] = i * 2.5;
+					}
+					return a[a.length - 1];
+				}
+				const a = [];
+				for (let i = 0; i < 64; i++) a.push({ s: "str_" + i, n: i });
+				const last = overwriteWithNums(a);
+				return JSON.stringify([last, a[0], a[63]]);
+			`,
+		},
+		{
+			name: "all_typed_arrays_read_write_length_and_edge_cases",
+			body: `
+				function sumTA(a) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) s += a[i];
+					return s;
+				}
+				function scaleTA(a, k) {
+					for (let i = 0; i < a.length; i++) a[i] = a[i] * k + 1;
+					return sumTA(a);
+				}
+				const f64 = new Float64Array([1.5, -2.5, 3.25, 4.75]);
+				const f32 = new Float32Array([1.5, 2.5, -3.5, 4.5]);
+				const i32 = new Int32Array([-100, 0, 50, 100000]);
+				const u32 = new Uint32Array([0, 1, 0x80000000, 0xffffffff]);
+				const i16 = new Int16Array([-32000, -1, 0, 32000]);
+				const u16 = new Uint16Array([0, 100, 65535]);
+				const i8  = new Int8Array([-128, -1, 0, 127]);
+				const u8  = new Uint8Array([0, 128, 255]);
+				const u8c = new Uint8ClampedArray([0, 128, 255]);
+				const out = [
+					scaleTA(f64, 2.0),
+					scaleTA(f32, 0.5),
+					scaleTA(i32, 3),
+					sumTA(u32),
+					scaleTA(i16, 2),
+					scaleTA(u16, 2),
+					scaleTA(i8, 2),
+					scaleTA(u8, 2),
+					scaleTA(u8c, 2),
+				];
+				// Test Uint8ClampedArray fractional round-to-even bailout parity.
+				const cl = new Uint8ClampedArray([0, 0, 0, 0]);
+				const vals = [0.5, 1.5, 2.5, 255.9];
+				function copyTo(dst, src) {
+					for (let i = 0; i < dst.length; i++) dst[i] = src[i];
+				}
+				copyTo(cl, vals);
+				out.push(Array.from(cl));
+				return JSON.stringify(out);
+			`,
+		},
+		{
+			name: "level1_multi_write_and_getter_mutation_soundness",
+			body: `
+				function twoWrites(a, b, n) {
+					for (let i = 0; i < n; i++) {
+						a[i] = a[i] + 1;
+						b[i] = b[i] + 2;
+					}
+					return [a.length, b.length, a[n - 1], b[n - 1]];
+				}
+				const a = [1, 2, 3, 4];
+				const b = [10, 20, 30, 40];
+				const r1 = twoWrites(a, b, 4);
+				// Adversarial prototype getter on out-of-bounds index mutates a!
+				Object.defineProperty(Array.prototype, 4, {
+					configurable: true,
+					get() { a.length = 1; return 99; }
+				});
+				let r2;
+				try {
+					r2 = twoWrites(a, b, 6);
+				} finally {
+					delete Array.prototype[4];
+				}
+				return JSON.stringify([r1, r2]);
+			`,
+		},
+		{
+			name: "hoisted_object_properties_and_shape_transition",
+			body: `
+				function accObj(o, n) {
+					let s = 0;
+					for (let i = 0; i < n; i++) {
+						s += o.x + o.y;
+					}
+					return s;
+				}
+				const o1 = { x: 3, y: 4 };
+				const o2 = { y: 10, x: 20 }; // different shape!
+				const o3 = { x: "a", y: "b" }; // non-numeric!
+				const r1 = accObj(o1, 10);
+				const r2 = accObj(o1, 10); // IC warmed -> hits hoisted fast path
+				const r3 = accObj(o2, 5);  // shape mismatch -> fallback
+				const r4 = accObj(o3, 3);  // string concat -> fallback
+				return JSON.stringify([r1, r2, r3, r4]);
+			`,
+		},
+		{
+			name: "loop_exit_break_return_and_zero_iterations",
+			body: `
+				function findBreak(a, limit) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) {
+						s += a[i];
+						if (s > limit) break;
+					}
+					return s;
+				}
+				function earlyReturn(a, target) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) {
+						s += a[i];
+						if (a[i] === target) return s;
+					}
+					return -1;
+				}
+				function zeroIter(a) {
+					let z;
+					for (let i = 0; i < 0; i++) {
+						z = a[i];
+					}
+					return String(z);
+				}
+				return JSON.stringify([
+					findBreak([1, 2, 3, 4, 5], 5),
+					findBreak([1, 2, 3], 100),
+					earlyReturn([10, 20, 30, 40], 30),
+					earlyReturn([10, 20, 30], 99),
+					zeroIter([1, 2, 3]),
+				]);
+			`,
+		},
+		{
+			name: "closure_varref_hoisting_and_outer_update",
+			body: `
+				function makeRunner() {
+					var width = 10;
+					var scale = 2.5;
+					function run(a) {
+						let s = 0;
+						for (let i = 0; i < width; i++) {
+							s += a[i] * scale;
+						}
+						return s;
+					}
+					return {
+						run,
+						setWidth(w) { width = w; },
+						setScale(k) { scale = k; },
+					};
+				}
+				const runner = makeRunner();
+				const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+				const r1 = runner.run(a);
+				runner.setWidth(5);
+				runner.setScale(10);
+				const r2 = runner.run(a);
+				runner.setScale("x"); // non-numeric -> pre-loop guard fails cleanly
+				const r3 = runner.run(a);
+				return JSON.stringify([r1, r2, String(r3)]);
+			`,
+		},
+		{
+			name: "am3_mutated_args_dense_and_sparse",
+			body: `
+				function am3(i, x, w, j, c, n) {
+					var this_array = this.array;
+					var w_array = w.array;
+					var xl = x & 0x3fff, xh = x >> 14;
+					while (--n >= 0) {
+						var l = this_array[i] & 0x3fff;
+						var h = this_array[i++] >> 14;
+						var m = xh * l + h * xl;
+						l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+						c = (l >> 28) + (m >> 14) + xh * h;
+						w_array[j++] = l & 0xfffffff;
+					}
+					return c;
+				}
+				const a = { array: [123456, 789012, 345678, 901234] };
+				const wDense = { array: [1, 2, 3, 4, 5, 6] };
+				const c1 = am3.call(a, 0, 99991, wDense, 1, 7, 4);
+				const wSparse = { array: [] };
+				for (let k = 5; k >= 0; k--) wSparse.array[k] = k + 1;
+				const c2 = am3.call(a, 0, 99991, wSparse, 1, 7, 4);
+				return JSON.stringify([c1, wDense.array, c2, wSparse.array]);
+			`,
+		},
+		{
+			name: "compound_assign_dup2_array_elements",
+			body: `
+				function addFields(x, s, dt, n) {
+					for (let i = 0; i < n; i++) x[i] += dt * s[i];
+					return x;
+				}
+				const x = [1.5, 2.5, 3.5, 4.5];
+				const s = [10, 20, 30, 40];
+				const f = new Float64Array([1.5, 2.5, 3.5, 4.5]);
+				const sf = new Float64Array([10, 20, 30, 40]);
+				addFields(x, s, 0.1, 4);
+				addFields(f, sf, 0.1, 4);
+				return JSON.stringify([x, Array.from(f)]);
+			`,
+		},
+		{
+			name: "i32_counter_overflow_and_underflow_bailout",
+			body: `
+				function incOverflow(a, start) {
+					let cur = start | 0;
+					let s = 0;
+					for (let i = 0; i < 3; i++) {
+						s += a[0];
+						++cur;
+					}
+					return [s, cur];
+				}
+				function decUnderflow(a, start) {
+					let cur = start | 0;
+					let s = 0;
+					for (let i = 0; i < 3; i++) {
+						s += a[0];
+						--cur;
+					}
+					return [s, cur];
+				}
+				const a = [10, 20];
+				return JSON.stringify([
+					incOverflow(a, 0x7ffffffe),
+					decUnderflow(a, -0x7fffffff),
+				]);
+			`,
+		},
+		{
+			name: "bigint64_typed_array_and_frozen_sealed_fallback",
+			body: `
+				function sumAny(a) {
+					let s = 0;
+					for (let i = 0; i < a.length; i++) s += Number(a[i]);
+					return s;
+				}
+				function writeAny(a) {
+					for (let i = 0; i < a.length; i++) a[i] = i + 1;
+					return a[0];
+				}
+				const bi = new BigInt64Array([1n, 2n, 3n, 4n]);
+				const fr = Object.freeze([10, 20, 30]);
+				let frErr = "";
+				try { writeAny(fr); } catch (e) { frErr = e.name; }
+				const sl = Object.seal([10, 20, 30]);
+				const slRes = writeAny(sl);
+				return JSON.stringify([sumAny(bi), fr[0], frErr, slRes, sl[2]]);
+			`,
+		},
+		{
+			name: "sequential_and_nested_loops_and_non_strict_this",
+			body: `
+				function sequential(a) {
+					let s1 = 0, s2 = 0, s3 = 0;
+					for (let i = 0; i < a.length; i++) s1 += a[i];
+					for (let i = 0; i < a.length; i++) s2 += a[i] * 2;
+					for (let i = 0; i < a.length; i++) s3 += a[i] * 3;
+					return s1 + s2 + s3;
+				}
+				function nested(a, rows, cols) {
+					let total = 0;
+					for (let r = 0; r < rows; r++) {
+						let base = r * cols;
+						for (let c = 0; c < cols; c++) {
+							total += a[base + c];
+						}
+					}
+					return total;
+				}
+				function sumThis(n) {
+					let s = 0;
+					for (let i = 0; i < n; i++) s += this[i];
+					return s;
+				}
+				const arr = [1, 2, 3, 4, 5, 6];
+				return JSON.stringify([
+					sequential(arr),
+					nested(arr, 2, 3),
+					sumThis.call(arr, 6),
+					String(sumThis.call("123", 3)),
+				]);
+			`,
+		},
+		{
+			name: "topropkey2_null_receiver_and_float_key_bailout",
+			body: `
+				function bump(a, k) {
+					for (let i = 0; i < 2; i++) a[k] += 1;
+					return a[k];
+				}
+				const a = [10, 20];
+				const r1 = bump(a, 1);
+				let errName = "";
+				try { bump(null, 0); } catch (e) { errName = e.name; }
+				const o = { "1.5": 5 };
+				const r2 = bump(o, 1.5);
+				return JSON.stringify([r1, errName, r2]);
+			`,
+		},
+		{
+			name: "borrowed_slot_bailout_after_rc_temp_no_double_free",
+			body: `
+				function copyWithBail(dst, src, n) {
+					let tmp = "heap_str_" + n + "_" + (n * 7);
+					let tmp2 = "another_" + tmp;
+					for (let i = 0; i < n; i++) {
+						dst[i] = src[i];
+					}
+					return tmp + ":" + tmp2.length + ":" + dst[n - 1];
+				}
+				const out = [];
+				for (let k = 0; k < 10; k++) {
+					const dst = [0, 0, 0, 0];
+					const src = [1, 2, "bail_" + k, 4];
+					out.push(copyWithBail(dst, src, 4));
+					const dst2 = [0, 0, 0, 0];
+					const src2 = [1, 2];
+					out.push(copyWithBail(dst2, src2, 4));
+				}
+				return JSON.stringify(out);
+			`,
+		},
+		{
+			name: "level1_global_getter_and_valueof_shrink_and_detach",
+			body: `
+				// Repro 2a: global getter shrinks array mid-loop.
+				let arrG = [10, 20, 30, 40];
+				Object.defineProperty(globalThis, '__lv_g__', {
+					configurable: true,
+					get() { arrG.length = 0; return 1; }
+				});
+				function readWithGlobalGetter(a) {
+					let s = 0;
+					for (let i = 0; i < 4; i++) {
+						let t = __lv_g__;
+						s += (a[i] || 0) + t;
+					}
+					return s;
+				}
+				let rGlobal;
+				try {
+					rGlobal = readWithGlobalGetter(arrG);
+				} finally {
+					delete globalThis.__lv_g__;
+				}
+
+				// Repro 2b: Level 1 multi-write loop where valueOf shrinks dense array mid-loop.
+				function twoWritesValueOf(a, b, n) {
+					for (let i = 0; i < n; i++) {
+						a[i] = a[i] + 1;
+						b[i] = b[i] + 2;
+					}
+					return [a.length, b.length, a[0], b[0], a[2], b[2]];
+				}
+				const va = [1, { valueOf() { va.length = 0; vb.length = 0; return 5; } }, 3, 4];
+				const vb = [10, 20, 30, 40];
+				const rValOf = twoWritesValueOf(va, vb, 4);
+
+				// Repro 2c: Level 1 valueOf detaches TypedArray buffer via transfer() mid-loop.
+				let rDetach = "no-transfer";
+				if (typeof ArrayBuffer.prototype.transfer === "function") {
+					const ab = new ArrayBuffer(32);
+					const ta = new Float64Array(ab);
+					ta[0] = 1; ta[1] = 2; ta[2] = 3; ta[3] = 4;
+					const bomb = { valueOf() { ab.transfer(); return 10; } };
+					function writeWithDetach(t, x) {
+						for (let i = 0; i < 4; i++) {
+							t[i] = t[i] + (i === 1 ? x : 1);
+							t[i] = t[i] + 1;
+						}
+						return [t.length, t[0], t[2]];
+					}
+					rDetach = writeWithDetach(ta, bomb);
+				}
+
+				return JSON.stringify([rGlobal, rValOf, rDetach]);
+			`,
+		},
+		{
+			name: "invvarref_typedarray_reassigned_to_obj_or_other_ta_midloop",
+			body: `
+				function makeReassignTest(targetVal) {
+					var ta = new Float64Array([1.5, 2.5, 3.5, 4.5]);
+					var bomb = { valueOf() { ta = targetVal; return 10; } };
+					function run(x) {
+						for (let i = 0; i < 4; i++) {
+							ta[i] = ta[i] + (i === 1 ? x : 1);
+							ta[i] = ta[i] + 1;
+						}
+						return [ta[0], ta[1], ta[2], ta[3]];
+					}
+					return run(bomb);
+				}
+				const rObj = makeReassignTest({ 0: 100, 1: 200, 2: 300, 3: 400 });
+				const rI32 = makeReassignTest(new Int32Array([7, 8, 9, 10]));
+				return JSON.stringify([rObj, rI32]);
+			`,
+		},
+		{
+			name: "tdz_dead_out_put_loc_check_preserves_reference_error",
+			body: `
+				function tdzLoop(a) {
+					for (let i = 0; i < a.length; i++) {
+						x = a[i];
+					}
+					let x = 1;
+					return x;
+				}
+				let errName = "";
+				try {
+					tdzLoop([1, 2, 3]);
+				} catch (e) {
+					errName = e.name;
+				}
+				return errName;
+			`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertArrayFastPathParity(t, tc.name, tc.body)
+		})
+	}
+}
+
+func TestLoopVersioningSpeculativeObjectParity(t *testing.T) {
+	t.Parallel()
+
+	rt, err := qngg.New(qngg.Config{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	src := `(function run() {
+		function sumObj(o, n) {
+			let s = 0;
+			for (let i = 0; i < n; i++) s += o.x + o.y;
+			return s;
+		}
+		const a = { x: 3, y: 4.5 };
+		let total = 0;
+		for (let k = 0; k < 50; k++) total += sumObj(a, 100);
+		return total;
+	})`
+
+	ctx := context.Background()
+	fnVal, err := rt.Eval(ctx, "spec_obj.js", src)
+	require.NoError(t, err)
+	defer fnVal.Free()
+
+	res, err := fnVal.Call(ctx, nil)
+	require.NoError(t, err)
+	defer res.Free()
+
+	assert.Equal(t, "37500", res.String())
+}
