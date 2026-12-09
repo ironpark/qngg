@@ -28,26 +28,26 @@ func requireJSError(t *testing.T, rt *Runtime, err error, name string) {
 }
 
 func TestStackOverflow(t *testing.T) {
-	configs := map[string]Config{
-		"Default":       {},
-		"Strict":        {StrictInterruption: true},
-		"Small":         {MaxStackSize: 32 << 10},
-		"HugeIsClamped": {MaxStackSize: 64 << 20},
-		"Negative":      {MaxStackSize: -1},
+	configs := map[string][]Option{
+		"Default":       nil,
+		"Strict":        {WithInterruption(InterruptStrict)},
+		"Small":         {WithMaxStackSize(32 << 10)},
+		"HugeIsClamped": {WithMaxStackSize(64 << 20)},
+		"Negative":      {WithMaxStackSize(-1)},
 	}
 
-	for name, config := range configs {
+	for name, opts := range configs {
 		t.Run(name, func(t *testing.T) {
-			rt := must(New(config))
+			rt := must(New(opts...))
 			defer rt.Close()
 
-			_, err := rt.Eval(context.Background(), "test.js", deepRecursion)
+			_, err := rt.Eval(context.Background(), deepRecursion, WithFilename("test.js"))
 			requireJSError(t, rt, err, "RangeError")
 		})
 	}
 
 	t.Run("DefaultDepth", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
 		// A plain JavaScript call uses about 340 bytes of the C stack.
@@ -57,7 +57,7 @@ func TestStackOverflow(t *testing.T) {
 	})
 
 	t.Run("RepeatedOverflowsCaughtInJS", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
 		assert.Equal(t, int32(500), evalInt(t, rt, `
@@ -70,15 +70,16 @@ func TestStackOverflow(t *testing.T) {
 	})
 
 	t.Run("ThroughGoFunctions", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
 		require.NoError(t, rt.SetFunc("viaGo", func(c *FunctionCall) (*Value, error) {
 			return rt.Global().Invoke(c.Context(), "f", c.Arg(0))
 		}))
 
-		_, err := rt.Eval(context.Background(), "test.js",
-			"function f(n){ return n === 0 ? 0 : 1 + viaGo(n - 1); } f(100000)")
+		_, err := rt.Eval(context.Background(),
+			"function f(n){ return n === 0 ? 0 : 1 + viaGo(n - 1); } f(100000)", WithFilename("test.js"),
+		)
 		requireJSError(t, rt, err, "")
 	})
 
@@ -92,11 +93,16 @@ func TestStackOverflow(t *testing.T) {
 	for name, code := range nested {
 		for _, strict := range []bool{false, true} {
 			t.Run("Nested"+name, func(t *testing.T) {
-				rt := must(New(Config{StrictInterruption: strict}))
+				mode := InterruptDefault
+				if strict {
+					mode = InterruptStrict
+				}
+
+				rt := must(New(WithInterruption(mode)))
 				defer rt.Close()
 
 				// The parser reports some overflows as a SyntaxError.
-				_, err := rt.Eval(context.Background(), "test.js", code)
+				_, err := rt.Eval(context.Background(), code, WithFilename("test.js"))
 				requireJSError(t, rt, err, "")
 			})
 		}
@@ -109,48 +115,48 @@ func TestNativeStackTrap(t *testing.T) {
 	const deepJSON = "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))"
 
 	t.Run("Runtime", func(t *testing.T) {
-		rt := must(New(Config{MaxStackSize: 64 << 20}))
+		rt := must(New(WithMaxStackSize(64 << 20)))
 
-		_, err := rt.Eval(context.Background(), "test.js", deepJSON)
+		_, err := rt.Eval(context.Background(), deepJSON, WithFilename("test.js"))
 		require.ErrorIs(t, err, ErrWasmTrap)
 
-		_, err = rt.Eval(context.Background(), "test.js", "1")
+		_, err = rt.Eval(context.Background(), "1", WithFilename("test.js"))
 		require.ErrorIs(t, err, ErrWasmTrap, "a trapped runtime stays unusable")
 		require.ErrorIs(t, rt.Restore(&Snapshot{}), ErrWasmTrap)
 		require.NoError(t, rt.Close())
 	})
 
 	t.Run("Pool", func(t *testing.T) {
-		pool := must(NewPool(1, Config{MaxStackSize: 64 << 20}, nil))
+		pool := must(NewPool(1, WithRuntimeOptions(WithMaxStackSize(64<<20))))
 		defer pool.Close()
 
 		err := pool.Do(context.Background(), func(ctx context.Context, rt *Runtime) error {
-			_, err := rt.Eval(ctx, "test.js", deepJSON)
+			_, err := rt.Eval(ctx, deepJSON, WithFilename("test.js"))
 
 			return err
 		})
 		require.ErrorIs(t, err, ErrWasmTrap)
 
 		n, err := pool.DoAs(context.Background(), func(ctx context.Context, rt *Runtime) (int32, error) {
-			return rt.EvalAs[int32](ctx, "test.js", "1 + 1")
+			return rt.EvalAs[int32](ctx, "1 + 1", WithFilename("test.js"))
 		})
 		require.NoError(t, err, "the pool replaces the trapped runtime")
 		assert.Equal(t, int32(2), n)
 	})
 
 	t.Run("NestedCall", func(t *testing.T) {
-		rt := must(New(Config{MaxStackSize: 64 << 20}))
+		rt := must(New(WithMaxStackSize(64 << 20)))
 		defer rt.Close()
 
 		var inner error
 		require.NoError(t, rt.SetFunc("parseInGo", func(c *FunctionCall) (*Value, error) {
-			v, err := rt.Eval(c.Context(), "inner.js", deepJSON)
+			v, err := rt.Eval(c.Context(), deepJSON, WithFilename("inner.js"))
 			inner = err
 
 			return v, nil // even if Go ignores the error, the outer call fails
 		}))
 
-		_, err := rt.Eval(context.Background(), "test.js", "parseInGo(); 1")
+		_, err := rt.Eval(context.Background(), "parseInGo(); 1", WithFilename("test.js"))
 		require.ErrorIs(t, inner, ErrWasmTrap)
 		require.ErrorIs(t, err, ErrWasmTrap)
 		assert.False(t, errors.Is(err, ErrInterrupted))

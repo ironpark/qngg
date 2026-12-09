@@ -15,7 +15,7 @@ import (
 func taRuntime(t *testing.T) *Runtime {
 	t.Helper()
 
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
@@ -26,7 +26,7 @@ func taRuntime(t *testing.T) *Runtime {
 func taEval(t *testing.T, rt *Runtime, code string) *Value {
 	t.Helper()
 
-	v, err := rt.Eval(context.Background(), "typedarray_test.js", code)
+	v, err := rt.Eval(context.Background(), code, WithFilename("typedarray_test.js"))
 	require.NoError(t, err)
 	t.Cleanup(v.Free)
 
@@ -37,7 +37,7 @@ func taEval(t *testing.T, rt *Runtime, code string) *Value {
 func taEvalAs[T any](t *testing.T, rt *Runtime, code string) T {
 	t.Helper()
 
-	v, err := rt.EvalAs[T](context.Background(), "typedarray_test.js", code)
+	v, err := rt.EvalAs[T](context.Background(), code, WithFilename("typedarray_test.js"))
 	require.NoError(t, err)
 
 	return v
@@ -678,7 +678,7 @@ func TestTypedArrayUseAfterFreeAndClose(t *testing.T) {
 	t.Run("Free", func(t *testing.T) {
 		rt := taRuntime(t)
 
-		v, err := rt.Eval(context.Background(), "typedarray_test.js", `new Float64Array(2)`)
+		v, err := rt.Eval(context.Background(), `new Float64Array(2)`, WithFilename("typedarray_test.js"))
 		require.NoError(t, err)
 		v.Free()
 
@@ -690,10 +690,10 @@ func TestTypedArrayUseAfterFreeAndClose(t *testing.T) {
 	})
 
 	t.Run("Close", func(t *testing.T) {
-		rt, err := New(Config{})
+		rt, err := New()
 		require.NoError(t, err)
 
-		v, err := rt.Eval(context.Background(), "typedarray_test.js", `new Float64Array(2)`)
+		v, err := rt.Eval(context.Background(), `new Float64Array(2)`, WithFilename("typedarray_test.js"))
 		require.NoError(t, err)
 		require.NoError(t, rt.Close())
 

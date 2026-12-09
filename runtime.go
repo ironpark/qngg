@@ -6,8 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -22,148 +20,11 @@ import (
 //go:embed internal/qjswasm/qjs.wasm
 var wasmBytes []byte
 
-// Config configures a Runtime. The zero value is a sandboxed runtime: no
-// filesystem, no output, no resource limits beyond those of WebAssembly, and
-// interruptible calls.
-type Config struct {
-	// CWD is a host directory exposed to JavaScript as "/", used for module
-	// loading, EvalFile and the qjs:std/qjs:os file APIs. Empty means
-	// JavaScript has no filesystem access at all. The directory is read-only
-	// unless WritableCWD is set.
-	CWD string
-	// WritableCWD lets JavaScript create, modify and delete files under CWD.
-	WritableCWD bool
-
-	// FS exposes a filesystem to JavaScript as "/", including module
-	// loading and qjs:std/qjs:os file APIs. FS and CWD are mutually exclusive.
-	// Nil leaves filesystem access controlled by CWD. Symbolic links are not
-	// supported through FS. The caller owns FS; closing a runtime only closes
-	// file handles opened by that runtime.
-	// Use AdaptFS to wrap a backend such as afero.Fs.
-	FS FS
-	// WritableFS allows JavaScript to modify FS. The default is read-only,
-	// and the backend's own permissions still apply.
-	WritableFS bool
-
-	// Transform, if set, rewrites source code before it is compiled: the
-	// code passed to Eval, Compile and LoadModule, the files EvalFile,
-	// CompileFile and LoadModuleFile load, and the modules JavaScript
-	// imports, except JSON modules and imports with a type attribute. It
-	// gets the name of the code, the module name for imports, and returns
-	// the JavaScript to compile instead, or src to keep it. A returned
-	// error is thrown, as one from a Go function is; return an *Error named
-	// "SyntaxError" to throw a SyntaxError. Transform runs on the runtime's
-	// goroutine and must not use the runtime.
-	//
-	// Imports also find modules by TypeScript's rules: "./a" and "./a.js"
-	// find ./a.ts when there is no JavaScript file. The typescript package
-	// provides a Transform that compiles TypeScript.
-	Transform func(name, src string) (string, error)
-
-	// ModuleLoader, if set, resolves JavaScript module imports before falling
-	// back to Config.FS or Config.CWD. It receives the active call's context
-	// and the imported module specifier, and returns the module's source code
-	// (which is still passed through Transform if configured).
-	//
-	// Returning an error matching fs.ErrNotExist falls back to the filesystem
-	// loader when Config.CWD or Config.FS is configured; any other error is
-	// thrown into JavaScript. ModuleLoader runs on the runtime's goroutine and
-	// must not use the runtime.
-	ModuleLoader func(ctx context.Context, name string) (string, error)
-
-	// Stdout and Stderr receive console.log/console.error and std.out/std.err
-	// output. Nil discards it.
-	Stdout io.Writer
-	Stderr io.Writer
-
-	// MemoryLimit and GCThreshold configure the QuickJS heap limit and GC
-	// trigger threshold, in bytes. Zero keeps the QuickJS default, which for
-	// MemoryLimit is no heap limit: the 4 GiB of WebAssembly.
-	//
-	// An allocation over MemoryLimit throws InternalError "out of memory",
-	// which QuickJS-NG does not let try/catch catch: the call fails with an
-	// *Error named "InternalError", and the runtime stays usable once the
-	// values are freed. (A promise executor still turns it into a
-	// rejection, and when even the error cannot be allocated, null is
-	// thrown, which JavaScript can catch.) A limit also bounds the data, and
-	// so the time, of a single built-in call, which the default interruption
-	// cannot stop (see StrictInterruption).
-	MemoryLimit int
-	GCThreshold int
-
-	// MaxStackSize is the QuickJS stack limit in bytes: recursion deeper
-	// than it throws a catchable RangeError ("Maximum call stack size
-	// exceeded", or a SyntaxError from the parser). Zero or less selects
-	// the default, which is sized from the native stack Wasmtime lets wasm
-	// use (half the OS thread stack, at most 2 MiB): 96 KiB, about 290
-	// levels of plain JavaScript recursion, with the 8 MiB thread stacks
-	// Linux and macOS have by default (ulimit -s), and 48 KiB on Windows.
-	// At the default, every recursion QuickJS checks, including deeply
-	// nested source code and JSON, throws before it can exhaust the native
-	// stack. Values above 224 KiB, the C stack linked into the QuickJS
-	// module less a safety margin, are clamped to it. Values above the
-	// default allow deeper JavaScript recursion, but then deeply nested
-	// source code or JSON can exhaust the native stack first, which fails
-	// the call with ErrWasmTrap instead.
-	MaxStackSize int
-
-	// DisableInterruption disables context interruption while JavaScript is
-	// running. Contexts passed to calls are then only checked before the call
-	// starts, so a runaway script can no longer be stopped. Mutually exclusive
-	// with StrictInterruption.
-	DisableInterruption bool
-
-	// StrictInterruption uses Wasmtime epoch interruption instead of QuickJS's
-	// built-in interrupt handler. This adds ~20-30% overhead to compute-heavy
-	// JavaScript, but can also interrupt long-running native C built-ins
-	// (such as huge JSON or sort calls) in addition to JavaScript loops,
-	// recursion, RegExp, timers, and async Go calls. Mutually exclusive with
-	// DisableInterruption.
-	//
-	// The default interruption stops JavaScript at its next bytecode branch
-	// or call, so it is late by the rest of the built-in call running when
-	// the context is done: seconds for a search in, or JSON.stringify of, a
-	// string of hundreds of megabytes, and as long as a quadratic search of
-	// a short string takes (MemoryLimit bounds only the former). Set
-	// StrictInterruption when a deadline must hold for untrusted code.
-	StrictInterruption bool
-
-	// CacheDir is a directory where the compiled QuickJS module is cached
-	// across processes. Empty disables the on-disk cache.
-	CacheDir string
-	// DisableBuildCache recompiles the QuickJS module instead of reusing the
-	// in-memory compilation of earlier runtimes.
-	DisableBuildCache bool
-
-	// LeakCheck records where each value is created, so that values that
-	// are never freed can be found: UnfreedValues lists them, and Close
-	// reports them with a *LeakError. It slows down creating values, so it
-	// is meant for tests and debugging; setting the QNGG_LEAKCHECK
-	// environment variable turns it on for every runtime.
-	LeakCheck bool
-
-	// Snapshot, if set, restores the new runtime from a previously captured
-	// Runtime.Snapshot instead of initializing a fresh JavaScript context.
-	// CWD, FS, Stdout, Stderr, Transform, ModuleLoader, DisableInterruption,
-	// LeakCheck, and any non-zero MemoryLimit, MaxStackSize, or GCThreshold
-	// apply to the restored runtime independently of the runtime the snapshot
-	// was taken from.
-	Snapshot *Snapshot
-
-	// MaxAOTTableSlots limits the number of dynamic __indirect_function_table
-	// slots that shared-memory AOT modules may allocate in this runtime.
-	// Zero selects the default (16,384 slots); negative values fail New.
-	MaxAOTTableSlots int
-
-	// quickJSWasm replaces the embedded QuickJS build, for tests.
-	quickJSWasm []byte
-}
-
 // Runtime is a QuickJS runtime with its JavaScript context, running in its
 // own WebAssembly instance. A Runtime is not safe for concurrent use; use a
 // Pool to run JavaScript from several goroutines.
 type Runtime struct {
-	config     Config
+	config     runtimeConfig
 	store      *wasmtime.Store
 	linker     *wasmtime.Linker
 	aotLinker  *wasmtime.Linker
@@ -187,9 +48,11 @@ type Runtime struct {
 	stack                cStack // the C stack, if the module exports it
 	wasmHash             uint64 // hash of the wasm module bytes
 	global               *Value
+	errSym               uint64 // lazily created private Symbol for Go error Cause
 	registry             *proxyRegistry
 	released             *releaseQueue
 	async                *asyncQueue
+	scopes               []*Scope
 	// contents of strings and values fetched in bulk, reused as stacks
 	bulkStrs         []string
 	bulkVals         []Value
@@ -198,11 +61,15 @@ type Runtime struct {
 	moduleLoader     func(ctx context.Context, name, attrType string) (string, error)
 	leaks            *leakTracker // nil unless leak checking is on
 	draining         bool         // freeing the released queue
+	internalEval     bool         // bypasses user Transform for internal helpers
 	closed           bool
 }
 
-// New creates a runtime.
-func New(config Config) (runtime *Runtime, err error) {
+// New creates a sandboxed JavaScript runtime configured by opts. With no
+// options, it has no filesystem access, discards console output, has no heap
+// limit beyond WebAssembly, and interrupts running scripts on context
+// cancellation.
+func New(opts ...Option) (runtime *Runtime, err error) {
 	defer func() {
 		if rerr := anyToError(recover()); rerr != nil {
 			runtime.release()
@@ -211,16 +78,14 @@ func New(config Config) (runtime *Runtime, err error) {
 		}
 	}()
 
-	if config.FS != nil && config.CWD != "" {
-		return nil, errors.New("FS and CWD are mutually exclusive")
+	config := applyOptions(opts)
+
+	if config.fs != nil && config.cwd != "" {
+		return nil, errors.New("FS and Dir are mutually exclusive")
 	}
 
-	if config.DisableInterruption && config.StrictInterruption {
-		return nil, errors.New("DisableInterruption and StrictInterruption are mutually exclusive")
-	}
-
-	if config.MaxAOTTableSlots < 0 {
-		return nil, fmt.Errorf("negative MaxAOTTableSlots %d", config.MaxAOTTableSlots)
+	if config.maxAOTTableSlots < 0 {
+		return nil, fmt.Errorf("negative MaxAOTTableSlots %d", config.maxAOTTableSlots)
 	}
 
 	if err := wasmtime.LoadError(); err != nil {
@@ -233,9 +98,9 @@ func New(config Config) (runtime *Runtime, err error) {
 	}
 
 	engine, module, err := getCompiledModule(
-		config.StrictInterruption,
-		config.DisableBuildCache,
-		config.CacheDir,
+		config.strictInterruption(),
+		config.disableBuildCache,
+		config.cacheDir,
 		qjsBytes,
 		hash,
 	)
@@ -243,7 +108,7 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
 	}
 
-	aotTableCap := config.MaxAOTTableSlots
+	aotTableCap := config.maxAOTTableSlots
 	if aotTableCap == 0 {
 		aotTableCap = aotbridge.DefaultMaxTableSlots
 	}
@@ -266,14 +131,20 @@ func New(config Config) (runtime *Runtime, err error) {
 		return nil, err
 	}
 
-	if config.Snapshot != nil {
-		if err := runtime.restoreSnapshot(config.Snapshot, true); err != nil {
+	if config.snapshot != nil {
+		if err := runtime.restoreSnapshot(config.snapshot, true); err != nil {
 			runtime.release()
 
 			return nil, err
 		}
 	} else {
 		runtime.initializeRuntime()
+	}
+
+	if err := runtime.installHooks(); err != nil {
+		_ = runtime.Close()
+
+		return nil, err
 	}
 
 	return runtime, nil
@@ -391,6 +262,8 @@ func (r *Runtime) Close() (err error) {
 	}
 
 	r.qjs = 0
+	r.errSym = 0
+	r.scopes = nil
 	r.closed = true
 	r.moduleNormalizer = nil
 	r.moduleLoader = nil
@@ -406,7 +279,7 @@ func (r *Runtime) Close() (err error) {
 // hasOutputOrFS reports whether the runtime has any output stream or
 // filesystem that could hold buffered C stdio writes.
 func (r *Runtime) hasOutputOrFS() bool {
-	return r.config.Stdout != nil || r.config.Stderr != nil || r.config.CWD != "" || r.config.FS != nil
+	return r.config.stdout != nil || r.config.stderr != nil || r.config.cwd != "" || r.config.fs != nil
 }
 
 // flushQJS flushes buffered C stdio and file streams in the wasm instance.
@@ -434,9 +307,9 @@ func (r *Runtime) initializeRuntime() {
 
 	r.qjs = r.call(
 		xNewQJS,
-		uint64(r.config.MemoryLimit),
+		uint64(r.config.memoryLimit),
 		stackSize,
-		uint64(r.config.GCThreshold),
+		uint64(r.config.gcThreshold),
 	)
 	r.jsCtx = r.call(xGetContext, r.qjs)
 	r.interruptFlagAddr = uint32(r.call(xGetInterruptFlag, r.qjs))
@@ -450,7 +323,7 @@ func (r *Runtime) initializeRuntime() {
 // is configured with SetMemoryMayMove(false), the base address remains fixed
 // across memory.grow for the store's lifetime.
 func (r *Runtime) bindInterruptFlag() {
-	if r.config.DisableInterruption || r.config.StrictInterruption ||
+	if r.config.disableInterruption() || r.config.strictInterruption() ||
 		r.interruptFlagAddr == 0 || r.interruptCounterAddr == 0 {
 		r.interrupt.setFlag(nil, nil)
 
@@ -623,8 +496,8 @@ func (r *Runtime) enter(ctx context.Context) error {
 	if r.callDepth == 0 {
 		r.interrupt.ctx = ctx
 
-		if !r.config.DisableInterruption {
-			r.interrupt.watch(ctx, r.engine, r.config.StrictInterruption)
+		if !r.config.disableInterruption() {
+			r.interrupt.watch(ctx, r.engine, r.config.strictInterruption())
 		}
 	}
 
@@ -646,7 +519,7 @@ func (r *Runtime) checkInterrupted() error {
 		return err
 	}
 
-	if !r.config.DisableInterruption && !r.config.StrictInterruption &&
+	if !r.config.disableInterruption() && !r.config.strictInterruption() &&
 		r.interrupt.ctx != nil && r.interrupt.ctx.Err() != nil {
 		r.interrupt.err = fmt.Errorf("%w: %w", ErrInterrupted, context.Cause(r.interrupt.ctx))
 
@@ -838,6 +711,8 @@ func (r *Runtime) newValue(raw uint64) *Value {
 		r.leaks.track(v)
 	}
 
+	r.trackInScope(v)
+
 	return v
 }
 
@@ -886,15 +761,4 @@ func (r *Runtime) clearException() {
 	if uint32(r.call(xHasException, r.jsCtx)) != 0 {
 		r.freeValue(r.call(xGetException, r.jsCtx))
 	}
-}
-
-// stackSizeArg returns MaxStackSize as the size_t argument of New_QJS and
-// QJS_Configure: 0 when it is not set, and saturated to 32 bits, since the
-// C side clamps it to the stack that exists.
-func (c *Config) stackSizeArg() uint64 {
-	if c.MaxStackSize <= 0 {
-		return 0
-	}
-
-	return min(uint64(c.MaxStackSize), math.MaxUint32)
 }

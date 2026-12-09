@@ -51,12 +51,12 @@ func BenchmarkEvalFile(b *testing.B) {
 	ctx := context.Background()
 
 	for b.Loop() {
-		rt, err := qngg.New(qngg.Config{CWD: dir, Transform: typescript.Transform})
+		rt, err := qngg.New(qngg.WithTransform(typescript.Transform), qngg.WithDir(dir))
 		if err != nil {
 			b.Fatal(err)
 		}
 
-		v, err := rt.EvalFile(ctx, "shapes.ts", qngg.AsModule())
+		v, err := rt.EvalFile(ctx, "shapes.ts", qngg.WithModule())
 		if err != nil {
 			b.Fatal(err)
 		}

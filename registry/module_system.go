@@ -86,7 +86,7 @@ func (m *ModuleSystem) Detach() error {
 		m.rt.SetModuleLoader(nil)
 	}
 
-	v, err := m.rt.Eval(context.Background(), "<registry:detach>", fmt.Sprintf(`
+	v, err := m.rt.Eval(context.Background(), fmt.Sprintf(`
 		(() => {
 			const sym = Symbol.for(%q);
 			const state = globalThis[sym];
@@ -95,7 +95,7 @@ func (m *ModuleSystem) Detach() error {
 			}
 			delete globalThis.require;
 		})();
-	`, stateSymbolName))
+	`, stateSymbolName), qngg.WithFilename("<registry:detach>"))
 	if err != nil {
 		return fmt.Errorf("registry detach: %w", err)
 	}
@@ -157,24 +157,31 @@ func (m *ModuleSystem) Import(ctx context.Context, id string) (*qngg.Value, erro
 	return m.importCanonical(ctx, res.id, false)
 }
 
-// EvalModule evaluates code as an ES module named filename (applying the
-// registry's Transformer if configured), awaits top-level await and pending
-// jobs, and returns its module namespace object. The caller owns the returned
-// *qngg.Value and must call Free() when done.
-func (m *ModuleSystem) EvalModule(ctx context.Context, code, filename string) (*qngg.Value, error) {
+// EvalModule evaluates code as an ES module (applying the registry's
+// Transformer if configured), awaits top-level await and pending jobs, and
+// returns its module namespace object. An optional filename sets the module's
+// name for stack traces and relative imports (defaulting to "<module>"). The
+// caller owns the returned *qngg.Value and must call Free() when done.
+func (m *ModuleSystem) EvalModule(ctx context.Context, code string, filename ...string) (*qngg.Value, error) {
 	if m.reg.disableESM {
 		return nil, ErrESMDisabled
 	}
 
-	if filename == "" {
-		return nil, qngg.ErrInvalidFileName
+	name := "<module>"
+
+	if len(filename) > 0 {
+		if filename[0] == "" {
+			return nil, qngg.ErrInvalidFileName
+		}
+
+		name = filename[0]
 	}
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	canonical := m.canonicalEvalFilename(filename)
+	canonical := m.canonicalEvalFilename(name)
 
 	transformed, err := m.transformCode(canonical, code)
 	if err != nil {
@@ -186,7 +193,7 @@ func (m *ModuleSystem) EvalModule(ctx context.Context, code, filename string) (*
 	m.activeESM[canonical] = true
 	defer delete(m.activeESM, canonical)
 
-	ns, err := m.rt.EvalModuleNamespace(ctx, canonical, transformed)
+	ns, err := m.rt.EvalModuleNamespace(ctx, transformed, qngg.WithFilename(canonical))
 	if err != nil {
 		return nil, err //nolint:wrapcheck // preserve *qngg.Error directly
 	}
@@ -210,7 +217,7 @@ func (m *ModuleSystem) canonicalEvalFilename(filename string) string {
 func (m *ModuleSystem) installJSState() error {
 	ctx := context.Background()
 
-	initFn, err := m.rt.Eval(ctx, "<registry:init>", fmt.Sprintf(`
+	initFn, err := m.rt.Eval(ctx, fmt.Sprintf(`
 		(function(bridge, enableCJS) {
 			const sym = Symbol.for(%q);
 			let state = globalThis[sym];
@@ -250,7 +257,7 @@ func (m *ModuleSystem) installJSState() error {
 				globalThis.require = state.makeRequire("");
 			}
 		})
-	`, stateSymbolName))
+	`, stateSymbolName), qngg.WithFilename("<registry:init>"))
 	if err != nil {
 		return fmt.Errorf("registry init: %w", err)
 	}
@@ -338,7 +345,11 @@ func (m *ModuleSystem) newBridgeObject() (*qngg.Value, error) {
 
 // getStateObject returns an owned reference to globalThis[Symbol.for("qngg.registry.state")].
 func (m *ModuleSystem) getStateObject(ctx context.Context) (*qngg.Value, error) {
-	state, err := m.rt.Eval(ctx, "<registry:state>", fmt.Sprintf(`globalThis[Symbol.for(%q)]`, stateSymbolName))
+	state, err := m.rt.Eval(
+		ctx,
+		fmt.Sprintf(`globalThis[Symbol.for(%q)]`, stateSymbolName),
+		qngg.WithFilename("<registry:state>"),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("registry state lookup: %w", err)
 	}
@@ -570,7 +581,7 @@ func (m *ModuleSystem) execCJSModule(ctx context.Context, id, code string) (*qng
 
 	wrapped := "(function(exports, require, module, __filename, __dirname) {" + stripBOMAndShebang(code) + "\n})"
 
-	wrapperFn, err := m.rt.Eval(ctx, id, wrapped)
+	wrapperFn, err := m.rt.Eval(ctx, wrapped, qngg.WithFilename(id))
 	if err != nil {
 		m.deleteCacheEntry(ctx, id)
 
@@ -817,9 +828,9 @@ func (m *ModuleSystem) importCanonical(ctx context.Context, canonicalID string, 
 
 	var wrapperNS *qngg.Value
 	if syncOnly {
-		wrapperNS, err = m.rt.EvalModuleNamespaceSync(ctx, wrapperName, wrapperSrc)
+		wrapperNS, err = m.rt.EvalModuleNamespaceSync(ctx, wrapperSrc, qngg.WithFilename(wrapperName))
 	} else {
-		wrapperNS, err = m.rt.EvalModuleNamespace(ctx, wrapperName, wrapperSrc)
+		wrapperNS, err = m.rt.EvalModuleNamespace(ctx, wrapperSrc, qngg.WithFilename(wrapperName))
 	}
 
 	if err != nil {

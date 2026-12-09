@@ -84,7 +84,7 @@ function runCase(pat, flags, inputs) {
 func evalString(t *testing.T, rt *qngg.Runtime, src string) string {
 	t.Helper()
 
-	v, err := rt.Eval(context.Background(), "test.js", src)
+	v, err := rt.Eval(context.Background(), src, qngg.WithFilename("test.js"))
 	if err != nil {
 		t.Fatalf("eval %q: %v", src, err)
 	}
@@ -94,13 +94,13 @@ func evalString(t *testing.T, rt *qngg.Runtime, src string) string {
 }
 
 func TestRegExpJITDifferentialParity(t *testing.T) {
-	refRT, err := qngg.New(qngg.Config{})
+	refRT, err := qngg.New()
 	if err != nil {
 		t.Fatalf("new ref runtime: %v", err)
 	}
 	defer refRT.Close()
 
-	jitRT, err := qngg.New(qngg.Config{})
+	jitRT, err := qngg.New()
 	if err != nil {
 		t.Fatalf("new jit runtime: %v", err)
 	}
@@ -271,13 +271,13 @@ func TestRegExpJITMidSurrogateLastIndex(t *testing.T) {
 	})()
 	`
 
-	refRT, err := qngg.New(qngg.Config{})
+	refRT, err := qngg.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer refRT.Close()
 
-	jitRT, err := qngg.New(qngg.Config{})
+	jitRT, err := qngg.New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		})()
 		`
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +328,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 	})
 
 	t.Run("catastrophic backtracking honors context timeout", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +349,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 
-		_, err = rt.Eval(ctx, "timeout.js", `evil.test("a".repeat(40) + "X")`)
+		_, err = rt.Eval(ctx, `evil.test("a".repeat(40) + "X")`, qngg.WithFilename("timeout.js"))
 		if err == nil {
 			t.Fatal("expected interruption error on catastrophic backtracking")
 		}
@@ -358,7 +358,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 
 func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 	t.Run("LRU eviction stays bounded and ABA-safe", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 32})
+		rt, err := qngg.New(qngg.WithMaxAOTTableSlots(32))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -402,7 +402,7 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 	})
 
 	t.Run("GC finalization ABA safety", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -438,13 +438,13 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 }
 
 func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(context.Background(), rt, "snap.js", `
+	v, binding, err := aot.EvalBaseline(context.Background(), rt, `
 		var re = /user_(\d+)/g;
 		function findUsers(s) {
 			re.lastIndex = 0;
@@ -455,7 +455,7 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 		}
 		findUsers("user_1 user_2");
 		findUsers("user_3 user_4");
-	`, aot.BaselineConfig{})
+	`, aot.BaselineConfig{Filename: "snap.js"})
 	if err != nil {
 		t.Fatalf("EvalBaseline: %v", err)
 	}
@@ -481,7 +481,7 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 	}
 
 	// Restored fresh runtime works without and with RegExp JIT re-enabled.
-	rt2, err := snap.New(qngg.Config{})
+	rt2, err := snap.New()
 	if err != nil {
 		t.Fatalf("snap.New: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 		"ok";
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +545,7 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 	// integration is already covered by TestBaselineOctaneParityAndGCLeak/RegExp).
 	wrapped := fmt.Sprintf("(0, eval)(%q)", src)
 
-	v, err := rt.Eval(context.Background(), "octane_regexp.js", wrapped)
+	v, err := rt.Eval(context.Background(), wrapped, qngg.WithFilename("octane_regexp.js"))
 	if err != nil {
 		t.Fatalf("Eval Octane RegExp: %v", err)
 	}
@@ -598,13 +598,13 @@ func FuzzRegExpDifferential(f *testing.F) {
 
 		fStr := cleanFlags.String()
 
-		refRT, err := qngg.New(qngg.Config{})
+		refRT, err := qngg.New()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer refRT.Close()
 
-		jitRT, err := qngg.New(qngg.Config{})
+		jitRT, err := qngg.New()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -640,7 +640,7 @@ func FuzzRegExpDifferential(f *testing.F) {
 		`, pat, fStr, input)
 
 		refCtx, refCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		refVal, refErr := refRT.Eval(refCtx, "fuzz.js", src)
+		refVal, refErr := refRT.Eval(refCtx, src, qngg.WithFilename("fuzz.js"))
 		refCancel()
 		if refErr != nil {
 			// Skip pathological patterns that time out in QuickJS itself.
@@ -651,7 +651,7 @@ func FuzzRegExpDifferential(f *testing.F) {
 		refVal.Free()
 
 		jitCtx, jitCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		jitVal, jitErr := jitRT.Eval(jitCtx, "fuzz.js", src)
+		jitVal, jitErr := jitRT.Eval(jitCtx, src, qngg.WithFilename("fuzz.js"))
 		jitCancel()
 		if jitErr != nil {
 			t.Fatalf("jit error for /%s/%s on %q (ref=%s): %v", pat, fStr, input, want, jitErr)

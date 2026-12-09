@@ -202,7 +202,7 @@ func testFloatValue(t *testing.T, ctx *Runtime, input any, expected float64, tol
 }
 
 func TestJSValueConversion(t *testing.T) {
-	runtime := must(New(Config{}))
+	runtime := must(New())
 	defer runtime.Close()
 	ctx := runtime
 
@@ -1002,7 +1002,7 @@ func TestJSValueConversion(t *testing.T) {
 
 // Additional specific error path tests
 func TestToJSValue_ErrorHandling(t *testing.T) {
-	runtime := must(New(Config{}))
+	runtime := must(New())
 	defer runtime.Close()
 	ctx := runtime
 

@@ -349,7 +349,9 @@ func jsObjectOrMapToGoStruct(tracker *convTracker, input *Value, target reflect.
 	}
 
 	structPtr := reflect.New(structType)
-	if err := processObjectFields(tracker, input, structPtr.Elem(), structFieldsOf(structType)); err != nil {
+	fields := structFieldsFor(structType, input.rt.config.fieldNameMapper)
+
+	if err := processObjectFields(tracker, input, structPtr.Elem(), fields); err != nil {
 		return nil, err
 	}
 

@@ -47,7 +47,7 @@ func BenchmarkBindCallOverhead(b *testing.B) {
 			b.Run(loop.name+"/"+mode.name, func(b *testing.B) {
 				ctx := context.Background()
 
-				rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+				rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes))
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -74,7 +74,7 @@ function run(n) { let s = 0; for (let i = 0; i < n; i++) s += ` + loop.expr + `;
 						}
 					}()
 				} else {
-					v, err := rt.Eval(ctx, "bench.js", bindBenchJS)
+					v, err := rt.Eval(ctx, bindBenchJS, qngg.WithFilename("bench.js"))
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -82,7 +82,7 @@ function run(n) { let s = 0; for (let i = 0; i < n; i++) s += ` + loop.expr + `;
 					v.Free()
 				}
 
-				v, err := rt.Eval(ctx, "driver.js", driver)
+				v, err := rt.Eval(ctx, driver, qngg.WithFilename("driver.js"))
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -143,7 +143,7 @@ function scaleAdd(k, a, b) {
 		b.Run(mode.name, func(b *testing.B) {
 			ctx := context.Background()
 
-			rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+			rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -157,7 +157,7 @@ function scaleAdd(k, a, b) {
 				defer mod.Close()
 				defer binding.Close()
 			} else {
-				v, err := rt.Eval(ctx, "kernel.js", kernelJS)
+				v, err := rt.Eval(ctx, kernelJS, qngg.WithFilename("kernel.js"))
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -165,12 +165,13 @@ function scaleAdd(k, a, b) {
 				v.Free()
 			}
 
-			v, err := rt.Eval(ctx, "setup.js", `
+			v, err := rt.Eval(ctx, `
 				const a = new Float64Array(10000);
 				const out = new Float64Array(10000);
 				for (let i = 0; i < a.length; i++) a[i] = 1.0001;
 				function run() { return scaleAdd(1.0, a, out); }
-			`)
+			`, qngg.WithFilename("setup.js"),
+			)
 			if err != nil {
 				b.Fatal(err)
 			}

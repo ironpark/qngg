@@ -22,18 +22,19 @@ func TestSnapshotBasicAndIsolation(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
-	v, err := base.Eval(ctx, "init.js", `
+	v, err := base.Eval(ctx, `
 		globalThis.counter = 10;
 		globalThis.items = ["a", "b"];
 		globalThis.add = (x) => {
 			globalThis.counter += x;
 			return globalThis.counter;
 		};
-	`)
+	`, qngg.WithFilename("init.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -42,33 +43,33 @@ func TestSnapshotBasicAndIsolation(t *testing.T) {
 	assert.Positive(t, snap.Size())
 
 	// Original runtime remains usable and independent from restored runtimes.
-	vOrig, err := base.EvalAs[int](ctx, "orig.js", `add(5)`)
+	vOrig, err := base.EvalAs[int](ctx, `add(5)`, qngg.WithFilename("orig.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 15, vOrig)
 
 	// Restore two runtimes (one via snap.New, one via qngg.New with Config.Snapshot).
-	rt1, err := snap.New(qngg.Config{})
+	rt1, err := snap.New()
 	require.NoError(t, err)
 	defer rt1.Close()
 
-	rt2, err := qngg.New(qngg.Config{Snapshot: snap})
+	rt2, err := qngg.New(qngg.WithSnapshot(snap))
 	require.NoError(t, err)
 	defer rt2.Close()
 
 	// Mutate rt1 heavily and confirm rt2 is completely isolated.
-	v1, err := rt1.EvalAs[int](ctx, "rt1.js", `items.push("c"); add(100)`)
+	v1, err := rt1.EvalAs[int](ctx, `items.push("c"); add(100)`, qngg.WithFilename("rt1.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 110, v1)
 
-	len1, err := rt1.EvalAs[int](ctx, "rt1len.js", `items.length`)
+	len1, err := rt1.EvalAs[int](ctx, `items.length`, qngg.WithFilename("rt1len.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 3, len1)
 
-	v2, err := rt2.EvalAs[int](ctx, "rt2.js", `add(1)`)
+	v2, err := rt2.EvalAs[int](ctx, `add(1)`, qngg.WithFilename("rt2.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 11, v2)
 
-	len2, err := rt2.EvalAs[int](ctx, "rt2len.js", `items.length`)
+	len2, err := rt2.EvalAs[int](ctx, `items.length`, qngg.WithFilename("rt2len.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 2, len2)
 }
@@ -78,7 +79,7 @@ func TestSnapshotModulesAndGoBindings(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
@@ -87,17 +88,17 @@ func TestSnapshotModulesAndGoBindings(t *testing.T) {
 		export const VERSION = "1.0";
 	`))
 
-	v, err := base.Eval(ctx, "boot.js", `
+	v, err := base.Eval(ctx, `
 		import { square, VERSION } from "math.js";
 		globalThis.compute = (x) => ({ version: VERSION, sq: square(x), tag: hostTag(x) });
-	`, qngg.AsModule())
+	`, qngg.WithFilename("boot.js"), qngg.WithModule())
 	require.NoError(t, err)
 	v.Free()
 
 	snap, err := base.Snapshot()
 	require.NoError(t, err)
 
-	rt, err := snap.New(qngg.Config{})
+	rt, err := snap.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -112,12 +113,12 @@ func TestSnapshotModulesAndGoBindings(t *testing.T) {
 		Tag     string `json:"tag"`
 	}
 
-	got, err := rt.EvalAs[out](ctx, "run.js", `compute(7)`)
+	got, err := rt.EvalAs[out](ctx, `compute(7)`, qngg.WithFilename("run.js"))
 	require.NoError(t, err)
 	assert.Equal(t, out{Version: "1.0", Sq: 49, Tag: "tag-7"}, got)
 
 	// Modules loaded before snapshot remain importable in restored runtimes.
-	got2, err := rt.EvalAs[int](ctx, "import.js", `import { square } from "math.js"; export default square(9);`, qngg.AsModule())
+	got2, err := rt.EvalAs[int](ctx, `import { square } from "math.js"; export default square(9);`, qngg.WithFilename("import.js"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, 81, got2)
 }
@@ -135,21 +136,17 @@ func TestSnapshotHostCapabilitiesAndLimits(t *testing.T) {
 	// Snapshot taken from a runtime with CWD=dirA and buffered stdout output.
 	var baseOut bytes.Buffer
 
-	base, err := qngg.New(qngg.Config{
-		CWD:                 dirA,
-		Stdout:              &baseOut,
-		DisableInterruption: true,
-	})
+	base, err := qngg.New(qngg.WithStdout(&baseOut), qngg.WithDir(dirA), qngg.WithInterruption(qngg.InterruptDisabled))
 	require.NoError(t, err)
 	defer base.Close()
 
 	// Exercise preopen + un-newlined buffered stdout before snapshotting.
-	vA, err := base.EvalAs[string](ctx, "pre.js", `
+	vA, err := base.EvalAs[string](ctx, `
 		import * as std from "qjs:std";
 		globalThis.readData = () => std.loadFile("/data.txt");
 		std.out.puts("boot-no-newline");
 		export default globalThis.readData();
-	`, qngg.AsModule())
+	`, qngg.WithFilename("pre.js"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, "from-A", vA)
 
@@ -160,15 +157,11 @@ func TestSnapshotHostCapabilitiesAndLimits(t *testing.T) {
 	// Restore into a runtime with CWD=dirB, its own Stdout, and interruption enabled.
 	var outB bytes.Buffer
 
-	rtB, err := snap.New(qngg.Config{
-		CWD:                 dirB,
-		Stdout:              &outB,
-		DisableInterruption: false,
-	})
+	rtB, err := snap.New(qngg.WithStdout(&outB), qngg.WithDir(dirB))
 	require.NoError(t, err)
 	defer rtB.Close()
 
-	gotB, err := rtB.EvalAs[string](ctx, "readB.js", `console.log("hello-B"); readData()`)
+	gotB, err := rtB.EvalAs[string](ctx, `console.log("hello-B"); readData()`, qngg.WithFilename("readB.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "from-B", gotB)
 	assert.Equal(t, "hello-B\n", outB.String())
@@ -177,25 +170,25 @@ func TestSnapshotHostCapabilitiesAndLimits(t *testing.T) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
 
-	_, err = rtB.Eval(timeoutCtx, "loop.js", `for (;;) {}`)
+	_, err = rtB.Eval(timeoutCtx, `for (;;) {}`, qngg.WithFilename("loop.js"))
 	require.ErrorIs(t, err, qngg.ErrInterrupted)
 
 	// Restore with no filesystem: file read must fail cleanly (sandboxed).
-	rtNoFS, err := snap.New(qngg.Config{})
+	rtNoFS, err := snap.New()
 	require.NoError(t, err)
 	defer rtNoFS.Close()
 
-	gotNil, err := rtNoFS.Eval(ctx, "nofs.js", `readData()`)
+	gotNil, err := rtNoFS.Eval(ctx, `readData()`, qngg.WithFilename("nofs.js"))
 	require.NoError(t, err)
 	assert.True(t, gotNil.IsNull())
 	gotNil.Free()
 
 	// Restore with a tight MemoryLimit applied after restore.
-	rtSmall, err := snap.New(qngg.Config{MemoryLimit: 2 << 20})
+	rtSmall, err := snap.New(qngg.WithMemoryLimit(2 << 20))
 	require.NoError(t, err)
 	defer rtSmall.Close()
 
-	_, err = rtSmall.Eval(ctx, "oom.js", `const a = []; for (let i = 0; i < 1000000; i++) a.push("x".repeat(64));`)
+	_, err = rtSmall.Eval(ctx, `const a = []; for (let i = 0; i < 1000000; i++) a.push("x".repeat(64));`, qngg.WithFilename("oom.js"))
 	require.Error(t, err)
 }
 
@@ -204,12 +197,12 @@ func TestSnapshotLargeHeapAndMemoryGrowth(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
 	// Allocate several megabytes so wasm memory grows well past initial pages.
-	v, err := base.Eval(ctx, "big.js", `
+	v, err := base.Eval(ctx, `
 		globalThis.bigBuf = new Uint8Array(4 * 1024 * 1024);
 		for (let i = 0; i < globalThis.bigBuf.length; i += 4096) {
 			globalThis.bigBuf[i] = (i / 4096) & 255;
@@ -219,27 +212,28 @@ func TestSnapshotLargeHeapAndMemoryGrowth(t *testing.T) {
 			for (let i = 0; i < globalThis.bigBuf.length; i += 4096) s += globalThis.bigBuf[i];
 			return s;
 		};
-	`)
+	`, qngg.WithFilename("big.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
-	want, err := base.EvalAs[int](ctx, "want.js", `checksum()`)
+	want, err := base.EvalAs[int](ctx, `checksum()`, qngg.WithFilename("want.js"))
 	require.NoError(t, err)
 
 	snap, err := base.Snapshot()
 	require.NoError(t, err)
 	assert.Greater(t, snap.Size(), 4<<20)
 
-	rt, err := snap.New(qngg.Config{})
+	rt, err := snap.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	got, err := rt.EvalAs[int](ctx, "check.js", `checksum()`)
+	got, err := rt.EvalAs[int](ctx, `checksum()`, qngg.WithFilename("check.js"))
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 
 	// Grow memory further after restore.
-	extra, err := rt.EvalAs[int](ctx, "grow.js", `const b = new Uint8Array(2 * 1024 * 1024); b[b.length - 1] = 42; b[b.length - 1]`)
+	extra, err := rt.EvalAs[int](ctx, `const b = new Uint8Array(2 * 1024 * 1024); b[b.length - 1] = 42; b[b.length - 1]`, qngg.WithFilename("grow.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 42, extra)
 }
@@ -249,13 +243,14 @@ func TestSnapshotConcurrentRestoreAndPool(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
-	v, err := base.Eval(ctx, "lib.js", `
+	v, err := base.Eval(ctx, `
 		globalThis.fib = (n) => n <= 1 ? n : fib(n - 1) + fib(n - 2);
-	`)
+	`, qngg.WithFilename("lib.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -275,7 +270,7 @@ func TestSnapshotConcurrentRestoreAndPool(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 
-			rt, err := snap.New(qngg.Config{})
+			rt, err := snap.New()
 			if err != nil {
 				errs <- err
 
@@ -283,7 +278,7 @@ func TestSnapshotConcurrentRestoreAndPool(t *testing.T) {
 			}
 			defer rt.Close()
 
-			got, err := rt.EvalAs[int](ctx, "run.js", fmt.Sprintf(`fib(12) + %d`, id))
+			got, err := rt.EvalAs[int](ctx, fmt.Sprintf(`fib(12) + %d`, id), qngg.WithFilename("run.js"))
 			if err != nil {
 				errs <- err
 
@@ -304,14 +299,14 @@ func TestSnapshotConcurrentRestoreAndPool(t *testing.T) {
 	}
 
 	// Pool backed by Config.Snapshot with per-worker Go binding setup.
-	pool, err := qngg.NewPool(4, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(4, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		return rt.Set("scale", func(n int) int { return n * 2 })
-	})
+	}))
 	require.NoError(t, err)
 	defer pool.Close()
 
 	got, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-		return rt.EvalAs[int](ctx, "pool.js", `scale(fib(10))`)
+		return rt.EvalAs[int](ctx, `scale(fib(10))`, qngg.WithFilename("pool.js"))
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 110, got)
@@ -328,20 +323,20 @@ func TestSnapshotErrors(t *testing.T) {
 		var nilSnap *qngg.Snapshot
 		assert.Equal(t, 0, nilSnap.Size())
 
-		_, err := nilSnap.New(qngg.Config{})
+		_, err := nilSnap.New()
 		require.Error(t, err)
 
 		empty := &qngg.Snapshot{}
 		assert.Equal(t, 0, empty.Size())
 
-		_, err = qngg.New(qngg.Config{Snapshot: empty})
+		_, err = qngg.New(qngg.WithSnapshot(empty))
 		require.Error(t, err)
 	})
 
 	t.Run("ClosedRuntime", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		require.NoError(t, rt.Close())
 
@@ -352,14 +347,14 @@ func TestSnapshotErrors(t *testing.T) {
 	t.Run("InterruptedRuntime", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
 		tctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 		defer cancel()
 
-		_, err = rt.Eval(tctx, "inf.js", `for (;;) {}`)
+		_, err = rt.Eval(tctx, `for (;;) {}`, qngg.WithFilename("inf.js"))
 		require.ErrorIs(t, err, qngg.ErrInterrupted)
 
 		_, err = rt.Snapshot()
@@ -369,7 +364,7 @@ func TestSnapshotErrors(t *testing.T) {
 	t.Run("WhileExecuting", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -379,7 +374,7 @@ func TestSnapshotErrors(t *testing.T) {
 			_, snapErr = rt.Snapshot()
 		}))
 
-		v, err := rt.Eval(ctx, "reenter.js", `takeSnap()`)
+		v, err := rt.Eval(ctx, `takeSnap()`, qngg.WithFilename("reenter.js"))
 		require.NoError(t, err)
 		v.Free()
 		require.Error(t, snapErr)
@@ -389,7 +384,7 @@ func TestSnapshotErrors(t *testing.T) {
 	t.Run("WithRegisteredGoFunction", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -400,7 +395,7 @@ func TestSnapshotErrors(t *testing.T) {
 		assert.Contains(t, err.Error(), "Go functions")
 
 		// Removing the reference lets Snapshot's GC collect it and succeed.
-		v, err := rt.Eval(ctx, "clear.js", `delete globalThis.fn;`)
+		v, err := rt.Eval(ctx, `delete globalThis.fn;`, qngg.WithFilename("clear.js"))
 		require.NoError(t, err)
 		v.Free()
 
@@ -412,7 +407,7 @@ func TestSnapshotErrors(t *testing.T) {
 	t.Run("WithPendingAsyncPromise", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -431,14 +426,15 @@ func TestSnapshotRestoreInPlace(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
-	v, err := base.Eval(ctx, "init.js", `
+	v, err := base.Eval(ctx, `
 		globalThis.counter = 10;
 		globalThis.bump = (n) => { globalThis.counter += n; return globalThis.counter; };
-	`)
+	`, qngg.WithFilename("init.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -447,17 +443,17 @@ func TestSnapshotRestoreInPlace(t *testing.T) {
 
 	var out bytes.Buffer
 
-	rt, err := snap.New(qngg.Config{Stdout: &out})
+	rt, err := snap.New(qngg.WithStdout(&out))
 	require.NoError(t, err)
 
 	// Grow memory beyond snapshot pages and leave buffered stdout before Restore.
-	v, err = rt.Eval(ctx, "dirty.js", `
+	v, err = rt.Eval(ctx, `
 		import * as std from "qjs:std";
 		globalThis.big = new Uint8Array(3 * 1024 * 1024);
 		globalThis.big.fill(0xAB);
 		std.out.puts("before-restore;");
 		export default bump(90);
-	`, qngg.AsModule())
+	`, qngg.WithFilename("dirty.js"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, int32(100), v.Int32())
 	v.Free()
@@ -468,20 +464,20 @@ func TestSnapshotRestoreInPlace(t *testing.T) {
 	require.NoError(t, rt.Restore(snap))
 	assert.Equal(t, "before-restore;", out.String())
 
-	got, err := rt.EvalAs[int](ctx, "clean.js", `typeof hostFn === "undefined" && typeof big === "undefined" ? bump(5) : -1`)
+	got, err := rt.EvalAs[int](ctx, `typeof hostFn === "undefined" && typeof big === "undefined" ? bump(5) : -1`, qngg.WithFilename("clean.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 15, got)
 
 	// Verify further large allocation works after restoring into a previously grown memory.
-	extra, err := rt.EvalAs[int](ctx, "alloc.js", `const b = new Uint8Array(4 * 1024 * 1024); b[b.length - 1] = 77; b[b.length - 1]`)
+	extra, err := rt.EvalAs[int](ctx, `const b = new Uint8Array(4 * 1024 * 1024); b[b.length - 1] = 77; b[b.length - 1]`, qngg.WithFilename("alloc.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 77, extra)
 
 	// Buffered stdout written before Close must be flushed by fast Close.
-	v, err = rt.Eval(ctx, "flush.js", `
+	v, err = rt.Eval(ctx, `
 		import * as std from "qjs:std";
 		std.out.puts("before-close");
-	`, qngg.AsModule())
+	`, qngg.WithFilename("flush.js"), qngg.WithModule())
 	require.NoError(t, err)
 	v.Free()
 
@@ -498,14 +494,14 @@ func TestPoolWithSnapshotReset(t *testing.T) {
 	ctx := context.Background()
 
 	// WithSnapshotReset requires Config.Snapshot.
-	_, err := qngg.NewPool(2, qngg.Config{}, nil, qngg.WithSnapshotReset())
+	_, err := qngg.NewPool(2, qngg.WithSnapshotReset())
 	require.Error(t, err)
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	require.NoError(t, err)
 	defer base.Close()
 
-	v, err := base.Eval(ctx, "init.js", `globalThis.visits = 0;`)
+	v, err := base.Eval(ctx, `globalThis.visits = 0;`, qngg.WithFilename("init.js"))
 	require.NoError(t, err)
 	v.Free()
 
@@ -513,20 +509,21 @@ func TestPoolWithSnapshotReset(t *testing.T) {
 	require.NoError(t, err)
 
 	// Pool of size 1 forces reuse of the exact same Runtime across all calls.
-	pool, err := qngg.NewPool(1, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(1, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		return rt.Set("bonus", 10)
-	}, qngg.WithSnapshotReset())
+	}), qngg.WithSnapshotReset())
 	require.NoError(t, err)
 	defer pool.Close()
 
 	for i := range 5 {
 		got, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-			return rt.EvalAs[int](ctx, "req.js", fmt.Sprintf(`
+			return rt.EvalAs[int](ctx, fmt.Sprintf(`
 				if (globalThis.leaked) throw new Error("state leaked!");
 				globalThis.leaked = "req-%d";
 				globalThis.visits += 1;
 				globalThis.visits + bonus;
-			`, i))
+			`, i), qngg.WithFilename("req.js"),
+			)
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 11, got)
@@ -548,19 +545,19 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 
 	b.Run("FreshEval", func(b *testing.B) {
 		for b.Loop() {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			v, err := rt.Eval(ctx, "bundle.js", bundle)
+			v, err := rt.Eval(ctx, bundle, qngg.WithFilename("bundle.js"))
 			if err != nil {
 				b.Fatal(err)
 			}
 
 			v.Free()
 
-			got, err := rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			got, err := rt.EvalAs[int](ctx, `LIB.fn1234(10)`, qngg.WithFilename("call.js"))
 			if err != nil || got != 10*1235+1234*7 {
 				b.Fatalf("got %d, err %v", got, err)
 			}
@@ -570,12 +567,12 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 	})
 
 	// Precompile bytecode once.
-	bcRT, err := qngg.New(qngg.Config{})
+	bcRT, err := qngg.New()
 	if err != nil {
 		b.Fatal(err)
 	}
 
-	bc, err := bcRT.Compile("bundle.js", bundle)
+	bc, err := bcRT.Compile(bundle, qngg.WithFilename("bundle.js"))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -584,19 +581,19 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 
 	b.Run("BytecodeEval", func(b *testing.B) {
 		for b.Loop() {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			v, err := rt.EvalBytecode(ctx, bc)
+			v, err := rt.Run(ctx, bc)
 			if err != nil {
 				b.Fatal(err)
 			}
 
 			v.Free()
 
-			got, err := rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			got, err := rt.EvalAs[int](ctx, `LIB.fn1234(10)`, qngg.WithFilename("call.js"))
 			if err != nil || got != 10*1235+1234*7 {
 				b.Fatalf("got %d, err %v", got, err)
 			}
@@ -606,12 +603,12 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 	})
 
 	// Capture snapshot once.
-	snapRT, err := qngg.New(qngg.Config{})
+	snapRT, err := qngg.New()
 	if err != nil {
 		b.Fatal(err)
 	}
 
-	v, err := snapRT.Eval(ctx, "bundle.js", bundle)
+	v, err := snapRT.Eval(ctx, bundle, qngg.WithFilename("bundle.js"))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -624,16 +621,16 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 	}
 
 	snapRT.Close()
-	b.Logf("bundle=%d KB, bytecode=%d KB, snapshot=%d KB", len(bundle)>>10, len(bc)>>10, snap.Size()>>10)
+	b.Logf("bundle=%d KB, bytecode=%d KB, snapshot=%d KB", len(bundle)>>10, len(bc.Bytes())>>10, snap.Size()>>10)
 
 	b.Run("SnapshotRestore", func(b *testing.B) {
 		for b.Loop() {
-			rt, err := snap.New(qngg.Config{})
+			rt, err := snap.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			got, err := rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			got, err := rt.EvalAs[int](ctx, `LIB.fn1234(10)`, qngg.WithFilename("call.js"))
 			if err != nil || got != 10*1235+1234*7 {
 				b.Fatalf("got %d, err %v", got, err)
 			}
@@ -643,7 +640,7 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 	})
 
 	b.Run("InPlaceRestore", func(b *testing.B) {
-		rt, err := snap.New(qngg.Config{})
+		rt, err := snap.New()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -654,7 +651,7 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 				b.Fatal(err)
 			}
 
-			got, err := rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+			got, err := rt.EvalAs[int](ctx, `LIB.fn1234(10)`, qngg.WithFilename("call.js"))
 			if err != nil || got != 10*1235+1234*7 {
 				b.Fatalf("got %d, err %v", got, err)
 			}
@@ -662,7 +659,7 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 	})
 
 	b.Run("PoolSnapshotReset", func(b *testing.B) {
-		pool, err := qngg.NewPool(1, qngg.Config{Snapshot: snap}, nil, qngg.WithSnapshotReset())
+		pool, err := qngg.NewPool(1, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)), qngg.WithSnapshotReset())
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -670,7 +667,7 @@ func BenchmarkSnapshotRestore(b *testing.B) {
 
 		for b.Loop() {
 			got, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-				return rt.EvalAs[int](ctx, "call.js", `LIB.fn1234(10)`)
+				return rt.EvalAs[int](ctx, `LIB.fn1234(10)`, qngg.WithFilename("call.js"))
 			})
 			if err != nil || got != 10*1235+1234*7 {
 				b.Fatalf("got %d, err %v", got, err)

@@ -37,7 +37,7 @@ func TestPropICABIGating(t *testing.T) {
 		t.Fatalf("OffRTProtoEpoch=0 ABI reported hasPropIC() = true")
 	}
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
@@ -50,12 +50,12 @@ func TestPropICABIGating(t *testing.T) {
 		}
 	`
 
-	bc, err := rt.Compile("ic_gate.js", src)
+	bc, err := rt.Compile(src, qngg.WithFilename("ic_gate.js"))
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -386,18 +386,18 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 	}
 
 	// Verify Options.SkipPreorder skips already-bound functions without reporting them as Skipped.
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
 	defer rt.Close()
 
-	bc, err := rt.Compile("skip.js", `function a() { return 1; } function b() { return 2; }`)
+	bc, err := rt.Compile(`function a() { return 1; } function b() { return 2; }`, qngg.WithFilename("skip.js"))
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}

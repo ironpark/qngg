@@ -24,9 +24,7 @@ const testModuleSource = "export const k = 1, x = 2, z = 3, w = 4; export defaul
 func newTestRuntime(tb testing.TB) *qngg.Runtime {
 	tb.Helper()
 
-	rt, err := qngg.New(qngg.Config{
-		ModuleLoader: func(context.Context, string) (string, error) { return testModuleSource, nil },
-	})
+	rt, err := qngg.New(qngg.WithModuleLoader(func(context.Context, string) (string, error) { return testModuleSource, nil }))
 	if err != nil {
 		tb.Fatalf("qngg.New: %v", err)
 	}
@@ -39,23 +37,23 @@ func newTestRuntime(tb testing.TB) *qngg.Runtime {
 func compileScript(tb testing.TB, rt *qngg.Runtime, src string) []byte {
 	tb.Helper()
 
-	bc, err := rt.Compile("test.js", src)
+	prog, err := rt.Compile(src, qngg.WithFilename("test.js"))
 	if err != nil {
 		tb.Fatalf("Compile(%q): %v", src, err)
 	}
 
-	return bc
+	return prog.Bytes()
 }
 
 func compileModule(tb testing.TB, rt *qngg.Runtime, src string) []byte {
 	tb.Helper()
 
-	bc, err := rt.Compile("test.mjs", src, qngg.AsModule())
+	prog, err := rt.Compile(src, qngg.WithFilename("test.mjs"), qngg.WithModule())
 	if err != nil {
 		tb.Fatalf("Compile module(%q): %v", src, err)
 	}
 
-	return bc
+	return prog.Bytes()
 }
 
 // mustDecode decodes data and runs the invariant checker on the result.

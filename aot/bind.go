@@ -253,7 +253,7 @@ func Load(
 		return nil, nil, err
 	}
 
-	v, err := rt.Eval(ctx, name, src)
+	v, err := rt.Eval(ctx, src, qngg.WithFilename(name))
 	if err != nil {
 		_ = mod.Close()
 
@@ -996,7 +996,7 @@ return kit;
 
 // newKit captures the builtins of rt.
 func newKit(ctx context.Context, rt *qngg.Runtime) (*qngg.Value, error) {
-	kit, err := rt.Eval(ctx, "aot:kit", kitSource)
+	kit, err := rt.Eval(ctx, kitSource, qngg.WithFilename("aot:kit"))
 	if err != nil {
 		return nil, &BindError{Detail: "capture builtins: " + err.Error()}
 	}
@@ -1157,7 +1157,7 @@ func (b *Binding) install(
 
 	rt := b.rt
 
-	installer, err := rt.Eval(ctx, "aot:bind", plan.installerSource(modes, cfg.TrustedBindings))
+	installer, err := rt.Eval(ctx, plan.installerSource(modes, cfg.TrustedBindings), qngg.WithFilename("aot:bind"))
 	if err != nil {
 		return &InternalError{Stage: bindStage, Cause: err}
 	}

@@ -314,7 +314,7 @@ func (h aotHost) Engine() *wasmtime.Engine { return h.rt.engine }
 func (h aotHost) Store() wasmtime.Storelike { return h.rt.storelike() }
 
 // Interruptible reports whether the runtime uses Wasmtime epoch interruption.
-func (h aotHost) Interruptible() bool { return h.rt.config.StrictInterruption }
+func (h aotHost) Interruptible() bool { return h.rt.config.strictInterruption() }
 
 // ABIOffsets reads and caches QJS_GetABIOffsets from qjs.wasm.
 func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
@@ -970,8 +970,8 @@ func (l aotLoader) EnsureModule(moduleName string, mod *wasmtime.Module) error {
 	return nil
 }
 
-// DisableInterruption reports whether Config.DisableInterruption is set.
-func (l aotLoader) DisableInterruption() bool { return l.rt.config.DisableInterruption }
+// DisableInterruption reports whether InterruptDisabled is configured.
+func (l aotLoader) DisableInterruption() bool { return l.rt.config.disableInterruption() }
 
 // InterruptFlagAddr returns the linear-memory address of QJSRuntime.interrupt_flag.
 func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
@@ -979,7 +979,7 @@ func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
 // EngineProfile returns a deterministic string describing the runtime's
 // Wasmtime engine settings for baseline native-code cache keying.
 func (l aotLoader) EngineProfile() string {
-	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.StrictInterruption) +
+	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.strictInterruption()) +
 		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call"
 }
 

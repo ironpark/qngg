@@ -20,17 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newCheckedRuntime(t *testing.T, cfg ...qngg.Config) *qngg.Runtime {
+func newCheckedRuntime(t *testing.T, opts ...qngg.Option) *qngg.Runtime {
 	t.Helper()
 
-	var c qngg.Config
-	if len(cfg) > 0 {
-		c = cfg[0]
-	}
+	all := append([]qngg.Option{qngg.WithLeakCheck()}, opts...)
 
-	c.LeakCheck = true
-
-	rt, err := qngg.New(c)
+	rt, err := qngg.New(all...)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		assert.NoError(t, rt.Close())
@@ -98,7 +93,7 @@ module.exports = {
 	assert.Equal(t, "app/sub/util.js", got["resolvedUtil"])
 
 	// module.loaded is true after execution completes.
-	loadedAfter, err := rt.EvalAs[bool](ctx, "check.js", `require.cache["app/main.js"].loaded`)
+	loadedAfter, err := rt.EvalAs[bool](ctx, `require.cache["app/main.js"].loaded`, qngg.WithFilename("check.js"))
 	require.NoError(t, err)
 	assert.True(t, loadedAfter)
 
@@ -144,14 +139,15 @@ throw new Error("boom-" + globalThis.__boomRuns);
 	ctx := context.Background()
 
 	// Cache hit returns identical object, and deleting cache entry forces reload.
-	got, err := rt.EvalAs[map[string]any](ctx, "cache.js", `
+	got, err := rt.EvalAs[map[string]any](ctx, `
 		const c1 = require('./counter');
 		const c2 = require('./counter');
 		const same = (c1 === c2);
 		delete require.cache[require.resolve('./counter')];
 		const c3 = require('./counter');
 		({ same, first: c1.count, reloaded: c3.count, different: c1 !== c3 });
-	`)
+	`, qngg.WithFilename("cache.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, true, got["same"])
 	assert.Equal(t, int64(1), got["first"])
@@ -159,7 +155,7 @@ throw new Error("boom-" + globalThis.__boomRuns);
 	assert.Equal(t, true, got["different"])
 
 	// Circular CJS dependencies see in-progress exports.
-	circ, err := rt.EvalAs[map[string]any](ctx, "circ.js", `
+	circ, err := rt.EvalAs[map[string]any](ctx, `
 		const a = require('./a');
 		({
 			aDone: a.done,
@@ -167,7 +163,8 @@ throw new Error("boom-" + globalThis.__boomRuns);
 			bSawADone: a.fromB.sawA.done,
 			bSawAStep: a.fromB.sawA.step,
 		});
-	`)
+	`, qngg.WithFilename("circ.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, true, circ["aDone"])
 	assert.Equal(t, true, circ["bDone"])
@@ -175,11 +172,11 @@ throw new Error("boom-" + globalThis.__boomRuns);
 	assert.Equal(t, "a-start", circ["bSawAStep"])
 
 	// Failed module is removed from require.cache so subsequent require retries.
-	_, err = rt.Eval(ctx, "fail1.js", `require('./boom')`)
+	_, err = rt.Eval(ctx, `require('./boom')`, qngg.WithFilename("fail1.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "boom-1")
 
-	_, err = rt.Eval(ctx, "fail2.js", `require('./boom')`)
+	_, err = rt.Eval(ctx, `require('./boom')`, qngg.WithFilename("fail2.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "boom-2")
 }
@@ -263,7 +260,7 @@ func TestNativeModulesCJSAndESM(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. CJS require() sees native module (taking precedence over node_modules/math).
-	cjsSum, err := rt.EvalAs[int](ctx, "cjs.js", `require("math").add(1, 2)`)
+	cjsSum, err := rt.EvalAs[int](ctx, `require("math").add(1, 2)`, qngg.WithFilename("cjs.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 3, cjsSum)
 	assert.Equal(t, int32(1), initCount.Load())
@@ -290,11 +287,11 @@ func TestNativeModulesCJSAndESM(t *testing.T) {
 	assert.Equal(t, int32(1), initCount.Load())
 
 	// 3. Same object identity between CJS require() and dynamic import().
-	same, err := rt.EvalAs[bool](ctx, "ident.js", `
+	same, err := rt.EvalAs[bool](ctx, `
 		const cjs = require("math");
 		const esm = await import("math");
 		cjs === esm.default;
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("ident.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.True(t, same)
 
@@ -310,7 +307,7 @@ func TestNativeModulesCJSAndESM(t *testing.T) {
 	_, err = reg.Enable(rt2)
 	require.NoError(t, err)
 
-	fallback, err := rt2.EvalAs[int](ctx, "fallback.js", `require("math").add(1, 2)`)
+	fallback, err := rt2.EvalAs[int](ctx, `require("math").add(1, 2)`, qngg.WithFilename("fallback.js"))
 	require.NoError(t, err)
 	assert.Equal(t, -999, fallback)
 }
@@ -390,7 +387,7 @@ func TestResolutionNodeModulesPackageJSONAndGlobalFolders(t *testing.T) {
 	ctx := context.Background()
 
 	// Conditional exports: import vs require, subpath, wildcard, module vs main, scoped, globalFolders.
-	out, err := rt.EvalAs[map[string]any](ctx, "test.js", `
+	out, err := rt.EvalAs[map[string]any](ctx, `
 		const dualCJS = require("dual");
 		const dualESM = await import("dual");
 		const dualUtils = await import("dual/utils");
@@ -430,7 +427,7 @@ func TestResolutionNodeModulesPackageJSONAndGlobalFolders(t *testing.T) {
 			arrCjs,
 			typeMod: typeMod.kind,
 		});
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("test.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 
 	assert.Equal(t, "cjs-ok", out["dualCJS"])
@@ -562,12 +559,12 @@ func TestCJSAndESMInteropAndAsyncGuard(t *testing.T) {
 	assert.Equal(t, int64(3), sum["arrLen"])
 
 	// Requiring the already-imported CJS module reuses the cached instance.
-	loadsAfter, err := rt.EvalAs[int](ctx, "cjs-again.js", `require("./cjs-mod.cjs").loads`)
+	loadsAfter, err := rt.EvalAs[int](ctx, `require("./cjs-mod.cjs").loads`, qngg.WithFilename("cjs-again.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 1, loadsAfter)
 
 	// 2. CJS requiring synchronous ESM gets live namespace + singleton identity with import.
-	cjsEsm, err := rt.EvalAs[map[string]any](ctx, "req-esm.js", `
+	cjsEsm, err := rt.EvalAs[map[string]any](ctx, `
 		const r = require("./cjs-requires-esm.cjs");
 		const imported = await import("./esm-sync.mjs");
 		({
@@ -578,7 +575,7 @@ func TestCJSAndESMInteropAndAsyncGuard(t *testing.T) {
 			importedCount: imported.count,
 			esmLoads: globalThis.__esmLoads,
 		});
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("req-esm.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.Equal(t, "esm-default", cjsEsm["def"])
 	assert.Equal(t, int64(1), cjsEsm["before"])
@@ -595,14 +592,15 @@ func TestCJSAndESMInteropAndAsyncGuard(t *testing.T) {
 	require.ErrorIs(t, err, registry.ErrAsyncModule)
 
 	// Also throws a catchable error when called from JS require().
-	errMsg, err := rt.EvalAs[string](ctx, "catch-tla.js", `
+	errMsg, err := rt.EvalAs[string](ctx, `
 		try {
 			require("./esm-tla.mjs");
 			"no-error";
 		} catch (e) {
 			e.message;
 		}
-	`)
+	`, qngg.WithFilename("catch-tla.js"),
+	)
 	require.NoError(t, err)
 	assert.Contains(t, errMsg, "ERR_REQUIRE_ASYNC_MODULE")
 
@@ -613,11 +611,11 @@ func TestCJSAndESMInteropAndAsyncGuard(t *testing.T) {
 	assert.Contains(t, err.Error(), "esm-sync-boom")
 
 	// 5. Dynamic import() of TLA ESM from CJS works asynchronously!
-	tlaVal, err := rt.EvalAs[int](ctx, "dyn-from-cjs.js", `
+	tlaVal, err := rt.EvalAs[int](ctx, `
 		const mod = require("./cjs-dynamic-import.cjs");
 		const ns = await mod.loadAsync();
 		ns.value;
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("dyn-from-cjs.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.Equal(t, 99, tlaVal)
 
@@ -751,7 +749,7 @@ func TestTypeScriptTransformerAndCustomExtensions(t *testing.T) {
 	ansVal.Free()
 
 	// CJS require() of TypeScript file.
-	scaled, err := rt.EvalAs[int](ctx, "cjs-ts.js", `require("./cjs-helper").scale(7)`)
+	scaled, err := rt.EvalAs[int](ctx, `require("./cjs-helper").scale(7)`, qngg.WithFilename("cjs-ts.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 70, scaled)
 }
@@ -831,7 +829,7 @@ func TestDisableCJSAndDisableESM(t *testing.T) {
 
 		ctx := context.Background()
 
-		reqType, err := rt.EvalAs[string](ctx, "check.js", `typeof require`)
+		reqType, err := rt.EvalAs[string](ctx, `typeof require`, qngg.WithFilename("check.js"))
 		require.NoError(t, err)
 		assert.Equal(t, "undefined", reqType)
 
@@ -971,11 +969,11 @@ func TestPoolConcurrencyAndRaceSafety(t *testing.T) {
 		return exports.Set("mul", func(a, b int) int { return a * b })
 	})
 
-	pool, err := qngg.NewPool(4, qngg.Config{LeakCheck: true}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(4, qngg.WithRuntimeOptions(qngg.WithLeakCheck()), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		_, enableErr := reg.Enable(rt)
 
 		return enableErr
-	})
+	}))
 	require.NoError(t, err)
 	defer func() {
 		assert.NoError(t, pool.Close())
@@ -1003,12 +1001,13 @@ func TestPoolConcurrencyAndRaceSafety(t *testing.T) {
 			}
 
 			got, doErr := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-				return rt.EvalAs[int](ctx, fmt.Sprintf("job-%d.js", id), fmt.Sprintf(`
+				return rt.EvalAs[int](ctx, fmt.Sprintf(`
 					(() => {
 						const c = require("./lib/cjs.cjs");
 						return c.run(%d);
 					})();
-				`, id))
+				`, id), qngg.WithFilename(fmt.Sprintf("job-%d.js", id)),
+				)
 			})
 			if doErr != nil {
 				errs <- doErr
@@ -1085,12 +1084,12 @@ func TestSnapshotAndRestoreLifecycle(t *testing.T) {
 	require.NoError(t, err)
 
 	// 2. Restore into a brand-new runtime and re-enable the registry.
-	rt1 := newCheckedRuntime(t, qngg.Config{Snapshot: snap})
+	rt1 := newCheckedRuntime(t, qngg.WithSnapshot(snap))
 
 	ms1, err := reg.Enable(rt1)
 	require.NoError(t, err)
 
-	got1, err := rt1.EvalAs[map[string]any](ctx, "run1.js", `
+	got1, err := rt1.EvalAs[map[string]any](ctx, `
 		const pre = require("./pre-cjs.cjs");
 		const lateEsm = await import("./late-esm.mjs");
 		({
@@ -1100,7 +1099,7 @@ func TestSnapshotAndRestoreLifecycle(t *testing.T) {
 			lateFromPre: pre.loadLate(),
 			lateEsm: lateEsm.out,
 		});
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("run1.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.Equal(t, "preloaded-esm", got1["greeting"])
 	assert.Equal(t, int64(1), got1["hit1"])
@@ -1113,7 +1112,7 @@ func TestSnapshotAndRestoreLifecycle(t *testing.T) {
 
 	// Without re-enabling, preloaded ESM is still importable and no stale
 	// registry callbacks panic.
-	sq, err := rt1.EvalAs[int](ctx, "no-reg.mjs", `import { square } from "pre-esm.mjs"; export default square(5);`, qngg.AsModule())
+	sq, err := rt1.EvalAs[int](ctx, `import { square } from "pre-esm.mjs"; export default square(5);`, qngg.WithFilename("no-reg.mjs"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, 25, sq)
 
@@ -1133,11 +1132,11 @@ func TestSnapshotAndRestoreLifecycle(t *testing.T) {
 	_ = ms1
 
 	// 4. Pool with WithSnapshotReset re-enables cleanly on every reuse under -race.
-	pool, err := qngg.NewPool(2, qngg.Config{Snapshot: snap, LeakCheck: true}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(2, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap), qngg.WithLeakCheck()), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		_, enableErr := reg.Enable(rt)
 
 		return enableErr
-	}, qngg.WithSnapshotReset())
+	}), qngg.WithSnapshotReset())
 	require.NoError(t, err)
 	defer func() {
 		assert.NoError(t, pool.Close())
@@ -1145,7 +1144,7 @@ func TestSnapshotAndRestoreLifecycle(t *testing.T) {
 
 	for range 6 {
 		hit, doErr := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-			return rt.EvalAs[int](ctx, "pool-reset.js", `require("./pre-cjs.cjs").hit()`)
+			return rt.EvalAs[int](ctx, `require("./pre-cjs.cjs").hit()`, qngg.WithFilename("pool-reset.js"))
 		})
 		require.NoError(t, doErr)
 		assert.Equal(t, 1, hit)
@@ -1176,7 +1175,7 @@ func TestSnapshotWithDisableCJSNoDetachNeeded(t *testing.T) {
 	snap, err := base.Snapshot()
 	require.NoError(t, err)
 
-	restored := newCheckedRuntime(t, qngg.Config{Snapshot: snap})
+	restored := newCheckedRuntime(t, qngg.WithSnapshot(snap))
 
 	ms2, err := reg.Enable(restored)
 	require.NoError(t, err)
@@ -1199,16 +1198,16 @@ func TestConfigModuleLoaderBackwardCompatibility(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "on-disk.mjs"), []byte(`export const x = 11;`), 0o600))
 
-	rt := newCheckedRuntime(t, qngg.Config{
-		CWD: dir,
-		ModuleLoader: func(_ context.Context, name string) (string, error) {
+	rt := newCheckedRuntime(t,
+		qngg.WithDir(dir),
+		qngg.WithModuleLoader(func(_ context.Context, name string) (string, error) {
 			if name == "cfg:mod" {
 				return `export const y = 22;`, nil
 			}
 
 			return "", fs.ErrNotExist
-		},
-	})
+		}),
+	)
 
 	reg := registry.New(registry.WithFS(mapFS(map[string]string{
 		"reg.mjs": `export const z = 33;`,
@@ -1217,12 +1216,12 @@ func TestConfigModuleLoaderBackwardCompatibility(t *testing.T) {
 	_, err := reg.Enable(rt)
 	require.NoError(t, err)
 
-	got, err := rt.EvalAs[int](context.Background(), "mix.mjs", `
+	got, err := rt.EvalAs[int](context.Background(), `
 		import { x } from "./on-disk.mjs";
 		import { y } from "cfg:mod";
 		import { z } from "./reg.mjs";
 		export default x + y + z;
-	`, qngg.AsModule())
+	`, qngg.WithFilename("mix.mjs"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, 66, got)
 }
@@ -1239,11 +1238,11 @@ func TestRequireInvalidArgsAndEvalModuleErrors(t *testing.T) {
 	ctx := context.Background()
 
 	// Non-string require argument throws TypeError.
-	_, err = rt.Eval(ctx, "bad-arg.js", `require(123)`)
+	_, err = rt.Eval(ctx, `require(123)`, qngg.WithFilename("bad-arg.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "TypeError")
 
-	_, err = rt.Eval(ctx, "bad-resolve.js", `require.resolve(null)`)
+	_, err = rt.Eval(ctx, `require.resolve(null)`, qngg.WithFilename("bad-resolve.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "TypeError")
 
@@ -1296,11 +1295,11 @@ func TestSyncESMWithNestedAsyncFunctionsAndImportMeta(t *testing.T) {
 	assert.Equal(t, "file://app/nested-async.mjs", urlVal.String())
 	urlVal.Free()
 
-	sum, err := rt.EvalAs[int](ctx, "call-nested.js", `
+	sum, err := rt.EvalAs[int](ctx, `
 		const m = require("./nested-async.mjs");
 		const w = new m.Worker();
 		(await m.fn()) + (await m.arrow()) + (await w.run()) + (await m.obj.fetch());
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("call-nested.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.Equal(t, 10, sum)
 }
@@ -1386,39 +1385,37 @@ func TestJSONImportAttributeNeverExecutesJS(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "SyntaxError")
 
-	pwned, err := rt.EvalAs[bool](ctx, "check.js", `Boolean(globalThis.__pwned || globalThis.__pwnedCjs)`)
+	pwned, err := rt.EvalAs[bool](ctx, `Boolean(globalThis.__pwned || globalThis.__pwnedCjs)`, qngg.WithFilename("check.js"))
 	require.NoError(t, err)
 	assert.False(t, pwned)
 
-	// Config.ModuleLoader with `{ type: "json" }` parses raw JSON and rejects JS.
-	rt2 := newCheckedRuntime(t, qngg.Config{
-		ModuleLoader: func(_ context.Context, name string) (string, error) {
-			switch name {
-			case "virtual:ok":
-				return `{"n": 42}`, nil
-			case "virtual:js":
-				return `globalThis.__cfgPwned = true; export default 1;`, nil
-			default:
-				return "", fs.ErrNotExist
-			}
-		},
-	})
+	// WithModuleLoader with `{ type: "json" }` parses raw JSON and rejects JS.
+	rt2 := newCheckedRuntime(t, qngg.WithModuleLoader(func(_ context.Context, name string) (string, error) {
+		switch name {
+		case "virtual:ok":
+			return `{"n": 42}`, nil
+		case "virtual:js":
+			return `globalThis.__cfgPwned = true; export default 1;`, nil
+		default:
+			return "", fs.ErrNotExist
+		}
+	}))
 
-	n, err := rt2.EvalAs[int](ctx, "cfg-json.mjs", `
+	n, err := rt2.EvalAs[int](ctx, `
 		import d from "virtual:ok" with { type: "json" };
 		export default d.n;
-	`, qngg.AsModule())
+	`, qngg.WithFilename("cfg-json.mjs"), qngg.WithModule())
 	require.NoError(t, err)
 	assert.Equal(t, 42, n)
 
-	_, err = rt2.Eval(ctx, "cfg-evil.mjs", `
+	_, err = rt2.Eval(ctx, `
 		import d from "virtual:js" with { type: "json" };
 		export default d;
-	`, qngg.AsModule())
+	`, qngg.WithFilename("cfg-evil.mjs"), qngg.WithModule())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "SyntaxError")
 
-	cfgPwned, err := rt2.EvalAs[bool](ctx, "check-cfg.js", `Boolean(globalThis.__cfgPwned)`)
+	cfgPwned, err := rt2.EvalAs[bool](ctx, `Boolean(globalThis.__cfgPwned)`, qngg.WithFilename("check-cfg.js"))
 	require.NoError(t, err)
 	assert.False(t, cfgPwned)
 }
@@ -1527,11 +1524,11 @@ func TestScannerRegexTemplateDestructuringAndASI(t *testing.T) {
 	require.NoError(t, err)
 	nsDestruct.Free()
 
-	nestedSum, err := rt.EvalAs[int](ctx, "check-destruct.js", `
+	nestedSum, err := rt.EvalAs[int](ctx, `
 		const m = require("./esm-destruct-params.mjs");
 		const c = new m.C();
 		(await m.fn({ a: 1 })) + (await m.obj.run()) + (await m.obj[0]()) + (await c.callPrivate());
-	`, qngg.TopLevelAwait())
+	`, qngg.WithFilename("check-destruct.js"), qngg.WithTopLevelAwait())
 	require.NoError(t, err)
 	assert.Equal(t, 61, nestedSum)
 

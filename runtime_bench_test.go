@@ -7,7 +7,7 @@ import (
 
 func BenchmarkRuntimeNew(b *testing.B) {
 	for b.Loop() {
-		rt, err := New(Config{})
+		rt, err := New()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -17,23 +17,24 @@ func BenchmarkRuntimeNew(b *testing.B) {
 
 // noInterrupt compiles QuickJS without the epoch checks that make calls
 // interruptible.
-var noInterrupt = Config{DisableInterruption: true}
+var noInterrupt = WithInterruption(InterruptDisabled)
 
-func BenchmarkEvalFactorial(b *testing.B) { benchEvalFactorial(b, Config{}) }
+func BenchmarkEvalFactorial(b *testing.B) { benchEvalFactorial(b) }
 
 func BenchmarkEvalFactorialNoInterrupt(b *testing.B) { benchEvalFactorial(b, noInterrupt) }
 
 func BenchmarkEvalFactorialStrict(b *testing.B) {
-	benchEvalFactorial(b, Config{StrictInterruption: true})
+	benchEvalFactorial(b, WithInterruption(InterruptStrict))
 }
 
-func benchEvalFactorial(b *testing.B, config Config) {
-	rt, _ := New(config)
+func benchEvalFactorial(b *testing.B, opts ...Option) {
+	rt, _ := New(opts...)
 	defer rt.Close()
 	for b.Loop() {
-		v, err := rt.Eval(context.Background(), "f.js", `(() => {
+		v, err := rt.Eval(context.Background(), `(() => {
 			function f(n) { return n <= 1 ? 1 : n * f(n - 1) }
-			let s = 0; for (let i = 0; i < 100000; i++) s += f(10); return s })()`)
+			let s = 0; for (let i = 0; i < 100000; i++) s += f(10); return s })()`, WithFilename("f.js"),
+		)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -42,13 +43,13 @@ func benchEvalFactorial(b *testing.B, config Config) {
 }
 
 func BenchmarkGoFunctionCall(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
 	noErr(rt.SetFunc("add", func(call *FunctionCall) (*Value, error) {
 		return rt.NewInt32(call.Arg(0).Int32() + call.Arg(1).Int32()), nil
 	}))
 	for b.Loop() {
-		v, err := rt.Eval(context.Background(), "g.js", `(() => { let s = 0; for (let i = 0; i < 10000; i++) s = add(s, 1); return s })()`)
+		v, err := rt.Eval(context.Background(), `(() => { let s = 0; for (let i = 0; i < 10000; i++) s = add(s, 1); return s })()`, WithFilename("g.js"))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -56,12 +57,12 @@ func BenchmarkGoFunctionCall(b *testing.B) {
 	}
 }
 
-func BenchmarkValueProperties(b *testing.B) { benchValueProperties(b, Config{}) }
+func BenchmarkValueProperties(b *testing.B) { benchValueProperties(b) }
 
 func BenchmarkValuePropertiesNoInterrupt(b *testing.B) { benchValueProperties(b, noInterrupt) }
 
-func benchValueProperties(b *testing.B, config Config) {
-	rt, _ := New(config)
+func benchValueProperties(b *testing.B, opts ...Option) {
+	rt, _ := New(opts...)
 	defer rt.Close()
 	for b.Loop() {
 		o := rt.NewObject()
@@ -81,7 +82,7 @@ func benchValueProperties(b *testing.B, config Config) {
 // BenchmarkBoundaryCall measures one call from Go into qjs.wasm: converting
 // a string to a number is a single call that does little work.
 func BenchmarkBoundaryCall(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
 	s := rt.NewString("42")
 	defer s.Free()
@@ -106,7 +107,7 @@ var benchRecordValue = benchRecord{
 }
 
 func BenchmarkToValueStruct(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
 	for b.Loop() {
 		v, err := rt.ToValue(benchRecordValue)
@@ -118,10 +119,11 @@ func BenchmarkToValueStruct(b *testing.B) {
 }
 
 func BenchmarkAsStruct(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
-	obj := must(rt.Eval(context.Background(), "o.js",
-		`({id: 1, name: "alice", score: 9.5, tags: ["a", "b", "c"], Child: {id: 2, name: "bob", tags: ["d"]}})`))
+	obj := must(rt.Eval(context.Background(),
+		`({id: 1, name: "alice", score: 9.5, tags: ["a", "b", "c"], Child: {id: 2, name: "bob", tags: ["d"]}})`, WithFilename("o.js"),
+	))
 	defer obj.Free()
 	for b.Loop() {
 		if _, err := obj.As[benchRecord](); err != nil {
@@ -131,10 +133,11 @@ func BenchmarkAsStruct(b *testing.B) {
 }
 
 func BenchmarkAsAny(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
-	obj := must(rt.Eval(context.Background(), "o.js",
-		`({n: 1, s: "x", d: new Date(0), m: new Map([["k", 1]]), a: [1, 2, 3], u: new Uint8Array(4), o: {x: null}})`))
+	obj := must(rt.Eval(context.Background(),
+		`({n: 1, s: "x", d: new Date(0), m: new Map([["k", 1]]), a: [1, 2, 3], u: new Uint8Array(4), o: {x: null}})`, WithFilename("o.js"),
+	))
 	defer obj.Free()
 	for b.Loop() {
 		if _, err := obj.As[map[string]any](); err != nil {
@@ -144,9 +147,9 @@ func BenchmarkAsAny(b *testing.B) {
 }
 
 func BenchmarkCallFromGo(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
-	fn := must(rt.Eval(context.Background(), "f.js", `(a, b) => a + b`))
+	fn := must(rt.Eval(context.Background(), `(a, b) => a + b`, WithFilename("f.js")))
 	defer fn.Free()
 	ctx := context.Background()
 	for b.Loop() {
@@ -161,7 +164,7 @@ func BenchmarkCallFromGo(b *testing.B) {
 }
 
 func BenchmarkNewFunction(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
 	fn := func(*FunctionCall) (*Value, error) { return nil, nil }
 	for b.Loop() {
@@ -172,11 +175,11 @@ func BenchmarkNewFunction(b *testing.B) {
 }
 
 func BenchmarkReflectFuncCall(b *testing.B) {
-	rt, _ := New(Config{})
+	rt, _ := New()
 	defer rt.Close()
 	noErr(rt.Set("add", func(a, b int) int { return a + b }))
 	for b.Loop() {
-		v, err := rt.Eval(context.Background(), "g.js", `(() => { let s = 0; for (let i = 0; i < 1000; i++) s = add(s, 1); return s })()`)
+		v, err := rt.Eval(context.Background(), `(() => { let s = 0; for (let i = 0; i < 1000; i++) s = add(s, 1); return s })()`, WithFilename("g.js"))
 		if err != nil {
 			b.Fatal(err)
 		}

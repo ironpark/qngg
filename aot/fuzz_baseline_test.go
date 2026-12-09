@@ -644,7 +644,7 @@ func evalFuzzSource(ctx context.Context, rt *qngg.Runtime, src string, nonStrict
 		return evalFn.Call(ctx, nil, src)
 	}
 
-	return rt.Eval(ctx, "fuzz.js", src)
+	return rt.Eval(ctx, src, qngg.WithFilename("fuzz.js"))
 }
 
 func runFuzzInterpreter(
@@ -656,7 +656,7 @@ func runFuzzInterpreter(
 ) string {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{MemoryLimit: memLimit})
+	rt, err := qngg.New(qngg.WithMemoryLimit(memLimit))
 	if err != nil {
 		t.Fatalf("interp qngg.New: %v", err)
 	}
@@ -669,7 +669,7 @@ func runFuzzInterpreter(
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	vPre, err := rt.Eval(ctx, "prelude.js", baselineHarnessPrelude)
+	vPre, err := rt.Eval(ctx, baselineHarnessPrelude, qngg.WithFilename("prelude.js"))
 	if err != nil {
 		t.Fatalf("interp prelude: %v", err)
 	}
@@ -695,7 +695,7 @@ func runFuzzBaselineAndCheckLeaks(
 ) string {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{MemoryLimit: memLimit})
+	rt, err := qngg.New(qngg.WithMemoryLimit(memLimit))
 	if err != nil {
 		t.Fatalf("aot qngg.New: %v", err)
 	}
@@ -708,7 +708,7 @@ func runFuzzBaselineAndCheckLeaks(
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	vPre, err := rt.Eval(ctx, "prelude.js", baselineHarnessPrelude)
+	vPre, err := rt.Eval(ctx, baselineHarnessPrelude, qngg.WithFilename("prelude.js"))
 	if err != nil {
 		t.Fatalf("aot prelude: %v", err)
 	}
@@ -726,7 +726,7 @@ func runFuzzBaselineAndCheckLeaks(
 			}
 		}()
 
-		vPre, err := rt.Eval(ctx, "prelude.js", baselineHarnessPrelude)
+		vPre, err := rt.Eval(ctx, baselineHarnessPrelude, qngg.WithFilename("prelude.js"))
 		if err != nil {
 			t.Fatalf("interp prelude: %v", err)
 		}
@@ -740,9 +740,7 @@ func runFuzzBaselineAndCheckLeaks(
 
 		v.Free()
 	} else {
-		v, binding, err := aot.EvalBaseline(ctx, rt, "fuzz.js", src, aot.BaselineConfig{
-			NonStrict: nonStrict,
-		})
+		v, binding, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: "fuzz.js", NonStrict: nonStrict})
 		if err != nil {
 			return "EVAL_ERR:" + err.Error()
 		}

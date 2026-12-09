@@ -90,11 +90,11 @@ func TestJsNumericToGoConverterErrorHandling(t *testing.T) {
 
 // TestJsArrayToGoConverterErrorWrapping tests that errors are properly wrapped with newJsToGoErr
 func TestJsArrayToGoConverterErrorWrapping(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	// Create a non-array value
-	jsValue, err := rt.Eval(context.Background(), "test.js", "123")
+	jsValue, err := rt.Eval(context.Background(), "123", WithFilename("test.js"))
 	assert.NoError(t, err)
 	defer jsValue.Free()
 
@@ -110,15 +110,16 @@ func TestJsArrayToGoConverterErrorWrapping(t *testing.T) {
 
 // TestJsArrayToGoConverterJSONStringifyError tests the JSONStringify error.
 func TestJsArrayToGoConverterJSONStringifyError(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	// Create a JS array with circular reference that will fail JSONStringify
-	jsValue, err := rt.Eval(context.Background(), "test.js", `
+	jsValue, err := rt.Eval(context.Background(), `
 		const obj = {};
 		obj.self = obj; // circular reference
 		[obj]  // array containing circular reference object
-	`)
+	`, WithFilename("test.js"),
+	)
 	assert.NoError(t, err)
 	defer jsValue.Free()
 
@@ -434,7 +435,7 @@ func createChannelValue(t *testing.T, ctx *Runtime) (
 }
 
 func TestChannelToJSObjectValue(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 	ctx := rt
 
@@ -458,7 +459,7 @@ func TestChannelToJSObjectValue(t *testing.T) {
 		assert.True(t, chValue.IsObject())
 		noErr(ctx.Global().Set("ch", chValue))
 
-		result, err := ctx.Eval(context.Background(), "test.js", `
+		result, err := ctx.Eval(context.Background(), `
 			([
 				ch.type,
 				ch.elementType,
@@ -472,7 +473,8 @@ func TestChannelToJSObjectValue(t *testing.T) {
 				typeof ch.length,
 				typeof ch.capacity,
 			])
-		`)
+		`, WithFilename("test.js"),
+		)
 
 		require.NoError(t, err)
 		defer result.Free()
@@ -485,20 +487,21 @@ func TestChannelToJSObjectValue(t *testing.T) {
 
 func TestGoChannelToJs(t *testing.T) {
 	t.Run("SendErrorNoReceiverReady", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
 		_, _, jsChan := createChannelValue(t, ctx)
 		defer jsChan.Free()
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			setTimeout(() => { goChan.send(1) }, 100);
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 	})
 
 	t.Run("SendErrorBufferFull", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 		_, goChan, jsChan := createChannelValue(t, ctx)
@@ -509,27 +512,29 @@ func TestGoChannelToJs(t *testing.T) {
 
 		// ensure the goroutine has sent the value
 		time.Sleep(10 * time.Millisecond)
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			setTimeout(() => { goChan.send(1) }, 100);
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 	})
 
 	t.Run("SendErrorChannelClosed", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 		_, goChan, jsChan := createChannelValue(t, ctx)
 		defer jsChan.Free()
 		close(goChan)
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			setTimeout(() => { goChan.send(1) }, 100);
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 	})
 
 	t.Run("SendSuccess", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -541,28 +546,30 @@ func TestGoChannelToJs(t *testing.T) {
 		}()
 
 		defer jsChan.Free()
-		must(ctx.Eval(context.Background(), "test.js", `
+		must(ctx.Eval(context.Background(), `
 			setTimeout(() => { goChan.send(1) }, 100);
-		`))
+		`, WithFilename("test.js"),
+		))
 		<-waitChan
 	})
 
 	t.Run("ReceiveErrorNoData", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
 		_, _, jsChan := createChannelValue(t, ctx)
 		defer jsChan.Free()
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			goChan.receive();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "channel receive would block: buffer empty or no sender ready")
 	})
 
 	t.Run("ReceiveErrorClosedChannel", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -571,15 +578,16 @@ func TestGoChannelToJs(t *testing.T) {
 
 		close(goChan)
 
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			goChan.receive();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "channel is closed")
 	})
 
 	t.Run("ReceiveSuccess", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -592,9 +600,10 @@ func TestGoChannelToJs(t *testing.T) {
 
 		// ensure the goroutine has sent the value
 		time.Sleep(10 * time.Millisecond)
-		result := must(ctx.Eval(context.Background(), "test.js", `
+		result := must(ctx.Eval(context.Background(), `
 			goChan.receive();
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result.Free()
 
 		assert.True(t, result.IsNumber())
@@ -603,7 +612,7 @@ func TestGoChannelToJs(t *testing.T) {
 	})
 
 	t.Run("ReceiveMultipleValues", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -619,9 +628,10 @@ func TestGoChannelToJs(t *testing.T) {
 		}
 
 		for i := 1; i <= 3; i++ {
-			result := must(ctx.Eval(context.Background(), "test.js", `
+			result := must(ctx.Eval(context.Background(), `
 				goChan.receive();
-			`))
+			`, WithFilename("test.js"),
+			))
 			assert.True(t, result.IsNumber())
 			receivedValue := result.Int32()
 			assert.Equal(t, int32(i*10), receivedValue)
@@ -629,15 +639,16 @@ func TestGoChannelToJs(t *testing.T) {
 		}
 
 		// Next receive should block (no more data)
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			goChan.receive();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "channel receive would block: buffer empty or no sender ready")
 	})
 
 	t.Run("ReceiveFromBufferedChannel", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -652,9 +663,10 @@ func TestGoChannelToJs(t *testing.T) {
 		bufferedChan <- 300
 
 		for i, expected := range []int{100, 200, 300} {
-			result := must(ctx.Eval(context.Background(), "test.js", `
+			result := must(ctx.Eval(context.Background(), `
 				bufferedChan.receive();
-			`))
+			`, WithFilename("test.js"),
+			))
 			assert.True(t, result.IsNumber(), "Result %d should be a number", i)
 			receivedValue := result.Int32()
 			assert.Equal(t, int32(expected), receivedValue, "Received value %d should match expected", i)
@@ -662,31 +674,33 @@ func TestGoChannelToJs(t *testing.T) {
 		}
 
 		// Next receive should block since buffer is empty
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			bufferedChan.receive();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "channel receive would block: buffer empty or no sender ready")
 	})
 
 	t.Run("CloseSuccessBidirectionalChannel", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
 		_, _, jsChan := createChannelValue(t, ctx)
 		defer jsChan.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `
+		result := must(ctx.Eval(context.Background(), `
 			goChan.close();
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result.Free()
 
 		assert.True(t, result.IsUndefined() || result.IsNull())
 	})
 
 	t.Run("CloseSuccessSendOnlyChannel", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -699,16 +713,17 @@ func TestGoChannelToJs(t *testing.T) {
 		assert.True(t, jsChan.IsObject())
 		noErr(ctx.Global().Set("sendOnlyChan", jsChan))
 
-		result := must(ctx.Eval(context.Background(), "test.js", `
+		result := must(ctx.Eval(context.Background(), `
 			sendOnlyChan.close();
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result.Free()
 
 		assert.True(t, result.IsUndefined() || result.IsNull())
 	})
 
 	t.Run("CloseErrorReceiveOnlyChannel", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
@@ -721,31 +736,34 @@ func TestGoChannelToJs(t *testing.T) {
 		assert.True(t, jsChan.IsObject())
 		noErr(ctx.Global().Set("receiveOnlyChan", jsChan))
 
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			receiveOnlyChan.close();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "cannot close receive-only channel")
 	})
 
 	t.Run("CloseChannelTwice", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 		ctx := rt
 
 		_, _, jsChan := createChannelValue(t, ctx)
 		defer jsChan.Free()
 
-		result1 := must(ctx.Eval(context.Background(), "test.js", `
+		result1 := must(ctx.Eval(context.Background(), `
 			goChan.close();
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result1.Free()
 		assert.True(t, result1.IsUndefined() || result1.IsNull())
 
 		// Second close should fail
-		_, err := ctx.Eval(context.Background(), "test.js", `
+		_, err := ctx.Eval(context.Background(), `
 			goChan.close();
-		`)
+		`, WithFilename("test.js"),
+		)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "close of closed channel")
 	})

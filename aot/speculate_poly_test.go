@@ -58,12 +58,11 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "poly4.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "poly4.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -73,7 +72,7 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		r, err := rt.Eval(ctx, "step.js", code)
+		r, err := rt.Eval(ctx, code, qngg.WithFilename("step.js"))
 		require.NoError(t, err)
 
 		return r
@@ -119,7 +118,7 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 	r.Free()
 
 	// Delete method on one prototype -> throws TypeError cleanly.
-	_, err = rt.Eval(ctx, "del.js", `delete AddD.prototype.getVal; sumAll([new AddD(1)]);`)
+	_, err = rt.Eval(ctx, `delete AddD.prototype.getVal; sumAll([new AddD(1)]);`, qngg.WithFilename("del.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a function")
 }
@@ -202,22 +201,21 @@ func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing
 	`
 
 	// Reference interpreter.
-	rtInterp, err := qngg.New(qngg.Config{})
+	rtInterp, err := qngg.New()
 	require.NoError(t, err)
 	defer rtInterp.Close()
 
-	vi, err := rtInterp.Eval(ctx, "ctor.js", script+"\nrunWorkload(50);")
+	vi, err := rtInterp.Eval(ctx, script+"\nrunWorkload(50);", qngg.WithFilename("ctor.js"))
 	require.NoError(t, err)
 	want := vi.Float64()
 	vi.Free()
 
 	// Baseline AOT + Speculative Tier 1.5.
-	rtAOT, err := qngg.New(qngg.Config{})
+	rtAOT, err := qngg.New()
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, "ctor.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "ctor.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -227,7 +225,7 @@ func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		r, err := rtAOT.Eval(ctx, "step.js", code)
+		r, err := rtAOT.Eval(ctx, code, qngg.WithFilename("step.js"))
 		require.NoError(t, err)
 
 		return r
@@ -314,12 +312,12 @@ func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing
 		})();
 	`
 
-	ti, err := rtInterp.Eval(ctx, "delegated_throw.js", throwScript)
+	ti, err := rtInterp.Eval(ctx, throwScript, qngg.WithFilename("delegated_throw.js"))
 	require.NoError(t, err)
 	wantStack := ti.String()
 	ti.Free()
 
-	ta, err := rtAOT.Eval(ctx, "delegated_throw.js", throwScript)
+	ta, err := rtAOT.Eval(ctx, throwScript, qngg.WithFilename("delegated_throw.js"))
 	require.NoError(t, err)
 	gotStack := ta.String()
 	ta.Free()
@@ -343,19 +341,18 @@ func TestSpeculateMutableArgsAndGCStability(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "mutarg.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "mutarg.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
 	v.Free()
 	defer func() { require.NoError(t, binding.Close()) }()
 
-	r, err := rt.Eval(ctx, "run.js", `
+	r, err := rt.Eval(ctx, `
 		const box = new Box(10);
 		let sum = 0;
 		for (let i = 0; i < 40; i++) {
@@ -370,7 +367,8 @@ func TestSpeculateMutableArgsAndGCStability(t *testing.T) {
 		}
 		// Verify GC + Snapshot/Restore after polymorphic & ctor activity.
 		sum + (threw ? 1 : 0);
-	`)
+	`, qngg.WithFilename("run.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(40*15+1), r.Int64())
 	r.Free()
@@ -398,18 +396,17 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 			}
 		`
 
-		rt1, err := qngg.New(qngg.Config{})
+		rt1, err := qngg.New()
 		require.NoError(t, err)
 		defer rt1.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt1, "snap_ctor.js", script, aot.BaselineConfig{
-			NonStrict:          true,
+		v, binding, err := aot.EvalBaseline(ctx, rt1, script, aot.BaselineConfig{Filename: "snap_ctor.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
 		v.Free()
 
-		r, err := rt1.Eval(ctx, "warm.js", `makeSum(20);`)
+		r, err := rt1.Eval(ctx, `makeSum(20);`, qngg.WithFilename("warm.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(400), r.Int64())
 		r.Free()
@@ -418,28 +415,29 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, binding.Close())
 
-		rt2, err := qngg.New(qngg.Config{})
+		rt2, err := qngg.New()
 		require.NoError(t, err)
 		defer rt2.Close()
 
 		require.NoError(t, rt2.Restore(snap))
 
 		// Churn ephemeral constructors and GC on restored runtime, then call original Point.
-		r2, err := rt2.Eval(ctx, "post_restore.js", `
+		r2, err := rt2.Eval(ctx, `
 			let extra = 0;
 			for (let i = 0; i < 60; i++) {
 				const Ephem = function (a) { this.a = a; };
 				extra += (new Ephem(i)).a;
 			}
 			extra + makeSum(10);
-		`)
+		`, qngg.WithFilename("post_restore.js"),
+		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1770+100), r2.Int64())
 		r2.Free()
 
 		rt2.GC()
 
-		r3, err := rt2.Eval(ctx, "post_gc.js", `makeSum(10);`)
+		r3, err := rt2.Eval(ctx, `makeSum(10);`, qngg.WithFilename("post_gc.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(100), r3.Int64())
 		r3.Free()
@@ -503,21 +501,20 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 			runTest();
 		`
 
-		rtInterp, err := qngg.New(qngg.Config{})
+		rtInterp, err := qngg.New()
 		require.NoError(t, err)
 		defer rtInterp.Close()
 
-		vi, err := rtInterp.Eval(ctx, "inlined_ctor_err.js", script)
+		vi, err := rtInterp.Eval(ctx, script, qngg.WithFilename("inlined_ctor_err.js"))
 		require.NoError(t, err)
 		want := vi.String()
 		vi.Free()
 
-		rtAOT, err := qngg.New(qngg.Config{})
+		rtAOT, err := qngg.New()
 		require.NoError(t, err)
 		defer rtAOT.Close()
 
-		va, binding, err := aot.EvalBaseline(ctx, rtAOT, "inlined_ctor_err.js", script, aot.BaselineConfig{
-			NonStrict:          true,
+		va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "inlined_ctor_err.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
@@ -566,12 +563,11 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 			run();
 		`
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "setproto.js", script, aot.BaselineConfig{
-			NonStrict:          true,
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "setproto.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
@@ -612,14 +608,13 @@ func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	// Threshold 32 (> syncSpeculateThresholdCutoff) exercises async batched
 	// compilation + verifyLiveTargets across polymorphic arms AND inlined ctorBCs.
-	v, binding, err := aot.EvalBaseline(ctx, rt, "async_poly_ctor.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "async_poly_ctor.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)
@@ -629,7 +624,7 @@ func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		res, err := rt.Eval(ctx, "run.js", code)
+		res, err := rt.Eval(ctx, code, qngg.WithFilename("run.js"))
 		require.NoError(t, err)
 
 		return res

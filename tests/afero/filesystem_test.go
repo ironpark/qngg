@@ -20,7 +20,7 @@ func evalFS(t *testing.T, rt *qngg.Runtime, code string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	v, err := rt.Eval(ctx, "test.js", code)
+	v, err := rt.Eval(ctx, code, qngg.WithFilename("test.js"))
 	require.NoError(t, err)
 	defer v.Free()
 	return v.String()
@@ -30,7 +30,7 @@ func TestAferoFileAPIs(t *testing.T) {
 	fsys := afero.NewMemMapFs()
 	require.NoError(t, afero.WriteFile(fsys, "/hello.txt", []byte("hello"), 0o644))
 	var stdout, stderr bytes.Buffer
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true, Stdout: &stdout, Stderr: &stderr})
+	rt, err := qngg.New(qngg.WithStdout(&stdout), qngg.WithStderr(&stderr), qngg.WithWritableFS(qngg.AdaptFS(fsys)))
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -101,7 +101,13 @@ func TestAferoReadOnly(t *testing.T) {
 			if backendReadOnly {
 				fsys = afero.NewReadOnlyFs(base)
 			}
-			rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: backendReadOnly})
+			var fsOpt qngg.Option
+			if backendReadOnly {
+				fsOpt = qngg.WithWritableFS(qngg.AdaptFS(fsys))
+			} else {
+				fsOpt = qngg.WithFS(qngg.AdaptFS(fsys))
+			}
+			rt, err := qngg.New(fsOpt)
 			require.NoError(t, err)
 			defer rt.Close()
 			require.Equal(t, "unchanged", evalFS(t, rt, `std.loadFile('/hello')`))
@@ -127,7 +133,7 @@ func TestAferoReadOnly(t *testing.T) {
 func TestAferoPolling(t *testing.T) {
 	fsys := afero.NewMemMapFs()
 	require.NoError(t, afero.WriteFile(fsys, "/hello", []byte("hello"), 0o644))
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
+	rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(fsys)))
 	require.NoError(t, err)
 	defer rt.Close()
 	require.Equal(t, "104", evalFS(t, rt, `(() => {
@@ -154,7 +160,7 @@ func TestAferoPolling(t *testing.T) {
 	})()`))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err = rt.Eval(ctx, "sleep.js", `os.sleep(30000)`)
+	_, err = rt.Eval(ctx, `os.sleep(30000)`, qngg.WithFilename("sleep.js"))
 	require.ErrorIs(t, err, qngg.ErrInterrupted)
 }
 
@@ -170,21 +176,21 @@ func TestAferoModules(t *testing.T) {
 	} {
 		require.NoError(t, afero.WriteFile(fsys, name, []byte(source), 0o644))
 	}
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys)})
+	rt, err := qngg.New(qngg.WithFS(qngg.AdaptFS(fsys)))
 	require.NoError(t, err)
 	defer rt.Close()
-	v, err := rt.EvalFile(context.Background(), "/app/main.js", qngg.AsModule())
+	v, err := rt.EvalFile(context.Background(), "/app/main.js", qngg.WithModule())
 	require.NoError(t, err)
 	require.Equal(t, int32(42), v.Int32())
 	v.Free()
 	code, err := rt.CompileFile("/script.js")
 	require.NoError(t, err)
-	v, err = rt.EvalBytecode(context.Background(), code)
+	v, err = rt.Run(context.Background(), code)
 	require.NoError(t, err)
 	require.Equal(t, `{"value":42}`, v.String())
 	v.Free()
 	require.NoError(t, rt.LoadModuleFile(context.Background(), "/module.js"))
-	v, err = rt.Eval(context.Background(), "import.js", `import {value} from '/module.js'; export default value`, qngg.AsModule())
+	v, err = rt.Eval(context.Background(), `import {value} from '/module.js'; export default value`, qngg.WithFilename("import.js"), qngg.WithModule())
 	require.NoError(t, err)
 	require.Equal(t, int32(7), v.Int32())
 	v.Free()
@@ -197,7 +203,7 @@ func TestAferoBasePath(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(base, "secret"), []byte("secret"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "visible"), []byte("visible"), 0o644))
 	require.NoError(t, os.Symlink(base, filepath.Join(root, "escape")))
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(afero.NewBasePathFs(afero.NewOsFs(), root)), WritableFS: true})
+	rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(afero.NewBasePathFs(afero.NewOsFs(), root))))
 	require.NoError(t, err)
 	defer rt.Close()
 	require.Equal(t, "visible", evalFS(t, rt, `std.loadFile('/visible')`))
@@ -212,9 +218,9 @@ func TestAferoBasePath(t *testing.T) {
 }
 
 func TestAferoConfiguration(t *testing.T) {
-	_, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(afero.NewMemMapFs()), CWD: t.TempDir()})
+	_, err := qngg.New(qngg.WithDir(t.TempDir()), qngg.WithFS(qngg.AdaptFS(afero.NewMemMapFs())))
 	require.ErrorContains(t, err, "mutually exclusive")
-	_, err = qngg.New(qngg.Config{FS: qngg.AdaptFS(afero.NewBasePathFs(afero.NewMemMapFs(), "/missing"))})
+	_, err = qngg.New(qngg.WithFS(qngg.AdaptFS(afero.NewBasePathFs(afero.NewMemMapFs(), "/missing"))))
 	require.ErrorContains(t, err, "filesystem root")
 }
 
@@ -222,7 +228,7 @@ func TestAferoDirectoryErrors(t *testing.T) {
 	fsys := afero.NewMemMapFs()
 	require.NoError(t, fsys.MkdirAll("/dir/child", 0o755))
 	require.NoError(t, afero.WriteFile(fsys, "/file", []byte("keep"), 0o644))
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
+	rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(fsys)))
 	require.NoError(t, err)
 	defer rt.Close()
 	require.Equal(t, "true", evalFS(t, rt, `(() => {
@@ -254,7 +260,7 @@ func TestAferoLargeDirectory(t *testing.T) {
 	for i := range 300 {
 		require.NoError(t, afero.WriteFile(fsys, fmt.Sprintf("/dir/%03d-%s", i, strings.Repeat("x", 100)), nil, 0o644))
 	}
-	rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys)})
+	rt, err := qngg.New(qngg.WithFS(qngg.AdaptFS(fsys)))
 	require.NoError(t, err)
 	defer rt.Close()
 	require.Equal(t, "300,0", evalFS(t, rt, `(() => {
@@ -301,7 +307,7 @@ func TestAferoHandleCleanup(t *testing.T) {
 			fsys := &trackedFS{Fs: afero.NewMemMapFs(), closed: closed}
 			require.NoError(t, afero.WriteFile(fsys.Fs, "/hello", []byte("hello"), 0o644))
 			func() {
-				rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys)})
+				rt, err := qngg.New(qngg.WithFS(qngg.AdaptFS(fsys)))
 				require.NoError(t, err)
 				require.Equal(t, "true", evalFS(t, rt, `globalThis.file = std.open('/hello', 'r'); file !== null`))
 				if explicit {

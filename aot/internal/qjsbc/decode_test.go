@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/ironpark/qngg"
 )
 
 // corpus is a set of sources whose bytecode must decode and satisfy every
@@ -91,7 +93,12 @@ func TestInt32ConstantsAreZigZag(t *testing.T) {
 			t.Errorf("int32 %d: decoded %+v", v, got)
 		}
 
-		res, err := rt.EvalBytecode(context.Background(), img)
+		prog, err := qngg.ProgramFromBytes(img)
+		if err != nil {
+			t.Fatalf("ProgramFromBytes(int32 %d): %v", v, err)
+		}
+
+		res, err := rt.Run(context.Background(), prog)
 		if err != nil {
 			t.Fatalf("EvalBytecode(int32 %d): %v", v, err)
 		}

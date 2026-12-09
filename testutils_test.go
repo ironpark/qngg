@@ -27,7 +27,7 @@ func newTestRoot(t *testing.T) *os.Root {
 }
 
 func setupTestContext(_ *testing.T) (*Runtime, *Runtime) {
-	runtime := must(New(Config{}))
+	runtime := must(New())
 	ctx := runtime
 	// t.Cleanup(runtime.Close)
 	return runtime, ctx
@@ -237,7 +237,7 @@ func genModeGlobalTests(t *testing.T) []modeGlobalTest {
 func runModeGlobalTests(t *testing.T, tests []modeGlobalTest, isScript bool) {
 	for _, test := range tests {
 		t.Run(test.file, func(t *testing.T) {
-			runtime := must(New(Config{CWD: ".", MaxStackSize: 512 * 1024}))
+			runtime := must(New(WithMaxStackSize(512*1024), WithDir(".")))
 			defer runtime.Close()
 			var val *Value
 			var err error
@@ -245,7 +245,7 @@ func runModeGlobalTests(t *testing.T, tests []modeGlobalTest, isScript bool) {
 			fileName := path.Join("./tests/testdata/01_global", test.file)
 			if isScript {
 				script := fileContent(fileName)
-				val, err = runtime.Eval(context.Background(), fileName, script)
+				val, err = runtime.Eval(context.Background(), script, WithFilename(fileName))
 			} else {
 				val, err = runtime.EvalFile(context.Background(), fileName)
 			}
@@ -330,12 +330,12 @@ func genModeModuleTests(t *testing.T) []modeModuleTest {
 func runModeModuleTests(t *testing.T, tests []modeModuleTest, isScript bool) {
 	for _, test := range tests {
 		t.Run(test.moduleDir, func(t *testing.T) {
-			runtime := must(New(Config{CWD: "."}))
+			runtime := must(New(WithDir(".")))
 			defer runtime.Close()
 
 			if !isScript {
 				moduleMainFile := filepath.Join("./tests/testdata/02_module", test.moduleDir, "999_index.js")
-				val, err := runtime.EvalFile(context.Background(), moduleMainFile, AsModule())
+				val, err := runtime.EvalFile(context.Background(), moduleMainFile, WithModule())
 				defer val.Free()
 				if !test.wantError {
 					require.NoError(t, err)
@@ -359,7 +359,7 @@ func runModeModuleTests(t *testing.T, tests []modeModuleTest, isScript bool) {
 
 			// Evaluate the main module.
 			mainScript := fileContent(mainPath)
-			val, err := runtime.Eval(context.Background(), filepath.ToSlash(mainPath), mainScript, AsModule())
+			val, err := runtime.Eval(context.Background(), mainScript, WithFilename(filepath.ToSlash(mainPath)), WithModule())
 			defer val.Free()
 
 			// Check error expectations.
@@ -380,7 +380,7 @@ func noErr(err error) {
 // setupRuntime creates a new runtime for testing, closed at the end of the test.
 func setupRuntime(t *testing.T) (*Runtime, *Runtime) {
 	t.Helper()
-	rt := must(New(Config{}))
+	rt := must(New())
 	t.Cleanup(func() { _ = rt.Close() })
 	return rt, rt
 }

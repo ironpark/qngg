@@ -39,16 +39,17 @@ func TestNewProxyErr(t *testing.T) {
 
 func TestNewJsToGoErr_JSONStringifyFailure(t *testing.T) {
 	// This test requires a runtime to create a Value that fails JSONStringify
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	// Create a Value that will fail JSONStringify (circular reference)
-	result, err := rt.Eval(context.Background(), "test.js", `
+	result, err := rt.Eval(context.Background(), `
 		const obj = {};
 		obj.self = obj; // circular reference
 		obj
-	`)
+	`, WithFilename("test.js"),
+	)
 	require.NoError(t, err)
 	defer result.Free()
 
@@ -63,7 +64,7 @@ func TestNewJsToGoErr_JSONStringifyFailure(t *testing.T) {
 }
 
 func TestNewJsToGoErr_EmptyErrorConditions(t *testing.T) {
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -99,11 +100,12 @@ func TestNewJsToGoErr_EmptyErrorConditions(t *testing.T) {
 }
 
 func createCircularValue(ctx *Runtime) *Value {
-	result, err := ctx.Eval(context.Background(), "test.js", `
+	result, err := ctx.Eval(context.Background(), `
 		const obj = {};
 		obj.self = obj;
 		obj
-	`)
+	`, WithFilename("test.js"),
+	)
 	if err != nil {
 		panic(err)
 	}
@@ -111,7 +113,7 @@ func createCircularValue(ctx *Runtime) *Value {
 }
 
 func TestNewJsToGoErr(t *testing.T) {
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -142,16 +144,17 @@ func TestNewJsToGoErr(t *testing.T) {
 }
 
 func TestNewInvalidJsInputErr_JSONStringifyFailure(t *testing.T) {
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	// Create a Value that will fail JSONStringify (circular reference)
-	circularValue, err := rt.Eval(context.Background(), "test.js", `
+	circularValue, err := rt.Eval(context.Background(), `
 		const obj = {};
 		obj.self = obj; // circular reference
 		obj
-	`)
+	`, WithFilename("test.js"),
+	)
 	require.NoError(t, err)
 	defer circularValue.Free()
 
@@ -165,7 +168,7 @@ func TestNewInvalidJsInputErr_JSONStringifyFailure(t *testing.T) {
 }
 
 func TestNewInvalidJsInputErr_SuccessfulJSONStringify(t *testing.T) {
-	rt, err := New(Config{})
+	rt, err := New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -189,25 +192,27 @@ func TestNewInvalidJsInputErr_SuccessfulJSONStringify(t *testing.T) {
 func TestStringTooLongIsCatchable(t *testing.T) {
 	rt, _ := setupRuntime(t)
 
-	got := must(rt.EvalAs[string](context.Background(), "long.js", `
+	got := must(rt.EvalAs[string](context.Background(), `
 		function f(x, n) { let s = x; for (let i = 0; i < 40; i++) s += s; return s + n; }
 		let r;
 		try { r = f("ab", 1) } catch (e) { r = "caught " + e.name + ": " + e.message }
-		r`))
+		r`, WithFilename("long.js"),
+	))
 	assert.Equal(t, "caught RangeError: invalid string length", got)
 }
 
 // Running out of MemoryLimit throws InternalError "out of memory", which
 // QuickJS-NG does not let try/catch catch. The runtime stays usable.
 func TestOutOfMemoryEscapesTryCatch(t *testing.T) {
-	rt := must(New(Config{MemoryLimit: 32 << 20}))
+	rt := must(New(WithMemoryLimit(32 << 20)))
 	defer rt.Close()
 
-	_, err := rt.Eval(context.Background(), "oom.js", `
+	_, err := rt.Eval(context.Background(), `
 		let r;
 		try { let s = "ab"; for (let i = 0; i < 40; i++) { s += s; s.charCodeAt(0) } }
 		catch (e) { r = "caught" }
-		r`)
+		r`, WithFilename("oom.js"),
+	)
 
 	var jsErr *Error
 	require.ErrorAs(t, err, &jsErr)
@@ -228,10 +233,10 @@ func TestUncatchableJobErrorEndsAwait(t *testing.T) {
 		})()`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			rt := must(New(Config{MemoryLimit: 32 << 20}))
+			rt := must(New(WithMemoryLimit(32 << 20)))
 			defer rt.Close()
 
-			_, err := rt.Eval(context.Background(), "job.js", src)
+			_, err := rt.Eval(context.Background(), src, WithFilename("job.js"))
 
 			var jsErr *Error
 			require.ErrorAs(t, err, &jsErr)

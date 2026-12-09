@@ -46,16 +46,18 @@ type Snapshot struct {
 	globalRef            uint64 // unowned JSValue of the global object
 }
 
-// New creates a fresh, isolated Runtime restored from the snapshot with
-// config. It is equivalent to calling qngg.New with config.Snapshot set to s.
-func (s *Snapshot) New(config Config) (*Runtime, error) {
+// New creates a fresh, isolated Runtime restored from the snapshot with opts.
+// It is equivalent to calling qngg.New with WithSnapshot(s) appended.
+func (s *Snapshot) New(opts ...Option) (*Runtime, error) {
 	if s == nil {
 		return nil, errSnapshotEmpty
 	}
 
-	config.Snapshot = s
+	all := make([]Option, 0, len(opts)+1)
+	all = append(all, opts...)
+	all = append(all, WithSnapshot(s))
 
-	return New(config)
+	return New(all...)
 }
 
 // Size returns the size in bytes of the captured image of WebAssembly linear
@@ -204,6 +206,8 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 	r.async.close()
 	r.async = newAsyncQueue()
 	r.registry.Clear()
+	r.errSym = 0
+	r.scopes = nil
 	r.moduleNormalizer = nil
 	r.moduleLoader = nil
 	r.released.take()
@@ -217,7 +221,11 @@ func (r *Runtime) Restore(snap *Snapshot) error {
 		r.filesystem.Reset()
 	}
 
-	return r.restoreSnapshot(snap, false)
+	if err := r.restoreSnapshot(snap, false); err != nil {
+		return err
+	}
+
+	return r.installHooks()
 }
 
 // recoverable reports whether Restore can recover the runtime after an
@@ -227,9 +235,9 @@ func (r *Runtime) recoverable() bool {
 }
 
 // resolveWasmBytes returns the QuickJS wasm bytes and hash for config,
-// validating compatibility with config.Snapshot when set.
-func resolveWasmBytes(config Config) ([]byte, uint64, error) {
-	if snap := config.Snapshot; snap != nil {
+// validating compatibility with config.snapshot when set.
+func resolveWasmBytes(config runtimeConfig) ([]byte, uint64, error) {
+	if snap := config.snapshot; snap != nil {
 		if len(snap.memory) == 0 || snap.pages == 0 || snap.qjs == 0 || snap.jsCtx == 0 {
 			return nil, 0, errSnapshotEmpty
 		}
@@ -306,7 +314,7 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 	// The memory and stack pointer are now those of a runtime between
 	// calls: one that was interrupted or trapped can run again.
 	r.interrupt.err = nil
-	if r.config.StrictInterruption {
+	if r.config.strictInterruption() {
 		r.store.SetEpochDeadline(1)
 	}
 
@@ -319,13 +327,13 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 	r.global = r.borrowValue(snap.globalRef)
 	r.bindInterruptFlag()
 
-	if r.config.MemoryLimit > 0 || r.config.MaxStackSize > 0 || r.config.GCThreshold > 0 {
+	if r.config.memoryLimit > 0 || r.config.maxStackSize > 0 || r.config.gcThreshold > 0 {
 		r.call(
 			xConfigure,
 			r.qjs,
-			uint64(r.config.MemoryLimit),
+			uint64(r.config.memoryLimit),
 			r.config.stackSizeArg(),
-			uint64(r.config.GCThreshold),
+			uint64(r.config.gcThreshold),
 		)
 	}
 

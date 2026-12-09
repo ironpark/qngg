@@ -42,7 +42,7 @@ func TestContextValueCreation(t *testing.T) {
 		defer proxy.Free()
 		noErr(ctx.Global().Set("shared", proxy))
 
-		result := must(ctx.Eval(context.Background(), "test.js", `bump(shared); bump(shared)`))
+		result := must(ctx.Eval(context.Background(), `bump(shared); bump(shared)`, WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, int32(2), result.Int32())
 		assert.Equal(t, 2, shared.hits, "the Go value itself is passed, not a copy")
@@ -215,13 +215,14 @@ func TestContextErrorHandling(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				noErr(ctx.SetFunc("fail", func(*FunctionCall) (*Value, error) { return nil, tc.err }))
 
-				_, err := ctx.Eval(context.Background(), "throw.js", "fail()")
+				_, err := ctx.Eval(context.Background(), "fail()", WithFilename("throw.js"))
 				var jsErr *Error
 				require.ErrorAs(t, err, &jsErr)
 				assert.Contains(t, err.Error(), tc.wantMsg)
 
-				caught := must(ctx.Eval(context.Background(), "catch.js",
-					"try { fail() } catch (e) { e instanceof "+tc.wantType+" }"))
+				caught := must(ctx.Eval(context.Background(),
+					"try { fail() } catch (e) { e instanceof "+tc.wantType+" }", WithFilename("catch.js"),
+				))
 				defer caught.Free()
 				assert.True(t, caught.Bool(), "thrown error should be a %s", tc.wantType)
 			})
@@ -234,7 +235,7 @@ func TestContextErrorHandling(t *testing.T) {
 				return nil, &Error{Name: "InternalError", Message: "internal error"}
 			}))
 
-			_, err := ctx.Eval(context.Background(), "catch.js", "try { fail() } catch (e) { 'caught' }")
+			_, err := ctx.Eval(context.Background(), "try { fail() } catch (e) { 'caught' }", WithFilename("catch.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "InternalError: internal error")
 		})
@@ -246,22 +247,22 @@ func TestContextScriptExecution(t *testing.T) {
 	_, ctx := setupRuntime(t)
 
 	t.Run("eval_basic", func(t *testing.T) {
-		result := must(ctx.Eval(context.Background(), "test_eval.js", `1 + 2`))
+		result := must(ctx.Eval(context.Background(), `1 + 2`, WithFilename("test_eval.js")))
 		defer result.Free()
 		assert.Equal(t, int32(3), result.Int32())
 	})
 
 	t.Run("eval_with_module_type", func(t *testing.T) {
-		result := must(ctx.Eval(context.Background(), "test_module.js", `export default 42;`, AsModule()))
+		result := must(ctx.Eval(context.Background(), `export default 42;`, WithFilename("test_module.js"), WithModule()))
 		defer result.Free()
 		assert.Equal(t, int32(42), result.Int32())
 	})
 
 	t.Run("compile_and_execute", func(t *testing.T) {
-		bytecode := must(ctx.Compile("test_compile.js", `2 * 3`))
+		bytecode := must(ctx.Compile(`2 * 3`, WithFilename("test_compile.js")))
 		assert.NotEmpty(t, bytecode)
 
-		result := must(ctx.EvalBytecode(context.Background(), bytecode))
+		result := must(ctx.Run(context.Background(), bytecode))
 		defer result.Free()
 		assert.Equal(t, int32(6), result.Int32())
 	})
@@ -270,9 +271,9 @@ func TestContextScriptExecution(t *testing.T) {
 		moduleCode := `export const value = 42;`
 		noErr(ctx.LoadModule(context.Background(), "test_load.js", moduleCode))
 
-		result := must(ctx.Eval(context.Background(), "test_import.js", `
+		result := must(ctx.Eval(context.Background(), `
 			import { value } from 'test_load.js';
-			export default value`, AsModule()))
+			export default value`, WithFilename("test_import.js"), WithModule()))
 		defer result.Free()
 		assert.Equal(t, int32(42), result.Int32())
 	})
@@ -312,11 +313,11 @@ func testSynchronousFunctions(t *testing.T) {
 			return this.Runtime().NewString("Hello World"), nil
 		})
 
-		result := must(ctx.Eval(context.Background(), "test.js", `testFunc("John")`))
+		result := must(ctx.Eval(context.Background(), `testFunc("John")`, WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, "Hello John", result.String())
 
-		result2 := must(ctx.Eval(context.Background(), "test2.js", "testFunc()"))
+		result2 := must(ctx.Eval(context.Background(), "testFunc()", WithFilename("test2.js")))
 		defer result2.Free()
 		assert.Equal(t, "Hello World", result2.String())
 	})
@@ -346,7 +347,7 @@ func testAsynchronousFunctions(t *testing.T) {
 			return this.Runtime().NewString("async result"), nil
 		}))
 
-		result := must(ctx.Eval(context.Background(), "test_async.js", `async function run() { return await asyncTestFunc(); }; run()`))
+		result := must(ctx.Eval(context.Background(), `async function run() { return await asyncTestFunc(); }; run()`, WithFilename("test_async.js")))
 		defer result.Free()
 		assert.Equal(t, "async result", result.String())
 	})
@@ -559,7 +560,7 @@ func createAsyncArgumentHandlingTests() []functionTestCase {
 func runFunctionTests(t *testing.T, tests []functionTestCase, isAsync bool) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
 			code := test.code
@@ -582,9 +583,9 @@ func runFunctionTests(t *testing.T, tests []functionTestCase, isAsync bool) {
 			var val *Value
 			var err error
 			if isAsync {
-				val, err = rt.Eval(context.Background(), test.name+".js", code, TopLevelAwait())
+				val, err = rt.Eval(context.Background(), code, WithFilename(test.name+".js"), WithTopLevelAwait())
 			} else {
-				val, err = rt.Eval(context.Background(), test.name+".js", code)
+				val, err = rt.Eval(context.Background(), code, WithFilename(test.name+".js"))
 			}
 			defer val.Free()
 

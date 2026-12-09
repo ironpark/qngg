@@ -75,13 +75,13 @@ func BenchmarkAOTVsInterpreter(b *testing.B) {
 		b.Helper()
 
 		b.Run(name, func(b *testing.B) {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer rt.Close()
 
-			fnVal, err := rt.Eval(ctx, name+".js", src+"\n"+fnName)
+			fnVal, err := rt.Eval(ctx, src+"\n"+fnName, qngg.WithFilename(name+".js"))
 			if err != nil {
 				b.Fatal(err)
 			}

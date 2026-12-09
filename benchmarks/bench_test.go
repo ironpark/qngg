@@ -129,7 +129,7 @@ func BenchmarkNewRuntime(b *testing.B) {
 	b.Run("qngg", func(b *testing.B) {
 		// The first runtime of a process compiles the QuickJS module, which
 		// BenchmarkQNGGFirstRuntime measures; later ones reuse it.
-		warm, err := qngg.New(qngg.Config{})
+		warm, err := qngg.New()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -137,12 +137,12 @@ func BenchmarkNewRuntime(b *testing.B) {
 		warm.Close()
 
 		for b.Loop() {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			v, err := rt.Eval(ctx, "new.js", `1 + 1`)
+			v, err := rt.Eval(ctx, `1 + 1`, qngg.WithFilename("new.js"))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -182,11 +182,11 @@ func BenchmarkNewRuntime(b *testing.B) {
 // compiles the QuickJS module to native code, or loads the compilation an
 // earlier process stored in Config.CacheDir.
 func BenchmarkQNGGFirstRuntime(b *testing.B) {
-	first := func(b *testing.B, config qngg.Config) {
-		config.DisableBuildCache = true // as in a new process
+	first := func(b *testing.B, opts ...qngg.Option) {
+		all := append([]qngg.Option{qngg.WithDisableBuildCache()}, opts...) // as in a new process
 
 		for b.Loop() {
-			rt, err := qngg.New(config)
+			rt, err := qngg.New(all...)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -195,18 +195,18 @@ func BenchmarkQNGGFirstRuntime(b *testing.B) {
 		}
 	}
 
-	b.Run("compile", func(b *testing.B) { first(b, qngg.Config{}) })
+	b.Run("compile", func(b *testing.B) { first(b) })
 
 	b.Run("cachedir", func(b *testing.B) {
 		dir := b.TempDir()
 
-		rt, err := qngg.New(qngg.Config{CacheDir: dir, DisableBuildCache: true})
+		rt, err := qngg.New(qngg.WithCacheDir(dir), qngg.WithDisableBuildCache())
 		if err != nil {
 			b.Fatal(err)
 		}
 
 		rt.Close()
-		first(b, qngg.Config{CacheDir: dir})
+		first(b, qngg.WithCacheDir(dir))
 	})
 }
 
@@ -255,7 +255,7 @@ func BenchmarkCompute(b *testing.B) {
 			}
 
 			// Compute the QuickJS reference result once; AOT must match it bit-for-bit.
-			refRT, refFn := qnggFuncNamed(b, qngg.Config{}, nil, w.src, w.fnName)
+			refRT, refFn := qnggFuncNamed(b, nil, nil, w.src, w.fnName)
 			want, err := refFn.CallAs[float64](ctx, nil, anyArgs...)
 			if err != nil {
 				b.Fatal(err)
@@ -273,7 +273,7 @@ func BenchmarkCompute(b *testing.B) {
 			})
 
 			b.Run("qngg-nointerrupt", func(b *testing.B) {
-				_, fn := qnggFuncNamed(b, qngg.Config{DisableInterruption: true}, nil, w.src, w.fnName)
+				_, fn := qnggFuncNamed(b, []qngg.Option{qngg.WithInterruption(qngg.InterruptDisabled)}, nil, w.src, w.fnName)
 
 				for b.Loop() {
 					got, err := fn.CallAs[float64](ctx, nil, anyArgs...)
@@ -374,7 +374,7 @@ func BenchmarkGoCall(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("qngg", func(b *testing.B) {
-		_, run := qnggFunc(b, qngg.Config{}, func(rt *qngg.Runtime) error {
+		_, run := qnggFunc(b, nil, func(rt *qngg.Runtime) error {
 			return rt.Set("add", func(a, b int) int { return a + b })
 		}, goCallJS)
 
@@ -392,7 +392,7 @@ func BenchmarkGoCall(b *testing.B) {
 	// A Function reads its arguments directly, like the v8go callback,
 	// instead of converting them by reflection.
 	b.Run("qngg-function", func(b *testing.B) {
-		_, run := qnggFunc(b, qngg.Config{}, func(rt *qngg.Runtime) error {
+		_, run := qnggFunc(b, nil, func(rt *qngg.Runtime) error {
 			return rt.SetFunc("add", func(call *qngg.FunctionCall) (*qngg.Value, error) {
 				return call.Runtime().NewInt32(call.Arg(0).Int32() + call.Arg(1).Int32()), nil
 			})
@@ -459,7 +459,7 @@ func BenchmarkConvert(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("qngg", func(b *testing.B) {
-		_, run := qnggFunc(b, qngg.Config{}, nil, convertJS)
+		_, run := qnggFunc(b, nil, nil, convertJS)
 
 		for b.Loop() {
 			v, err := run.Call(ctx, nil, sampleOrder)
@@ -531,18 +531,18 @@ func BenchmarkConvert(b *testing.B) {
 
 // qnggFunc returns the function run that src defines in a new runtime,
 // after calling setup on it.
-func qnggFunc(b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error, src string) (*qngg.Runtime, *qngg.Value) {
+func qnggFunc(b *testing.B, opts []qngg.Option, setup func(*qngg.Runtime) error, src string) (*qngg.Runtime, *qngg.Value) {
 	b.Helper()
 
-	return qnggFuncNamed(b, config, setup, src, "run")
+	return qnggFuncNamed(b, opts, setup, src, "run")
 }
 
 func qnggFuncNamed(
-	b *testing.B, config qngg.Config, setup func(*qngg.Runtime) error, src, fnName string,
+	b *testing.B, opts []qngg.Option, setup func(*qngg.Runtime) error, src, fnName string,
 ) (*qngg.Runtime, *qngg.Value) {
 	b.Helper()
 
-	rt, err := qngg.New(config)
+	rt, err := qngg.New(opts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -555,7 +555,7 @@ func qnggFuncNamed(
 		}
 	}
 
-	run, err := rt.Eval(context.Background(), "bench.js", src+"\n"+fnName)
+	run, err := rt.Eval(context.Background(), src+"\n"+fnName, qngg.WithFilename("bench.js"))
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -12,18 +12,19 @@ func ExampleRuntime_Snapshot() {
 	ctx := context.Background()
 
 	// Initialize a JavaScript library once and capture a snapshot.
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	v, err := base.Eval(ctx, "bundle.js", `
+	v, err := base.Eval(ctx, `
 		globalThis.count = 0;
 		globalThis.greet = (name) => {
 			globalThis.count++;
 			return prefix() + " " + name + " (#" + globalThis.count + ")";
 		};
-	`)
+	`, qngg.WithFilename("bundle.js"),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -37,7 +38,7 @@ func ExampleRuntime_Snapshot() {
 
 	// Restore isolated runtimes from the snapshot and bind per-runtime Go functions.
 	for _, label := range []string{"TenantA", "TenantB"} {
-		rt, err := snap.New(qngg.Config{})
+		rt, err := snap.New()
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -46,7 +47,7 @@ func ExampleRuntime_Snapshot() {
 			log.Fatal(err)
 		}
 
-		msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
+		msg, err := rt.EvalAs[string](ctx, `greet("Alice")`, qngg.WithFilename("req.js"))
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -63,12 +64,12 @@ func ExampleRuntime_Snapshot() {
 func ExampleSnapshot_pool() {
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	v, err := base.Eval(ctx, "math.js", `globalThis.double = (n) => n * 2;`)
+	v, err := base.Eval(ctx, `globalThis.double = (n) => n * 2;`, qngg.WithFilename("math.js"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -80,16 +81,16 @@ func ExampleSnapshot_pool() {
 	}
 	base.Close()
 
-	pool, err := qngg.NewPool(4, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(4, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		return rt.Set("offset", 1)
-	})
+	}))
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer pool.Close()
 
 	out, err := pool.DoAs[int](ctx, func(ctx context.Context, rt *qngg.Runtime) (int, error) {
-		return rt.EvalAs[int](ctx, "calc.js", `double(20) + offset`)
+		return rt.EvalAs[int](ctx, `double(20) + offset`, qngg.WithFilename("calc.js"))
 	})
 	if err != nil {
 		log.Fatal(err)

@@ -14,27 +14,27 @@ import (
 // failures are the ways a call can leave a runtime dead, each with the
 // config that makes it possible.
 var failures = []struct {
-	name   string
-	config Config
-	run    func(t *testing.T, rt *Runtime) error
-	want   error
+	name string
+	opts []Option
+	run  func(t *testing.T, rt *Runtime) error
+	want error
 }{
-	{"Interrupt", Config{}, runForever, ErrInterrupted},
-	{"StrictInterrupt", Config{StrictInterruption: true}, runForever, ErrInterrupted},
-	{"Trap", Config{MaxStackSize: 64 << 20}, func(_ *testing.T, rt *Runtime) error {
-		_, err := rt.Eval(context.Background(), "trap.js", "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))")
+	{"Interrupt", nil, runForever, ErrInterrupted},
+	{"StrictInterrupt", []Option{WithInterruption(InterruptStrict)}, runForever, ErrInterrupted},
+	{"Trap", []Option{WithMaxStackSize(64 << 20)}, func(_ *testing.T, rt *Runtime) error {
+		_, err := rt.Eval(context.Background(), "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))", WithFilename("trap.js"))
 
 		return err
 	}, ErrWasmTrap},
-	{"NestedTrap", Config{MaxStackSize: 64 << 20}, func(t *testing.T, rt *Runtime) error {
+	{"NestedTrap", []Option{WithMaxStackSize(64 << 20)}, func(t *testing.T, rt *Runtime) error {
 		t.Helper()
 		require.NoError(t, rt.SetFunc("parseInGo", func(c *FunctionCall) (*Value, error) {
-			v, err := rt.Eval(c.Context(), "inner.js", "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))")
+			v, err := rt.Eval(c.Context(), "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))", WithFilename("inner.js"))
 
 			return v, err
 		}))
 
-		_, err := rt.Eval(context.Background(), "outer.js", "parseInGo(); 1")
+		_, err := rt.Eval(context.Background(), "parseInGo(); 1", WithFilename("outer.js"))
 
 		return err
 	}, ErrWasmTrap},
@@ -44,7 +44,7 @@ func runForever(_ *testing.T, rt *Runtime) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	_, err := rt.Eval(ctx, "loop.js", "for (;;) {}")
+	_, err := rt.Eval(ctx, "for (;;) {}", WithFilename("loop.js"))
 
 	return err
 }
@@ -56,26 +56,26 @@ var recursionDepth = int32(defaultMaxStackSize / 400)
 const recurse = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); } f(%d)"
 
 func TestRestoreRecoversDeadRuntime(t *testing.T) {
-	base := must(New(Config{}))
+	base := must(New())
 	defer base.Close()
 
-	_, err := base.Eval(context.Background(), "lib.js", "globalThis.answer = 42")
+	_, err := base.Eval(context.Background(), "globalThis.answer = 42", WithFilename("lib.js"))
 	require.NoError(t, err)
 
 	snap := must(base.Snapshot())
 
 	for _, f := range failures {
 		t.Run(f.name, func(t *testing.T) {
-			rt := must(snap.New(f.config))
+			rt := must(snap.New(f.opts...))
 			defer rt.Close()
 
 			require.ErrorIs(t, f.run(t, rt), f.want)
 
-			_, err := rt.Eval(context.Background(), "after.js", "1")
+			_, err := rt.Eval(context.Background(), "1", WithFilename("after.js"))
 			require.ErrorIs(t, err, f.want, "the runtime is dead until restored")
 
 			require.ErrorIs(t, rt.Restore(&Snapshot{}), f.want, "an empty snapshot cannot recover it")
-			_, err = rt.Eval(context.Background(), "after.js", "1")
+			_, err = rt.Eval(context.Background(), "1", WithFilename("after.js"))
 			require.ErrorIs(t, err, f.want, "a failed Restore leaves it dead")
 
 			require.NoError(t, rt.Restore(snap))
@@ -92,11 +92,11 @@ func TestRestoreRecoversDeadRuntime(t *testing.T) {
 	}
 
 	t.Run("Repeated", func(t *testing.T) {
-		rt := must(snap.New(Config{MaxStackSize: 64 << 20}))
+		rt := must(snap.New(WithMaxStackSize(64 << 20)))
 		defer rt.Close()
 
 		for i := range 100 {
-			_, err := rt.Eval(context.Background(), "trap.js", "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))")
+			_, err := rt.Eval(context.Background(), "JSON.parse('['.repeat(1e6) + ']'.repeat(1e6))", WithFilename("trap.js"))
 			require.ErrorIs(t, err, ErrWasmTrap, "cycle %d", i)
 			require.NoError(t, rt.Restore(snap), "cycle %d", i)
 		}
@@ -106,19 +106,19 @@ func TestRestoreRecoversDeadRuntime(t *testing.T) {
 }
 
 func TestPoolReusesDeadRuntimes(t *testing.T) {
-	base := must(New(Config{}))
+	base := must(New())
 	defer base.Close()
 
 	snap := must(base.Snapshot())
 
 	for _, reset := range []bool{true, false} {
 		t.Run(fmt.Sprint("SnapshotReset=", reset), func(t *testing.T) {
-			var opts []PoolOption
+			opts := []PoolOption{WithRuntimeOptions(WithSnapshot(snap))}
 			if reset {
 				opts = append(opts, WithSnapshotReset())
 			}
 
-			pool := must(NewPool(1, Config{Snapshot: snap}, nil, opts...))
+			pool := must(NewPool(1, opts...))
 			defer pool.Close()
 
 			var first, second *Runtime
@@ -132,7 +132,7 @@ func TestPoolReusesDeadRuntimes(t *testing.T) {
 
 			require.NoError(t, pool.Do(context.Background(), func(ctx context.Context, rt *Runtime) error {
 				second = rt
-				_, err := rt.Eval(ctx, "ok.js", "1")
+				_, err := rt.Eval(ctx, "1", WithFilename("ok.js"))
 
 				return err
 			}))
@@ -147,7 +147,7 @@ func TestPoolReusesDeadRuntimes(t *testing.T) {
 }
 
 func TestSnapshotLeavesOutUnusedStack(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	require.NotNil(t, rt.stack.pointer, "qjs.wasm exports its stack")

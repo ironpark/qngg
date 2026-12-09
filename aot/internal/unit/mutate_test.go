@@ -111,7 +111,7 @@ func TestMutatedBytecode(t *testing.T) {
 		rounds = 500
 	}
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
@@ -124,15 +124,16 @@ func TestMutatedBytecode(t *testing.T) {
 	codes := make(map[SkipCode]int)
 
 	for si, s := range mutationSources {
-		var evalOpts []qngg.EvalOption
+		evalOpts := []qngg.EvalOption{qngg.WithFilename("mutated.js")}
 		if s.module {
-			evalOpts = append(evalOpts, qngg.AsModule())
+			evalOpts = append(evalOpts, qngg.WithModule())
 		}
 
-		bc, err := rt.Compile("mutated.js", s.src, evalOpts...)
+		prog, err := rt.Compile(s.src, evalOpts...)
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
 		}
+		bc := prog.Bytes()
 
 		rng := rand.New(rand.NewPCG(uint64(si), 0x9e3779b97f4a7c15))
 
@@ -310,17 +311,18 @@ func TestP12Reproductions(t *testing.T) {
 		},
 	}
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
 
 	t.Cleanup(func() { _ = rt.Close() })
 
-	bc, err := rt.Compile("p12.js", src)
+	prog, err := rt.Compile(src, qngg.WithFilename("p12.js"))
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
+	bc := prog.Bytes()
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

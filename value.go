@@ -27,6 +27,7 @@ import (
 // error result.
 type Value struct {
 	rt       *Runtime
+	scope    *Scope
 	ref      uint64 // JSValue
 	borrowed bool
 	freed    bool
@@ -153,6 +154,10 @@ func (v *Value) Free() {
 	}
 
 	v.freed = true
+	if v.scope != nil {
+		v.scope.detachValue(v)
+	}
+
 	v.untrack()
 	v.rt.freeValue(v.ref)
 }
@@ -172,6 +177,13 @@ func (v *Value) IsUndefined() bool { return tagOf(v.raw()) == tagUndefined }
 
 // IsNull reports whether the value is null.
 func (v *Value) IsNull() bool { return tagOf(v.raw()) == tagNull }
+
+// IsNullOrUndefined reports whether the value is null or undefined.
+func (v *Value) IsNullOrUndefined() bool {
+	tag := tagOf(v.raw())
+
+	return tag == tagNull || tag == tagUndefined
+}
 
 // IsBool reports whether the value is a boolean.
 func (v *Value) IsBool() bool { return tagOf(v.raw()) == tagBool }
@@ -229,6 +241,13 @@ func (v *Value) IsSet() bool { return v.kind() == kindSet }
 
 // IsArrayBuffer reports whether the value is an ArrayBuffer.
 func (v *Value) IsArrayBuffer() bool { return v.kind() == kindArrayBuffer }
+
+// IsRegExp reports whether the value is a RegExp.
+func (v *Value) IsRegExp() bool { return v.kind() == kindRegExp }
+
+// IsProxyValue reports whether the value wraps a Go value created by
+// Runtime.NewProxyValue.
+func (v *Value) IsProxyValue() bool { return v.kind() == kindProxyValue }
 
 // Type returns the name of the value's type, such as "String", "Array" or
 // "Constructor Foo".
@@ -429,6 +448,20 @@ func (v *Value) Get(name string) (_ *Value, err error) {
 	return v.rt.result(v.rt.call(xGetPropertyLen, v.rt.jsCtx, v.ref, uint64(cname.ptr), uint64(len(name))))
 }
 
+// GetAs returns the property `name`, converts it to T, and frees the
+// intermediate JavaScript value.
+func (v *Value) GetAs[T any](name string) (T, error) {
+	prop, err := v.Get(name)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer prop.Free()
+
+	return prop.As[T]()
+}
+
 // GetKey returns the property whose key is the given value, such as a
 // symbol.
 func (v *Value) GetKey(key *Value) (_ *Value, err error) {
@@ -450,6 +483,20 @@ func (v *Value) Index(i uint32) (_ *Value, err error) {
 	defer recoverInterrupt(v.rt, &err)
 
 	return v.rt.result(v.rt.call(xGetPropertyUint32, v.rt.jsCtx, v.ref, uint64(i)))
+}
+
+// IndexAs returns the element at index i, converts it to T, and frees the
+// intermediate JavaScript value.
+func (v *Value) IndexAs[T any](i uint32) (T, error) {
+	elem, err := v.Index(i)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer elem.Free()
+
+	return elem.As[T]()
 }
 
 // Set sets the property `name` to val, converted with ToValue unless it is
@@ -724,6 +771,11 @@ func (v *Value) As[T any]() (T, error) {
 	return toGo[T](v)
 }
 
+// Export converts the value to its natural Go representation (like As[any]).
+func (v *Value) Export() (any, error) {
+	return v.As[any]()
+}
+
 // objectType is Type for objects.
 func (v *Value) objectType() string {
 	switch v.kind() {
@@ -895,7 +947,79 @@ func (v *Value) toError() error {
 
 	e.Stack = strings.TrimRight(e.Stack, "\n")
 
+	if v.IsObject() && v.rt.errSym != 0 {
+		e.Cause = v.extractErrorCause()
+	}
+
+	e.Value = v.extractErrorValue()
+
 	return e
+}
+
+func (v *Value) extractErrorCause() error {
+	raw := v.rt.call(xGetPropertyValue, v.rt.jsCtx, v.ref, v.rt.errSym)
+	if tagOf(raw) == tagException {
+		v.rt.clearException()
+
+		return nil
+	}
+
+	defer v.rt.freeValue(raw)
+
+	if tagOf(raw) != tagObject {
+		return nil
+	}
+
+	if objectKind(v.rt.call(xGetKind, v.rt.jsCtx, raw)) != kindProxyValue {
+		return nil
+	}
+
+	id := uint32(v.rt.call(xGetProxyID, raw))
+
+	goVal, ok := v.rt.registry.Get(id)
+	if !ok {
+		return nil
+	}
+
+	cause, _ := goVal.(error)
+
+	return cause
+}
+
+func (v *Value) extractErrorValue() any {
+	if !v.IsError() {
+		goVal, err := toGo[any](v)
+		if err != nil {
+			return nil
+		}
+
+		return goVal
+	}
+
+	keys, err := v.Keys()
+	if err != nil || len(keys) == 0 {
+		return nil
+	}
+
+	props := make(map[string]any, len(keys))
+	for _, k := range keys {
+		prop, err := v.Get(k)
+		if err != nil {
+			continue
+		}
+
+		if goVal, err := toGo[any](prop); err == nil {
+			props[k] = goVal
+		}
+
+		prop.Free()
+	}
+
+	if len(props) == 0 {
+		return nil
+	}
+
+	return props
 }
 
 // jsonStringify returns JSON.stringify(v), or "undefined" for values JSON
@@ -1030,6 +1154,10 @@ func (v *Value) check() error {
 // otherwise, once v is garbage collected. It is for values the library
 // keeps internally, with no owner to call Free.
 func (v *Value) freeWhenCollected() {
+	if v.scope != nil {
+		v.scope.detachValue(v)
+	}
+
 	v.untrack()
 	runtime.AddCleanup(v, v.rt.released.add, v.raw())
 }
@@ -1044,6 +1172,10 @@ func (v *Value) take() uint64 {
 	}
 
 	v.freed = true
+	if v.scope != nil {
+		v.scope.detachValue(v)
+	}
+
 	v.untrack()
 
 	return raw

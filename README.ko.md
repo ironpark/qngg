@@ -67,19 +67,20 @@ import (
 )
 
 func main() {
-	rt, err := qngg.New(qngg.Config{MemoryLimit: 32 << 20}) // JavaScript 힙 32 MiB
+	rt, err := qngg.New(qngg.WithMemoryLimit(32 << 20)) // JavaScript 힙 32 MiB
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rt.Close()
 
-	// Go 함수는 JavaScript 함수가 되고, 반환한 error는 JavaScript에서 throw됩니다.
+	// Go 함수는 JavaScript 함수가 되며, 반환한 Go error는 JS 경계를 넘어도 Cause로 보존됩니다.
+	errUnknownSKU := errors.New("unknown SKU")
 	prices := map[string]float64{"apple": 1.25, "pear": 2}
 	if err := rt.Set("price", func(sku string) (float64, error) {
 		if p, ok := prices[sku]; ok {
 			return p, nil
 		}
-		return 0, fmt.Errorf("unknown SKU %q", sku)
+		return 0, fmt.Errorf("%w: %q", errUnknownSKU, sku)
 	}); err != nil {
 		log.Fatal(err)
 	}
@@ -88,14 +89,15 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	total, err := rt.EvalAs[float64](ctx, "rule.js", `3 * price("apple") + price("pear")`)
+	total, err := rt.EvalAs[float64](ctx, `3 * price("apple") + price("pear")`)
 	fmt.Println(total, err) // 5.75 <nil>
 
-	_, err = rt.Eval(ctx, "rule.js", `price("kiwi")`)
+	_, err = rt.Eval(ctx, `price("kiwi")`, qngg.WithFilename("rule.js"))
 	var jsErr *qngg.Error
-	fmt.Println(errors.As(err, &jsErr), jsErr.Message) // true unknown SKU "kiwi"
+	fmt.Println(errors.As(err, &jsErr), errors.Is(err, errUnknownSKU), jsErr.Message)
+	// true true unknown SKU: "kiwi"
 
-	_, err = rt.Eval(ctx, "rule.js", `for (;;) {}`)
+	_, err = rt.Eval(ctx, `for (;;) {}`)
 	fmt.Println(errors.Is(err, qngg.ErrInterrupted)) // true
 }
 ```
@@ -118,10 +120,10 @@ func main() {
 
 1. **동시 워크로드에는 `Pool`을 사용**해 준비된 런타임을 재사용하세요.
 2. **사전 로드된 JS 라이브러리와 요청별 완전 격리가 함께 필요하면 `Runtime.Snapshot` + `Runtime.Restore` (또는 `WithSnapshotReset()`)을 사용**하세요(리셋당 ~31 µs, 125 KB 번들 재평가 대비 약 117배 빠름).
-3. **자주 실행하는 스크립트는 바이트코드로 사전 컴파일**(`Compile` / `EvalBytecode`)하세요.
+3. **자주 실행하는 스크립트는 재사용 가능한 `*Program`으로 사전 컴파일**(`qngg.Compile` / `rt.Run`)하세요.
 4. **큰 구조체나 공유 Go 상태에는 `ProxyValue`를 사용**해 경계 간 복사를 피하세요.
-5. **프로세스 재시작 간 재사용을 위해 `Config.CacheDir`을 설정**하세요.
-6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하세요. 신뢰할 수 없는 코드처럼 오래 걸리는 C 내장 함수 안에서도 데드라인을 지켜야 할 때만 `StrictInterruption: true`를 사용하세요.
+5. **프로세스 재시작 간 재사용을 위해 `qngg.WithCacheDir(dir)`을 설정**하세요.
+6. **기본 인터럽션(QuickJS 인터럽트 핸들러, 연산 오버헤드 0%)을 유지**하세요. 신뢰할 수 없는 코드처럼 오래 걸리는 C 내장 함수 안에서도 데드라인을 지켜야 할 때만 `qngg.WithInterruption(qngg.InterruptStrict)`을 사용하세요.
 7. **2단계 [`aot` 패키지](#aot-컴파일)로 핫 JS를 가속하세요**: 범용 동적 JS에는 `aot.EvalBaseline`(`CacheDir` 설정 시 웜 로드 **21배 가속**) 또는 `aot.EnableTierUp`(콜드 스크립트 컴파일 비용 0)을 사용하고, 수치·`Float64Array` 핫스팟에는 `BindConfig{SharedMemory: true, TrustedBindings: true}`(26–28 ns/호출, 제로카피 `Float64Array`) 또는 Go `Func.CallFloat64` 직접 호출(15배~71배 가속)을 활용하세요.
 
 ## 목차
@@ -154,21 +156,20 @@ JavaScript 값은 Go 힙이 아니라 QuickJS 힙에 존재하므로 Go 가비�
 - **`rt.Close()`**는 남은 모든 값을 해제하며, 이후 런타임이나 그 값에 접근하면 `ErrRuntimeClosed`로 실패합니다. 이미 해제된 값을 사용하면 `ErrFreed`가 반환됩니다.
 
 ```go
+s := rt.Scope()
+defer s.Close() // 반환 시 user, name, tags를 자동 해제
+
 user := rt.NewObject()
-defer user.Free()
-
 name := rt.NewString("Alice")
-defer name.Free()
 
-if err := user.Set("name", name); err != nil { // name의 소유권은 여전히 호출자에게 있음
+if err := user.Set("name", name); err != nil {
 	return err
 }
 
-tags, err := rt.Eval(ctx, "tags.js", `["admin", "editor"]`)
+tags, err := rt.Eval(ctx, `["admin", "editor"]`)
 if err != nil {
 	return err
 }
-defer tags.Free()
 
 if err := user.Set("tags", tags); err != nil {
 	return err
@@ -182,14 +183,14 @@ keys, err := user.Keys()       // [name tags age]
 out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
 ```
 
-`Value.Type()`은 타입 이름(`"String"`, `"Array"`, `"Map"`, `"Object"` 등)을 반환하고, `Is*` 메서드로 타입을 판별할 수 있습니다. `String()`, `Int32()`, `Float64()` 등은 JavaScript 규칙대로 형변환하며, 에러를 반환하는 엄격한 변환이 필요하면 `Value.As[T]()`를 사용하세요. 중간 `*Value`를 직접 해제하지 않고 바로 Go 타입으로 변환하려면 `rt.EvalAs[T]`, `v.CallAs[T]`, `v.InvokeAs[T]`를 사용할 수 있습니다. `rt.GC()`로 QuickJS 가비지 컬렉션을 수동 실행하고, `rt.MemoryUsage()`로 QuickJS 힙 통계를 조회할 수 있습니다.
+`rt.Scope()`(`defer s.Close()`, 범위 밖으로 내보낼 값은 `s.Keep(v)`) 또는 `rt.WithScope` / `rt.WithScopeAs[T]`를 사용하면 값마다 `defer v.Free()`를 쓰지 않고도 중간 `*Value`를 일괄 자동 해제할 수 있습니다. `*Value`를 전혀 다루지 않고 바로 Go 타입으로 받으려면 `rt.EvalAs[T]`, `rt.EvalFileAs[T]`, `rt.RunAs[T]`, `rt.GetAs[T]`, `v.GetAs[T]`, `v.IndexAs[T]`, `v.CallAs[T]`, `v.InvokeAs[T]`를 사용하세요. `Value.Type()`, `Is*` 판별자(`IsRegExp`, `IsProxyValue`, `IsNullOrUndefined` 등), `Equals`/`StrictEquals`, `InstanceOf`, `Prototype`/`SetPrototype`, `DefineProperty`, `ForOf`, `Export()`로 JS 값을 세밀하게 다룰 수 있습니다. `rt.GC()`로 QuickJS 가비지 컬렉션을 수동 실행하고, `rt.MemoryUsage()`로 QuickJS 힙 통계를 조회할 수 있습니다.
 
 #### 메모리 누수 찾기
 
 해제되지 않은 값은 런타임이 닫힐 때까지 QuickJS 힙에 남습니다. 누수 추적을 켜면 각 값의 생성 위치를 기록하며, `UnfreedValues()`로 미해제 값을 조회하고 `Close()` 시 `*LeakError`(`ErrLeakedValues`와 일치)로 누수 지점을 보고합니다.
 
 ```go
-rt, _ := qngg.New(qngg.Config{LeakCheck: true})
+rt, _ := qngg.New(qngg.WithLeakCheck())
 name := rt.NewString("Alice") // 해제되지 않음
 
 err := rt.Close()
@@ -208,10 +209,10 @@ QNGG_LEAKCHECK=1 go test ./...
 
 ### 에러 처리
 
-JavaScript에서 throw된 예외는 `Name`, `Message`, `Stack`을 담은 `*qngg.Error`로 반환됩니다. `Error` 객체를 throw하지 않고 그냥 평가 결과로 반환한 경우에는 Go 에러가 아닙니다.
+JavaScript에서 throw된 예외는 `Name`, `Message`, `Stack`, `Cause`(`Unwrap()` 지원 — Go → JS → Go 경계를 넘어도 `errors.Is`/`errors.As` 동작), `Value`(비-Error 값이나 Error 객체의 커스텀 프로퍼티 보존)를 담은 `*qngg.Error`로 반환됩니다. `Error` 객체를 throw하지 않고 그냥 평가 결과로 반환한 경우에는 Go 에러가 아닙니다.
 
 ```go
-_, err := rt.Eval(ctx, "main.js", `JSON.parse("{")`)
+_, err := rt.Eval(ctx, `JSON.parse("{")`, qngg.WithFilename("main.js"))
 
 var jsErr *qngg.Error
 if errors.As(err, &jsErr) {
@@ -242,7 +243,7 @@ JavaScript를 실행하는 모든 호출은 `context.Context`를 받습니다. �
 ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 defer cancel()
 
-_, err := rt.Eval(ctx, "untrusted.js", `for (;;) {}`)
+_, err := rt.Eval(ctx, `for (;;) {}`, qngg.WithFilename("untrusted.js"))
 fmt.Println(errors.Is(err, qngg.ErrInterrupted))      // true
 fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 ```
@@ -250,10 +251,10 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 > [!WARNING]
 > 중단(interruption)된 런타임의 내부 상태는 정의되지 않습니다. `Close()`로 정리하거나 `Runtime.Restore`로 스냅샷에서 리셋해 복구하기 전까지 이후 모든 호출은 실패합니다. `Pool`은 중단된 런타임을 자동으로 폐기하며, `WithSnapshotReset()`을 쓰면 복원해 재사용합니다.
 
-기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 다만 실행 중인 내장 함수를 중간에 멈추지는 못하므로, 데드라인 시점에 실행 중이던 내장 함수가 끝날 때까지 호출이 늦게 반환됩니다. 수백 MB 문자열에 대한 `indexOf`나 `JSON.stringify`, 수백 KB 문자열에서 긴 패턴을 찾는 `indexOf`는 몇 초가 걸릴 수 있습니다. `Config.MemoryLimit`은 앞의 경우만 제한하고 뒤의 경우는 제한하지 못합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 1 ms 이내에 강제 중단하려면 `Config.StrictInterruption: true`를 설정하세요(연산 오버헤드 ~20–30%). 신뢰할 수 없는 코드에서 데드라인을 반드시 지켜야 할 때 사용합니다. 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `Config.DisableInterruption: true`를 사용합니다.
+기본 인터럽션은 QuickJS 내장 인터럽트 핸들러를 사용해 연산 오버헤드 없이 JS 루프·재귀·정규식 ReDoS·타이머·비동기 Go 호출을 중단합니다. 다만 실행 중인 내장 함수를 중간에 멈추지는 못하므로, 데드라인 시점에 실행 중이던 내장 함수가 끝날 때까지 호출이 늦게 반환됩니다. 수백 MB 문자열에 대한 `indexOf`나 `JSON.stringify`, 수백 KB 문자열에서 긴 패턴을 찾는 `indexOf`는 몇 초가 걸릴 수 있습니다. `WithMemoryLimit`은 앞의 경우만 제한하고 뒤의 경우는 제한하지 못합니다. 순수 C 내장 함수 내부까지 Wasmtime epoch으로 1 ms 이내에 강제 중단하려면 `qngg.WithInterruption(qngg.InterruptStrict)`을 설정하세요(연산 오버헤드 ~20–30%). 신뢰할 수 없는 코드에서 데드라인을 반드시 지켜야 할 때 사용합니다. 실행 중 중단을 완전히 끄고 호출 전 컨텍스트만 확인하려면 `qngg.WithInterruption(qngg.InterruptDisabled)`을 사용합니다.
 
 > [!NOTE]
-> `Config.MemoryLimit`을 넘으면 `InternalError: out of memory`가 발생하며, QuickJS-NG는 이 오류를 `try`/`catch`로 잡을 수 없게 합니다. 호출은 이름이 `InternalError`인 `*qngg.Error`로 실패하고, 런타임은 계속 사용할 수 있습니다.
+> `WithMemoryLimit`을 넘으면 `InternalError: out of memory`가 발생하며, QuickJS-NG는 이 오류를 `try`/`catch`로 잡을 수 없게 합니다. 호출은 이름이 `InternalError`인 `*qngg.Error`로 실패하고, 런타임은 계속 사용할 수 있습니다.
 
 ---
 
@@ -278,25 +279,21 @@ if err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `lookup(String(add(40, 2)))`)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.String() == "user:42"
+result, err := rt.EvalAs[string](ctx, `lookup(String(add(40, 2)))`)
+// result == "user:42"
 ```
 
 호출 변환 규칙:
 - **매개변수**: `Value.As`와 동일한 규칙으로 변환됩니다. 누락된 인자는 제로 값이 되고, 남는 인자는 무시되며, 가변 인자(`...T`)는 나머지를 모아서 받습니다. 변환할 수 없는 인자(예: `int` 자리에 `"x"`)가 들어오면 JavaScript 예외가 발생합니다.
 - **컨텍스트**: 첫 번째 매개변수가 `context.Context`이면 현재 스크립트 호출의 컨텍스트가 전달됩니다.
-- **반환값**: 마지막 반환값인 `error`가 nil이 아니면 JavaScript 예외로 throw됩니다. 나머지 반환값이 하나면 그대로, 여러 개면 배열로 반환됩니다.
+- **반환값**: 마지막 반환값인 `error`가 nil이 아니면 JavaScript 예외로 throw되며 원본 Go 에러가 `Error.Cause`로 보존됩니다. 나머지 반환값이 하나면 그대로, 여러 개면 배열로 반환됩니다.
 
-`*qngg.Value`에 직접 접근하거나 특정 JS 에러 타입을 throw하려면 `SetFunc`로 `qngg.Function`을 등록하세요:
+`*qngg.Value`에 직접 접근하거나 특정 JS 에러 타입(`NewTypeError`, `NewRangeError`, `NewReferenceError`, `NewSyntaxError`)을 throw하려면 `SetFunc`로 `qngg.Function`을 등록하세요:
 
 ```go
 err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error) {
 	if len(call.Args()) == 0 {
-		return nil, &qngg.Error{Name: "TypeError", Message: "describe needs an argument"}
+		return nil, qngg.NewTypeError("describe needs an argument")
 	}
 	return call.Runtime().NewString(call.Arg(0).Type()), nil
 })
@@ -308,7 +305,7 @@ err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error)
 `Invoke`(메서드 호출)나 `Call`(일반 함수 호출)로 직접 실행하거나, `As`로 JS 함수를 타입이 지정된 Go 함수로 변환할 수 있습니다:
 
 ```go
-calc, err := rt.Eval(ctx, "calc.js", `({
+calc, err := rt.Eval(ctx, `({
 	add: (a, b) => a + b,
 	fail: () => { throw new RangeError("out of range") },
 })`)
@@ -378,20 +375,16 @@ if err := rt.Set("user", User{ID: 1, Name: "Alice"}); err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `({
+post, err := rt.EvalAs[Post](ctx, `({
 	id: 10,
 	title: "Hello from " + user.name,
 	author: user,
 	created: new Date("2026-01-02T03:04:05Z"),
 })`)
-if err != nil {
-	return err
-}
-defer result.Free()
-
-post, err := result.As[Post]()
 // post.Author.Name == "Alice", post.Created.Year() == 2026
 ```
+
+구조체 필드·메서드 이름을 camelCase 등으로 매핑하려면 `qngg.WithFieldNameMapper(qngg.TagFieldNameMapper("json", true))` 또는 `qngg.UncapFieldNameMapper()`를 사용하세요. JS `Proxy`처럼 동적 프로퍼티 접근(`get`/`set`/`has`/`delete`/`ownKeys`)을 Go에서 처리하려면 `qngg.DynamicObject`를 구현하고 `rt.NewDynamicObject(d)`를 호출하세요.
 
 ### ProxyValue
 
@@ -411,12 +404,8 @@ if err := rt.Global().Set("counter", proxy); err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `bump(counter); bump(counter)`)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.Int32() == 2, counter.hits == 2
+result, err := rt.EvalAs[int32](ctx, `bump(counter); bump(counter)`)
+// result == 2, counter.hits == 2
 ```
 
 ---
@@ -436,10 +425,10 @@ rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
 	return db.LoadUser(ctx, id) // 별도 고루틴에서 실행
 }))
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[string](ctx, `
 	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // 병렬 실행
 	a.name + " & " + b.name;
-`, qngg.TopLevelAwait())
+`, qngg.WithTopLevelAwait())
 ```
 
 인자 변환은 고루틴 시작 전에, 결과 변환은 완료 후에 런타임의 고루틴에서 수행됩니다. 감싼 Go 함수 내부에서는 런타임이나 `*Value`에 직접 접근해서는 안 됩니다. 첫 번째 매개변수가 `context.Context`이면 호출의 컨텍스트를 받으며 호출과 함께 취소됩니다.
@@ -475,7 +464,7 @@ rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
 Go에서 비동기 JavaScript 함수를 호출한 뒤 결과를 기다리려면 `Value.Await`을 사용합니다:
 
 ```go
-fn, _ := rt.Eval(ctx, "main.js", `async (x) => x * 2`)
+fn, _ := rt.Eval(ctx, `async (x) => x * 2`)
 defer fn.Free()
 
 promise, _ := fn.Call(ctx, nil, 21)
@@ -494,16 +483,18 @@ defer doubled.Free()
 단일 `Runtime`은 동시 사용에 안전하지 않습니다. 여러 고루틴에서 JavaScript를 실행하려면 `Pool`을 사용해 각 호출에 전용 런타임을 할당하고 재사용하세요. `Do` 도중 패닉이 발생했거나, `WithSnapshotReset()` 없는 풀에서 중단된 런타임은 풀로 반환되지 않고 자동 폐기됩니다. `qngg.WithMaxActive(n)`을 전달하면 동시 실행 런타임 수를 제한해 초과 요청이 빈 슬롯을 기다리거나 컨텍스트 취소에 응답하도록 할 수 있습니다.
 
 ```go
-pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
-	// 새 런타임이 생성될 때 한 번 실행됨
-	v, err := rt.Eval(context.Background(), "setup.js",
-		`globalThis.greet = (name) => "Hello, " + name + "!"`)
-	if err != nil {
-		return err
-	}
-	v.Free()
-	return nil
-}, qngg.WithMaxActive(8))
+pool, err := qngg.NewPool(8,
+	qngg.WithSetup(func(rt *qngg.Runtime) error {
+		// 새 런타임이 생성될 때 한 번 실행됨
+		v, err := rt.Eval(context.Background(), `globalThis.greet = (name) => "Hello, " + name + "!"`)
+		if err != nil {
+			return err
+		}
+		v.Free()
+		return nil
+	}),
+	qngg.WithMaxActive(8),
+)
 if err != nil {
 	log.Fatal(err)
 }
@@ -539,7 +530,7 @@ http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 
 ### ES 모듈
 
-`LoadModule`로 메모리 내 모듈을 등록하고 `qngg.AsModule()` 옵션으로 모듈 코드를 평가합니다:
+`LoadModule`로 메모리 내 모듈을 등록하고 `qngg.WithModule()` 옵션으로 모듈 코드를 평가합니다:
 
 ```go
 err := rt.LoadModule(ctx, "math.js", `
@@ -550,26 +541,24 @@ if err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[float64](ctx, `
 	import square, { PI } from "math.js";
 	export default square(2) * PI;
-`, qngg.AsModule())
-// result.Float64() == 12.56636
+`, qngg.WithModule())
+// result == 12.56636
 ```
 
-`EvalFile`과 `LoadModuleFile`은 `Config.CWD` 또는 `Config.FS`에서 파일을 로드하며, 상대 경로 import는 import하는 모듈 경로 기준으로 해석됩니다.
+`EvalFile`과 `LoadModuleFile`은 `WithDir` 또는 `WithFS`에서 파일을 로드하며, 상대 경로 import는 import하는 모듈 경로(`WithFilename`) 기준으로 해석됩니다.
 
-가상 파일시스템을 구현하지 않고 동적·메모리 모듈 해석이 필요하다면 `Config.ModuleLoader`를 설정하세요(`fs.ErrNotExist`를 반환하면 `Config.FS`/`Config.CWD`로 폴백되며, 로드된 소스는 `Config.Transform`도 거칩니다):
+가상 파일시스템을 구현하지 않고 동적·메모리 모듈 해석이 필요하다면 `qngg.WithModuleLoader`를 설정하세요(`fs.ErrNotExist`를 반환하면 `WithFS`/`WithDir`로 폴백되며, 로드된 소스는 `WithTransform`도 거칩니다):
 
 ```go
-rt, err := qngg.New(qngg.Config{
-	ModuleLoader: func(ctx context.Context, name string) (string, error) {
-		if name == "virtual:config" {
-			return `export const env = "prod";`, nil
-		}
-		return "", fs.ErrNotExist
-	},
-})
+rt, err := qngg.New(qngg.WithModuleLoader(func(ctx context.Context, name string) (string, error) {
+	if name == "virtual:config" {
+		return `export const env = "prod";`, nil
+	}
+	return "", fs.ErrNotExist
+}))
 ```
 
 ### 모듈 레지스트리 (CJS + ESM)
@@ -611,22 +600,22 @@ defer ns.Free()
 
 ### TypeScript
 
-선택 패키지 `github.com/ironpark/qngg/typescript`를 import하고 `Config.Transform: typescript.Transform`을 설정하면 `Eval`, `EvalFile`/`LoadModuleFile`, 모듈 import 시 `.ts`/`.mts` 소스를 자동으로 JavaScript로 컴파일합니다. import 해석은 TypeScript 규칙을 따르므로 `"./util"`과 `"./util.js"` 모두 `./util.ts`를 찾습니다.
+선택 패키지 `github.com/ironpark/qngg/typescript`를 import하고 `qngg.WithTransform(typescript.Transform)`을 설정하면 `Eval`, `EvalFile`/`LoadModuleFile`, 모듈 import 시 `.ts`/`.mts` 소스를 자동으로 JavaScript로 컴파일합니다. import 해석은 TypeScript 규칙을 따르므로 `"./util"`과 `"./util.js"` 모두 `./util.ts`를 찾습니다.
 
 ```go
 import "github.com/ironpark/qngg/typescript"
 
-rt, err := qngg.New(qngg.Config{
-	CWD:       "./scripts",
-	Transform: typescript.Transform,
-})
+rt, err := qngg.New(
+	qngg.WithDir("./scripts"),
+	qngg.WithTransform(typescript.Transform),
+)
 if err != nil {
 	return err
 }
 defer rt.Close()
 
 // main.ts: import { area, type Shape } from "./shapes.js"; ...
-result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
+result, err := rt.EvalFile(ctx, "main.ts", qngg.WithModule())
 ```
 
 참고 사항:
@@ -646,23 +635,19 @@ fsys := afero.NewMemMapFs()
 if err := afero.WriteFile(fsys, "/input.txt", []byte("hello"), 0o644); err != nil {
 	return err
 }
-rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
+rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(fsys)))
 if err != nil {
 	return err
 }
 defer rt.Close()
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[string](ctx, `
 	const file = std.open("/output.txt", "w");
 	file.puts(std.loadFile("/input.txt").toUpperCase());
 	file.close();
 	std.loadFile("/output.txt");
 `)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.String() == "HELLO"; /output.txt는 Go의 fsys에서도 바로 읽을 수 있음
+// result == "HELLO"; /output.txt는 Go의 fsys에서도 바로 읽을 수 있음
 ```
 
 `AdaptFS`는 모든 `qngg.FSBackend[F]`를 수용하며, 파일 타입이 이미 `qngg.File`인 백엔드는 `qngg.FS`를 직접 구현할 수 있습니다.
@@ -679,22 +664,22 @@ defer result.Free()
 
 ### 바이트코드 컴파일
 
-스크립트를 한 번 컴파일해 두고 파싱 단계를 건너뛰어 다른 런타임에서 실행할 수 있습니다:
+`Runtime`을 만들지 않고도 스크립트를 한 번 컴파일해 동시성 안전한 `*qngg.Program`으로 보관한 뒤, 파싱 단계를 건너뛰어 여러 런타임에서 실행할 수 있습니다:
 
 ```go
-bytecode, err := rt.Compile("fib.js", `
+prog, err := qngg.Compile(`
 	function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 	fib(20);
-`)
+`, qngg.WithFilename("fib.js"))
 if err != nil {
 	return err
 }
 
-result, err := other.EvalBytecode(ctx, bytecode)
-// result.Int32() == 6765
+result, err := rt.RunAs[int32](ctx, prog)
+// result == 6765
 ```
 
-ES 모듈은 `Compile`에 `qngg.AsModule()`을 전달하거나(`EvalBytecode`는 모듈인지, top-level await를 쓰는지를 바이트코드에서 읽습니다), `LoadModuleBytecode`로 모듈 바이트코드를 등록하세요.
+ES 모듈은 `Compile`에 `qngg.WithModule()`을 전달하거나(`Run`은 모듈 여부와 top-level await 여부를 바이트코드에서 자동으로 읽습니다), `LoadModuleProgram`으로 모듈을 등록하세요. 바이트코드 바이트를 직렬화·복원하려면 `prog.Bytes()`와 `qngg.ProgramFromBytes`를 사용합니다.
 
 ### 런타임 스냅샷
 
@@ -702,18 +687,18 @@ ES 모듈은 `Compile`에 `qngg.AsModule()`을 전달하거나(`EvalBytecode`는
 
 ```go
 // JS 번들을 한 번 초기화하고 불변 스냅샷을 캡처합니다.
-base, err := qngg.New(qngg.Config{})
+base, err := qngg.New()
 if err != nil {
 	return err
 }
 
-v, err := base.Eval(ctx, "bundle.js", `
+v, err := base.Eval(ctx, `
 	globalThis.count = 0;
 	globalThis.greet = (name) => {
 		globalThis.count++;
 		return prefix() + " " + name + " (#" + globalThis.count + ")";
 	};
-`)
+`, qngg.WithFilename("bundle.js"))
 if err != nil {
 	return err
 }
@@ -726,7 +711,7 @@ if err != nil {
 base.Close()
 
 // 요청마다 격리된 런타임을 복원하고 요청별 Go 바인딩을 등록합니다.
-rt, err := snap.New(qngg.Config{MemoryLimit: 16 << 20})
+rt, err := snap.New(qngg.WithMemoryLimit(16 << 20))
 if err != nil {
 	return err
 }
@@ -736,19 +721,18 @@ if err := rt.Set("prefix", func() string { return "[TenantA]" }); err != nil {
 	return err
 }
 
-msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
+msg, err := rt.EvalAs[string](ctx, `greet("Alice")`)
 // msg == "[TenantA] Alice (#1)"
 ```
 
-`Snapshot`은 `qngg.New`와 `qngg.NewPool`의 `Config.Snapshot`에 그대로 전달할 수 있고, `Runtime.Restore(snap)`으로 Wasmtime 스토어를 재생성하지 않고 기존 런타임을 제자리에서 리셋할 수도 있습니다. `NewPool`에 `qngg.WithSnapshotReset()`을 함께 전달하면 매 `Do` 호출마다 유휴 워커를 자동으로 스냅샷 상태로 초기화합니다:
+`Snapshot`은 `qngg.WithSnapshot(snap)`으로 `qngg.New`와 `qngg.NewPool`에 그대로 전달할 수 있고, `Runtime.Restore(snap)`으로 Wasmtime 스토어를 재생성하지 않고 기존 런타임을 제자리에서 리셋할 수도 있습니다. `NewPool`에 `qngg.WithSnapshotReset()`을 함께 전달하면 매 `Do` 호출마다 유휴 워커를 자동으로 스냅샷 상태로 초기화합니다:
 
 ```go
-pool, err := qngg.NewPool(
-	8,
-	qngg.Config{Snapshot: snap},
-	func(rt *qngg.Runtime) error {
+pool, err := qngg.NewPool(8,
+	qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)),
+	qngg.WithSetup(func(rt *qngg.Runtime) error {
 		return rt.Set("prefix", func() string { return "[Worker]" })
-	},
+	}),
 	qngg.WithSnapshotReset(),
 )
 ```
@@ -768,7 +752,8 @@ pool, err := qngg.NewPool(
 
 ```go
 // Tier 1a: 일반 동적 JS 스크립트를 즉시 Baseline + Shape IC로 컴파일·실행 (디스크 캐시 포함)
-val, baseBind, err := aot.EvalBaseline(ctx, rt, "app.js", dynamicSrc, aot.BaselineConfig{
+val, baseBind, err := aot.EvalBaseline(ctx, rt, dynamicSrc, aot.BaselineConfig{
+	Filename: "app.js",
 	CacheDir: "/path/to/aot-cache",
 })
 if err != nil {
@@ -810,7 +795,7 @@ if err != nil {
 defer mod.Close()
 defer binding.Close()
 
-out, err := rt.EvalAs[string](ctx, "main.js", `
+out, err := rt.EvalAs[string](ctx, `
 	const w = new Float64Array([1, 2, 5]);
 	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
 `)
@@ -838,29 +823,24 @@ res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w는 이�
 
 ## 설정과 API
 
-`Runtime`, `Value`, `Function`, `Error`, `Pool`, `Snapshot` 및 선택 패키지(`aot`, `typescript`)의 전체 API 문서는 [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)에서 확인할 수 있습니다.
+`Runtime`, `Scope`, `Value`, `Program`, `Function`, `Error`, `Pool`, `Snapshot` 및 선택 패키지(`registry`, `aot`, `typescript`)의 전체 API 문서는 [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg)에서 확인할 수 있습니다.
 
-```go
-type Config struct {
-	CWD                 string    // "/"로 마운트할 호스트 디렉터리 (기본값: 파일시스템 없음)
-	WritableCWD         bool      // CWD 아래 쓰기 허용 (기본값: 읽기 전용)
-	FS                  qngg.FS   // "/"로 마운트할 가상 파일시스템 (CWD와 동시 사용 불가)
-	WritableFS          bool      // FS 쓰기 허용 (기본값: 읽기 전용)
-	Transform           func(name, src string) (string, error) // 컴파일 전 소스 변환 (예: typescript.Transform)
-	ModuleLoader        func(ctx context.Context, name string) (string, error) // 커스텀 모듈 로더 (FS/CWD보다 우선)
-	Stdout, Stderr      io.Writer // console.log 등의 출력 대상 (기본값: 버림)
-	MemoryLimit         int       // QuickJS 힙 상한 (바이트, 초과 시 잡을 수 없는 InternalError 발생)
-	MaxStackSize        int       // QuickJS 스택 상한 (바이트, 8 MiB 스레드 스택에서 기본 96 KiB, 최대 224 KiB)
-	GCThreshold         int       // GC 트리거 임계값 (바이트)
-	DisableInterruption bool      // JS 실행 중 중단 체크 생략 (호출 시작 전 컨텍스트만 확인)
-	StrictInterruption  bool      // Wasmtime epoch 인터럽션 사용 (~25% 오버헤드; C 내장 루프까지 중단)
-	CacheDir            string    // 컴파일된 QuickJS Wasm 모듈의 디스크 캐시 디렉터리
-	DisableBuildCache   bool      // 런타임마다 QuickJS 모듈을 새로 컴파일
-	LeakCheck           bool      // 값 생성 위치를 기록해 Close 시 누수 보고
-	Snapshot            *Snapshot // Runtime.Snapshot에서 초기화된 JS 상태 복원
-	MaxAOTTableSlots    int       // 공유 메모리 AOT용 동적 __indirect_function_table 슬롯 상한 (기본 16,384)
-}
-```
+| 옵션 | 설명 |
+| --- | --- |
+| `WithDir(dir)` / `WithWritableDir(dir)` | 호스트 디렉터리를 `"/"`로 마운트 (읽기 전용 / 쓰기 허용; `WithFS`와 상호 배타) |
+| `WithFS(fsys)` / `WithWritableFS(fsys)` | 가상 `qngg.FS`를 `"/"`로 마운트 (`afero.Fs`는 `AdaptFS`로 감싸기) |
+| `WithTransform(fn)` | 컴파일 전 소스 변환 (예: `typescript.Transform`) |
+| `WithModuleLoader(fn)` | 커스텀 ES 모듈 로더 (`fs.ErrNotExist` 시 `WithFS`/`WithDir`로 폴백) |
+| `WithStdout(w)` / `WithStderr(w)` | `console` 및 `std.out`/`std.err` 출력 대상 지정 (기본값: 버림) |
+| `WithConsoleHandler(fn)` | 구조화된 JS `console.{log,info,warn,error,debug}` 콜백 |
+| `WithTimeSource(fn)` / `WithRandSource(fn)` | 결정적 테스트·샌드박스용 `Date.now()`/`new Date()` 및 `Math.random()` 훅 |
+| `WithFieldNameMapper(m)` | Go 구조체 필드·메서드 이름 매핑 (`TagFieldNameMapper`, `UncapFieldNameMapper`) |
+| `WithMemoryLimit(n)` / `WithGCThreshold(n)` / `WithMaxStackSize(n)` | QuickJS 힙·GC·호출 스택 상한(바이트) |
+| `WithInterruption(mode)` | `InterruptDefault`, `InterruptStrict`(Wasmtime epoch), `InterruptDisabled` |
+| `WithCacheDir(dir)` / `WithDisableBuildCache()` | 컴파일된 QuickJS Wasm 모듈의 디스크·인메모리 캐시 제어 |
+| `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
+| `WithLeakCheck()` | `*Value` 생성 위치를 기록해 `Close()` 시 누수 보고 |
+| `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |
 
 ---
 

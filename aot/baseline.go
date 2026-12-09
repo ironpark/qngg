@@ -21,8 +21,13 @@ const (
 // BaselineConfig configures general-purpose shared-memory Baseline AOT
 // compilation and evaluation (Tier 1).
 type BaselineConfig struct {
+	// Filename sets the source filename used for stack traces and relative
+	// imports in EvalBaseline. When empty, scripts default to "<eval>" and
+	// modules default to "<module>".
+	Filename string
+
 	// AsModule compiles and evaluates the script as an ES module
-	// (qngg.AsModule). Ignored by EvalBaselineBytecode, where the bytecode
+	// (qngg.WithModule). Ignored by EvalBaselineBytecode, where the bytecode
 	// image itself records whether it is a module.
 	AsModule bool
 
@@ -146,7 +151,7 @@ type BaselineBinding struct {
 // the script or module (including nested functions, closures, methods, and
 // constructors) into a single shared-memory WebAssembly module linked against
 // qjs.wasm, binds their __indirect_function_table slots, and evaluates the
-// script in rt.
+// script in rt. At most one BaselineConfig may be supplied.
 //
 // Unlike Load (Tier 2), EvalBaseline accelerates arbitrary dynamic JavaScript
 // transparently without JavaScript wrapper functions. Unsupported functions
@@ -156,11 +161,25 @@ type BaselineBinding struct {
 func EvalBaseline(
 	ctx context.Context,
 	rt *qngg.Runtime,
-	name, src string,
-	cfg BaselineConfig,
+	src string,
+	cfg ...BaselineConfig,
 ) (*qngg.Value, *BaselineBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
+	}
+
+	c, err := oneBaselineConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	name := c.Filename
+	if name == "" {
+		if c.AsModule {
+			name = "<module>"
+		} else {
+			name = "<eval>"
+		}
 	}
 
 	host, err := aotbridge.HostFor(rt)
@@ -168,24 +187,29 @@ func EvalBaseline(
 		return nil, nil, fmt.Errorf("aot: baseline host: %w", err)
 	}
 
-	loaded, err := host.Loader().CompileAndLoad(ctx, name, src, baselineScriptFlags(cfg))
+	loaded, err := host.Loader().CompileAndLoad(ctx, name, src, baselineScriptFlags(c))
 	if err != nil {
 		return nil, nil, fmt.Errorf("aot: baseline compile %s: %w", name, err)
 	}
 
-	return evalLoadedBaseline(ctx, host, loaded, nil, cfg)
+	return evalLoadedBaseline(ctx, host, loaded, nil, c)
 }
 
-// EvalBaselineFile is like EvalBaseline for the file at path (in Config.FS or
-// relative to Config.CWD).
+// EvalBaselineFile is like EvalBaseline for the file at path (in WithFS or
+// relative to WithDir). At most one BaselineConfig may be supplied.
 func EvalBaselineFile(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	path string,
-	cfg BaselineConfig,
+	cfg ...BaselineConfig,
 ) (*qngg.Value, *BaselineBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
+	}
+
+	c, err := oneBaselineConfig(cfg)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	host, err := aotbridge.HostFor(rt)
@@ -193,24 +217,29 @@ func EvalBaselineFile(
 		return nil, nil, fmt.Errorf("aot: baseline host: %w", err)
 	}
 
-	loaded, err := host.Loader().CompileAndLoadFile(ctx, path, baselineScriptFlags(cfg))
+	loaded, err := host.Loader().CompileAndLoadFile(ctx, path, baselineScriptFlags(c))
 	if err != nil {
 		return nil, nil, fmt.Errorf("aot: baseline compile file %s: %w", path, err)
 	}
 
-	return evalLoadedBaseline(ctx, host, loaded, nil, cfg)
+	return evalLoadedBaseline(ctx, host, loaded, nil, c)
 }
 
 // EvalBaselineBytecode is like EvalBaseline for serialized QuickJS bytecode
-// produced by Runtime.Compile.
+// produced by Program.Bytes. At most one BaselineConfig may be supplied.
 func EvalBaselineBytecode(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	bytecode []byte,
-	cfg BaselineConfig,
+	cfg ...BaselineConfig,
 ) (*qngg.Value, *BaselineBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
+	}
+
+	c, err := oneBaselineConfig(cfg)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	host, err := aotbridge.HostFor(rt)
@@ -223,7 +252,33 @@ func EvalBaselineBytecode(
 		return nil, nil, fmt.Errorf("aot: baseline load bytecode: %w", err)
 	}
 
-	return evalLoadedBaseline(ctx, host, loaded, bytecode, cfg)
+	return evalLoadedBaseline(ctx, host, loaded, bytecode, c)
+}
+
+// EvalBaselineProgram is like EvalBaseline for a precompiled *qngg.Program.
+// At most one BaselineConfig may be supplied.
+func EvalBaselineProgram(
+	ctx context.Context,
+	rt *qngg.Runtime,
+	prog *qngg.Program,
+	cfg ...BaselineConfig,
+) (*qngg.Value, *BaselineBinding, error) {
+	if prog == nil {
+		return nil, nil, errors.New("aot: nil program")
+	}
+
+	return EvalBaselineBytecode(ctx, rt, prog.Bytes(), cfg...)
+}
+
+func oneBaselineConfig(cfg []BaselineConfig) (BaselineConfig, error) {
+	switch len(cfg) {
+	case 0:
+		return BaselineConfig{}, nil
+	case 1:
+		return cfg[0], nil
+	default:
+		return BaselineConfig{}, errors.New("aot: more than one BaselineConfig")
+	}
 }
 
 // Stats returns compilation and binding counts for this binding.

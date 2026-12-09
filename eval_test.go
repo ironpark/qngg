@@ -36,7 +36,7 @@ func testGlobalModeEvaluation(t *testing.T) {
 	t.Run("Top_Level_Await", func(t *testing.T) {
 		tests := []evalTest{
 			{name: "top_level_await_error_without_flag", file: "global_top_level_await_error.js", code: "await Promise.resolve(42)", expectErr: func(t *testing.T, err error) { assert.Error(t, err); assert.Contains(t, err.Error(), "SyntaxError") }},
-			{name: "top_level_await_works_with_flag", file: "global_top_level_await_works.js", code: "await Promise.resolve(42)", options: []EvalOption{TopLevelAwait()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(42), val.Int32()) }},
+			{name: "top_level_await_works_with_flag", file: "global_top_level_await_works.js", code: "await Promise.resolve(42)", options: []EvalOption{WithTopLevelAwait()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(42), val.Int32()) }},
 		}
 		runEvalTests(t, tests, "")
 	})
@@ -51,16 +51,16 @@ func testGlobalModeEvaluation(t *testing.T) {
 func testModuleModeEvaluation(t *testing.T) {
 	t.Run("Basic_Modules", func(t *testing.T) {
 		tests := []evalTest{
-			{name: "no_result_statement", file: "module_no_result.js", code: "const a = 55555", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.True(t, val.IsUndefined()) }},
-			{name: "no_default_export", file: "module_no_default_export.js", code: "export const a = 55555", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.True(t, val.IsUndefined()) }},
-			{name: "has_default_export", file: "module_has_result.js", code: "export default 55555", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(55555), val.Int32()) }},
+			{name: "no_result_statement", file: "module_no_result.js", code: "const a = 55555", options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.True(t, val.IsUndefined()) }},
+			{name: "no_default_export", file: "module_no_default_export.js", code: "export const a = 55555", options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.True(t, val.IsUndefined()) }},
+			{name: "has_default_export", file: "module_has_result.js", code: "export default 55555", options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(55555), val.Int32()) }},
 		}
 		runEvalTests(t, tests, "")
 	})
 
 	t.Run("Top_Level_Await", func(t *testing.T) {
 		tests := []evalTest{
-			{name: "module_top_level_await", file: "module_top_level_await.js", code: `async function main() { const res = await Promise.resolve(42); return res; } export default await main();`, options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(42), val.Int32()) }},
+			{name: "module_top_level_await", file: "module_top_level_await.js", code: `async function main() { const res = await Promise.resolve(42); return res; } export default await main();`, options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(42), val.Int32()) }},
 		}
 		runEvalTests(t, tests, "")
 	})
@@ -113,10 +113,10 @@ func testLoadOperations(t *testing.T) {
 				noErr(rt.LoadModule(context.Background(), "mod_a.js", "export const getA = () => 'A';"))
 				noErr(rt.LoadModuleFile(context.Background(), "./tests/testdata/04_load/03_mixed/mod_b"))
 				noErr(rt.LoadModuleFile(context.Background(), "./tests/testdata/04_load/03_mixed/mod_c"))
-				bytesD := must(rt.Compile("mod_d.js", "export const getD = () => 'D';", AsModule()))
-				noErr(rt.LoadModuleBytecode(context.Background(), bytesD))
-				bytesE := must(rt.CompileFile("./tests/testdata/04_load/03_mixed/mod_e", AsModule()))
-				noErr(rt.LoadModuleBytecode(context.Background(), bytesE))
+				bytesD := must(rt.Compile("export const getD = () => 'D';", WithFilename("mod_d.js"), WithModule()))
+				noErr(rt.LoadModuleProgram(context.Background(), bytesD))
+				bytesE := must(rt.CompileFile("./tests/testdata/04_load/03_mixed/mod_e", WithModule()))
+				noErr(rt.LoadModuleProgram(context.Background(), bytesE))
 			},
 			code: `import { getA } from 'mod_a.js'; import { getB } from './03_mixed/mod_b'; import { getC } from './03_mixed/mod_c'; import { getD } from 'mod_d.js'; import { getE } from './03_mixed/mod_e'; export const moduleExported = getA() + getB() + getC() + getD() + getE();`,
 			expectValue: func(t *testing.T, val *Value, err error) {
@@ -131,7 +131,7 @@ func testLoadOperations(t *testing.T) {
 func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{CWD: "."}))
+			rt := must(New(WithDir(".")))
 			defer rt.Close()
 
 			if test.prepare != nil {
@@ -148,12 +148,14 @@ func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
 				err error
 			)
 
+			evalOpts := append([]EvalOption{WithFilename(testFile)}, test.options...)
+
 			switch {
 			case test.code != "" && test.useByteCode:
-				bytecode := must(rt.Compile(testFile, test.code, test.options...))
-				val, err = rt.EvalBytecode(context.Background(), bytecode, test.options...)
+				prog := must(rt.Compile(test.code, evalOpts...))
+				val, err = rt.Run(context.Background(), prog, test.options...)
 			case test.code != "":
-				val, err = rt.Eval(context.Background(), testFile, test.code, test.options...)
+				val, err = rt.Eval(context.Background(), test.code, evalOpts...)
 			default:
 				val, err = rt.EvalFile(context.Background(), testFile, test.options...)
 			}
@@ -185,35 +187,37 @@ func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
 
 func runCompileTests(t *testing.T, tests []evalTest, basePath string) {
 	t.Run("compile_error", func(t *testing.T) {
-		rt := must(New(Config{CWD: "."}))
+		rt := must(New(WithDir(".")))
 		defer rt.Close()
 
-		_, err := rt.Compile("compile_error.js", "const a = (")
+		_, err := rt.Compile("const a = (", WithFilename("compile_error.js"))
 		assert.Error(t, err)
 	})
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{CWD: "."}))
+			rt := must(New(WithDir(".")))
 			defer rt.Close()
 
 			testFile := path.Join(basePath, test.file)
 
 			// Compile phase
 			var (
-				bytecode []byte
-				err      error
+				prog *Program
+				err  error
 			)
 			if test.code != "" {
-				bytecode, err = rt.Compile(testFile, test.code, test.options...)
+				evalOpts := append([]EvalOption{WithFilename(testFile)}, test.options...)
+				prog, err = rt.Compile(test.code, evalOpts...)
 			} else {
-				bytecode, err = rt.CompileFile(testFile, test.options...)
+				prog, err = rt.CompileFile(testFile, test.options...)
 			}
 			assert.NoError(t, err)
-			assert.NotEmpty(t, bytecode)
+			assert.NotNil(t, prog)
+			assert.NotEmpty(t, prog.Bytes())
 
 			// Execute phase
-			val, err := rt.EvalBytecode(context.Background(), bytecode, test.options...)
+			val, err := rt.Run(context.Background(), prog, test.options...)
 			defer val.Free()
 			assert.NoError(t, err)
 			if test.expectValue != nil {
@@ -226,7 +230,7 @@ func runCompileTests(t *testing.T, tests []evalTest, basePath string) {
 func runLoadTests(t *testing.T, tests []evalTest, basePath string) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{CWD: "."}))
+			rt := must(New(WithDir(".")))
 			defer rt.Close()
 
 			if test.prepare != nil {
@@ -242,8 +246,8 @@ func runLoadTests(t *testing.T, tests []evalTest, basePath string) {
 
 			switch {
 			case test.code != "" && test.useByteCode:
-				bytecode := must(rt.Compile(testFile, test.code, AsModule()))
-				err = rt.LoadModuleBytecode(context.Background(), bytecode)
+				bytecode := must(rt.Compile(test.code, WithFilename(testFile), WithModule()))
+				err = rt.LoadModuleProgram(context.Background(), bytecode)
 			case test.code != "":
 				err = rt.LoadModule(context.Background(), testFile, test.code)
 			default:
@@ -261,7 +265,7 @@ func runLoadTests(t *testing.T, tests []evalTest, basePath string) {
 			}
 
 			// Test by importing the loaded module
-			val, err := rt.Eval(context.Background(), "import_"+test.name, `import { moduleExported } from '`+testFile+`'; export default moduleExported`, AsModule())
+			val, err := rt.Eval(context.Background(), `import { moduleExported } from '`+testFile+`'; export default moduleExported`, WithFilename("import_"+test.name), WithModule())
 			defer val.Free()
 			assert.NoError(t, err)
 			if test.expectValue != nil {
@@ -327,7 +331,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "file_not_found",
 				file:    "not_found.js",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectErr: func(t *testing.T, err error) {
 					assert.Error(t, err)
 					assert.Contains(t, err.Error(), "No such file or directory: tests/testdata/00_loader/not_found.js")
@@ -336,7 +340,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "real_filename",
 				file:    "01_realname/file.js",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectValue: func(t *testing.T, val *Value, err error) {
 					assert.Equal(t, "Hello, World!", val.String())
 				},
@@ -350,7 +354,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "auto_index_js",
 				file:    "02_autoindexjs",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectValue: func(t *testing.T, val *Value, err error) {
 					assert.Equal(t, "autoindexjs", val.String())
 				},
@@ -358,7 +362,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "auto_index_mjs",
 				file:    "03_autoindexmjs",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectValue: func(t *testing.T, val *Value, err error) {
 					assert.Equal(t, "autoindexmjs", val.String())
 				},
@@ -366,7 +370,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "auto_ext_js",
 				file:    "04_autoextjs/file",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectValue: func(t *testing.T, val *Value, err error) {
 					assert.Equal(t, "file.js", val.String())
 				},
@@ -374,7 +378,7 @@ func TestModuleLoading(t *testing.T) {
 			{
 				name:    "auto_ext_mjs",
 				file:    "05_autoextmjs/file",
-				options: []EvalOption{AsModule()},
+				options: []EvalOption{WithModule()},
 				expectValue: func(t *testing.T, val *Value, err error) {
 					assert.Equal(t, "file.mjs", val.String())
 				},
@@ -390,8 +394,8 @@ func TestCompilation(t *testing.T) {
 		tests := []evalTest{
 			{name: "compile_global_code", file: "compile_global_code.js", code: "55555", expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(55555), val.Int32()) }},
 			{name: "compile_global_file", file: "01_global/index.js", expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, "Hello, World!", val.String()) }},
-			{name: "compile_module_code", file: "compile_module_code.js", code: "export default 55555", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(55555), val.Int32()) }},
-			{name: "compile_module_file", file: "02_module/index.js", options: []EvalOption{AsModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, "Hello from lib_a", val.String()) }},
+			{name: "compile_module_code", file: "compile_module_code.js", code: "export default 55555", options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, int32(55555), val.Int32()) }},
+			{name: "compile_module_file", file: "02_module/index.js", options: []EvalOption{WithModule()}, expectValue: func(t *testing.T, val *Value, err error) { assert.Equal(t, "Hello from lib_a", val.String()) }},
 		}
 
 		runCompileTests(t, tests, "./tests/testdata/03_compile")
@@ -440,8 +444,8 @@ func evalWithin(t *testing.T, what string, f func() (*Value, error)) (*Value, er
 // produces returns the same value or error as Eval of the source with the
 // same options, and leaves the runtime usable.
 func TestEvalBytecodeMatchesEval(t *testing.T) {
-	tla := []EvalOption{TopLevelAwait()}
-	mod := []EvalOption{AsModule()}
+	tla := []EvalOption{WithTopLevelAwait()}
+	mod := []EvalOption{WithModule()}
 
 	tests := []struct {
 		name string
@@ -484,29 +488,31 @@ func TestEvalBytecodeMatchesEval(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
 
-			evalRT := must(New(Config{}))
-			defer evalRT.Close()
-			want := describe(evalRT.Eval(ctx, "t.js", test.src, test.opts...))
-			wantAgain := describe(evalRT.Eval(ctx, "t.js", test.src, test.opts...))
+			evalOpts := append([]EvalOption{WithFilename("t.js")}, test.opts...)
 
-			compileRT := must(New(Config{}))
-			bytecode, err := compileRT.Compile("t.js", test.src, test.opts...)
+			evalRT := must(New())
+			defer evalRT.Close()
+			want := describe(evalRT.Eval(ctx, test.src, evalOpts...))
+			wantAgain := describe(evalRT.Eval(ctx, test.src, evalOpts...))
+
+			compileRT := must(New())
+			bytecode, err := compileRT.Compile(test.src, evalOpts...)
 			assert.NoError(t, err)
 
 			// In the runtime that compiled it, then in another one. They are
 			// closed only if EvalBytecode returns (see evalWithin).
-			for _, rt := range []*Runtime{compileRT, must(New(Config{}))} {
+			for _, rt := range []*Runtime{compileRT, must(New())} {
 				got := describe(evalWithin(t, "EvalBytecode", func() (*Value, error) {
-					return rt.EvalBytecode(ctx, bytecode, test.opts...)
+					return rt.Run(ctx, bytecode, test.opts...)
 				}))
 				assert.Equal(t, want, got)
 
 				// The runtime still works, the bytecode included.
 				again := describe(evalWithin(t, "EvalBytecode again", func() (*Value, error) {
-					return rt.EvalBytecode(ctx, bytecode, test.opts...)
+					return rt.Run(ctx, bytecode, test.opts...)
 				}))
 				assert.Equal(t, wantAgain, again)
-				assert.Equal(t, int32(2), must(rt.EvalAs[int32](ctx, "after.js", "1 + 1")))
+				assert.Equal(t, int32(2), must(rt.EvalAs[int32](ctx, "1 + 1", WithFilename("after.js"))))
 				rt.Close()
 			}
 		})
@@ -516,14 +522,14 @@ func TestEvalBytecodeMatchesEval(t *testing.T) {
 // TestEvalBytecodeInterrupted checks that cancelling script bytecode stops it
 // with ErrInterrupted, like Eval.
 func TestEvalBytecodeInterrupted(t *testing.T) {
-	rt := must(New(Config{}))
-	bytecode := must(rt.Compile("loop.js", "for (;;) {}"))
+	rt := must(New())
+	bytecode := must(rt.Compile("for (;;) {}", WithFilename("loop.js")))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
 	_, err := evalWithin(t, "EvalBytecode", func() (*Value, error) {
-		return rt.EvalBytecode(ctx, bytecode)
+		return rt.Run(ctx, bytecode)
 	})
 	assert.ErrorIs(t, err, ErrInterrupted)
 	rt.Close()
@@ -535,8 +541,8 @@ func TestEvalBytecodeInterrupted(t *testing.T) {
 func TestEvalBytecodeIgnoresKindOptions(t *testing.T) {
 	kinds := map[string][]EvalOption{
 		"script": nil,
-		"module": {AsModule()},
-		"tla":    {TopLevelAwait()},
+		"module": {WithModule()},
+		"tla":    {WithTopLevelAwait()},
 	}
 	sources := map[string]string{
 		"script": "40 + 2",
@@ -546,17 +552,18 @@ func TestEvalBytecodeIgnoresKindOptions(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	for compiled, compileOpts := range kinds {
-		bytecode, err := rt.Compile("t.js", sources[compiled], compileOpts...)
+		opts := append([]EvalOption{WithFilename("t.js")}, compileOpts...)
+		bytecode, err := rt.Compile(sources[compiled], opts...)
 		assert.NoError(t, err)
 
 		for given, evalOpts := range kinds {
 			t.Run(compiled+"_given_"+given, func(t *testing.T) {
 				v, err := evalWithin(t, "EvalBytecode", func() (*Value, error) {
-					return rt.EvalBytecode(ctx, bytecode, evalOpts...)
+					return rt.Run(ctx, bytecode, evalOpts...)
 				})
 				if !assert.NoError(t, err) {
 					return
@@ -574,8 +581,8 @@ func TestEvalBytecodeIgnoresKindOptions(t *testing.T) {
 func TestEvalBytecodeErrorsIgnoreKindOptions(t *testing.T) {
 	kinds := map[string][]EvalOption{
 		"script": nil,
-		"module": {AsModule()},
-		"tla":    {TopLevelAwait()},
+		"module": {WithModule()},
+		"tla":    {WithTopLevelAwait()},
 	}
 	failing := []struct {
 		kind, src string
@@ -593,21 +600,23 @@ func TestEvalBytecodeErrorsIgnoreKindOptions(t *testing.T) {
 	for i, f := range failing {
 		for given, evalOpts := range kinds {
 			t.Run(fmt.Sprintf("%d_%s_given_%s", i, f.kind, given), func(t *testing.T) {
-				rt := must(New(Config{}))
+				rt := must(New())
 				defer rt.Close()
 
-				_, want := rt.Eval(ctx, "t.js", f.src, kinds[f.kind]...)
+				opts := append([]EvalOption{WithFilename("t.js")}, kinds[f.kind]...)
+
+				_, want := rt.Eval(ctx, f.src, opts...)
 				if !assert.Error(t, want) {
 					return
 				}
 
-				bytecode, err := rt.Compile("t.js", f.src, kinds[f.kind]...)
+				bytecode, err := rt.Compile(f.src, opts...)
 				if !assert.NoError(t, err) {
 					return
 				}
 
 				_, got := evalWithin(t, "EvalBytecode", func() (*Value, error) {
-					return rt.EvalBytecode(ctx, bytecode, evalOpts...)
+					return rt.Run(ctx, bytecode, evalOpts...)
 				})
 				if assert.Error(t, got) {
 					assert.Equal(t, want.Error(), got.Error())
@@ -631,21 +640,21 @@ func TestEvalLookaheadRegexpClearsException(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
-	bc, err := rt.Compile("gen.js", src)
+	bc, err := rt.Compile(src, WithFilename("gen.js"))
 	if !assert.NoError(t, err) {
 		return
 	}
 
-	v, err := rt.EvalBytecode(ctx, bc)
+	v, err := rt.Run(ctx, bc)
 	if !assert.NoError(t, err) {
 		return
 	}
 	v.Free()
 
-	v2, err := rt.Eval(ctx, "gen.js", src)
+	v2, err := rt.Eval(ctx, src, WithFilename("gen.js"))
 	if !assert.NoError(t, err) {
 		return
 	}

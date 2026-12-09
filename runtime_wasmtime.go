@@ -246,7 +246,7 @@ func loadOrCompileModule(
 func (r *Runtime) instantiate(module *wasmtime.Module) error {
 	r.store = wasmtime.NewStore(r.engine)
 
-	if r.config.StrictInterruption {
+	if r.config.strictInterruption() {
 		// Wasm reaches its epoch deadline whenever the shared engine epoch is
 		// bumped, which happens when the context of a call in any runtime is
 		// done. The interrupter then stops this store only if its own call's
@@ -267,7 +267,7 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 		return fmt.Errorf("failed to instantiate WASI: %w", err)
 	}
 
-	if r.config.FS != nil {
+	if r.config.fs != nil {
 		if err := r.defineFilesystem(module); err != nil {
 			return fmt.Errorf("failed to setup filesystem: %w", err)
 		}
@@ -338,13 +338,13 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 		}
 	}()
 
-	if cwd := r.config.CWD; cwd != "" {
-		if err := wasi.PreopenDir(cwd, "/", r.config.WritableCWD); err != nil {
+	if cwd := r.config.cwd; cwd != "" {
+		if err := wasi.PreopenDir(cwd, "/", r.config.writableCWD); err != nil {
 			return nil, fmt.Errorf("failed to mount %s: %w", cwd, err)
 		}
 	}
 
-	switch out := r.config.Stdout; out {
+	switch out := r.config.stdout; out {
 	case nil:
 	case os.Stdout:
 		wasi.InheritStdout()
@@ -354,7 +354,7 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 		}
 	}
 
-	switch out := r.config.Stderr; out {
+	switch out := r.config.stderr; out {
 	case nil:
 	case os.Stderr:
 		wasi.InheritStderr()
@@ -378,7 +378,7 @@ func (r *Runtime) newWasiConfig() (wasi *wasmtime.WasiConfig, err error) {
 //	                        const char *src, size_t src_len);
 //	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len, int is_json);
 func (r *Runtime) defineProxy() error {
-	tys := getProxyTypes(r.config.StrictInterruption)
+	tys := getProxyTypes(r.config.strictInterruption())
 
 	// The handlers live in a process-wide registry until the linker is
 	// freed, so they must not keep the runtime alive: a runtime that is

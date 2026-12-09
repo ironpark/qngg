@@ -23,13 +23,13 @@ func TestInterrupt(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, err := rt.Eval(ctx, "loop.js", `for (;;) {}`)
+		_, err := rt.Eval(ctx, `for (;;) {}`, WithFilename("loop.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Less(t, time.Since(start), 5*time.Second)
 
 		// The interrupted runtime refuses further work, but can be closed.
-		_, err = rt.Eval(bg, "next.js", `1 + 1`)
+		_, err = rt.Eval(bg, `1 + 1`, WithFilename("next.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.NoError(t, rt.Close())
 	})
@@ -40,7 +40,7 @@ func TestInterrupt(t *testing.T) {
 		cause := errors.New("stop")
 		time.AfterFunc(timeoutForTest, func() { cancel(cause) })
 
-		_, err := rt.Eval(ctx, "loop.js", `for (;;) {}`)
+		_, err := rt.Eval(ctx, `for (;;) {}`, WithFilename("loop.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.ErrorIs(t, err, cause)
 	})
@@ -50,7 +50,7 @@ func TestInterrupt(t *testing.T) {
 		ctx, cancel := context.WithCancel(bg)
 		cancel()
 
-		_, err := rt.Eval(ctx, "test.js", `1`)
+		_, err := rt.Eval(ctx, `1`, WithFilename("test.js"))
 		require.ErrorIs(t, err, context.Canceled)
 		assert.NotErrorIs(t, err, ErrInterrupted, "nothing ran, so the runtime is still usable")
 		assert.Equal(t, int32(1), evalInt(t, rt, "1"))
@@ -60,7 +60,7 @@ func TestInterrupt(t *testing.T) {
 		rt, _ := setupRuntime(t)
 		for range 3 {
 			ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
-			v, err := rt.Eval(ctx, "busy.js", `{ const end = Date.now() + 60; while (Date.now() < end) {} } 42`)
+			v, err := rt.Eval(ctx, `{ const end = Date.now() + 60; while (Date.now() < end) {} } 42`, WithFilename("busy.js"))
 			cancel()
 			require.NoError(t, err)
 			assert.Equal(t, int32(42), v.Int32())
@@ -77,7 +77,7 @@ func TestInterrupt(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 		defer cancel()
-		_, err := rt.Eval(ctx, "slow.js", `slow(); for (let i = 0; i < 1e6; i++) {}`)
+		_, err := rt.Eval(ctx, `slow(); for (let i = 0; i < 1e6; i++) {}`, WithFilename("slow.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 	})
 
@@ -87,7 +87,7 @@ func TestInterrupt(t *testing.T) {
 		noErr(rt.Set("fromCtx", func(ctx context.Context) string { return ctx.Value(key{}).(string) }))
 
 		ctx := context.WithValue(bg, key{}, "hello")
-		v, err := rt.Eval(ctx, "test.js", `fromCtx()`)
+		v, err := rt.Eval(ctx, `fromCtx()`, WithFilename("test.js"))
 		require.NoError(t, err)
 		defer v.Free()
 		assert.Equal(t, "hello", v.String())
@@ -99,14 +99,14 @@ func TestInterrupt(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 		defer cancel()
-		_, err := victim.Eval(ctx, "loop.js", `for (;;) {}`)
+		_, err := victim.Eval(ctx, `for (;;) {}`, WithFilename("loop.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Equal(t, int32(3), evalInt(t, other, "1 + 2"))
 	})
 
 	t.Run("CallAndAwaitAreInterruptible", func(t *testing.T) {
 		rt, _ := setupRuntime(t)
-		fn := must(rt.Eval(bg, "fn.js", `(() => { for (;;) {} })`))
+		fn := must(rt.Eval(bg, `(() => { for (;;) {} })`, WithFilename("fn.js")))
 		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 		defer cancel()
 		_, err := fn.Call(ctx, nil)
@@ -114,12 +114,12 @@ func TestInterrupt(t *testing.T) {
 	})
 
 	t.Run("DisableInterruption", func(t *testing.T) {
-		rt := must(New(Config{DisableInterruption: true}))
+		rt := must(New(WithInterruption(InterruptDisabled)))
 		defer rt.Close()
 
 		ctx, cancel := context.WithTimeout(bg, time.Hour)
 		defer cancel()
-		v, err := rt.Eval(ctx, "test.js", `6 * 7`)
+		v, err := rt.Eval(ctx, `6 * 7`, WithFilename("test.js"))
 		require.NoError(t, err)
 		defer v.Free()
 		assert.Equal(t, int32(42), v.Int32())
@@ -131,7 +131,7 @@ func TestInterrupt(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, err := rt.Eval(ctx, "redos.js", `/(a+)+$/.test("a".repeat(40) + "!")`)
+		_, err := rt.Eval(ctx, `/(a+)+$/.test("a".repeat(40) + "!")`, WithFilename("redos.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Less(t, time.Since(start), 5*time.Second)
 	})
@@ -145,10 +145,11 @@ func TestInterrupt(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, err := rt.Eval(ctx, "scan.js", `
+		_, err := rt.Eval(ctx, `
 			let p = "abcdefghij";
 			for (let i = 0; i < 19; i++) p += p;
-			for (let k = 0; k < 500; k++) p.indexOf("zz");`)
+			for (let k = 0; k < 500; k++) p.indexOf("zz");`, WithFilename("scan.js"),
+		)
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Less(t, time.Since(start), 3*time.Second, "unpatched, it takes most of a minute")
 	})
@@ -157,38 +158,39 @@ func TestInterrupt(t *testing.T) {
 	// rather than being reported on Stderr and dropped.
 	t.Run("PromiseJobIsInterrupted", func(t *testing.T) {
 		var stderr bytes.Buffer
-		rt := must(New(Config{Stderr: &stderr}))
+		rt := must(New(WithStderr(&stderr)))
 		defer rt.Close()
 
 		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 		defer cancel()
 
-		_, err := rt.Eval(ctx, "job.js", `(async () => { await null; for (;;) {} })()`)
+		_, err := rt.Eval(ctx, `(async () => { await null; for (;;) {} })()`, WithFilename("job.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Empty(t, stderr.String())
 	})
 
 	t.Run("StrictInterruption", func(t *testing.T) {
-		rt := must(New(Config{StrictInterruption: true}))
+		rt := must(New(WithInterruption(InterruptStrict)))
 		defer rt.Close()
 
 		ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 		defer cancel()
 
-		_, err := rt.Eval(ctx, "strict.js", `for (;;) {}`)
+		_, err := rt.Eval(ctx, `for (;;) {}`, WithFilename("strict.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 
-	t.Run("MutuallyExclusiveInterruptFlags", func(t *testing.T) {
-		_, err := New(Config{DisableInterruption: true, StrictInterruption: true})
-		require.Error(t, err)
+	t.Run("InterruptionModes", func(t *testing.T) {
+		rt := must(New(WithInterruption(InterruptDisabled)))
+		defer rt.Close()
+		assert.Equal(t, int32(2), evalInt(t, rt, `1 + 1`))
 	})
 
 	t.Run("CanceledPriorContextDoesNotPoisonBackgroundCall", func(t *testing.T) {
 		rt, _ := setupRuntime(t)
 		ctx, cancel := context.WithTimeout(bg, time.Second)
-		v := must(rt.Eval(ctx, "ok.js", `1 + 2`))
+		v := must(rt.Eval(ctx, `1 + 2`, WithFilename("ok.js")))
 		v.Free()
 		cancel()
 		time.Sleep(10 * time.Millisecond)
@@ -213,15 +215,20 @@ func TestInterruptLoopsThroughScopeLookups(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		for _, src := range loops {
 			t.Run(fmt.Sprintf("Strict=%v/%s", strict, src), func(t *testing.T) {
+				mode := InterruptDefault
+				if strict {
+					mode = InterruptStrict
+				}
+
 				// Not closed if the loop never stops: it still runs.
-				rt := must(New(Config{StrictInterruption: strict}))
+				rt := must(New(WithInterruption(mode)))
 
 				ctx, cancel := context.WithTimeout(context.Background(), timeoutForTest)
 				defer cancel()
 
 				done := make(chan error, 1)
 				go func() {
-					_, err := rt.Eval(ctx, "loop.js", src)
+					_, err := rt.Eval(ctx, src, WithFilename("loop.js"))
 					done <- err
 				}()
 

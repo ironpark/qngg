@@ -158,7 +158,7 @@ func TestSeam(t *testing.T) {
 		t.Skipf("wasmtime unavailable: %v", err)
 	}
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,17 +238,17 @@ func rawF64(x float64) wasmtime.ValRaw { return wasmtime.ValRawI64(int64(math.Fl
 func getF64(v wasmtime.ValRaw) float64 { return math.Float64frombits(uint64(v.I64())) }
 
 func runProgram(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, linker *wasmtime.Linker, p program, st *stats) {
-	var opts []qngg.EvalOption
+	opts := []qngg.EvalOption{qngg.WithFilename(p.name + ".js")}
 	if p.module {
-		opts = append(opts, qngg.AsModule())
+		opts = append(opts, qngg.WithModule())
 	}
 
-	bc, err := rt.Compile(p.name+".js", p.src, opts...)
+	prog, err := rt.Compile(p.src, opts...)
 	if err != nil {
 		t.Fatalf("qngg compile: %v", err)
 	}
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}

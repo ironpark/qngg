@@ -166,11 +166,11 @@ function f64_iv_value(dst, start, end) {
 	ctx := context.Background()
 
 	// Reference QuickJS runtime and bound shared-memory AOT runtime.
-	refRT, err := qngg.New(qngg.Config{})
+	refRT, err := qngg.New()
 	require.NoError(t, err)
 	defer refRT.Close()
 
-	aotRT, err := qngg.New(qngg.Config{})
+	aotRT, err := qngg.New()
 	require.NoError(t, err)
 	defer aotRT.Close()
 
@@ -342,11 +342,11 @@ function saxpy(k, x, y) {
 `
 	ctx := context.Background()
 
-	refRT, err := qngg.New(qngg.Config{})
+	refRT, err := qngg.New()
 	require.NoError(t, err)
 	defer refRT.Close()
 
-	aotRT, err := qngg.New(qngg.Config{})
+	aotRT, err := qngg.New()
 	require.NoError(t, err)
 	defer aotRT.Close()
 
@@ -575,7 +575,7 @@ function i8_u8_clamped_ops(inA, inB, outI8, outU8, outClamped) {
 	ctx := context.Background()
 	in := instantiate(t, mod)
 
-	refRT, err := qngg.New(qngg.Config{})
+	refRT, err := qngg.New()
 	require.NoError(t, err)
 	defer refRT.Close()
 	evalJS(t, refRT, src)
@@ -625,7 +625,7 @@ function i8_u8_clamped_ops(inA, inB, outI8, outU8, outClamped) {
 				gotNum, ok := res.Float64()
 				require.True(t, ok)
 
-				wantVal, err := refRT.Eval(ctx, "red.js", fmt.Sprintf("i32_reductions(__a, __b, %s, %d)", jsFloatExpr(init), mode))
+				wantVal, err := refRT.Eval(ctx, fmt.Sprintf("i32_reductions(__a, __b, %s, %d)", jsFloatExpr(init), mode), qngg.WithFilename("red.js"))
 				require.NoError(t, err)
 				want := wantVal.Float64()
 				wantVal.Free()
@@ -641,7 +641,7 @@ function i8_u8_clamped_ops(inA, inB, outI8, outU8, outClamped) {
 		u32Num, ok := u32Res.Float64()
 		require.True(t, ok)
 		evalJS(t, refRT, fmt.Sprintf("globalThis.__o=new Float64Array(%d);", n))
-		wantU32Sum, err := refRT.EvalAs[float64](ctx, "u32.js", "u32_ops_and_sum(__a, __b, __o)")
+		wantU32Sum, err := refRT.EvalAs[float64](ctx, "u32_ops_and_sum(__a, __b, __o)", qngg.WithFilename("u32.js"))
 		require.NoError(t, err)
 		require.True(t, sameFloat64BitExact(wantU32Sum, u32Num), "u32 sum n=%d", n)
 		requireFloat64SliceBitExact(t, readF64Array(t, refRT, "__o", n), outU32, fmt.Sprintf("u32 ops n=%d", n))

@@ -11,8 +11,22 @@ import (
 type PoolOption func(*poolConfig)
 
 type poolConfig struct {
+	runtimeOpts   []Option
+	setup         func(*Runtime) error
 	maxActive     int
 	snapshotReset bool
+}
+
+// WithRuntimeOptions passes Option values to every Runtime created by the Pool.
+func WithRuntimeOptions(opts ...Option) PoolOption {
+	return func(c *poolConfig) { c.runtimeOpts = append(c.runtimeOpts, opts...) }
+}
+
+// WithSetup configures a callback run on each newly created Runtime (and after
+// each Restore when WithSnapshotReset is enabled), for example to register
+// host globals or module systems.
+func WithSetup(fn func(*Runtime) error) PoolOption {
+	return func(c *poolConfig) { c.setup = fn }
 }
 
 // WithMaxActive limits how many runtimes a Pool may run concurrently. When
@@ -22,12 +36,12 @@ func WithMaxActive(n int) PoolOption {
 	return func(c *poolConfig) { c.maxActive = n }
 }
 
-// WithSnapshotReset resets each reused runtime in place from Config.Snapshot
-// (and re-runs setup, if provided) before handing it to Do. This gives every
-// Do call a clean, isolated JavaScript heap while still reusing Wasmtime
-// stores and instances, including those of runtimes that were interrupted
-// or trapped, which Runtime.Restore recovers. Requires Config.Snapshot to be
-// set.
+// WithSnapshotReset resets each reused runtime in place from the Snapshot
+// configured via WithRuntimeOptions(WithSnapshot(snap)) (and re-runs setup, if
+// provided) before handing it to Do. This gives every Do call a clean, isolated
+// JavaScript heap while still reusing Wasmtime stores and instances, including
+// those of runtimes that were interrupted or trapped, which Runtime.Restore
+// recovers. Requires WithSnapshot to be set in WithRuntimeOptions.
 func WithSnapshotReset() PoolOption {
 	return func(c *poolConfig) { c.snapshotReset = true }
 }
@@ -36,7 +50,8 @@ func WithSnapshotReset() PoolOption {
 // runtime of its own. Runtimes are created on demand and reused; up to size
 // idle runtimes are kept.
 type Pool struct {
-	config        Config
+	runtimeOpts   []Option
+	snapshot      *Snapshot
 	setup         func(*Runtime) error
 	snapshotReset bool
 	sem           chan struct{} // nil unless WithMaxActive was set
@@ -48,10 +63,8 @@ type Pool struct {
 	closed bool
 }
 
-// NewPool returns a pool keeping up to size idle runtimes created with
-// config. setup, if not nil, prepares each new runtime, for example by
-// defining globals.
-func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOption) (*Pool, error) {
+// NewPool returns a pool keeping up to size idle runtimes configured by opts.
+func NewPool(size int, opts ...PoolOption) (*Pool, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("pool size must be positive, got %d", size)
 	}
@@ -64,8 +77,10 @@ func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOp
 		}
 	}
 
-	if cfg.snapshotReset && config.Snapshot == nil {
-		return nil, errors.New("WithSnapshotReset requires Config.Snapshot to be set")
+	resolved := applyOptions(cfg.runtimeOpts)
+
+	if cfg.snapshotReset && resolved.snapshot == nil {
+		return nil, errors.New("WithSnapshotReset requires WithSnapshot to be set")
 	}
 
 	var sem chan struct{}
@@ -74,8 +89,9 @@ func NewPool(size int, config Config, setup func(*Runtime) error, opts ...PoolOp
 	}
 
 	return &Pool{
-		config:        config,
-		setup:         setup,
+		runtimeOpts:   cfg.runtimeOpts,
+		snapshot:      resolved.snapshot,
+		setup:         cfg.setup,
 		snapshotReset: cfg.snapshotReset,
 		sem:           sem,
 		done:          make(chan struct{}),
@@ -197,7 +213,7 @@ func (p *Pool) get() (*Runtime, error) {
 	}
 	p.mu.Unlock()
 
-	rt, err := New(p.config)
+	rt, err := New(p.runtimeOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create runtime: %w", err)
 	}
@@ -214,7 +230,7 @@ func (p *Pool) get() (*Runtime, error) {
 }
 
 func (p *Pool) resetRuntime(rt *Runtime) error {
-	if err := rt.Restore(p.config.Snapshot); err != nil {
+	if err := rt.Restore(p.snapshot); err != nil {
 		return fmt.Errorf("failed to reset runtime from snapshot: %w", err)
 	}
 

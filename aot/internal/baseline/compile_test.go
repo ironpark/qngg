@@ -13,12 +13,12 @@ import (
 func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, name, src string) *Output {
 	t.Helper()
 
-	bc, err := rt.Compile(name, src)
+	bc, err := rt.Compile(src, qngg.WithFilename(name))
 	if err != nil {
 		t.Fatalf("rt.Compile(%s): %v", name, err)
 	}
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("qjsbc.Decode(%s): %v", name, err)
 	}
@@ -81,7 +81,7 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 }
 
 func TestCompileAndValidateJSFeatures(t *testing.T) {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestCompileAndValidateOctane2(t *testing.T) {
 		"navier-stokes.js",
 	}
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}

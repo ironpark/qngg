@@ -113,17 +113,17 @@ func ObserveQuickJS(t *testing.T, prog oracleSource, args []Arg) Observation {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+	rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes))
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	var opts []qngg.EvalOption
+	opts := []qngg.EvalOption{qngg.WithFilename("oracle.js")}
 	if prog.module {
-		opts = append(opts, qngg.AsModule())
+		opts = append(opts, qngg.WithModule())
 	}
 
-	v, err := rt.Eval(ctx, "oracle.js", prog.src+"\n;globalThis.__f = ("+prog.expr+");\n", opts...)
+	v, err := rt.Eval(ctx, prog.src+"\n;globalThis.__f = ("+prog.expr+");\n", opts...)
 	require.NoError(t, err)
 	v.Free()
 
@@ -204,7 +204,7 @@ globalThis.__run = function () {
 };
 `, len(nums), strings.Join(call, ", "))
 
-	v, err = rt.Eval(ctx, "harness.js", setup.String())
+	v, err = rt.Eval(ctx, setup.String(), qngg.WithFilename("harness.js"))
 	require.NoError(t, err)
 	v.Free()
 
@@ -241,7 +241,7 @@ globalThis.__run = function () {
 		require.NoError(t, spanVals[i].WriteTypedArrayBytes(spans[i]))
 	}
 
-	typ, err := rt.EvalAs[string](ctx, "run.js", "__run()")
+	typ, err := rt.EvalAs[string](ctx, "__run()", qngg.WithFilename("run.js"))
 	require.NoError(t, err)
 
 	obs := Observation{Type: typ}
@@ -327,7 +327,7 @@ func ObserveDirect(t *testing.T, f *Func, args []Arg) Observation {
 func compileSource(t testing.TB, src string, cfg Config) *Module {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, rt.Close()) }()

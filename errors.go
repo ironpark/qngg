@@ -55,6 +55,34 @@ type Error struct {
 	Name    string
 	Message string
 	Stack   string
+	// Cause holds the underlying Go error when this exception originated from a
+	// Go function, transform, or module loader, enabling errors.Is and
+	// errors.As across Go -> JS -> Go boundaries.
+	Cause error
+	// Value holds the converted Go value when a non-Error value was thrown
+	// (such as `throw { code: 404 }` or `throw 42`), or a map of custom own
+	// enumerable properties attached to a thrown Error object.
+	Value any
+}
+
+// NewTypeError creates a JavaScript TypeError with a formatted message.
+func NewTypeError(format string, args ...any) *Error {
+	return &Error{Name: "TypeError", Message: fmt.Sprintf(format, args...)}
+}
+
+// NewRangeError creates a JavaScript RangeError with a formatted message.
+func NewRangeError(format string, args ...any) *Error {
+	return &Error{Name: "RangeError", Message: fmt.Sprintf(format, args...)}
+}
+
+// NewReferenceError creates a JavaScript ReferenceError with a formatted message.
+func NewReferenceError(format string, args ...any) *Error {
+	return &Error{Name: "ReferenceError", Message: fmt.Sprintf(format, args...)}
+}
+
+// NewSyntaxError creates a JavaScript SyntaxError with a formatted message.
+func NewSyntaxError(format string, args ...any) *Error {
+	return &Error{Name: "SyntaxError", Message: fmt.Sprintf(format, args...)}
 }
 
 func (e *Error) Error() string {
@@ -68,6 +96,16 @@ func (e *Error) Error() string {
 	}
 
 	return msg
+}
+
+// Unwrap returns the underlying Go error that caused this JavaScript exception,
+// if any.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+
+	return e.Cause
 }
 
 func newMaxLengthExceededErr(request uint, maxLen int64, index int) error {

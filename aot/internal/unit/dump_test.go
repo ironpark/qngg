@@ -64,26 +64,24 @@ func TestDump(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rt, err := qngg.New(qngg.Config{
-		ModuleLoader: func(context.Context, string) (string, error) { return "export const k = 1;", nil },
-	})
+	rt, err := qngg.New(qngg.WithModuleLoader(func(context.Context, string) (string, error) { return "export const k = 1;", nil }))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	defer func() { _ = rt.Close() }()
 
-	var opts []qngg.EvalOption
+	opts := []qngg.EvalOption{qngg.WithFilename("t.js")}
 	if strings.HasSuffix(path, ".mjs") {
-		opts = append(opts, qngg.AsModule())
+		opts = append(opts, qngg.WithModule())
 	}
 
-	bc, err := rt.Compile("t.js", string(src), opts...)
+	prog, err := rt.Compile(string(src), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	f, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	f, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}

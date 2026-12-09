@@ -286,7 +286,7 @@ func withJSObject(rt *Runtime, fn func(*Value) error) (*Value, error) {
 // addStructFields adds the fields of the struct rval to b. Fields
 // promoted through a nil embedded pointer are skipped.
 func (tracker *convTracker) addStructFields(b *objectBuilder, rtype reflect.Type, rval reflect.Value) error {
-	for _, field := range structFieldsOf(rtype).list {
+	for _, field := range structFieldsFor(rtype, b.rt.config.fieldNameMapper).list {
 		fieldValue, ok := fieldByIndex(rval, field.index)
 		if !ok {
 			continue
@@ -324,8 +324,18 @@ func fieldByIndex(structValue reflect.Value, index []int) (reflect.Value, bool) 
 
 // addStructMethods adds the methods of rval, of type rtype, to b.
 func (tracker *convTracker) addStructMethods(b *objectBuilder, rtype reflect.Type, rval reflect.Value) error {
+	mapper := b.rt.config.fieldNameMapper
+
 	for i := range rtype.NumMethod() {
 		method := rtype.Method(i)
+
+		name := method.Name
+		if mapper != nil {
+			name = mapper.MethodName(rtype, method)
+			if name == "" {
+				continue
+			}
+		}
 
 		jsMethod, err := funcToJS(b.rt, rval.Method(i).Interface())
 		if err != nil {
@@ -336,7 +346,7 @@ func (tracker *convTracker) addStructMethods(b *objectBuilder, rtype reflect.Typ
 			)
 		}
 
-		b.key(method.Name)
+		b.key(name)
 		b.addValue(jsMethod)
 	}
 

@@ -16,7 +16,7 @@ import (
 func TestTieredColdDoesNotCompile(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -25,12 +25,13 @@ func TestTieredColdDoesNotCompile(t *testing.T) {
 	defer ctrl.Close()
 
 	// Cold script + functions called fewer than threshold times stay interpreted.
-	got, err := rt.EvalAs[int64](ctx, "cold.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		function add(a, b) { return a + b; }
 		let s = 0;
 		for (let i = 0; i < 19; i++) s += add(i, 1);
 		s;
-	`)
+	`, qngg.WithFilename("cold.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(190), got)
 
@@ -97,16 +98,16 @@ func TestTieredHotAutoCompilesAndMatchesInterpreter(t *testing.T) {
 	`
 
 	// Reference run on plain QuickJS interpreter.
-	rtRef, err := qngg.New(qngg.Config{})
+	rtRef, err := qngg.New()
 	require.NoError(t, err)
 	defer rtRef.Close()
 
-	want, err := rtRef.EvalAs[float64](ctx, "ref.js", script)
+	want, err := rtRef.EvalAs[float64](ctx, script, qngg.WithFilename("ref.js"))
 	require.NoError(t, err)
 
 	// Tiered run with automatic Baseline AOT tier-up (including closures,
 	// class constructor, prototype methods, and TypedArrays).
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -114,7 +115,7 @@ func TestTieredHotAutoCompilesAndMatchesInterpreter(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl.Close()
 
-	got, err := rt.EvalAs[float64](ctx, "tiered.js", script)
+	got, err := rt.EvalAs[float64](ctx, script, qngg.WithFilename("tiered.js"))
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 
@@ -133,7 +134,7 @@ func TestTieredHotAutoCompilesAndMatchesInterpreter(t *testing.T) {
 	// Verify GC health after tiered execution.
 	rt.GC()
 
-	got2, err := rt.EvalAs[float64](ctx, "tiered2.js", `runAll();`)
+	got2, err := rt.EvalAs[float64](ctx, `runAll();`, qngg.WithFilename("tiered2.js"))
 	require.NoError(t, err)
 	assert.Equal(t, want, got2)
 }
@@ -141,7 +142,7 @@ func TestTieredHotAutoCompilesAndMatchesInterpreter(t *testing.T) {
 func TestTieredUnsupportedFuncDoesNotRetry(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -149,7 +150,7 @@ func TestTieredUnsupportedFuncDoesNotRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl.Close()
 
-	got, err := rt.EvalAs[int64](ctx, "unsupported.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		function* gen(x) {
 			yield x;
 			yield x + 1;
@@ -163,7 +164,8 @@ func TestTieredUnsupportedFuncDoesNotRetry(t *testing.T) {
 			sum += withEval(i);
 		}
 		sum;
-	`)
+	`, qngg.WithFilename("unsupported.js"),
+	)
 	require.NoError(t, err)
 	// gen: sum_{i=0..29} (2i+1) = 900; withEval: sum_{i=0..29} (i+1) = 465; total = 1365.
 	assert.Equal(t, int64(1365), got)
@@ -180,7 +182,7 @@ func TestTieredUnsupportedFuncDoesNotRetry(t *testing.T) {
 func TestTieredNestedAlreadyBoundSkipped(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -190,7 +192,7 @@ func TestTieredNestedAlreadyBoundSkipped(t *testing.T) {
 
 	// inner heats up during outer's very first call; later outer heats up and
 	// must skip the already-bound inner via SkipPreorder (no duplicate slot).
-	got, err := rt.EvalAs[int64](ctx, "nested.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		function outer(n) {
 			function inner(x) { return x * 2 + 1; }
 			let s = 0;
@@ -200,7 +202,8 @@ func TestTieredNestedAlreadyBoundSkipped(t *testing.T) {
 		let total = 0;
 		for (let k = 0; k < 10; k++) total += outer(10);
 		total;
-	`)
+	`, qngg.WithFilename("nested.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1000), got)
 
@@ -216,7 +219,7 @@ func TestTieredNestedAlreadyBoundSkipped(t *testing.T) {
 func TestTieredTableCapFallback(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 2})
+	rt, err := qngg.New(qngg.WithMaxAOTTableSlots(2))
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -224,7 +227,7 @@ func TestTieredTableCapFallback(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl.Close()
 
-	got, err := rt.EvalAs[int64](ctx, "cap.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		function f1(x) { return x + 1; }
 		function f2(x) { return x + 2; }
 		function f3(x) { return x + 3; }
@@ -232,7 +235,8 @@ func TestTieredTableCapFallback(t *testing.T) {
 		let s = 0;
 		for (let i = 0; i < 20; i++) s += f1(i) + f2(i) + f3(i) + f4(i);
 		s;
-	`)
+	`, qngg.WithFilename("cap.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(960), got)
 
@@ -249,19 +253,20 @@ func TestTieredTableCapFallback(t *testing.T) {
 func TestTieredCloseAndReenable(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	ctrl1, err := EnableTierUp(rt, TieredConfig{Threshold: 5})
 	require.NoError(t, err)
 
-	v, err := rt.Eval(ctx, "def.js", `
+	v, err := rt.Eval(ctx, `
 		function hot(x) { return x * 3; }
 		let s = 0;
 		for (let i = 0; i < 10; i++) s += hot(i);
 		s;
-	`)
+	`, qngg.WithFilename("def.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(135), v.Int64())
 	v.Free()
@@ -290,11 +295,12 @@ func TestTieredCloseAndReenable(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl2.Close()
 
-	got, err := rt.EvalAs[int64](ctx, "reheat.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		let s2 = 0;
 		for (let i = 0; i < 10; i++) s2 += hot(i);
 		s2;
-	`)
+	`, qngg.WithFilename("reheat.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(135), got)
 	assert.Equal(t, 1, ctrl2.Stats().CompiledFunctions)
@@ -303,19 +309,20 @@ func TestTieredCloseAndReenable(t *testing.T) {
 func TestTieredSnapshotRestoreSafety(t *testing.T) {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	ctrl, err := EnableTierUp(rt, TieredConfig{Threshold: 5})
 	require.NoError(t, err)
 
-	got, err := rt.EvalAs[int64](ctx, "snap.js", `
+	got, err := rt.EvalAs[int64](ctx, `
 		function sq(x) { return x * x; }
 		let s = 0;
 		for (let i = 0; i < 10; i++) s += sq(i);
 		s;
-	`)
+	`, qngg.WithFilename("snap.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(285), got)
 	assert.Equal(t, 1, ctrl.Stats().CompiledFunctions)
@@ -326,7 +333,7 @@ func TestTieredSnapshotRestoreSafety(t *testing.T) {
 
 	// Restoring into a fresh runtime runs sq cleanly on interpreter, and can
 	// independently enable tier-up.
-	rt2, err := snap.New(qngg.Config{})
+	rt2, err := snap.New()
 	require.NoError(t, err)
 	defer rt2.Close()
 
@@ -334,11 +341,12 @@ func TestTieredSnapshotRestoreSafety(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl2.Close()
 
-	got2, err := rt2.EvalAs[int64](ctx, "after_restore.js", `
+	got2, err := rt2.EvalAs[int64](ctx, `
 		let t = 0;
 		for (let i = 0; i < 10; i++) t += sq(i);
 		t;
-	`)
+	`, qngg.WithFilename("after_restore.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(285), got2)
 	assert.Equal(t, 1, ctrl2.Stats().CompiledFunctions)
@@ -356,7 +364,12 @@ func TestTieredInterruption(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
-			rt, err := qngg.New(qngg.Config{StrictInterruption: strict})
+			mode := qngg.InterruptDefault
+			if strict {
+				mode = qngg.InterruptStrict
+			}
+
+			rt, err := qngg.New(qngg.WithInterruption(mode))
 			require.NoError(t, err)
 			defer rt.Close()
 
@@ -365,14 +378,15 @@ func TestTieredInterruption(t *testing.T) {
 			defer ctrl.Close()
 
 			// Warm up spin so it tiers up to Baseline AOT before running the infinite loop.
-			v, err := rt.Eval(context.Background(), "warm.js", `
+			v, err := rt.Eval(context.Background(), `
 				function spin(limit) {
 					let i = 0;
 					while (i < limit) i++;
 					return i;
 				}
 				spin(1); spin(1); spin(1); spin(1);
-			`)
+			`, qngg.WithFilename("warm.js"),
+			)
 			require.NoError(t, err)
 			v.Free()
 			assert.Equal(t, 1, ctrl.Stats().CompiledFunctions)
@@ -391,7 +405,7 @@ func TestTieredInterruption(t *testing.T) {
 				timer = time.AfterFunc(25*time.Millisecond, cancel)
 			}))
 
-			_, err = rt.Eval(ctx, "inf.js", `armCancel(); spin(1e15);`)
+			_, err = rt.Eval(ctx, `armCancel(); spin(1e15);`, qngg.WithFilename("inf.js"))
 			require.ErrorIs(t, err, qngg.ErrInterrupted)
 		})
 	}
@@ -406,7 +420,7 @@ func TestTieredOctaneRichardsParity(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: 8 << 20})
+	rt, err := qngg.New(qngg.WithMaxStackSize(8 << 20))
 	require.NoError(t, err)
 	defer rt.Close()
 

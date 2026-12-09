@@ -31,10 +31,10 @@ func validateCircularReference(t *testing.T, err error) {
 }
 
 func TestJsBigIntToGo(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
-	result := must(rt.Eval(context.Background(), "test.js", `({ bigInt: BigInt(1234567890), notBigInt: "not a big int" })`))
+	result := must(rt.Eval(context.Background(), `({ bigInt: BigInt(1234567890), notBigInt: "not a big int" })`, WithFilename("test.js")))
 	defer result.Free()
 
 	jsBigInt := must(result.Get("bigInt"))
@@ -75,10 +75,10 @@ func TestJsBigIntToGo(t *testing.T) {
 }
 
 func TestJsNumberToGo(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
-	result := must(rt.Eval(context.Background(), "test.js", `({
+	result := must(rt.Eval(context.Background(), `({
 			normalNumber: 42,
 			bigIntValue: BigInt(9007199254740991),
 			nan: NaN,
@@ -98,7 +98,8 @@ func TestJsNumberToGo(t *testing.T) {
 			floatValue: 3.14159,
 			overflowInt32: 2147483648,
 			overflowUint32: 4294967296,
-	})`))
+	})`, WithFilename("test.js"),
+	))
 	defer result.Free()
 
 	// Consolidated error tests
@@ -349,10 +350,10 @@ func TestJsTimeToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsDate := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsDate := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsDate.Free()
 
 			goTime, err := jsTimeToGo(jsDate)
@@ -409,10 +410,10 @@ func TestJsArrayBufferToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := jsArrayBufferToGo(jsValue)
@@ -531,10 +532,10 @@ func TestIsTypedArray(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result := jsValue.kind().isTypedArray()
@@ -618,10 +619,10 @@ func TestJsTypedArrayToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := jsTypedArrayToGo(jsValue)
@@ -828,10 +829,10 @@ func TestJsArrayToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := toGo(jsValue, test.sample)
@@ -993,10 +994,10 @@ func TestJsSetToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := toGo(jsValue, test.sample)
@@ -1195,10 +1196,10 @@ func TestJsObjectOrMapToGoMap(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := toGo(jsValue, test.sample)
@@ -1570,10 +1571,10 @@ func TestJsObjectOrMapToGoStruct(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := toGo(jsValue, test.sample)
@@ -1596,12 +1597,12 @@ func TestJsObjectOrMapToGoStruct(t *testing.T) {
 		})
 	}
 
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	t.Run("circular_reference_stringify_error", func(t *testing.T) {
 		// Create a JavaScript object with a circular reference that will cause JSONStringify to fail
-		result := must(rt.Eval(context.Background(), "test.js", `
+		result := must(rt.Eval(context.Background(), `
 		(() => {
 			let obj = {
 				name: "test",
@@ -1610,7 +1611,8 @@ func TestJsObjectOrMapToGoStruct(t *testing.T) {
 			obj.circularField.parent = obj; // Create circular reference
 			return obj;
 		})()
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result.Free()
 
 		type TestStruct struct {
@@ -1630,13 +1632,14 @@ func TestJsObjectOrMapToGoStruct(t *testing.T) {
 
 	t.Run("test_unmarshaler_both_pointer_and_value", func(t *testing.T) {
 		// Test both pointer and non-pointer unmarshaler fields work correctly
-		result := must(rt.Eval(context.Background(), "test.js", `
+		result := must(rt.Eval(context.Background(), `
 		({
 			name: "test",
 			pointerField: "pointer value",
 			valueField: "value field"
 		})
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer result.Free()
 
 		type TestStruct struct {
@@ -1694,10 +1697,10 @@ func TestJsObjectOrMapToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			result, err := toGo(jsValue, test.sample)
@@ -1714,12 +1717,13 @@ func TestJsObjectOrMapToGo(t *testing.T) {
 	}
 
 	t.Run("js_object_array_to_go", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
-		jsArray := must(rt.Eval(context.Background(), "test.js", `[
+		jsArray := must(rt.Eval(context.Background(), `[
 		{name: "Alice", age: 30},
 		{name: "Bob", age: 25}
-	]`))
+	]`, WithFilename("test.js"),
+		))
 		defer jsArray.Free()
 
 		type Person struct {
@@ -1739,15 +1743,16 @@ func TestJsObjectOrMapToGo(t *testing.T) {
 	})
 
 	t.Run("js_object_to_go_fallback", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
 		// fail to convert a JS object to a Go value due to json stringify error
-		jsValue := must(rt.Eval(context.Background(), "test.js", `(() => {
+		jsValue := must(rt.Eval(context.Background(), `(() => {
 			let obj = { name: "test" };
 			obj.circular = obj; // Create circular reference
 			return obj;
-		})()`))
+		})()`, WithFilename("test.js"),
+		))
 		defer jsValue.Free()
 		_, err := toGo[int](jsValue)
 		assert.Error(t, err)
@@ -2020,10 +2025,10 @@ func TestJsFuncToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue := must(rt.Eval(context.Background(), "test.js", test.jsCode))
+			jsValue := must(rt.Eval(context.Background(), test.jsCode, WithFilename("test.js")))
 			defer jsValue.Free()
 
 			goFunc, err := toGo(jsValue, test.sample)
@@ -2106,24 +2111,26 @@ func TestJsFuncToGo(t *testing.T) {
 	}
 
 	t.Run("validate_go_function_signature", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
-		jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+		jsFuncValue := must(rt.Eval(context.Background(), `
 			function testFunc(a, b, c) {
 				return a + b + c;
 			}
 			testFunc;
-		`))
+		`, WithFilename("test.js"),
+		))
 		defer jsFuncValue.Free()
 
 		t.Run("Non_variadic_function_argument_error", func(t *testing.T) {
-			jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+			jsFuncValue := must(rt.Eval(context.Background(), `
 				function nonVariadicFunc(a, b, c) {
 					return a + b + c;
 				}
 				nonVariadicFunc;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer jsFuncValue.Free()
 
 			var goFunc func(int, int, any) (any, error)
@@ -2138,12 +2145,13 @@ func TestJsFuncToGo(t *testing.T) {
 
 		t.Run("Variadic_function_fixed_argument_error", func(t *testing.T) {
 			// Create a variadic JS function
-			jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+			jsFuncValue := must(rt.Eval(context.Background(), `
 				function variadicFunc(required1, required2, ...rest) {
 					return required1 + required2 + rest.length;
 				}
 				variadicFunc;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer jsFuncValue.Free()
 
 			var goFunc func(int, any, ...any) (any, error)
@@ -2157,12 +2165,13 @@ func TestJsFuncToGo(t *testing.T) {
 		})
 
 		t.Run("Variadic_function_variadic_argument_error", func(t *testing.T) {
-			jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+			jsFuncValue := must(rt.Eval(context.Background(), `
 				function variadicFunc(required, ...rest) {
 					return required + rest.length;
 				}
 				variadicFunc;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer jsFuncValue.Free()
 
 			var goFunc func(int, ...any) (any, error)
@@ -2177,7 +2186,7 @@ func TestJsFuncToGo(t *testing.T) {
 
 		t.Run("Valid_function_arguments", func(t *testing.T) {
 			// Non-variadic function
-			jsFuncNV := must(rt.Eval(context.Background(), "test.js", `(a, b, c) => a + b + c`))
+			jsFuncNV := must(rt.Eval(context.Background(), `(a, b, c) => a + b + c`, WithFilename("test.js")))
 			defer jsFuncNV.Free()
 
 			var goFuncNV func(int, int, int) (any, error)
@@ -2186,7 +2195,7 @@ func TestJsFuncToGo(t *testing.T) {
 			assert.Equal(t, int64(6), result)
 
 			// Variadic function
-			jsFuncV := must(rt.Eval(context.Background(), "test.js", `(a, ...rest) => a + rest.length`))
+			jsFuncV := must(rt.Eval(context.Background(), `(a, ...rest) => a + rest.length`, WithFilename("test.js")))
 			defer jsFuncV.Free()
 
 			var goFuncV func(int, ...any) (any, error)
@@ -2197,12 +2206,13 @@ func TestJsFuncToGo(t *testing.T) {
 		})
 
 		t.Run("Invalid_function_return_type", func(t *testing.T) {
-			jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+			jsFuncValue := must(rt.Eval(context.Background(), `
 				function invalidReturnFunc() {
 					return { name: "test" }; // Should return a string
 				}
 				invalidReturnFunc;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer jsFuncValue.Free()
 
 			var goFunc func() (string, error)
@@ -2215,12 +2225,13 @@ func TestJsFuncToGo(t *testing.T) {
 		})
 
 		t.Run("Function_returns_error_with_symbol", func(t *testing.T) {
-			jsFuncValue := must(rt.Eval(context.Background(), "test.js", `
+			jsFuncValue := must(rt.Eval(context.Background(), `
 				function symbolReturnFunc() {
 					return Symbol("test"); // Symbol cannot be converted by jsValueToGo
 				}
 				symbolReturnFunc;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer jsFuncValue.Free()
 
 			var goFunc func() (string, error)
@@ -2239,7 +2250,7 @@ func TestJsFuncToGo(t *testing.T) {
 	// to verify the go function passthrough works correctly
 	// without any modification by js engine
 	t.Run("Passthrough_of_go_func", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		defer rt.Close()
 
 		type TestArg struct {
@@ -2265,7 +2276,7 @@ func TestJsFuncToGo(t *testing.T) {
 		})
 		noErr(rt.Global().Set("goReceiver", goReceiver))
 		jsCode := `(function() { goReceiver(goArg); })();`
-		result := must(rt.Eval(context.Background(), "test.js", jsCode))
+		result := must(rt.Eval(context.Background(), jsCode, WithFilename("test.js")))
 		defer result.Free()
 	})
 }
@@ -2529,10 +2540,10 @@ func TestJsValueToGo(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(New(Config{}))
+			rt := must(New())
 			defer rt.Close()
 
-			jsValue, err := rt.Eval(context.Background(), "test.js", test.jsCode)
+			jsValue, err := rt.Eval(context.Background(), test.jsCode, WithFilename("test.js"))
 			defer jsValue.Free()
 
 			if test.expectEval != nil {
@@ -2566,7 +2577,7 @@ func TestJsValueToGo(t *testing.T) {
 }
 
 func TestCircularReferenceDetection(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	circularReferenceTests := []struct {
@@ -2600,11 +2611,12 @@ func TestCircularReferenceDetection(t *testing.T) {
 
 	for _, tc := range circularReferenceTests {
 		t.Run(tc.name, func(t *testing.T) {
-			result := must(rt.Eval(context.Background(), "test.js", `
+			result := must(rt.Eval(context.Background(), `
 				var obj = { name: "test" };
 				obj.self = obj; // circular reference
 				obj;
-			`))
+			`, WithFilename("test.js"),
+			))
 			defer result.Free()
 
 			err := tc.testFunc(result)
@@ -2614,27 +2626,27 @@ func TestCircularReferenceDetection(t *testing.T) {
 }
 
 func TestStringToBoolConversion(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	var boolVal bool
 
-	result := must(rt.Eval(context.Background(), "test.js", `"non-empty"`))
+	result := must(rt.Eval(context.Background(), `"non-empty"`, WithFilename("test.js")))
 	defer result.Free()
 	converted := must(toGo(result, boolVal))
 	assert.True(t, converted)
 
-	emptyResult := must(rt.Eval(context.Background(), "test.js", `""`))
+	emptyResult := must(rt.Eval(context.Background(), `""`, WithFilename("test.js")))
 	defer emptyResult.Free()
 	converted2 := must(toGo(emptyResult, boolVal))
 	assert.False(t, converted2)
 }
 
 func TestErrorValueHandling(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
-	errorValue := must(rt.Eval(context.Background(), "test.js", "new TypeError('not a constructor')"))
+	errorValue := must(rt.Eval(context.Background(), "new TypeError('not a constructor')", WithFilename("test.js")))
 	defer errorValue.Free()
 
 	assert.True(t, errorValue.IsError())
@@ -2644,17 +2656,17 @@ func TestErrorValueHandling(t *testing.T) {
 }
 
 func TestStringToNumericConversion(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	t.Run("string_to_pointer_numeric_types", func(t *testing.T) {
-		result := must(rt.Eval(context.Background(), "test.js", `"42"`))
+		result := must(rt.Eval(context.Background(), `"42"`, WithFilename("test.js")))
 		defer result.Free()
 		var ptrInt *int
 		converted := must(toGo(result, ptrInt))
 		assert.Equal(t, 42, *converted)
 
-		floatResult := must(rt.Eval(context.Background(), "test.js", `"3.14"`))
+		floatResult := must(rt.Eval(context.Background(), `"3.14"`, WithFilename("test.js")))
 		defer floatResult.Free()
 		var ptrFloat *float64
 		converted2 := must(toGo(floatResult, ptrFloat))
@@ -2662,7 +2674,7 @@ func TestStringToNumericConversion(t *testing.T) {
 	})
 
 	t.Run("empty_string_to_numeric_conversion", func(t *testing.T) {
-		result := must(rt.Eval(context.Background(), "test.js", `""`))
+		result := must(rt.Eval(context.Background(), `""`, WithFilename("test.js")))
 		defer result.Free()
 
 		var intVal int
@@ -2709,7 +2721,7 @@ func TestStringToNumericConversion(t *testing.T) {
 
 		for _, tc := range testCases {
 			t.Run(fmt.Sprintf("convert_%s_to_%T", tc.jsValue, tc.targetType), func(t *testing.T) {
-				result := must(rt.Eval(context.Background(), "test.js", tc.jsValue))
+				result := must(rt.Eval(context.Background(), tc.jsValue, WithFilename("test.js")))
 				defer result.Free()
 
 				converted, err := toGo(result, tc.targetType)
@@ -2738,13 +2750,13 @@ func TestBigIntConversion(t *testing.T) {
 		assert.Equal(t, huge, v.BigInt())
 
 		noErr(rt.Set("n", struct{ N *big.Int }{huge}))
-		got := must(rt.Eval(bg, "n.js", `typeof n.N + " " + (n.N + 1n)`))
+		got := must(rt.Eval(bg, `typeof n.N + " " + (n.N + 1n)`, WithFilename("n.js")))
 		defer got.Free()
 		assert.Equal(t, "bigint -123456789012345678901234567889", got.String())
 	})
 
 	t.Run("As", func(t *testing.T) {
-		obj := must(rt.Eval(bg, "b.js", `({small: 7n, big: 2n ** 100n, neg: -1n})`))
+		obj := must(rt.Eval(bg, `({small: 7n, big: 2n ** 100n, neg: -1n})`, WithFilename("b.js")))
 		defer obj.Free()
 
 		m := must(obj.As[map[string]any]())
@@ -2774,10 +2786,10 @@ func TestBigIntConversion(t *testing.T) {
 // Values converted into *Value or Value inside structs, maps and slices are
 // clones the caller owns, valid after the conversion.
 func TestNestedValueTargets(t *testing.T) {
-	rt := must(New(Config{LeakCheck: true}))
+	rt := must(New(WithLeakCheck()))
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	v := must(rt.Eval(context.Background(), "nested.js", `({a: {x: 1}, b: [{y: 2}, "s"]})`))
+	v := must(rt.Eval(context.Background(), `({a: {x: 1}, b: [{y: 2}, "s"]})`, WithFilename("nested.js")))
 	defer v.Free()
 
 	type nested struct {

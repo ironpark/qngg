@@ -28,7 +28,7 @@ func TestRepeatedNestedConversion(t *testing.T) {
 	}
 
 	rt, _ := setupRuntime(t)
-	obj := must(rt.Eval(context.Background(), "o.js", `({tags: ["a", "b"], Child: {id: 2}})`))
+	obj := must(rt.Eval(context.Background(), `({tags: ["a", "b"], Child: {id: 2}})`, WithFilename("o.js")))
 	defer obj.Free()
 
 	for range 500 {
@@ -65,7 +65,7 @@ func TestLargeResults(t *testing.T) {
 	})
 
 	t.Run("ManyKeys", func(t *testing.T) {
-		obj := must(rt.Eval(bg, "keys.js", `const o = {}; for (let i = 0; i < 3000; i++) o["k" + i] = i; o`))
+		obj := must(rt.Eval(bg, `const o = {}; for (let i = 0; i < 3000; i++) o["k" + i] = i; o`, WithFilename("keys.js")))
 		defer obj.Free()
 
 		keys := must(obj.Keys())
@@ -123,10 +123,11 @@ func TestScratchNesting(t *testing.T) {
 		return call.Runtime().NewString(v.String() + "!"), nil
 	}))
 
-	obj := must(rt.Eval(context.Background(), "o.js", `({
+	obj := must(rt.Eval(context.Background(), `({
 		"plain-property-with-a-long-name": "value",
 		get "getter-property-with-a-long-name"() { return inner(this) },
-	})`))
+	})`, WithFilename("o.js"),
+	))
 	defer obj.Free()
 
 	for range 3 {
@@ -153,7 +154,7 @@ func TestGoReferences(t *testing.T) {
 		assert.Equal(t, base, rt.registry.Len(), "unreferenced Go values are released")
 
 		noErr(rt.SetFunc("keep", func(*FunctionCall) (*Value, error) { return nil, nil }))
-		must(rt.Eval(bg, "gc.js", "gc()")).Free()
+		must(rt.Eval(bg, "gc()", WithFilename("gc.js"))).Free()
 		assert.Equal(t, base+1, rt.registry.Len(), "referenced Go values are kept")
 	})
 
@@ -163,11 +164,11 @@ func TestGoReferences(t *testing.T) {
 		pv := rt.NewProxyValue(secret)
 		defer pv.Free()
 
-		forged := must(rt.Eval(bg, "forge.js", `typeof QJS_PROXY_VALUE`))
+		forged := must(rt.Eval(bg, `typeof QJS_PROXY_VALUE`, WithFilename("forge.js")))
 		defer forged.Free()
 		assert.Equal(t, "undefined", forged.String())
 
-		fake := must(rt.Eval(bg, "fake.js", `({proxyId: 1})`))
+		fake := must(rt.Eval(bg, `({proxyId: 1})`, WithFilename("fake.js")))
 		defer fake.Free()
 		got, err := fake.As[any]()
 		require.NoError(t, err)
@@ -179,7 +180,7 @@ func TestGoReferences(t *testing.T) {
 	t.Run("FunctionName", func(t *testing.T) {
 		rt, _ := setupRuntime(t)
 		noErr(rt.SetFunc("hello", func(*FunctionCall) (*Value, error) { return nil, nil }))
-		name := must(rt.Eval(bg, "name.js", `hello.name`))
+		name := must(rt.Eval(bg, `hello.name`, WithFilename("name.js")))
 		defer name.Free()
 		assert.Equal(t, "hello", name.String())
 	})
@@ -189,7 +190,7 @@ func TestGoReferences(t *testing.T) {
 		noErr(rt.SetAsyncFunc("fail", func(*FunctionCall) (*Value, error) {
 			return nil, &Error{Name: "RangeError", Message: "too far"}
 		}))
-		v := must(rt.Eval(bg, "async.js", `fail().catch(e => e instanceof RangeError && e.message)`))
+		v := must(rt.Eval(bg, `fail().catch(e => e instanceof RangeError && e.message)`, WithFilename("async.js")))
 		defer v.Free()
 		assert.Equal(t, "too far", v.String())
 	})
@@ -197,7 +198,7 @@ func TestGoReferences(t *testing.T) {
 
 func TestNumbersBoxedInGo(t *testing.T) {
 	rt, _ := setupRuntime(t)
-	must(rt.Eval(context.Background(), "is.js", `globalThis.same = (a, b) => Object.is(a, b)`)).Free()
+	must(rt.Eval(context.Background(), `globalThis.same = (a, b) => Object.is(a, b)`, WithFilename("is.js"))).Free()
 
 	same := must(rt.Get("same"))
 	defer same.Free()
@@ -218,7 +219,7 @@ func TestNumbersBoxedInGo(t *testing.T) {
 		"1.7976931348623157e308": rt.NewFloat64(math.MaxFloat64),
 	}
 	for code, v := range cases {
-		want := must(rt.Eval(context.Background(), "n.js", code))
+		want := must(rt.Eval(context.Background(), code, WithFilename("n.js")))
 		got := must(same.Call(context.Background(), nil, v, want))
 		assert.True(t, got.Bool(), code)
 		v.Free()

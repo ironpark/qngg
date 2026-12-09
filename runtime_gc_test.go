@@ -12,7 +12,7 @@ import (
 func TestRuntimeCollectedWithoutClose(t *testing.T) {
 	collected := make(chan struct{})
 	func() {
-		rt, err := New(Config{})
+		rt, err := New()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -31,20 +31,21 @@ func TestRuntimeCollectedWithoutClose(t *testing.T) {
 }
 
 func TestConvertedJSFunctionReleasedWhenCollected(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	calls := 0
 	must(0, rt.Set("take", func(cb func() int) { calls += cb() }))
 
-	val, err := rt.Eval(context.Background(), "setup.js", `
+	val, err := rt.Eval(context.Background(), `
 		globalThis.refs = [];
 		for (let i = 0; i < 10; i++) {
 			const cb = () => 1;
 			refs.push(new WeakRef(cb));
 			take(cb);
 		}
-	`)
+	`, WithFilename("setup.js"),
+	)
 	require.NoError(t, err)
 	val.Free()
 	require.Equal(t, 10, calls)
@@ -52,7 +53,7 @@ func TestConvertedJSFunctionReleasedWhenCollected(t *testing.T) {
 	require.Eventually(t, func() bool {
 		runtime.GC()
 
-		val := must(rt.Eval(context.Background(), "check.js", `refs.filter(r => r.deref() !== undefined).length`))
+		val := must(rt.Eval(context.Background(), `refs.filter(r => r.deref() !== undefined).length`, WithFilename("check.js")))
 		defer val.Free()
 
 		return val.Int32() == 0

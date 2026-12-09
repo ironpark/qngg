@@ -14,7 +14,7 @@ func TestLeakCheck(t *testing.T) {
 	newChecked := func(t *testing.T) *Runtime {
 		t.Helper()
 
-		rt := must(New(Config{LeakCheck: true}))
+		rt := must(New(WithLeakCheck()))
 		t.Cleanup(func() { _ = rt.Close() })
 
 		return rt
@@ -25,7 +25,7 @@ func TestLeakCheck(t *testing.T) {
 
 		obj := rt.NewObject()
 		_ = obj
-		str := must(rt.Eval(context.Background(), "leak.js", `"leaked"`))
+		str := must(rt.Eval(context.Background(), `"leaked"`, WithFilename("leak.js")))
 		_ = str
 
 		unfreed := rt.UnfreedValues()
@@ -50,7 +50,7 @@ func TestLeakCheck(t *testing.T) {
 		assert.Contains(t, err.Error(), "1 × Object created at")
 
 		// The runtime is closed all the same.
-		_, err = rt.Eval(context.Background(), "after.js", `1`)
+		_, err = rt.Eval(context.Background(), `1`, WithFilename("after.js"))
 		assert.ErrorIs(t, err, ErrRuntimeClosed)
 	})
 
@@ -72,7 +72,7 @@ func TestLeakCheck(t *testing.T) {
 		noErr(obj.Set("x", 1))
 		obj.Free()
 
-		v := must(rt.Eval(ctx, "ok.js", `({a: [1, 2, 3]})`))
+		v := must(rt.Eval(ctx, `({a: [1, 2, 3]})`, WithFilename("ok.js")))
 		a := must(v.Get("a"))
 		assert.Equal(t, int64(3), a.Len())
 		a.Free()
@@ -85,12 +85,12 @@ func TestLeakCheck(t *testing.T) {
 		noErr(rt.Set("square", func(n int) int { return n * n }))
 		noErr(rt.Set("later", Async(func(n int) int { return n + 1 })))
 
-		r := must(rt.Eval(ctx, "calls.js", `make().n + square(3) + await later(1)`, TopLevelAwait()))
+		r := must(rt.Eval(ctx, `make().n + square(3) + await later(1)`, WithFilename("calls.js"), WithTopLevelAwait()))
 		assert.Equal(t, int32(12), r.Int32())
 		r.Free()
 
 		// Go functions converted from JavaScript keep their own reference.
-		fn := must(rt.Eval(ctx, "fn.js", `(x) => x * 2`))
+		fn := must(rt.Eval(ctx, `(x) => x * 2`, WithFilename("fn.js")))
 		double := must(fn.As[func(int) (int, error)]())
 		fn.Free()
 		assert.Equal(t, 8, must(double(4)))
@@ -102,7 +102,7 @@ func TestLeakCheck(t *testing.T) {
 	t.Run("OffByDefault", func(t *testing.T) {
 		t.Setenv(LeakCheckEnv, "")
 
-		rt := must(New(Config{}))
+		rt := must(New())
 		rt.NewObject()
 		assert.Nil(t, rt.UnfreedValues())
 		assert.NoError(t, rt.Close())
@@ -111,14 +111,14 @@ func TestLeakCheck(t *testing.T) {
 	t.Run("Environment", func(t *testing.T) {
 		t.Setenv(LeakCheckEnv, "1")
 
-		rt := must(New(Config{}))
+		rt := must(New())
 		rt.NewObject()
 		assert.Len(t, rt.UnfreedValues(), 1)
 		assert.True(t, errors.Is(rt.Close(), ErrLeakedValues))
 
 		t.Setenv(LeakCheckEnv, "0")
 
-		rt = must(New(Config{}))
+		rt = must(New())
 		rt.NewObject()
 		assert.NoError(t, rt.Close())
 	})
@@ -131,7 +131,7 @@ func TestLeakCheck(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		defer cancel()
 
-		_, err := rt.Eval(ctx, "loop.js", `for (;;) {}`)
+		_, err := rt.Eval(ctx, `for (;;) {}`, WithFilename("loop.js"))
 		require.ErrorIs(t, err, ErrInterrupted)
 
 		// Types cannot be read anymore, but the leak is still reported.

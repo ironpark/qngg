@@ -323,21 +323,20 @@ const importedModule = "export const k = 1; export function ext(x) { return x + 
 func compileJS(t *testing.T, src string, module bool, opts Options) *program {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{
+	rt, err := qngg.New(qngg.WithMaxStackSize(
 		// With the default stack size, a few hundred nested JavaScript calls
 		// overflow the Wasm stack of the QuickJS build and crash the process
 		// (a qngg issue noted in the design review). A small limit makes
 		// QuickJS throw "Maximum call stack size exceeded" instead, which
 		// the harness treats as "no verdict".
-		MaxStackSize: 40 << 10,
-		ModuleLoader: func(_ context.Context, name string) (string, error) {
-			if name == "dep" {
-				return importedModule, nil
-			}
+		40<<10), qngg.WithModuleLoader(func(_ context.Context, name string) (string, error) {
+		if name == "dep" {
+			return importedModule, nil
+		}
 
-			return "", fmt.Errorf("unknown module %q", name)
-		},
-	})
+		return "", fmt.Errorf("unknown module %q", name)
+	}),
+	)
 	if err != nil {
 		t.Fatalf("qngg.New: %v", err)
 	}
@@ -346,17 +345,17 @@ func compileJS(t *testing.T, src string, module bool, opts Options) *program {
 
 	p := &program{t: t, src: src, module: module, rt: rt}
 
-	var evalOpts []qngg.EvalOption
+	evalOpts := []qngg.EvalOption{qngg.WithFilename("under_test.js")}
 	if module {
-		evalOpts = append(evalOpts, qngg.AsModule())
+		evalOpts = append(evalOpts, qngg.WithModule())
 	}
 
-	bc, err := rt.Compile("under_test.js", src, evalOpts...)
+	prog, err := rt.Compile(src, evalOpts...)
 	if err != nil {
 		t.Fatalf("Compile: %v\n%s", err, src)
 	}
 
-	p.file, err = qjsbc.Decode(bc, qjsbc.Limits{})
+	p.file, err = qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
@@ -406,15 +405,15 @@ func (p *program) load() {
 			p.t.Fatalf("LoadModule: %v", err)
 		}
 
-		v, err := p.rt.Eval(ctx, "glue.js",
-			`import * as m from "under_test"; globalThis.__m = m;`, qngg.AsModule())
+		v, err := p.rt.Eval(ctx,
+			`import * as m from "under_test"; globalThis.__m = m;`, qngg.WithFilename("glue.js"), qngg.WithModule())
 		if err != nil {
 			p.t.Fatalf("module glue: %v", err)
 		}
 
 		v.Free()
 	} else {
-		v, err := p.rt.Eval(ctx, "under_test.js", p.src)
+		v, err := p.rt.Eval(ctx, p.src, qngg.WithFilename("under_test.js"))
 		if err != nil {
 			p.t.Fatalf("Eval: %v\n%s", err, p.src)
 		}
@@ -422,7 +421,7 @@ func (p *program) load() {
 		v.Free()
 	}
 
-	v, err := p.rt.Eval(ctx, "harness.js", harnessJS)
+	v, err := p.rt.Eval(ctx, harnessJS, qngg.WithFilename("harness.js"))
 	if err != nil {
 		p.t.Fatalf("harness: %v", err)
 	}
@@ -482,7 +481,7 @@ func (p *program) runJS(m FuncMeta, tuples []tuple) []jsObs {
 		parts[i] = tp.js()
 	}
 
-	v, err := p.rt.Eval(p.ctx(), "call.js", "__harness("+ref+", ["+strings.Join(parts, ",")+"])")
+	v, err := p.rt.Eval(p.ctx(), "__harness("+ref+", ["+strings.Join(parts, ",")+"])", qngg.WithFilename("call.js"))
 	if err != nil {
 		p.t.Fatalf("calling %s in QuickJS: %v", m.DebugName, err)
 	}

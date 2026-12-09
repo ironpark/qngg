@@ -130,12 +130,12 @@ func getOracle(tb testing.TB) *oracle {
 }
 
 func newOracle() (*oracle, error) {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		return nil, err
 	}
 
-	obj, err := rt.Eval(context.Background(), "jsmath_oracle.js", oracleJS())
+	obj, err := rt.Eval(context.Background(), oracleJS(), qngg.WithFilename("jsmath_oracle.js"))
 	if err != nil {
 		_ = rt.Close()
 

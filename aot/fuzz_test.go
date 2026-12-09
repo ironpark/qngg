@@ -154,7 +154,7 @@ func (o *numericOracle) quickJS(t *testing.T, pairs [][2]float64) []float64 {
 
 	require.NoError(t, in.WriteTypedArrayBytes(raw))
 
-	k, err := o.rt.EvalAs[int](context.Background(), "nrun.js", fmt.Sprintf("__nrun(%d)", len(pairs)))
+	k, err := o.rt.EvalAs[int](context.Background(), fmt.Sprintf("__nrun(%d)", len(pairs)), qngg.WithFilename("nrun.js"))
 	require.NoError(t, err)
 	require.Equal(t, len(pairs)*len(o.funcs), k)
 
@@ -507,13 +507,14 @@ func mutationSeeds(t testing.TB, pool bcOpPool) [][]byte {
 	seeds := make([][]byte, 0, len(mutationCorpus))
 
 	for _, s := range mutationCorpus {
-		var opts []qngg.EvalOption
+		opts := []qngg.EvalOption{qngg.WithFilename("mutated.js")}
 		if s.module {
-			opts = append(opts, qngg.AsModule())
+			opts = append(opts, qngg.WithModule())
 		}
 
-		img, err := rt.Compile("mutated.js", s.src, opts...)
+		prog, err := rt.Compile(s.src, opts...)
 		require.NoError(t, err)
+		img := prog.Bytes()
 		require.NotNil(t, instructionsOf(img), "the walk does not understand a real image")
 
 		pool.learn(img)
@@ -684,7 +685,7 @@ const diffHeapBytes = 32 << 20
 func newDiffRuntime(t testing.TB) *qngg.Runtime {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: deepStackBytes, MemoryLimit: diffHeapBytes})
+	rt, err := qngg.New(qngg.WithMaxStackSize(deepStackBytes), qngg.WithMemoryLimit(diffHeapBytes))
 	require.NoError(t, err)
 
 	t.Cleanup(func() { _ = rt.Close() })

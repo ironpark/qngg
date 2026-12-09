@@ -15,7 +15,7 @@ import (
 
 func evalInt(t *testing.T, rt *Runtime, code string) int32 {
 	t.Helper()
-	val, err := rt.Eval(context.Background(), "test.js", code)
+	val, err := rt.Eval(context.Background(), code, WithFilename("test.js"))
 	require.NoError(t, err)
 	defer val.Free()
 	return val.Int32()
@@ -29,7 +29,7 @@ func TestRuntime(t *testing.T) {
 	})
 
 	t.Run("CloseIsIdempotentAndNilSafe", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 		assert.NoError(t, rt.Close())
 		assert.NoError(t, rt.Close())
 
@@ -38,11 +38,11 @@ func TestRuntime(t *testing.T) {
 	})
 
 	t.Run("UseAfterClose", func(t *testing.T) {
-		rt := must(New(Config{}))
-		val := must(rt.Eval(context.Background(), "test.js", "({a: 1})"))
+		rt := must(New())
+		val := must(rt.Eval(context.Background(), "({a: 1})", WithFilename("test.js")))
 		require.NoError(t, rt.Close())
 
-		_, err := rt.Eval(context.Background(), "test.js", "1")
+		_, err := rt.Eval(context.Background(), "1", WithFilename("test.js"))
 		assert.ErrorIs(t, err, ErrRuntimeClosed)
 		_, err = val.Get("a")
 		assert.ErrorIs(t, err, ErrRuntimeClosed)
@@ -50,13 +50,13 @@ func TestRuntime(t *testing.T) {
 	})
 
 	t.Run("TruncatedWasmBytes", func(t *testing.T) {
-		_, err := New(Config{quickJSWasm: []byte{0x00, 0x61, 0x73}})
+		_, err := New(withQuickJSWasm([]byte{0x00, 0x61, 0x73}))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to compile qjs module")
 	})
 
 	t.Run("InvalidWasmDoesNotPoisonCache", func(t *testing.T) {
-		_, err := New(Config{quickJSWasm: []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}})
+		_, err := New(withQuickJSWasm([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}))
 		assert.Error(t, err)
 
 		rt, _ := setupRuntime(t)
@@ -77,7 +77,7 @@ func TestRuntime(t *testing.T) {
 
 	t.Run("CacheDir", func(t *testing.T) {
 		cacheDir := t.TempDir()
-		rt := must(New(Config{CacheDir: cacheDir, DisableBuildCache: true}))
+		rt := must(New(WithCacheDir(cacheDir), WithDisableBuildCache()))
 		assert.Equal(t, int32(42), evalInt(t, rt, "21 + 21"))
 		require.NoError(t, rt.Close())
 
@@ -90,7 +90,7 @@ func TestRuntime(t *testing.T) {
 		// A directory can't be created under a regular file on any platform.
 		file := filepath.Join(t.TempDir(), "file")
 		require.NoError(t, os.WriteFile(file, nil, 0o644))
-		_, err := New(Config{CacheDir: filepath.Join(file, "cache"), DisableBuildCache: true})
+		_, err := New(WithCacheDir(filepath.Join(file, "cache")), WithDisableBuildCache())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create compilation cache")
 	})
@@ -99,7 +99,7 @@ func TestRuntime(t *testing.T) {
 		var wg sync.WaitGroup
 		for i := range 10 {
 			wg.Go(func() {
-				rt := must(New(Config{}))
+				rt := must(New())
 				defer rt.Close()
 
 				type data struct {
@@ -118,16 +118,16 @@ func TestPool(t *testing.T) {
 	bg := context.Background()
 
 	t.Run("InvalidSize", func(t *testing.T) {
-		_, err := NewPool(0, Config{}, nil)
+		_, err := NewPool(0)
 		assert.Error(t, err)
 	})
 
 	t.Run("SetupAndReuse", func(t *testing.T) {
 		setups := 0
-		pool := must(NewPool(1, Config{}, func(rt *Runtime) error {
+		pool := must(NewPool(1, WithSetup(func(rt *Runtime) error {
 			setups++
 			return rt.Set("initialized", true)
-		}))
+		})))
 		defer pool.Close()
 
 		for range 3 {
@@ -140,7 +140,7 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("StatePersistsAcrossReuse", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		defer pool.Close()
 
 		noErr(pool.Do(bg, func(_ context.Context, rt *Runtime) error { return rt.Set("testValue", 42) }))
@@ -151,7 +151,7 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("ReturnsFnError", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		defer pool.Close()
 
 		want := errors.New("boom")
@@ -159,7 +159,7 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("PassesContext", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		defer pool.Close()
 
 		type key struct{}
@@ -173,7 +173,7 @@ func TestPool(t *testing.T) {
 
 	t.Run("SetupError", func(t *testing.T) {
 		want := errors.New("setup failed")
-		pool := must(NewPool(1, Config{}, func(*Runtime) error { return want }))
+		pool := must(NewPool(1, WithSetup(func(*Runtime) error { return want })))
 		defer pool.Close()
 
 		err := pool.Do(bg, func(context.Context, *Runtime) error {
@@ -184,12 +184,12 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("InvalidWasm", func(t *testing.T) {
-		pool := must(NewPool(1, Config{quickJSWasm: []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}}, nil))
+		pool := must(NewPool(1, WithRuntimeOptions(withQuickJSWasm([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}))))
 		assert.Error(t, pool.Do(bg, func(context.Context, *Runtime) error { return nil }))
 	})
 
 	t.Run("DiscardsInterruptedRuntimes", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		defer pool.Close()
 
 		var first *Runtime
@@ -197,7 +197,7 @@ func TestPool(t *testing.T) {
 			first = rt
 			ctx, cancel := context.WithTimeout(bg, timeoutForTest)
 			defer cancel()
-			_, err := rt.Eval(ctx, "loop.js", "for (;;) {}")
+			_, err := rt.Eval(ctx, "for (;;) {}", WithFilename("loop.js"))
 			return err
 		})
 		require.ErrorIs(t, err, ErrInterrupted)
@@ -210,7 +210,7 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("DiscardsRuntimeOnPanic", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		defer pool.Close()
 
 		var first *Runtime
@@ -227,20 +227,20 @@ func TestPool(t *testing.T) {
 	})
 
 	t.Run("Closed", func(t *testing.T) {
-		pool := must(NewPool(1, Config{}, nil))
+		pool := must(NewPool(1))
 		require.NoError(t, pool.Close())
 		assert.Error(t, pool.Do(bg, func(context.Context, *Runtime) error { return nil }))
 	})
 
 	t.Run("Concurrent", func(t *testing.T) {
-		pool := must(NewPool(3, Config{}, func(rt *Runtime) error {
-			result, err := rt.Eval(bg, "<main>", `export default { hello: (i, getEntity) => getEntity().id }`, AsModule())
+		pool := must(NewPool(3, WithSetup(func(rt *Runtime) error {
+			result, err := rt.Eval(bg, `export default { hello: (i, getEntity) => getEntity().id }`, WithFilename("<main>"), WithModule())
 			if err != nil {
 				return err
 			}
 			defer result.Free()
 			return rt.Global().Set("exports", result)
-		}))
+		})))
 		defer pool.Close()
 
 		var wg sync.WaitGroup

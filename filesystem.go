@@ -133,8 +133,8 @@ func lstatIfPossible(backend interface {
 func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {
 	var err error
 
-	r.filesystem, err = wasifs.New(r.config.FS, r.config.WritableFS,
-		cmp.Or[io.Writer](r.config.Stdout, io.Discard), cmp.Or[io.Writer](r.config.Stderr, io.Discard))
+	r.filesystem, err = wasifs.New(r.config.fs, r.config.writableFS,
+		cmp.Or[io.Writer](r.config.stdout, io.Discard), cmp.Or[io.Writer](r.config.stderr, io.Discard))
 	if err != nil {
 		return err //nolint:wrapcheck // wrapped by caller
 	}
@@ -172,7 +172,7 @@ func (r *Runtime) defineFilesystem(module *wasmtime.Module) error {
 				// so wasm could otherwise finish before observing the interruption.
 				var trap *wasmtime.Trap
 
-				if interrupted && !rt.config.DisableInterruption {
+				if interrupted && !rt.config.disableInterruption() {
 					if _, err := rt.interrupt.check(); err != nil {
 						trap = wasmtime.NewTrap(err.Error())
 					}

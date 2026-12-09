@@ -68,7 +68,7 @@ const deepStackBytes = 32 << 10
 func newBindRuntimeStack(t testing.TB, stack int) *qngg.Runtime {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: stack})
+	rt, err := qngg.New(qngg.WithMaxStackSize(stack))
 	require.NoError(t, err)
 
 	t.Cleanup(func() { _ = rt.Close() })
@@ -79,7 +79,7 @@ func newBindRuntimeStack(t testing.TB, stack int) *qngg.Runtime {
 func evalJS(t testing.TB, rt *qngg.Runtime, src string) {
 	t.Helper()
 
-	v, err := rt.Eval(context.Background(), "test.js", src)
+	v, err := rt.Eval(context.Background(), src, qngg.WithFilename("test.js"))
 	require.NoError(t, err, "evaluate %s", src)
 	v.Free()
 }
@@ -87,7 +87,7 @@ func evalJS(t testing.TB, rt *qngg.Runtime, src string) {
 func evalString(t testing.TB, rt *qngg.Runtime, src string) string {
 	t.Helper()
 
-	s, err := rt.EvalAs[string](context.Background(), "test.js", "String("+src+")")
+	s, err := rt.EvalAs[string](context.Background(), "String("+src+")", qngg.WithFilename("test.js"))
 	require.NoError(t, err, "evaluate %s", src)
 
 	return s
@@ -178,7 +178,7 @@ func observeCall(t testing.TB, rt *qngg.Runtime, call string, watch []string) Ob
 func observeCallCtx(ctx context.Context, t testing.TB, rt *qngg.Runtime, call string, watch []string) (Observation, error) {
 	t.Helper()
 
-	typ, err := rt.EvalAs[string](ctx, "observe.js", `(function () {
+	typ, err := rt.EvalAs[string](ctx, `(function () {
 	let t;
 	try {
 		const r = (`+call+`);
@@ -192,7 +192,8 @@ func observeCallCtx(ctx context.Context, t testing.TB, rt *qngg.Runtime, call st
 	}
 	globalThis.__watch = [`+strings.Join(watch, ", ")+`];
 	return t;
-})()`)
+})()`, qngg.WithFilename("observe.js"),
+	)
 	if err != nil {
 		return Observation{}, err
 	}
@@ -1286,7 +1287,7 @@ function f3(a) { return a + 3; }
 				}
 
 				// The wrappers before k are installed at this point.
-				installed, err := rt.EvalAs[string](ctx, "probe.js", `String(before.map((f, i) => globalThis["f" + i] !== f))`)
+				installed, err := rt.EvalAs[string](ctx, `String(before.map((f, i) => globalThis["f" + i] !== f))`, qngg.WithFilename("probe.js"))
 				if err != nil {
 					panic(err)
 				}
@@ -1300,7 +1301,7 @@ function f3(a) { return a + 3; }
 					panic("installed before the failure: " + installed)
 				}
 
-				v, err := rt.Eval(ctx, "spoil.js", tc.spoil)
+				v, err := rt.Eval(ctx, tc.spoil, qngg.WithFilename("spoil.js"))
 				if err != nil {
 					panic(err)
 				}
@@ -1461,7 +1462,7 @@ func TestBindRuntimeGoesAway(t *testing.T) {
 // and with it its reference to the Module's code, back once the runtime is
 // gone.
 func TestBindDroppedWithoutClose(t *testing.T) {
-	rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+	rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes))
 	require.NoError(t, err)
 
 	mod, err := Compile(rt, "bound.js", bindSrc, Config{})
@@ -1514,7 +1515,7 @@ function quick(a) { return a + 1; }
 
 	for _, rc := range []struct {
 		name   string
-		cfg    qngg.Config
+		opts   []qngg.Option
 		via    bindVia
 		strict bool
 	}{
@@ -1522,14 +1523,14 @@ function quick(a) { return a + 1; }
 		{name: "Bind", via: viaBind},
 		// Epoch interruption: the runtime notices when it next runs, which
 		// may be a few instructions into the original function.
-		{name: "StrictInterruption", cfg: qngg.Config{StrictInterruption: true}, via: viaBind, strict: true},
+		{name: "StrictInterruption", opts: []qngg.Option{qngg.WithInterruption(qngg.InterruptStrict)}, via: viaBind, strict: true},
 	} {
 		t.Run(rc.name, func(t *testing.T) {
 			t.Parallel()
 
-			rc.cfg.MaxStackSize = oracleStackBytes
+			opts := append([]qngg.Option{qngg.WithMaxStackSize(oracleStackBytes)}, rc.opts...)
 
-			rt, err := qngg.New(rc.cfg)
+			rt, err := qngg.New(opts...)
 			require.NoError(t, err)
 
 			t.Cleanup(func() { _ = rt.Close() })
@@ -1556,13 +1557,13 @@ function quick(a) { return a + 1; }
 
 			fallbacks = 0
 
-			x, err := rt.Eval(context.Background(), "x.js", `x`)
+			x, err := rt.Eval(context.Background(), `x`, qngg.WithFilename("x.js"))
 			require.NoError(t, err)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			start := time.Now()
 
-			_, err = rt.Eval(ctx, "spin.js", `spin(x, 1e15)`)
+			_, err = rt.Eval(ctx, `spin(x, 1e15)`, qngg.WithFilename("spin.js"))
 
 			cancel()
 
@@ -1579,7 +1580,7 @@ function quick(a) { return a + 1; }
 
 			// QuickJS documents an interrupted runtime as unusable, and
 			// so is a bound one. Its memory was not written.
-			_, err = rt.Eval(context.Background(), "after.js", `1`)
+			_, err = rt.Eval(context.Background(), `1`, qngg.WithFilename("after.js"))
 			require.ErrorIs(t, err, qngg.ErrInterrupted)
 
 			var img [16]byte
@@ -1621,7 +1622,7 @@ func TestBindInterruptedBeforeCall(t *testing.T) {
 		return nil, nil
 	}))
 
-	_, err := rt.Eval(ctx, "stop.js", `globalThis.reached = 0; stop(); reached = quick(1); reached = 99;`)
+	_, err := rt.Eval(ctx, `globalThis.reached = 0; stop(); reached = quick(1); reached = 99;`, qngg.WithFilename("stop.js"))
 	require.ErrorIs(t, err, qngg.ErrInterrupted)
 	assert.Equal(t, BindStats{}, b.Stats())
 }
@@ -1642,7 +1643,7 @@ function quick(a) { return a + 1; }
 		call  = `String([spin(x, 3e7), x[0], quick(1)])`
 	)
 
-	plain, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes, DisableInterruption: true})
+	plain, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes), qngg.WithInterruption(qngg.InterruptDisabled))
 	require.NoError(t, err)
 
 	defer plain.Close()
@@ -1651,7 +1652,7 @@ function quick(a) { return a + 1; }
 
 	want := evalString(t, plain, call)
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes, DisableInterruption: true})
+	rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes), qngg.WithInterruption(qngg.InterruptDisabled))
 	require.NoError(t, err)
 
 	t.Cleanup(func() { _ = rt.Close() })
@@ -1673,7 +1674,7 @@ function quick(a) { return a + 1; }
 		return nil, nil
 	}))
 
-	got, err := rt.EvalAs[string](ctx, "spin.js", `arm(); `+call)
+	got, err := rt.EvalAs[string](ctx, `arm(); `+call, qngg.WithFilename("spin.js"))
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 
@@ -1690,7 +1691,7 @@ function quick(a) { return a + 1; }
 
 	before := b.Stats()
 
-	got, err = rt.EvalAs[string](ctx2, "stop.js", `String([quick(1), (stop(), quick(2)), quick(3)])`)
+	got, err = rt.EvalAs[string](ctx2, `String([quick(1), (stop(), quick(2)), quick(3)])`, qngg.WithFilename("stop.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "2,3,4", got)
 
@@ -1726,12 +1727,12 @@ func TestBindConcurrentRuntimes(t *testing.T) {
 
 			errs <- func() error {
 				for round := range rounds {
-					rt, err := qngg.New(qngg.Config{MaxStackSize: oracleStackBytes})
+					rt, err := qngg.New(qngg.WithMaxStackSize(oracleStackBytes))
 					if err != nil {
 						return err
 					}
 
-					v, err := rt.Eval(context.Background(), "bound.js", bindSrc)
+					v, err := rt.Eval(context.Background(), bindSrc, qngg.WithFilename("bound.js"))
 					if err != nil {
 						return err
 					}
@@ -1743,11 +1744,12 @@ func TestBindConcurrentRuntimes(t *testing.T) {
 						return err
 					}
 
-					got, err := rt.EvalAs[string](context.Background(), "use.js", fmt.Sprintf(`
+					got, err := rt.EvalAs[string](context.Background(), fmt.Sprintf(`
 						const x = new Float64Array([%d, 2, 3]);
 						let s = 0;
 						for (let i = 0; i < 200; i++) s += add(i, %d) + sum(x) + scale(x, 1) + fact(5) + (at(x, 7) === undefined ? 1 : 0);
-						String(s)`, w, round))
+						String(s)`, w, round), qngg.WithFilename("use.js"),
+					)
 					if err != nil {
 						return err
 					}
@@ -1842,12 +1844,15 @@ func TestBindPool(t *testing.T) {
 				return nil
 			}
 
-			var opts []qngg.PoolOption
+			opts := []qngg.PoolOption{
+				qngg.WithRuntimeOptions(qngg.WithSnapshot(snap), qngg.WithMaxStackSize(oracleStackBytes)),
+				qngg.WithSetup(setup),
+			}
 			if reset {
 				opts = append(opts, qngg.WithSnapshotReset())
 			}
 
-			pool, err := qngg.NewPool(2, qngg.Config{Snapshot: snap, MaxStackSize: oracleStackBytes}, setup, opts...)
+			pool, err := qngg.NewPool(2, opts...)
 			require.NoError(t, err)
 
 			const (
@@ -1869,8 +1874,9 @@ func TestBindPool(t *testing.T) {
 
 							before := b.Stats()
 
-							got, err := rt.EvalAs[string](ctx, "use.js", fmt.Sprintf(
-								`globalThis.leak = (globalThis.leak || 0) + 1; String([add(%d, 1), sum(new Float64Array([1, 2])), add("a", 1), leak])`, w))
+							got, err := rt.EvalAs[string](ctx, fmt.Sprintf(
+								`globalThis.leak = (globalThis.leak || 0) + 1; String([add(%d, 1), sum(new Float64Array([1, 2])), add("a", 1), leak])`, w), qngg.WithFilename("use.js"),
+							)
 							if err != nil {
 								return err
 							}
@@ -2064,7 +2070,7 @@ globalThis.sweep = function (vals, bits, types) {
 
 		require.NoError(t, vals.WriteTypedArrayBytes(raw))
 
-		fns, err := rt.EvalAs[int](context.Background(), "sweep.js", `sweep(vals, bits, types)`)
+		fns, err := rt.EvalAs[int](context.Background(), `sweep(vals, bits, types)`, qngg.WithFilename("sweep.js"))
 		require.NoError(t, err)
 
 		read := func(name string) []byte {
@@ -2246,7 +2252,7 @@ func TestBindDeclarationCannotBeShadowed(t *testing.T) {
 	rt, _, b := bindScript(t, viaLoad, bindSrc, Config{}, BindConfig{})
 
 	for _, decl := range []string{`let sq = 1;`, `const sq = 1;`, `class sq {}`} {
-		_, err := rt.Eval(context.Background(), "redeclare.js", decl)
+		_, err := rt.Eval(context.Background(), decl, qngg.WithFilename("redeclare.js"))
 
 		qerr, ok := errors.AsType[*qngg.Error](err)
 		require.True(t, ok, "%s: got %v", decl, err)

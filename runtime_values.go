@@ -1,6 +1,7 @@
 package qngg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +17,12 @@ func (r *Runtime) Global() *Value {
 // Get returns the global variable `name`.
 func (r *Runtime) Get(name string) (*Value, error) {
 	return r.global.Get(name)
+}
+
+// GetAs returns the global variable `name`, converts it to T, and frees the
+// intermediate JavaScript value.
+func (r *Runtime) GetAs[T any](name string) (T, error) {
+	return r.global.GetAs[T](name)
 }
 
 // Set converts v with ToValue and assigns it to the global variable `name`.
@@ -154,6 +161,20 @@ func (r *Runtime) NewArray() *Value {
 	return r.newValue(r.call(xNewArray, r.jsCtx))
 }
 
+// NewArrayOf returns a new array populated with items converted via ToValue.
+func (r *Runtime) NewArrayOf(items ...any) (*Value, error) {
+	arr := r.NewArray()
+	for i, item := range items {
+		if err := arr.SetIndex(uint32(i), item); err != nil {
+			arr.Free()
+
+			return nil, fmt.Errorf("array item %d: %w", i, err)
+		}
+	}
+
+	return arr, nil
+}
+
 // NewMap returns an empty Map.
 func (r *Runtime) NewMap() *Value {
 	return r.mustNewGlobal("Map")
@@ -195,31 +216,90 @@ const errorName = "Error"
 // NewError returns an Error whose message is err's message. An *Error
 // keeps its name, so it becomes a TypeError, RangeError and so on. An
 // InternalError cannot be caught by JavaScript: thrown, it ends the call.
+// If err is a Go error (or wraps one via Error.Cause), the original error is
+// preserved across JavaScript throw/catch boundaries so errors.Is and
+// errors.As succeed on the returned *Error.
 func (r *Runtime) NewError(err error) *Value {
 	name, message := errorName, ""
+
+	var cause error
+
 	if err != nil {
 		message = err.Error()
 
-		var jsErr *Error
-		if errors.As(err, &jsErr) && jsErr.Name != "" {
-			name, message = jsErr.Name, jsErr.Message
+		if jsErr, ok := errors.AsType[*Error](err); ok {
+			if jsErr.Name != "" {
+				name, message = jsErr.Name, jsErr.Message
+			}
+
+			if direct, isDirect := err.(*Error); isDirect && direct == jsErr { //nolint:errorlint // check direct vs wrapped
+				cause = jsErr.Cause
+			} else {
+				cause = err
+			}
+		} else {
+			cause = err
 		}
 	}
 
+	var errVal *Value
+
 	if name != errorName {
-		if errVal := r.newBuiltinError(name, message); errVal != nil {
-			return errVal
+		errVal = r.newBuiltinError(name, message)
+	}
+
+	if errVal == nil {
+		errVal = r.newValue(r.call(xNewError, r.jsCtx))
+		_ = setTake(errVal, "message", r.NewString(message))
+
+		if name != errorName {
+			_ = setTake(errVal, "name", r.NewString(name))
 		}
 	}
 
-	errVal := r.newValue(r.call(xNewError, r.jsCtx))
-	_ = setTake(errVal, "message", r.NewString(message))
-
-	if name != errorName {
-		_ = setTake(errVal, "name", r.NewString(name))
+	if cause != nil {
+		r.attachErrorCause(errVal, cause)
 	}
 
 	return errVal
+}
+
+// errorSymbol returns a lazily created private Symbol used to attach Go error
+// causes to JavaScript Error objects without exposing enumerable keys.
+func (r *Runtime) errorSymbol() uint64 {
+	if r.errSym != 0 {
+		return r.errSym
+	}
+
+	if r.interruptErr() != nil {
+		return 0
+	}
+
+	sym, err := r.global.Invoke(context.Background(), "Symbol", "qngg.cause")
+	if err != nil {
+		return 0
+	}
+
+	r.errSym = sym.take()
+
+	return r.errSym
+}
+
+// attachErrorCause stores cause as a GC-managed ProxyValue under the runtime's
+// private error symbol on errVal. Failures (such as OOM) are ignored so the
+// error object itself is still returned.
+func (r *Runtime) attachErrorCause(errVal *Value, cause error) {
+	sym := r.errorSymbol()
+	if sym == 0 || !errVal.IsObject() {
+		return
+	}
+
+	proxy := r.NewProxyValue(cause)
+	defer proxy.Free()
+
+	if int32(r.call(xSetPropertyValue, r.jsCtx, errVal.ref, sym, proxy.ref)) < 0 {
+		r.clearException()
+	}
 }
 
 // newBuiltinError returns `new globalThis[name](message)`, or nil if there

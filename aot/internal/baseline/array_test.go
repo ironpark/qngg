@@ -51,7 +51,7 @@ func assertArrayFastPathParity(t *testing.T, name, fnBody string) {
 	t.Helper()
 
 	runOnce := func(useAOT bool) string {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		if err != nil {
 			t.Fatalf("qngg.New: %v", err)
 		}
@@ -64,7 +64,7 @@ func assertArrayFastPathParity(t *testing.T, name, fnBody string) {
 		ctx := context.Background()
 		exprSrc := "(function __entry__() {\n" + fnBody + "\n})"
 
-		fnVal, err := rt.Eval(ctx, name, exprSrc)
+		fnVal, err := rt.Eval(ctx, exprSrc, qngg.WithFilename(name))
 		if err != nil {
 			t.Fatalf("%s (aot=%v): Eval: %v", name, useAOT, err)
 		}
@@ -103,12 +103,12 @@ func bindBaselineEntry(
 ) ([]uint32, uint64, aotbridge.Host) {
 	t.Helper()
 
-	bc, err := rt.Compile(name, exprSrc)
+	bc, err := rt.Compile(exprSrc, qngg.WithFilename(name))
 	if err != nil {
 		t.Fatalf("%s: Compile: %v", name, err)
 	}
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	if err != nil {
 		t.Fatalf("%s: Decode: %v", name, err)
 	}

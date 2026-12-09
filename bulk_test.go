@@ -12,7 +12,7 @@ import (
 )
 
 func TestBulkConversion(t *testing.T) {
-	rt := must(New(Config{LeakCheck: true}))
+	rt := must(New(WithLeakCheck()))
 	// Registered first, so it runs after the cleanups freeing the values.
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
@@ -20,7 +20,7 @@ func TestBulkConversion(t *testing.T) {
 	eval := func(code string) *Value {
 		t.Helper()
 
-		v, err := rt.Eval(ctx, "bulk.js", code)
+		v, err := rt.Eval(ctx, code, WithFilename("bulk.js"))
 		require.NoError(t, err)
 		t.Cleanup(v.Free)
 
@@ -104,9 +104,10 @@ func TestBulkConversion(t *testing.T) {
 		v := must(rt.ToValue(in))
 		defer v.Free()
 
-		got := must(rt.Eval(ctx, "check.js", `(o) => JSON.stringify([o.name, o.count, o.ratio, o.on, o.big, o.any, o.nil,
+		got := must(rt.Eval(ctx, `(o) => JSON.stringify([o.name, o.count, o.ratio, o.on, o.big, o.any, o.nil,
 			o.inner.level, o.inner.tags, o.meta[1], Object.getPrototypeOf(o.proto) === Object.prototype,
-			Object.hasOwn(o.proto, "__proto__")])`))
+			Object.hasOwn(o.proto, "__proto__")])`, WithFilename("check.js"),
+		))
 		defer got.Free()
 
 		out := must(got.Call(ctx, nil, v))

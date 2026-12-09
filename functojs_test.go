@@ -63,7 +63,7 @@ func TestBasicConversion(t *testing.T) {
 		// Simple function
 		jsFunc := createAndRegisterJSFunc(t, ctx, "add", func(a, b int) int { return a + b })
 		defer jsFunc.Free()
-		result := must(ctx.Eval(context.Background(), "test.js", "add(5, 3)"))
+		result := must(ctx.Eval(context.Background(), "add(5, 3)", WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, int32(8), result.Int32())
 
@@ -75,11 +75,11 @@ func TestBasicConversion(t *testing.T) {
 			return a / b, nil
 		})
 		defer jsFunc2.Free()
-		result2 := must(ctx.Eval(context.Background(), "test.js", "divide(10, 2)"))
+		result2 := must(ctx.Eval(context.Background(), "divide(10, 2)", WithFilename("test.js")))
 		defer result2.Free()
 		assert.InEpsilon(t, float64(5), result2.Float64(), 0.0001)
 
-		_, err := ctx.Eval(context.Background(), "test.js", "divide(10, 0)")
+		_, err := ctx.Eval(context.Background(), "divide(10, 0)", WithFilename("test.js"))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "division by zero")
 
@@ -91,14 +91,14 @@ func TestBasicConversion(t *testing.T) {
 			return nil
 		})
 		defer jsFunc3.Free()
-		result3 := must(ctx.Eval(context.Background(), "test.js", "errorOnly(false)"))
+		result3 := must(ctx.Eval(context.Background(), "errorOnly(false)", WithFilename("test.js")))
 		defer result3.Free()
 		assert.True(t, result3.IsUndefined())
 
 		// No return value
 		jsFunc4 := createAndRegisterJSFunc(t, ctx, "print", func(msg string) { fmt.Printf("Message: %s\n", msg) })
 		defer jsFunc4.Free()
-		result4 := must(ctx.Eval(context.Background(), "test.js", `print("hello")`))
+		result4 := must(ctx.Eval(context.Background(), `print("hello")`, WithFilename("test.js")))
 		defer result4.Free()
 		assert.True(t, result4.IsUndefined())
 	})
@@ -127,7 +127,7 @@ func TestBasicConversion(t *testing.T) {
 		funcPtr := &addFunc
 		jsFunc := createAndRegisterJSFunc(t, ctx, "funcPtr", funcPtr)
 		defer jsFunc.Free()
-		result := must(ctx.Eval(context.Background(), "test.js", "funcPtr(7, 8)"))
+		result := must(ctx.Eval(context.Background(), "funcPtr(7, 8)", WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, int32(15), result.Int32())
 	})
@@ -141,7 +141,7 @@ func TestParameters(t *testing.T) {
 			return a + b + c + d + e
 		})
 
-		result := must(ctx.Eval(context.Background(), "test.js", `manyParamFunc(1, 2, 3, 4, 5)`))
+		result := must(ctx.Eval(context.Background(), `manyParamFunc(1, 2, 3, 4, 5)`, WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, int32(15), result.Int32())
 
@@ -149,7 +149,7 @@ func TestParameters(t *testing.T) {
 			return a + b + c
 		})
 
-		result2 := must(ctx.Eval(context.Background(), "test.js", `paramFunc(10)`))
+		result2 := must(ctx.Eval(context.Background(), `paramFunc(10)`, WithFilename("test.js")))
 		defer result2.Free()
 		assert.Equal(t, int32(10), result2.Int32())
 
@@ -157,7 +157,7 @@ func TestParameters(t *testing.T) {
 			return a * 2
 		})
 
-		result3 := must(ctx.Eval(context.Background(), "test.js", `paramFunc2(5, 10, 15)`))
+		result3 := must(ctx.Eval(context.Background(), `paramFunc2(5, 10, 15)`, WithFilename("test.js")))
 		defer result3.Free()
 		assert.Equal(t, int32(10), result3.Int32())
 	})
@@ -168,7 +168,7 @@ func TestParameters(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		noErr(ctx.Global().Set("testFunc", goFunc))
-		_, err = ctx.Eval(context.Background(), "test.js", `testFunc("invalid", 2)`)
+		_, err = ctx.Eval(context.Background(), `testFunc("invalid", 2)`, WithFilename("test.js"))
 		require.Error(t, err)
 	})
 
@@ -177,7 +177,7 @@ func TestParameters(t *testing.T) {
 			return fmt.Sprintf("string:%s,int:%d,float:%.1f,bool:%t", s, i, f, b)
 		})
 
-		result := must(ctx.Eval(context.Background(), "test.js", `basicTypesFunc("test", 42, 3.14, true)`))
+		result := must(ctx.Eval(context.Background(), `basicTypesFunc("test", 42, 3.14, true)`, WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, "string:test,int:42,float:3.1,bool:true", result.String())
 	})
@@ -191,11 +191,11 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("processed %d items, value=%v", len(data), data["value"]), nil
 			})
 
-			result := must(ctx.Eval(context.Background(), "test.js", `processData({name: "test", value: 42})`))
+			result := must(ctx.Eval(context.Background(), `processData({name: "test", value: 42})`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Equal(t, "processed 2 items, value=42", result.String())
 
-			_, err := ctx.Eval(context.Background(), "test.js", `processData({})`)
+			_, err := ctx.Eval(context.Background(), `processData({})`, WithFilename("test.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "empty data")
 		})
@@ -205,7 +205,7 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("array: %v", arr)
 			})
 
-			result := must(ctx.Eval(context.Background(), "test.js", `arrayFunc([1, 2, 3])`))
+			result := must(ctx.Eval(context.Background(), `arrayFunc([1, 2, 3])`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Contains(t, result.String(), "array:")
 		})
@@ -220,15 +220,15 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("value: %d", *ptr)
 			})
 
-			result1 := must(ctx.Eval(context.Background(), "test.js", `pointerFunc(42)`))
+			result1 := must(ctx.Eval(context.Background(), `pointerFunc(42)`, WithFilename("test.js")))
 			defer result1.Free()
 			assert.Equal(t, "value: 42", result1.String())
 
-			result2 := must(ctx.Eval(context.Background(), "test.js", `pointerFunc(null)`))
+			result2 := must(ctx.Eval(context.Background(), `pointerFunc(null)`, WithFilename("test.js")))
 			defer result2.Free()
 			assert.Equal(t, "nil", result2.String())
 
-			result3 := must(ctx.Eval(context.Background(), "test.js", `pointerFunc(undefined)`))
+			result3 := must(ctx.Eval(context.Background(), `pointerFunc(undefined)`, WithFilename("test.js")))
 			defer result3.Free()
 			assert.Equal(t, "nil", result3.String())
 		})
@@ -241,7 +241,7 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("value: %s", *ptr)
 			})
 
-			result4 := must(ctx.Eval(context.Background(), "test.js", `ptrStringFunc("hello")`))
+			result4 := must(ctx.Eval(context.Background(), `ptrStringFunc("hello")`, WithFilename("test.js")))
 			defer result4.Free()
 			assert.Equal(t, "value: hello", result4.String())
 
@@ -252,7 +252,7 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("value: %.2f", *ptr)
 			})
 
-			result5 := must(ctx.Eval(context.Background(), "test.js", `ptrParamFunc(3.14159)`))
+			result5 := must(ctx.Eval(context.Background(), `ptrParamFunc(3.14159)`, WithFilename("test.js")))
 			defer result5.Free()
 			assert.Equal(t, "value: 3.14", result5.String())
 		})
@@ -265,7 +265,7 @@ func TestParameters(t *testing.T) {
 				return *ptr
 			})
 
-			_, err := ctx.Eval(context.Background(), "test.js", `ptrFunc(new Date())`)
+			_, err := ctx.Eval(context.Background(), `ptrFunc(new Date())`, WithFilename("test.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "cannot convert JS function argument")
 		})
@@ -288,7 +288,7 @@ func TestParameters(t *testing.T) {
 			}
 
 			for _, test := range tests {
-				result := must(ctx.Eval(context.Background(), "test.js", test.input))
+				result := must(ctx.Eval(context.Background(), test.input, WithFilename("test.js")))
 				defer result.Free()
 				assert.Contains(t, result.String(), test.contains)
 			}
@@ -300,12 +300,12 @@ func TestParameters(t *testing.T) {
 			})
 
 			// Test whole number conversion to int
-			result := must(ctx.Eval(context.Background(), "test.js", `anyFunc(42)`))
+			result := must(ctx.Eval(context.Background(), `anyFunc(42)`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Contains(t, result.String(), "int64: 42")
 
 			// Test fractional number conversion to float64
-			result2 := must(ctx.Eval(context.Background(), "test.js", `anyFunc(3.14)`))
+			result2 := must(ctx.Eval(context.Background(), `anyFunc(3.14)`, WithFilename("test.js")))
 			defer result2.Free()
 			assert.Contains(t, result2.String(), "float64")
 			assert.Contains(t, result2.String(), "3.14")
@@ -318,11 +318,11 @@ func TestParameters(t *testing.T) {
 				return callback(value)
 			})
 
-			result := must(ctx.Eval(context.Background(), "test.js", `higherOrderFunc(x => x * 2, 21)`))
+			result := must(ctx.Eval(context.Background(), `higherOrderFunc(x => x * 2, 21)`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Equal(t, int32(42), result.Int32())
 
-			_, err := ctx.Eval(context.Background(), "test.js", `higherOrderFunc(x => { throw new Error("callback error"); }, 10)`)
+			_, err := ctx.Eval(context.Background(), `higherOrderFunc(x => { throw new Error("callback error"); }, 10)`, WithFilename("test.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "callback error")
 		})
@@ -332,7 +332,7 @@ func TestParameters(t *testing.T) {
 				return callback()
 			})
 
-			_, err2 := ctx.Eval(context.Background(), "test.js", `callbackTest(42)`)
+			_, err2 := ctx.Eval(context.Background(), `callbackTest(42)`, WithFilename("test.js"))
 			require.Error(t, err2)
 			assert.Contains(t, err2.Error(), "cannot convert JS function argument")
 		})
@@ -348,15 +348,15 @@ func TestParameters(t *testing.T) {
 				return total
 			})
 
-			result1 := must(ctx.Eval(context.Background(), "test.js", "sumFunc(1, 2, 3, 4, 5)"))
+			result1 := must(ctx.Eval(context.Background(), "sumFunc(1, 2, 3, 4, 5)", WithFilename("test.js")))
 			defer result1.Free()
 			assert.Equal(t, int32(15), result1.Int32())
 
-			result2 := must(ctx.Eval(context.Background(), "test.js", "sumFunc()"))
+			result2 := must(ctx.Eval(context.Background(), "sumFunc()", WithFilename("test.js")))
 			defer result2.Free()
 			assert.Equal(t, int32(0), result2.Int32())
 
-			result3 := must(ctx.Eval(context.Background(), "test.js", "sumFunc(42)"))
+			result3 := must(ctx.Eval(context.Background(), "sumFunc(42)", WithFilename("test.js")))
 			defer result3.Free()
 			assert.Equal(t, int32(42), result3.Int32())
 		})
@@ -370,11 +370,11 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("%s: %d", prefix, total)
 			})
 
-			result1 := must(ctx.Eval(context.Background(), "test.js", `partialSumFunc("Total", 1, 2, 3)`))
+			result1 := must(ctx.Eval(context.Background(), `partialSumFunc("Total", 1, 2, 3)`, WithFilename("test.js")))
 			defer result1.Free()
 			assert.Equal(t, "Total: 6", result1.String())
 
-			result2 := must(ctx.Eval(context.Background(), "test.js", `partialSumFunc("Total")`))
+			result2 := must(ctx.Eval(context.Background(), `partialSumFunc("Total")`, WithFilename("test.js")))
 			defer result2.Free()
 			assert.Equal(t, "Total: 0", result2.String())
 		})
@@ -384,7 +384,7 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf(format, args...)
 			})
 
-			result := must(ctx.Eval(context.Background(), "test.js", `formatFunc("Hello %s, you are %d years old", "John", 25)`))
+			result := must(ctx.Eval(context.Background(), `formatFunc("Hello %s, you are %d years old", "John", 25)`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Equal(t, "Hello John, you are 25 years old", result.String())
 		})
@@ -398,7 +398,7 @@ func TestParameters(t *testing.T) {
 				return fmt.Sprintf("total: %d", total)
 			})
 
-			_, err := ctx.Eval(context.Background(), "test.js", `variadicIntFunc(1, 2, 1000)`)
+			_, err := ctx.Eval(context.Background(), `variadicIntFunc(1, 2, 1000)`, WithFilename("test.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "cannot convert JS function argument")
 		})
@@ -414,7 +414,7 @@ func TestReturnValues(t *testing.T) {
 				return nil
 			})
 			defer jsFunc.Free()
-			result := must(ctx.Eval(context.Background(), "test.js", `nilFunc()`))
+			result := must(ctx.Eval(context.Background(), `nilFunc()`, WithFilename("test.js")))
 			defer result.Free()
 			assert.True(t, result.IsNull())
 		})
@@ -426,7 +426,7 @@ func TestReturnValues(t *testing.T) {
 				}
 			})
 			defer jsFunc.Free()
-			result := must(ctx.Eval(context.Background(), "test.js", `const func = returningFunc(); func(4)`))
+			result := must(ctx.Eval(context.Background(), `const func = returningFunc(); func(4)`, WithFilename("test.js")))
 			defer result.Free()
 			assert.Equal(t, int32(12), result.Int32())
 		})
@@ -438,7 +438,7 @@ func TestReturnValues(t *testing.T) {
 		})
 		defer jsFunc.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `singleReturnNilError()`))
+		result := must(ctx.Eval(context.Background(), `singleReturnNilError()`, WithFilename("test.js")))
 		defer result.Free()
 		assert.Equal(t, "single", result.String())
 	})
@@ -449,7 +449,7 @@ func TestReturnValues(t *testing.T) {
 		})
 		defer jsFunc.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `onlyNilError()`))
+		result := must(ctx.Eval(context.Background(), `onlyNilError()`, WithFilename("test.js")))
 		defer result.Free()
 		assert.True(t, result.IsUndefined())
 	})
@@ -460,7 +460,7 @@ func TestReturnValues(t *testing.T) {
 		})
 		defer jsFunc.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `twoReturnsNilError()`))
+		result := must(ctx.Eval(context.Background(), `twoReturnsNilError()`, WithFilename("test.js")))
 		defer result.Free()
 		assert.True(t, result.IsArray())
 
@@ -479,7 +479,7 @@ func TestReturnValues(t *testing.T) {
 		})
 		defer jsFunc.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `threeReturns()`))
+		result := must(ctx.Eval(context.Background(), `threeReturns()`, WithFilename("test.js")))
 		defer result.Free()
 		assert.True(t, result.IsArray())
 
@@ -502,7 +502,7 @@ func TestReturnValues(t *testing.T) {
 		})
 		defer jsFunc.Free()
 
-		result := must(ctx.Eval(context.Background(), "test.js", `fiveReturns()`))
+		result := must(ctx.Eval(context.Background(), `fiveReturns()`, WithFilename("test.js")))
 		defer result.Free()
 		assert.True(t, result.IsArray())
 
@@ -606,19 +606,19 @@ func TestMethodBinding(t *testing.T) {
 
 			jsAddMethod := createAndRegisterJSFunc(t, ctx, "calcAdd", calc.Add)
 			defer jsAddMethod.Free()
-			result := must(ctx.Eval(context.Background(), "test.js", "calcAdd(10, 20)"))
+			result := must(ctx.Eval(context.Background(), "calcAdd(10, 20)", WithFilename("test.js")))
 			defer result.Free()
 			assert.Equal(t, int32(30), result.Int32())
 
 			jsMultiplyMethod := createAndRegisterJSFunc(t, ctx, "calcMultiply", calc.Multiply)
 			defer jsMultiplyMethod.Free()
-			result2 := must(ctx.Eval(context.Background(), "test.js", "calcMultiply(3.5, 2.0)"))
+			result2 := must(ctx.Eval(context.Background(), "calcMultiply(3.5, 2.0)", WithFilename("test.js")))
 			defer result2.Free()
 			assert.Equal(t, float64(7), result2.Float64())
 
 			jsSumMethod := createAndRegisterJSFunc(t, ctx, "calcSum", calc.Sum)
 			defer jsSumMethod.Free()
-			result3 := must(ctx.Eval(context.Background(), "test.js", "calcSum(1, 2, 3)"))
+			result3 := must(ctx.Eval(context.Background(), "calcSum(1, 2, 3)", WithFilename("test.js")))
 			defer result3.Free()
 			assert.Equal(t, int32(6), result3.Int32())
 		})
@@ -629,12 +629,12 @@ func TestMethodBinding(t *testing.T) {
 			jsSetNameMethod := createAndRegisterJSFunc(t, ctx, "setName", calc.SetName)
 			defer jsSetNameMethod.Free()
 
-			result := must(ctx.Eval(context.Background(), "test.js", `setName("NewName")`))
+			result := must(ctx.Eval(context.Background(), `setName("NewName")`, WithFilename("test.js")))
 			defer result.Free()
 			assert.True(t, result.IsUndefined() || result.IsNull())
 			assert.Equal(t, "NewName", calc.Name)
 
-			_, err := ctx.Eval(context.Background(), "test.js", `setName("")`)
+			_, err := ctx.Eval(context.Background(), `setName("")`, WithFilename("test.js"))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "name cannot be empty")
 		})

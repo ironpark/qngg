@@ -26,7 +26,7 @@ func asyncCtx(t *testing.T) context.Context {
 func evalAsync(t *testing.T, rt *Runtime, code string) *Value {
 	t.Helper()
 
-	v, err := rt.Eval(asyncCtx(t), "async.js", code, TopLevelAwait())
+	v, err := rt.Eval(asyncCtx(t), code, WithFilename("async.js"), WithTopLevelAwait())
 	require.NoError(t, err)
 	t.Cleanup(v.Free)
 
@@ -122,7 +122,7 @@ func TestAsync(t *testing.T) {
 		`)
 		assert.Equal(t, "true boom", v.String())
 
-		_, err := rt.Eval(asyncCtx(t), "async.js", `await fail()`, TopLevelAwait())
+		_, err := rt.Eval(asyncCtx(t), `await fail()`, WithFilename("async.js"), WithTopLevelAwait())
 		assert.ErrorContains(t, err, "boom")
 	})
 
@@ -153,7 +153,7 @@ func TestAsync(t *testing.T) {
 		noErr(rt.Set("fromContext", Async(func(ctx context.Context) any { return ctx.Value(key{}) })))
 
 		ctx := context.WithValue(asyncCtx(t), key{}, "value")
-		v, err := rt.Eval(ctx, "async.js", `await fromContext()`, TopLevelAwait())
+		v, err := rt.Eval(ctx, `await fromContext()`, WithFilename("async.js"), WithTopLevelAwait())
 		require.NoError(t, err)
 		defer v.Free()
 		assert.Equal(t, "value", v.String())
@@ -202,11 +202,11 @@ func TestAsync(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 
-		_, err := rt.Eval(ctx, "async.js", `await forever()`, TopLevelAwait())
+		_, err := rt.Eval(ctx, `await forever()`, WithFilename("async.js"), WithTopLevelAwait())
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.ErrorIs(t, <-stopped, context.DeadlineExceeded)
 
-		_, err = rt.Eval(context.Background(), "next.js", `1`)
+		_, err = rt.Eval(context.Background(), `1`, WithFilename("next.js"))
 		assert.ErrorIs(t, err, ErrInterrupted)
 	})
 
@@ -321,7 +321,7 @@ func TestNewPromise(t *testing.T) {
 	})
 
 	t.Run("AfterClose", func(t *testing.T) {
-		rt := must(New(Config{}))
+		rt := must(New())
 
 		p, res := rt.NewPromise()
 		p.Free()
@@ -336,7 +336,7 @@ func TestEventLoop(t *testing.T) {
 		rt, _ := setupRuntime(t)
 
 		start := time.Now()
-		_, err := rt.Eval(asyncCtx(t), "never.js", `await new Promise(() => {})`, TopLevelAwait())
+		_, err := rt.Eval(asyncCtx(t), `await new Promise(() => {})`, WithFilename("never.js"), WithTopLevelAwait())
 		assert.ErrorContains(t, err, "can never settle")
 		assert.Less(t, time.Since(start), time.Second)
 
@@ -351,7 +351,7 @@ func TestEventLoop(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, err := rt.Eval(ctx, "timer.js", `await new Promise(r => setTimeout(r, 60000))`, TopLevelAwait())
+		_, err := rt.Eval(ctx, `await new Promise(r => setTimeout(r, 60000))`, WithFilename("timer.js"), WithTopLevelAwait())
 		require.ErrorIs(t, err, ErrInterrupted)
 		assert.Less(t, time.Since(start), 5*time.Second)
 	})
@@ -375,7 +375,7 @@ func TestEventLoop(t *testing.T) {
 	t.Run("ThrowingTimerFailsEval", func(t *testing.T) {
 		rt, _ := setupRuntime(t)
 
-		_, err := rt.Eval(asyncCtx(t), "timer.js", `setTimeout(() => { throw new Error('in timer') }, 1)`)
+		_, err := rt.Eval(asyncCtx(t), `setTimeout(() => { throw new Error('in timer') }, 1)`, WithFilename("timer.js"))
 		assert.ErrorContains(t, err, "in timer")
 	})
 }

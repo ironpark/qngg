@@ -15,14 +15,14 @@ import (
 func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecFeedback) *funcCompiler {
 	t.Helper()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	bc, err := rt.Compile("loopver_test.js", src)
+	bc, err := rt.Compile(src, qngg.WithFilename("loopver_test.js"))
 	require.NoError(t, err)
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	require.NoError(t, err)
 
 	for preIdx, fn := range file.Funcs() {
@@ -168,14 +168,14 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 			t.Skipf("octane file %s not found: %v", name, err)
 		}
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 
-		bc, err := rt.Compile(name, string(data))
+		bc, err := rt.Compile(string(data), qngg.WithFilename(name))
 		require.NoError(t, err)
 		require.NoError(t, rt.Close())
 
-		file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+		file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 		require.NoError(t, err)
 
 		versionedCount := 0
@@ -721,7 +721,7 @@ func TestLoopVersioningParityAndBailouts(t *testing.T) {
 func TestLoopVersioningSpeculativeObjectParity(t *testing.T) {
 	t.Parallel()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
@@ -738,7 +738,7 @@ func TestLoopVersioningSpeculativeObjectParity(t *testing.T) {
 	})`
 
 	ctx := context.Background()
-	fnVal, err := rt.Eval(ctx, "spec_obj.js", src)
+	fnVal, err := rt.Eval(ctx, src, qngg.WithFilename("spec_obj.js"))
 	require.NoError(t, err)
 	defer fnVal.Free()
 

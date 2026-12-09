@@ -87,11 +87,11 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	rec, dirCache := newCacheTestCache(t, WithHMACKey(cacheTestHMACKey))
 
 	// First run: cache miss -> compiles, verifies ABI, writes authenticated artifact.
-	rt1, err := qngg.New(qngg.Config{})
+	rt1, err := qngg.New()
 	require.NoError(t, err)
 	defer rt1.Close()
 
-	v1, b1, err := EvalBaseline(ctx, rt1, "cache.js", script, BaselineConfig{Cache: dirCache})
+	v1, b1, err := EvalBaseline(ctx, rt1, script, BaselineConfig{Filename: "cache.js", Cache: dirCache})
 	require.NoError(t, err)
 	defer b1.Close()
 
@@ -106,11 +106,11 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	assert.Empty(t, rec.take())
 
 	// Second run in a fresh runtime: cache hit -> skips decode, baseline.Compile, and Cranelift!
-	rt2, err := qngg.New(qngg.Config{})
+	rt2, err := qngg.New()
 	require.NoError(t, err)
 	defer rt2.Close()
 
-	v2, b2, err := EvalBaseline(ctx, rt2, "cache.js", script, BaselineConfig{Cache: dirCache})
+	v2, b2, err := EvalBaseline(ctx, rt2, script, BaselineConfig{Filename: "cache.js", Cache: dirCache})
 	require.NoError(t, err)
 	defer b2.Close()
 
@@ -129,22 +129,22 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	if !requireCacheHMAC {
 		cacheDir := filepath.Join(t.TempDir(), "baseline-dir")
 
-		rt3, err := qngg.New(qngg.Config{})
+		rt3, err := qngg.New()
 		require.NoError(t, err)
 		defer rt3.Close()
 
-		v3, b3, err := EvalBaseline(ctx, rt3, "cache.js", script, BaselineConfig{CacheDir: cacheDir})
+		v3, b3, err := EvalBaseline(ctx, rt3, script, BaselineConfig{Filename: "cache.js", CacheDir: cacheDir})
 		require.NoError(t, err)
 		defer b3.Close()
 		assert.Equal(t, want, v3.Int64())
 		v3.Free()
 		assert.False(t, b3.Stats().CacheHit)
 
-		rt4, err := qngg.New(qngg.Config{})
+		rt4, err := qngg.New()
 		require.NoError(t, err)
 		defer rt4.Close()
 
-		v4, b4, err := EvalBaseline(ctx, rt4, "cache.js", script, BaselineConfig{CacheDir: cacheDir})
+		v4, b4, err := EvalBaseline(ctx, rt4, script, BaselineConfig{Filename: "cache.js", CacheDir: cacheDir})
 		require.NoError(t, err)
 		defer b4.Close()
 		assert.Equal(t, want, v4.Int64())
@@ -171,7 +171,7 @@ func TestTieredCacheHitAcrossRuntimes(t *testing.T) {
 	rec, dirCache := newCacheTestCache(t)
 
 	// Runtime 1: cold miss -> tiers up and populates cache.
-	rt1, err := qngg.New(qngg.Config{})
+	rt1, err := qngg.New()
 	require.NoError(t, err)
 	defer rt1.Close()
 
@@ -179,7 +179,7 @@ func TestTieredCacheHitAcrossRuntimes(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl1.Close()
 
-	want, err := rt1.EvalAs[int64](ctx, "tiered_cache.js", script)
+	want, err := rt1.EvalAs[int64](ctx, script, qngg.WithFilename("tiered_cache.js"))
 	require.NoError(t, err)
 
 	st1 := ctrl1.Stats()
@@ -188,7 +188,7 @@ func TestTieredCacheHitAcrossRuntimes(t *testing.T) {
 	assert.Empty(t, rec.take())
 
 	// Runtime 2: same script -> hot tier-ups are served from cache!
-	rt2, err := qngg.New(qngg.Config{})
+	rt2, err := qngg.New()
 	require.NoError(t, err)
 	defer rt2.Close()
 
@@ -196,7 +196,7 @@ func TestTieredCacheHitAcrossRuntimes(t *testing.T) {
 	require.NoError(t, err)
 	defer ctrl2.Close()
 
-	got, err := rt2.EvalAs[int64](ctx, "tiered_cache.js", script)
+	got, err := rt2.EvalAs[int64](ctx, script, qngg.WithFilename("tiered_cache.js"))
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 
@@ -266,13 +266,18 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 	const src = `function sq(x) { return x * x; } sq(9);`
 
 	run := func(strictInt bool, cfg BaselineConfig) bool {
-		rt, err := qngg.New(qngg.Config{StrictInterruption: strictInt})
+		mode := qngg.InterruptDefault
+		if strictInt {
+			mode = qngg.InterruptStrict
+		}
+
+		rt, err := qngg.New(qngg.WithInterruption(mode))
 		require.NoError(t, err)
 		defer rt.Close()
 
 		cfg.Cache = cache
 
-		v, b, err := EvalBaseline(ctx, rt, "inv.js", src, cfg)
+		v, b, err := EvalBaseline(ctx, rt, src, cfg)
 		require.NoError(t, err)
 		defer b.Close()
 		assert.Equal(t, int64(81), v.Int64())
@@ -300,11 +305,11 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 	// 1. Seed a memory cache to discover the exact cache key for src.
 	cache := newMemBaselineCache()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := EvalBaseline(ctx, rt, "corrupt.js", src, BaselineConfig{Cache: cache})
+	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), v.Int64())
 	v.Free()
@@ -340,7 +345,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 			cache.Put(key, badBytes)
 			_ = cache.takeErrors()
 
-			v2, b2, err := EvalBaseline(ctx, rt, "corrupt.js", src, BaselineConfig{Cache: cache})
+			v2, b2, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
 			require.NoError(t, err)
 			defer b2.Close()
 
@@ -354,7 +359,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 			require.NotEmpty(t, errs)
 			assert.ErrorIs(t, errs[0], errCacheArtifact)
 
-			v3, b3, err := EvalBaseline(ctx, rt, "corrupt.js", src, BaselineConfig{Cache: cache})
+			v3, b3, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
 			require.NoError(t, err)
 			defer b3.Close()
 			assert.Equal(t, int64(42), v3.Int64())
@@ -383,7 +388,7 @@ func TestBaselineCacheConcurrency(t *testing.T) {
 
 	for range workers {
 		wg.Go(func() {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				errs <- err
 
@@ -392,7 +397,7 @@ func TestBaselineCacheConcurrency(t *testing.T) {
 			defer rt.Close()
 
 			for range 2 {
-				v, b, err := EvalBaseline(ctx, rt, "conc.js", script, BaselineConfig{Cache: dirCache})
+				v, b, err := EvalBaseline(ctx, rt, script, BaselineConfig{Filename: "conc.js", Cache: dirCache})
 				if err != nil {
 					errs <- err
 
@@ -441,12 +446,12 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 
 	b.Run("ColdCompile", func(b *testing.B) {
 		for range b.N {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			v, binding, err := EvalBaseline(ctx, rt, "richards.js", src, BaselineConfig{NonStrict: true})
+			v, binding, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "richards.js", NonStrict: true})
 			if err != nil {
 				rt.Close()
 				b.Fatal(err)
@@ -465,14 +470,13 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 		}
 
 		// Prime the cache once before timing.
-		rtWarm, err := qngg.New(qngg.Config{})
+		rtWarm, err := qngg.New()
 		if err != nil {
 			b.Fatal(err)
 		}
 
-		v, binding, err := EvalBaseline(ctx, rtWarm, "richards.js", src, BaselineConfig{
-			NonStrict: true,
-			Cache:     cache,
+		v, binding, err := EvalBaseline(ctx, rtWarm, src, BaselineConfig{Filename: "richards.js", NonStrict: true,
+			Cache: cache,
 		})
 		if err != nil {
 			rtWarm.Close()
@@ -486,14 +490,13 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 		b.ResetTimer()
 
 		for range b.N {
-			rt, err := qngg.New(qngg.Config{})
+			rt, err := qngg.New()
 			if err != nil {
 				b.Fatal(err)
 			}
 
-			v, binding, err := EvalBaseline(ctx, rt, "richards.js", src, BaselineConfig{
-				NonStrict: true,
-				Cache:     cache,
+			v, binding, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "richards.js", NonStrict: true,
+				Cache: cache,
 			})
 			if err != nil {
 				rt.Close()

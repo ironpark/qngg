@@ -17,7 +17,7 @@ import (
 )
 
 func TestEvalCallInvokeAs(t *testing.T) {
-	rt, err := New(Config{LeakCheck: true})
+	rt, err := New(WithLeakCheck())
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -27,24 +27,24 @@ func TestEvalCallInvokeAs(t *testing.T) {
 		Count int    `json:"count"`
 	}
 
-	got, err := rt.EvalAs[item](ctx, "item.js", `({ name: "widget", count: 7 })`)
+	got, err := rt.EvalAs[item](ctx, `({ name: "widget", count: 7 })`, WithFilename("item.js"))
 	require.NoError(t, err)
 	assert.Equal(t, item{Name: "widget", Count: 7}, got)
 
-	_, err = rt.EvalAs[int](ctx, "err.js", `throw new RangeError("bad")`)
+	_, err = rt.EvalAs[int](ctx, `throw new RangeError("bad")`, WithFilename("err.js"))
 	var jsErr *Error
 	require.ErrorAs(t, err, &jsErr)
 	assert.Equal(t, "RangeError", jsErr.Name)
 	assert.Equal(t, "bad", jsErr.Message)
 
-	fn, err := rt.Eval(ctx, "fn.js", `(a, b) => a + b`)
+	fn, err := rt.Eval(ctx, `(a, b) => a + b`, WithFilename("fn.js"))
 	require.NoError(t, err)
 	sum, err := fn.CallAs[int](ctx, nil, 19, 23)
 	require.NoError(t, err)
 	assert.Equal(t, 42, sum)
 	fn.Free()
 
-	obj, err := rt.Eval(ctx, "obj.js", `({ greet(who) { return "hi " + who } })`)
+	obj, err := rt.Eval(ctx, `({ greet(who) { return "hi " + who } })`, WithFilename("obj.js"))
 	require.NoError(t, err)
 	msg, err := obj.InvokeAs[string](ctx, "greet", "alice")
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestEvalCallInvokeAs(t *testing.T) {
 
 func TestJsFuncToGoContextAndStructReturn(t *testing.T) {
 	t.Run("StructAndSliceReturn", func(t *testing.T) {
-		rt, err := New(Config{LeakCheck: true})
+		rt, err := New(WithLeakCheck())
 		require.NoError(t, err)
 
 		type User struct {
@@ -66,9 +66,10 @@ func TestJsFuncToGoContextAndStructReturn(t *testing.T) {
 			Tags []string `json:"tags"`
 		}
 
-		fnVal, err := rt.Eval(context.Background(), "user.js", `
+		fnVal, err := rt.Eval(context.Background(), `
 			(id, name) => ({ id, name: name.toUpperCase(), tags: ["a", "b"] })
-		`)
+		`, WithFilename("user.js"),
+		)
 		require.NoError(t, err)
 		defer fnVal.Free()
 
@@ -85,11 +86,11 @@ func TestJsFuncToGoContextAndStructReturn(t *testing.T) {
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		rt, err := New(Config{})
+		rt, err := New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		fnVal, err := rt.Eval(context.Background(), "spin.js", `() => { for (;;) {} }`)
+		fnVal, err := rt.Eval(context.Background(), `() => { for (;;) {} }`, WithFilename("spin.js"))
 		require.NoError(t, err)
 		defer fnVal.Free()
 
@@ -108,7 +109,7 @@ func TestJsFuncToGoContextAndStructReturn(t *testing.T) {
 
 func TestPoolOptionsAndDoAs(t *testing.T) {
 	t.Run("ErrPoolClosed", func(t *testing.T) {
-		pool, err := NewPool(2, Config{}, nil, WithMaxActive(2))
+		pool, err := NewPool(2, WithMaxActive(2))
 		require.NoError(t, err)
 		require.NoError(t, pool.Close())
 		require.NoError(t, pool.Close()) // idempotent
@@ -119,7 +120,7 @@ func TestPoolOptionsAndDoAs(t *testing.T) {
 
 	t.Run("WithMaxActiveAndDoAs", func(t *testing.T) {
 		const maxActive = 2
-		pool, err := NewPool(maxActive, Config{}, nil, WithMaxActive(maxActive))
+		pool, err := NewPool(maxActive, WithMaxActive(maxActive))
 		require.NoError(t, err)
 		defer pool.Close()
 
@@ -142,7 +143,7 @@ func TestPoolOptionsAndDoAs(t *testing.T) {
 					time.Sleep(15 * time.Millisecond)
 					defer active.Add(-1)
 
-					return rt.EvalAs[int](ctx, "n.js", `1 + 1`)
+					return rt.EvalAs[int](ctx, `1 + 1`, WithFilename("n.js"))
 				})
 				assert.NoError(t, err)
 				assert.Equal(t, 2, got)
@@ -154,7 +155,7 @@ func TestPoolOptionsAndDoAs(t *testing.T) {
 	})
 
 	t.Run("WithMaxActiveWaitCanceled", func(t *testing.T) {
-		pool, err := NewPool(1, Config{}, nil, WithMaxActive(1))
+		pool, err := NewPool(1, WithMaxActive(1))
 		require.NoError(t, err)
 		defer pool.Close()
 
@@ -186,20 +187,21 @@ func TestPoolOptionsAndDoAs(t *testing.T) {
 }
 
 func TestRuntimeGCAndMemoryUsage(t *testing.T) {
-	rt, err := New(Config{LeakCheck: true})
+	rt, err := New(WithLeakCheck())
 	require.NoError(t, err)
 
 	before := rt.MemoryUsage()
 	assert.Greater(t, before.MallocSize, int64(0))
 	assert.Greater(t, before.ObjectCount, int64(0))
 
-	_, err = rt.EvalAs[int](context.Background(), "alloc.js", `
+	_, err = rt.EvalAs[int](context.Background(), `
 		(() => {
 			let a = [];
 			for (let i = 0; i < 2000; i++) a.push({ i, s: "item-" + i });
 			return a.length;
 		})()
-	`)
+	`, WithFilename("alloc.js"),
+	)
 	require.NoError(t, err)
 
 	rt.GC()
@@ -214,7 +216,7 @@ func TestRuntimeGCAndMemoryUsage(t *testing.T) {
 }
 
 func TestNewErrorNil(t *testing.T) {
-	rt, err := New(Config{LeakCheck: true})
+	rt, err := New(WithLeakCheck())
 	require.NoError(t, err)
 
 	v := rt.NewError(nil)
@@ -234,30 +236,27 @@ func TestConfigModuleLoader(t *testing.T) {
 		type ctxKey struct{}
 		var sawCtxVal string
 
-		rt, err := New(Config{
-			LeakCheck: true,
-			ModuleLoader: func(ctx context.Context, name string) (string, error) {
-				if v, ok := ctx.Value(ctxKey{}).(string); ok {
-					sawCtxVal = v
-				}
-				src, ok := modules[name]
-				if !ok {
-					return "", fs.ErrNotExist
-				}
+		rt, err := New(WithLeakCheck(), WithModuleLoader(func(ctx context.Context, name string) (string, error) {
+			if v, ok := ctx.Value(ctxKey{}).(string); ok {
+				sawCtxVal = v
+			}
+			src, ok := modules[name]
+			if !ok {
+				return "", fs.ErrNotExist
+			}
 
-				return src, nil
-			},
-			Transform: func(name, src string) (string, error) {
-				return strings.ReplaceAll(src, "21", "22"), nil
-			},
-		})
+			return src, nil
+		}), WithTransform(func(name, src string) (string, error) {
+			return strings.ReplaceAll(src, "21", "22"), nil
+		}),
+		)
 		require.NoError(t, err)
 
 		ctx := context.WithValue(context.Background(), ctxKey{}, "req-1")
-		got, err := rt.EvalAs[int](ctx, "main.js", `
+		got, err := rt.EvalAs[int](ctx, `
 			import answer from "virtual:entry";
 			export default answer;
-		`, AsModule())
+		`, WithFilename("main.js"), WithModule())
 		require.NoError(t, err)
 		assert.Equal(t, 44, got)
 		assert.Equal(t, "req-1", sawCtxVal)
@@ -269,47 +268,42 @@ func TestConfigModuleLoader(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "disk.js"), []byte(`export const fromDisk = 99;`), 0o644))
 
-		rt, err := New(Config{
-			CWD:       dir,
-			LeakCheck: true,
-			ModuleLoader: func(_ context.Context, name string) (string, error) {
-				if name == "mem:val" {
-					return `export const fromMem = 1;`, nil
-				}
+		rt, err := New(WithLeakCheck(), WithModuleLoader(func(_ context.Context, name string) (string, error) {
+			if name == "mem:val" {
+				return `export const fromMem = 1;`, nil
+			}
 
-				return "", fs.ErrNotExist
-			},
-		})
+			return "", fs.ErrNotExist
+		}), WithDir(dir),
+		)
 		require.NoError(t, err)
 
-		got, err := rt.EvalAs[int](context.Background(), "main.js", `
+		got, err := rt.EvalAs[int](context.Background(), `
 			import { fromMem } from "mem:val";
 			import { fromDisk } from "./disk.js";
 			export default fromMem + fromDisk;
-		`, AsModule())
+		`, WithFilename("main.js"), WithModule())
 		require.NoError(t, err)
 		assert.Equal(t, 100, got)
 		assert.NoError(t, rt.Close())
 	})
 
 	t.Run("ErrorAndPanic", func(t *testing.T) {
-		rt, err := New(Config{
-			LeakCheck: true,
-			ModuleLoader: func(_ context.Context, name string) (string, error) {
-				if name == "boom" {
-					panic("loader panic")
-				}
+		rt, err := New(WithLeakCheck(), WithModuleLoader(func(_ context.Context, name string) (string, error) {
+			if name == "boom" {
+				panic("loader panic")
+			}
 
-				return "", errors.New("denied: " + name)
-			},
-		})
+			return "", errors.New("denied: " + name)
+		}),
+		)
 		require.NoError(t, err)
 
-		_, err = rt.Eval(context.Background(), "main.js", `import "secret";`, AsModule())
+		_, err = rt.Eval(context.Background(), `import "secret";`, WithFilename("main.js"), WithModule())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "denied: secret")
 
-		_, err = rt.Eval(context.Background(), "main2.js", `import "boom";`, AsModule())
+		_, err = rt.Eval(context.Background(), `import "boom";`, WithFilename("main2.js"), WithModule())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "loader panic")
 
@@ -318,25 +312,26 @@ func TestConfigModuleLoader(t *testing.T) {
 }
 
 func TestBulkRopesKeysAndDeepTracker(t *testing.T) {
-	rt, err := New(Config{LeakCheck: true})
+	rt, err := New(WithLeakCheck())
 	require.NoError(t, err)
 	ctx := context.Background()
 
 	// String ropes created by concatenation must convert cleanly in bulk.
-	got, err := rt.EvalAs[map[string]string](ctx, "rope.js", `
+	got, err := rt.EvalAs[map[string]string](ctx, `
 		(() => {
 			const a = "hello-".repeat(20);
 			const b = "world-".repeat(20);
 			return { joined: a + b, empty: "", unicode: "안녕" + "🚀" };
 		})()
-	`)
+	`, WithFilename("rope.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, strings.Repeat("hello-", 20)+strings.Repeat("world-", 20), got["joined"])
 	assert.Equal(t, "", got["empty"])
 	assert.Equal(t, "안녕🚀", got["unicode"])
 
 	// Value.Keys single-call bulk path including UTF-8 keys.
-	obj, err := rt.Eval(ctx, "keys.js", `({ a: 1, "한글": 2, "🚀": 3 })`)
+	obj, err := rt.Eval(ctx, `({ a: 1, "한글": 2, "🚀": 3 })`, WithFilename("keys.js"))
 	require.NoError(t, err)
 	keys, err := obj.Keys()
 	require.NoError(t, err)
@@ -368,7 +363,7 @@ func TestBulkRopesKeysAndDeepTracker(t *testing.T) {
 }
 
 func TestFastFuncToJSPaths(t *testing.T) {
-	rt, err := New(Config{LeakCheck: true})
+	rt, err := New(WithLeakCheck())
 	require.NoError(t, err)
 	ctx := context.Background()
 
@@ -391,22 +386,22 @@ func TestFastFuncToJSPaths(t *testing.T) {
 	var nilFn func(int, int) int
 	require.NoError(t, rt.Set("nilFn", nilFn))
 
-	n, err := rt.EvalAs[int](ctx, "f1.js", `addInt(20, 22) + addInt(5)`) // missing 2nd arg -> 0
+	n, err := rt.EvalAs[int](ctx, `addInt(20, 22) + addInt(5)`, WithFilename("f1.js")) // missing 2nd arg -> 0
 	require.NoError(t, err)
 	assert.Equal(t, 47, n)
 
-	_, err = rt.Eval(ctx, "f2.js", `addInt("not-a-number", 1)`)
+	_, err = rt.Eval(ctx, `addInt("not-a-number", 1)`, WithFilename("f2.js"))
 	require.Error(t, err)
 
-	_, err = rt.Eval(ctx, "f3.js", `addIntErr(10, 0)`)
+	_, err = rt.Eval(ctx, `addIntErr(10, 0)`, WithFilename("f3.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "zero")
 
-	s, err := rt.EvalAs[string](ctx, "f4.js", `echo("hi") + " " + ctxEcho("go")`)
+	s, err := rt.EvalAs[string](ctx, `echo("hi") + " " + ctxEcho("go")`, WithFilename("f4.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "hi! ok:go", s)
 
-	isNull, err := rt.EvalAs[bool](ctx, "f5.js", `nilFn === null`)
+	isNull, err := rt.EvalAs[bool](ctx, `nilFn === null`, WithFilename("f5.js"))
 	require.NoError(t, err)
 	assert.True(t, isNull)
 

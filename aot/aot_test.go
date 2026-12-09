@@ -1062,13 +1062,14 @@ func TestEnumsMirrorTheMiddleEnd(t *testing.T) {
 }
 
 func TestCompileBytecodeErrors(t *testing.T) {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	bc, err := rt.Compile("ok.js", srcLifecycle)
+	prog, err := rt.Compile(srcLifecycle, qngg.WithFilename("ok.js"))
 	require.NoError(t, err)
+	bc := prog.Bytes()
 
 	mod, err := CompileBytecode(bc, Config{})
 	require.NoError(t, err)

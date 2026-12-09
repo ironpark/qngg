@@ -23,7 +23,7 @@ func newRuntime(t *testing.T, files map[string]string) *qngg.Runtime {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
 
-	rt, err := qngg.New(qngg.Config{CWD: dir, Transform: typescript.Transform})
+	rt, err := qngg.New(qngg.WithTransform(typescript.Transform), qngg.WithDir(dir))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
@@ -59,7 +59,7 @@ export function area({ kind, size }: Shape): number {
 		"util/index.mts": `export const sum = (xs: readonly number[]): number => xs.reduce((a, b) => a + b, 0);`,
 	})
 
-	v, err := rt.EvalFile(context.Background(), "main.ts", qngg.AsModule())
+	v, err := rt.EvalFile(context.Background(), "main.ts", qngg.WithModule())
 	require.NoError(t, err)
 	defer v.Free()
 
@@ -69,7 +69,7 @@ export function area({ kind, size }: Shape): number {
 func TestScripts(t *testing.T) {
 	rt := newRuntime(t, nil)
 
-	v, err := rt.Eval(context.Background(), "script.ts", `
+	v, err := rt.Eval(context.Background(), `
 class Counter {
 	#count: number = 0;
 	constructor(private readonly step: number) {}
@@ -79,7 +79,8 @@ class Counter {
 const c = new Counter(3);
 c.next();
 c.next() satisfies number;
-`)
+`, qngg.WithFilename("script.ts"),
+	)
 	require.NoError(t, err)
 	defer v.Free()
 
@@ -89,7 +90,7 @@ c.next() satisfies number;
 func TestDecorators(t *testing.T) {
 	rt := newRuntime(t, nil)
 
-	v, err := rt.Eval(context.Background(), "decorators.ts", `
+	v, err := rt.Eval(context.Background(), `
 const calls: string[] = [];
 
 function logged<T extends (...args: any[]) => any>(fn: T, ctx: ClassMethodDecoratorContext): T {
@@ -105,7 +106,8 @@ class Greeter {
 }
 
 new Greeter().greet("ts") + " " + calls.join();
-`)
+`, qngg.WithFilename("decorators.ts"),
+	)
 	require.NoError(t, err)
 	defer v.Free()
 
@@ -115,7 +117,7 @@ new Greeter().greet("ts") + " " + calls.join();
 func TestTypeErrorsDoNotStopCode(t *testing.T) {
 	rt := newRuntime(t, nil)
 
-	v, err := rt.Eval(context.Background(), "types.ts", `const n: number = "not a number" as any as string; n`)
+	v, err := rt.Eval(context.Background(), `const n: number = "not a number" as any as string; n`, qngg.WithFilename("types.ts"))
 	require.NoError(t, err)
 	defer v.Free()
 
@@ -128,7 +130,7 @@ func TestSyntaxErrors(t *testing.T) {
 		"broken.ts": "export function f(x: number {\n\treturn x\n}",
 	})
 
-	_, err := rt.EvalFile(context.Background(), "main.ts", qngg.AsModule())
+	_, err := rt.EvalFile(context.Background(), "main.ts", qngg.WithModule())
 
 	var jsErr *qngg.Error
 	require.ErrorAs(t, err, &jsErr)

@@ -112,7 +112,7 @@ func BenchmarkSIMDKernels(b *testing.B) {
 
 	// Shared-memory Float64Array kernels (zero-copy direct execution in QuickJS memory).
 	b.Run("SharedMemory", func(b *testing.B) {
-		rt, err := qngg.New(qngg.Config{DisableInterruption: true})
+		rt, err := qngg.New(qngg.WithInterruption(qngg.InterruptDisabled))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -130,7 +130,7 @@ func BenchmarkSIMDKernels(b *testing.B) {
 			globalThis.__z = new Float64Array(16384);
 			for (let i = 0; i < 16384; i++) { __x[i] = 1.0001; __y[i] = 0.5; __z[i] = 0; }
 		`
-		v, err := rt.Eval(ctx, "setup.js", setup)
+		v, err := rt.Eval(ctx, setup, qngg.WithFilename("setup.js"))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func BenchmarkSIMDKernels(b *testing.B) {
 
 		runJS := func(b *testing.B, name, call string) {
 			b.Helper()
-			fn, err := rt.Eval(ctx, name+".js", "() => "+call)
+			fn, err := rt.Eval(ctx, "() => "+call, qngg.WithFilename(name+".js"))
 			if err != nil {
 				b.Fatal(err)
 			}

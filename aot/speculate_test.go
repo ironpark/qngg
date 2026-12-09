@@ -47,12 +47,11 @@ func TestSpeculateGuardedProtoInliningAndNested(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "inline_proto.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "inline_proto.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -105,13 +104,11 @@ func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "inline_static_global.js", script, aot.BaselineConfig{
-		SpeculateThreshold: 8,
-	})
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "inline_static_global.js", SpeculateThreshold: 8})
 	require.NoError(t, err)
 	v.Free()
 	defer func() { require.NoError(t, binding.Close()) }()
@@ -156,12 +153,11 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "invalidation.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "invalidation.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -171,7 +167,7 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		res, err := rt.Eval(ctx, "step.js", code)
+		res, err := rt.Eval(ctx, code, qngg.WithFilename("step.js"))
 		require.NoError(t, err)
 
 		return res
@@ -246,7 +242,7 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 	r.Free()
 
 	// 7. Prototype method deletion -> throws TypeError cleanly.
-	_, err = rt.Eval(ctx, "del.js", `delete Vec.prototype.sum; callSum(new Vec(1, 2));`)
+	_, err = rt.Eval(ctx, `delete Vec.prototype.sum; callSum(new Vec(1, 2));`, qngg.WithFilename("del.js"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a function")
 }
@@ -278,23 +274,21 @@ func TestSpeculateErrorStackParity(t *testing.T) {
 	`
 
 	// Reference interpreter.
-	rtInterp, err := qngg.New(qngg.Config{})
+	rtInterp, err := qngg.New()
 	require.NoError(t, err)
 	defer rtInterp.Close()
 
-	vi, err := rtInterp.Eval(ctx, "stack.js", script)
+	vi, err := rtInterp.Eval(ctx, script, qngg.WithFilename("stack.js"))
 	require.NoError(t, err)
 	want := vi.String()
 	vi.Free()
 
 	// Speculative Baseline AOT.
-	rtAOT, err := qngg.New(qngg.Config{})
+	rtAOT, err := qngg.New()
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, "stack.js", script, aot.BaselineConfig{
-		SpeculateThreshold: 8,
-	})
+	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "stack.js", SpeculateThreshold: 8})
 	require.NoError(t, err)
 	got := va.String()
 	va.Free()
@@ -324,12 +318,11 @@ func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "gc_shape.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "gc_shape.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -354,7 +347,7 @@ func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
 	assert.Positive(t, binding.Stats().InlinedCallSites)
 
 	// ABA stress: dynamically allocate and collect ephemeral prototypes and closures.
-	aba, err := rt.Eval(ctx, "aba.js", `
+	aba, err := rt.Eval(ctx, `
 		let sum = 0;
 		for (let i = 0; i < 40; i++) {
 			const p = { fn() { return i; } };
@@ -363,7 +356,8 @@ func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
 			sum += o.fn();
 		}
 		sum;
-	`)
+	`, qngg.WithFilename("aba.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(780), aba.Int64())
 	aba.Free()
@@ -394,12 +388,11 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 1. DisableSpeculate prevents any Tier 1.5 upgrades.
 	t.Run("DisableSpeculate", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "dis.js", script, aot.BaselineConfig{
-			DisableSpeculate:   true,
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "dis.js", DisableSpeculate: true,
 			SpeculateThreshold: 4,
 		})
 		require.NoError(t, err)
@@ -422,7 +415,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 2. EnableTierUp automatically upgrades hot functions from interpreter -> Tier 1 -> Tier 1.5.
 	t.Run("EnableTierUp", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -433,7 +426,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, tu.Close()) }()
 
-		v, err := rt.Eval(ctx, "tierup_spec.js", script)
+		v, err := rt.Eval(ctx, script, qngg.WithFilename("tierup_spec.js"))
 		require.NoError(t, err)
 		v.Free()
 
@@ -456,13 +449,11 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 3. Snapshot/Restore safety + zero leaked slots on Close.
 	t.Run("SnapshotAndRestore", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "snap.js", script, aot.BaselineConfig{
-			SpeculateThreshold: 4,
-		})
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "snap.js", SpeculateThreshold: 4})
 		require.NoError(t, err)
 		v.Free()
 
@@ -484,7 +475,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 		require.NoError(t, binding.Close())
 
-		rt2, err := qngg.New(qngg.Config{})
+		rt2, err := qngg.New()
 		require.NoError(t, err)
 		defer rt2.Close()
 
@@ -502,13 +493,11 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 
 	// 4. MaxAOTTableSlots cap gracefully declines Tier 1.5 without failing JS execution.
 	t.Run("TableCapGracefulDecline", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 5})
+		rt, err := qngg.New(qngg.WithMaxAOTTableSlots(5))
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "cap.js", script, aot.BaselineConfig{
-			SpeculateThreshold: 4,
-		})
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "cap.js", SpeculateThreshold: 4})
 		require.NoError(t, err)
 		v.Free()
 		defer func() { require.NoError(t, binding.Close()) }()
@@ -555,14 +544,13 @@ func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	// Threshold 32 (> syncSpeculateThresholdCutoff) exercises the async
 	// background coalescing worker and batched multi-function module compilation.
-	v, binding, err := aot.EvalBaseline(ctx, rt, "async_batch.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "async_batch.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)
@@ -572,7 +560,7 @@ func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		res, err := rt.Eval(ctx, "run.js", code)
+		res, err := rt.Eval(ctx, code, qngg.WithFilename("run.js"))
 		require.NoError(t, err)
 
 		return res
@@ -650,26 +638,25 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 	`
 
 	// Reference interpreter for Error.stack parity.
-	rtInterp, err := qngg.New(qngg.Config{})
+	rtInterp, err := qngg.New()
 	require.NoError(t, err)
 
-	vi, err := rtInterp.Eval(ctx, "deopt_batch.js", script)
+	vi, err := rtInterp.Eval(ctx, script, qngg.WithFilename("deopt_batch.js"))
 	require.NoError(t, err)
 	vi.Free()
 
-	wantStackVal, err := rtInterp.Eval(ctx, "boom.js", `throwViaDirect(new Item(10, 1n))`)
+	wantStackVal, err := rtInterp.Eval(ctx, `throwViaDirect(new Item(10, 1n))`, qngg.WithFilename("boom.js"))
 	require.NoError(t, err)
 	wantStack := wantStackVal.String()
 	wantStackVal.Free()
 	rtInterp.Close()
 
 	// Async batched Baseline AOT.
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, "deopt_batch.js", script, aot.BaselineConfig{
-		NonStrict:          true,
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "deopt_batch.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)
@@ -679,7 +666,7 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 	eval := func(code string) *qngg.Value {
 		t.Helper()
 
-		res, err := rt.Eval(ctx, "step.js", code)
+		res, err := rt.Eval(ctx, code, qngg.WithFilename("step.js"))
 		require.NoError(t, err)
 
 		return res
@@ -709,7 +696,7 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 	require.GreaterOrEqual(t, binding.Stats().SpeculatedFunctions, 2)
 
 	// 1. Error.stack parity when exception is thrown inside a batch direct-called callee.
-	r, err := rt.Eval(ctx, "boom.js", `throwViaDirect(new Item(10, 1n))`)
+	r, err := rt.Eval(ctx, `throwViaDirect(new Item(10, 1n))`, qngg.WithFilename("boom.js"))
 	require.NoError(t, err)
 	assert.Equal(t, wantStack, r.String())
 	r.Free()
@@ -763,11 +750,10 @@ func TestSpeculateAsyncBatchCloseAndSnapshotRaceFree(t *testing.T) {
 	// Rapidly enqueue async compilation and immediately Close or Snapshot while
 	// Cranelift compilation may still be in flight. Must be 100% race- and leak-free.
 	for iter := range 6 {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "race.js", script, aot.BaselineConfig{
-			NonStrict:          true,
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "race.js", NonStrict: true,
 			SpeculateThreshold: 32,
 		})
 		require.NoError(t, err)
@@ -814,12 +800,11 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 	`
 
 	t.Run("Baseline", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, "sync_flag.js", script, aot.BaselineConfig{
-			NonStrict:          true,
+		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "sync_flag.js", NonStrict: true,
 			SpeculateThreshold: 32,
 			SyncSpeculate:      true,
 		})
@@ -841,7 +826,7 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 	})
 
 	t.Run("Tiered", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -853,7 +838,7 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, tu.Close()) }()
 
-		v, err := rt.Eval(ctx, "sync_tiered.js", script)
+		v, err := rt.Eval(ctx, script, qngg.WithFilename("sync_tiered.js"))
 		require.NoError(t, err)
 		v.Free()
 

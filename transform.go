@@ -19,10 +19,9 @@ func (r *Runtime) hostTransform(name, nameLen, src, srcLen uint32) (uint64, erro
 		return 0, err
 	}
 
-	// The runtime's own setup code, run by New_QJS before the context is
-	// known, is not transformed.
-	transform := r.config.Transform
-	if transform == nil || r.jsCtx == 0 {
+	// The runtime's own setup code and internal helpers are not transformed.
+	transform := r.config.transform
+	if transform == nil || r.jsCtx == 0 || r.internalEval {
 		return jsUndefined, nil
 	}
 
@@ -86,8 +85,8 @@ func (r *Runtime) hostLoadModule(name, nameLen uint32, isJSON bool) (uint64, err
 			return r.throw(err), nil
 		}
 
-		if r.config.ModuleLoader == nil {
-			if r.config.CWD != "" || r.config.FS != nil {
+		if r.config.moduleLoader == nil {
+			if r.config.cwd != "" || r.config.fs != nil {
 				return jsUndefined, nil
 			}
 
@@ -95,14 +94,14 @@ func (r *Runtime) hostLoadModule(name, nameLen uint32, isJSON bool) (uint64, err
 		}
 	}
 
-	loader := r.config.ModuleLoader
+	loader := r.config.moduleLoader
 	if loader == nil {
 		return jsUndefined, nil
 	}
 
 	src, err := runModuleLoader(ctx, loader, modName)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && (r.config.CWD != "" || r.config.FS != nil) {
+		if errors.Is(err, fs.ErrNotExist) && (r.config.cwd != "" || r.config.fs != nil) {
 			return jsUndefined, nil
 		}
 

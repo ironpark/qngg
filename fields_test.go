@@ -105,7 +105,7 @@ func TestStructFieldsOf(t *testing.T) {
 }
 
 func TestStructFieldsRoundTrip(t *testing.T) {
-	rt := must(New(Config{}))
+	rt := must(New())
 	defer rt.Close()
 
 	in := fieldsOuter{
@@ -124,7 +124,7 @@ func TestStructFieldsRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, fieldsOuter{FieldsInner: in.FieldsInner, Name: "n"}, out)
 
-	obj := must(rt.Eval(context.Background(), "obj.js", `({Shared: "s", inner: "i", Other: "o", name: "n"})`))
+	obj := must(rt.Eval(context.Background(), `({Shared: "s", inner: "i", Other: "o", name: "n"})`, WithFilename("obj.js")))
 	defer obj.Free()
 
 	out, err = obj.As[fieldsOuter]()

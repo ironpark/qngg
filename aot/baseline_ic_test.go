@@ -646,11 +646,11 @@ func TestBaselineShapeChurnABAAndGCStress(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := aot.EvalBaseline(ctx, rt, "shape_churn.js", `
+	v, b, err := aot.EvalBaseline(ctx, rt, `
 		function readTarget(o) { return o.target; }
 		function writeTarget(o, v) { o.target = v; }
 
@@ -676,7 +676,7 @@ func TestBaselineShapeChurnABAAndGCStress(t *testing.T) {
 			}
 			return sum;
 		}
-	`, aot.BaselineConfig{})
+	`, aot.BaselineConfig{Filename: "shape_churn.js"})
 	require.NoError(t, err)
 	v.Free()
 	defer b.Close()

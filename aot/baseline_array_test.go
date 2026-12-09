@@ -15,7 +15,7 @@ func evalBaselineParity(t *testing.T, name, src string, nonStrict bool) {
 
 	ctx := context.Background()
 
-	rtInterp, err := qngg.New(qngg.Config{})
+	rtInterp, err := qngg.New()
 	require.NoError(t, err)
 	defer rtInterp.Close()
 
@@ -30,15 +30,15 @@ func evalBaselineParity(t *testing.T, name, src string, nonStrict bool) {
 		vInterp, errInterp = evalFn.Call(ctx, nil, src)
 		evalFn.Free()
 	} else {
-		vInterp, errInterp = rtInterp.Eval(ctx, name, src)
+		vInterp, errInterp = rtInterp.Eval(ctx, src, qngg.WithFilename(name))
 	}
 	defer vInterp.Free()
 
-	rtAOT, err := qngg.New(qngg.Config{})
+	rtAOT, err := qngg.New()
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	vAOT, b, errAOT := aot.EvalBaseline(ctx, rtAOT, name, src, aot.BaselineConfig{NonStrict: nonStrict})
+	vAOT, b, errAOT := aot.EvalBaseline(ctx, rtAOT, src, aot.BaselineConfig{Filename: name, NonStrict: nonStrict})
 	defer vAOT.Free()
 	defer b.Close()
 
@@ -449,11 +449,11 @@ func TestBaselineArrayRefcountGCStress(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := aot.EvalBaseline(ctx, rt, "gc_arr.js", `
+	v, b, err := aot.EvalBaseline(ctx, rt, `
 		const arr = new Array(256);
 		for (let i = 0; i < 256; i++) arr[i] = i;
 
@@ -471,7 +471,7 @@ func TestBaselineArrayRefcountGCStress(t *testing.T) {
 			}
 			return acc;
 		}
-	`, aot.BaselineConfig{})
+	`, aot.BaselineConfig{Filename: "gc_arr.js"})
 	require.NoError(t, err)
 	v.Free()
 	defer b.Close()

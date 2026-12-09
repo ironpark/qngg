@@ -25,7 +25,7 @@ func TestBindSharedNumericMathAndCalls(t *testing.T) {
 		const origHyp = hyp;
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -42,35 +42,35 @@ func TestBindSharedNumericMathAndCalls(t *testing.T) {
 	assert.Nil(t, binding.inst)
 	assert.Equal(t, []string{"add", "negZero", "isPositive", "hyp", "sum3", "nothing"}, binding.BoundFunctions())
 
-	sameID, err := rt.EvalAs[bool](ctx, "id.js", `add === origAdd && hyp === origHyp`)
+	sameID, err := rt.EvalAs[bool](ctx, `add === origAdd && hyp === origHyp`, qngg.WithFilename("id.js"))
 	require.NoError(t, err)
 	assert.True(t, sameID)
 
-	gotAdd, err := rt.EvalAs[float64](ctx, "add.js", `add(20, 22) + add(1.5, 2.25)`)
+	gotAdd, err := rt.EvalAs[float64](ctx, `add(20, 22) + add(1.5, 2.25)`, qngg.WithFilename("add.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 45.75, gotAdd)
 
-	gotNegZero, err := rt.EvalAs[bool](ctx, "nz.js", `Object.is(negZero(), -0)`)
+	gotNegZero, err := rt.EvalAs[bool](ctx, `Object.is(negZero(), -0)`, qngg.WithFilename("nz.js"))
 	require.NoError(t, err)
 	assert.True(t, gotNegZero)
 
-	gotBool, err := rt.EvalAs[bool](ctx, "bool.js", `isPositive(5) && !isPositive(-1)`)
+	gotBool, err := rt.EvalAs[bool](ctx, `isPositive(5) && !isPositive(-1)`, qngg.WithFilename("bool.js"))
 	require.NoError(t, err)
 	assert.True(t, gotBool)
 
-	gotHyp, err := rt.EvalAs[float64](ctx, "hyp.js", `hyp(3, 4)`)
+	gotHyp, err := rt.EvalAs[float64](ctx, `hyp(3, 4)`, qngg.WithFilename("hyp.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 5.0, gotHyp)
 
-	gotSum3, err := rt.EvalAs[float64](ctx, "sum3.js", `sum3(10, 20, 30)`)
+	gotSum3, err := rt.EvalAs[float64](ctx, `sum3(10, 20, 30)`, qngg.WithFilename("sum3.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 80.0, gotSum3)
 
-	gotUndef, err := rt.EvalAs[bool](ctx, "undef.js", `nothing(7) === undefined`)
+	gotUndef, err := rt.EvalAs[bool](ctx, `nothing(7) === undefined`, qngg.WithFilename("undef.js"))
 	require.NoError(t, err)
 	assert.True(t, gotUndef)
 
-	gotNaN, err := rt.EvalAs[bool](ctx, "nan.js", `Number.isNaN(add(NaN, 1))`)
+	gotNaN, err := rt.EvalAs[bool](ctx, `Number.isNaN(add(NaN, 1))`, qngg.WithFilename("nan.js"))
 	require.NoError(t, err)
 	assert.True(t, gotNaN)
 
@@ -96,7 +96,7 @@ func TestBindSharedZeroCopyFloat64Array(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -110,7 +110,7 @@ func TestBindSharedZeroCopyFloat64Array(t *testing.T) {
 
 	assert.Nil(t, binding.inst, "expected both dot and saxpy on pure shared-memory path")
 
-	got, err := rt.EvalAs[string](ctx, "run.js", `
+	got, err := rt.EvalAs[string](ctx, `
 		const a = new Float64Array([1, 2, 3, 4]);
 		const b = new Float64Array([10, 20, 30, 40]);
 		const d1 = dot(a, b);
@@ -127,7 +127,8 @@ func TestBindSharedZeroCopyFloat64Array(t *testing.T) {
 		const dEmpty = dot(empty, empty);
 
 		JSON.stringify([d1, Array.from(b), Array.from(backing), dEmpty]);
-	`)
+	`, qngg.WithFilename("run.js"),
+	)
 	require.NoError(t, err)
 	// sub2[0] = 10*2 + 3 = 23 (modifies backing[2], which is also sub1[1]!)
 	// sub2[1] = 10*23 + 4 = 234 (modifies backing[3], which is sub1[2]!)
@@ -156,7 +157,7 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{MaxStackSize: 8 << 20})
+	rt, err := qngg.New(qngg.WithMaxStackSize(8 << 20))
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -171,7 +172,7 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 	assert.Nil(t, binding.inst)
 
 	// 1. Wrong arg types, missing args, constructor call, non-Float64Array -> GuardDeclines.
-	gotStr, err := rt.EvalAs[string](ctx, "declines.js", `
+	gotStr, err := rt.EvalAs[string](ctx, `
 		const r1 = add("hi", "!");
 		const r2 = add(5); // NaN (missing arg)
 		const r3 = typeof (new add(1, 2)); // constructor call -> object
@@ -191,7 +192,8 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 		const r7 = first(dview);
 
 		JSON.stringify([r1, Number.isNaN(r2), r3, r4, r5, r6, r7 === undefined]);
-	`)
+	`, qngg.WithFilename("declines.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, `["hi!",true,"object",99,7,123,true]`, gotStr)
 
@@ -201,7 +203,7 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 	assert.Equal(t, uint64(0), st.DeoptBailouts)
 
 	// 2. OOB Float64Array read -> DeoptBailout -> QuickJS returns undefined.
-	oobUndef, err := rt.EvalAs[bool](ctx, "oob.js", `first(new Float64Array(0)) === undefined`)
+	oobUndef, err := rt.EvalAs[bool](ctx, `first(new Float64Array(0)) === undefined`, qngg.WithFilename("oob.js"))
 	require.NoError(t, err)
 	assert.True(t, oobUndef)
 
@@ -212,7 +214,7 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 
 	// 3. Recursion deeper than sharedMaxRecDepth (2048) -> DeoptBailout -> QuickJS completes
 	// (and once QuickJS unwinds below 2048, the remaining subcall completes natively).
-	recRes, err := rt.EvalAs[int64](ctx, "rec.js", `sumRec(2500)`)
+	recRes, err := rt.EvalAs[int64](ctx, `sumRec(2500)`, qngg.WithFilename("rec.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(2500), recRes)
 
@@ -220,11 +222,12 @@ func TestBindSharedGuardDeclinesAndDeopts(t *testing.T) {
 	assert.Greater(t, stAfterRec.DeoptBailouts, stAfterOOB.DeoptBailouts)
 
 	// 4. Normal native calls after declines/deopts still succeed.
-	okRes, err := rt.EvalAs[float64](ctx, "ok.js", `
+	okRes, err := rt.EvalAs[float64](ctx, `
 		const buf = new Float64Array(2);
 		setFirst(buf, 42.5);
 		first(buf) + sumRec(10);
-	`)
+	`, qngg.WithFilename("ok.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, 52.5, okRes)
 
@@ -252,7 +255,7 @@ func TestBindSharedHybridAndUntrusted(t *testing.T) {
 	`
 
 	t.Run("hybrid_trusted", func(t *testing.T) {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -270,12 +273,13 @@ func TestBindSharedHybridAndUntrusted(t *testing.T) {
 		assert.NotNil(t, binding.inst)
 		assert.Equal(t, []string{"add", "hyp", "allocSum"}, binding.BoundFunctions())
 
-		ident, err := rt.EvalAs[bool](ctx, "ident.js",
-			`add === origAdd && hyp === origHyp && allocSum !== origAlloc`)
+		ident, err := rt.EvalAs[bool](ctx,
+			`add === origAdd && hyp === origHyp && allocSum !== origAlloc`, qngg.WithFilename("ident.js"),
+		)
 		require.NoError(t, err)
 		assert.True(t, ident)
 
-		got, err := rt.EvalAs[float64](ctx, "run.js", `add(2, 3) + hyp(3, 4) + allocSum(10)`)
+		got, err := rt.EvalAs[float64](ctx, `add(2, 3) + hyp(3, 4) + allocSum(10)`, qngg.WithFilename("run.js"))
 		require.NoError(t, err)
 		assert.Equal(t, 31.0, got)
 
@@ -295,7 +299,7 @@ func TestBindSharedHybridAndUntrusted(t *testing.T) {
 			const origHyp = hyp;
 		`
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -310,21 +314,23 @@ func TestBindSharedHybridAndUntrusted(t *testing.T) {
 		// pureAdd has zero mutable deps and isn't called by any isolated wrapper -> shared-memory!
 		// helper IS called by caller (isolated wrapper) -> kept in isolated plan so
 		// mutating globalThis.helper invalidates caller's wrapper guard cleanly!
-		ident, err := rt.EvalAs[bool](ctx, "ident.js",
-			`pureAdd === origPureAdd && helper !== origHelper && hyp !== origHyp`)
+		ident, err := rt.EvalAs[bool](ctx,
+			`pureAdd === origPureAdd && helper !== origHelper && hyp !== origHyp`, qngg.WithFilename("ident.js"),
+		)
 		require.NoError(t, err)
 		assert.True(t, ident)
 
-		gotBefore, err := rt.EvalAs[float64](ctx, "before.js", `pureAdd(1, 2) + caller(5) + hyp(3, 4)`)
+		gotBefore, err := rt.EvalAs[float64](ctx, `pureAdd(1, 2) + caller(5) + hyp(3, 4)`, qngg.WithFilename("before.js"))
 		require.NoError(t, err)
 		assert.Equal(t, 19.0, gotBefore)
 
 		// Mutate helper and Math.sqrt: untrusted guards must observe both mutations!
-		gotAfter, err := rt.EvalAs[float64](ctx, "after.js", `
+		gotAfter, err := rt.EvalAs[float64](ctx, `
 			helper = (x) => 100;
 			Math.sqrt = () => 999;
 			pureAdd(1, 2) + caller(5) + hyp(3, 4);
-		`)
+		`, qngg.WithFilename("after.js"),
+		)
 		require.NoError(t, err)
 		assert.Equal(t, 3.0+101.0+999.0, gotAfter)
 
@@ -344,7 +350,7 @@ func TestBindSharedTableCapFallback(t *testing.T) {
 		const o2 = f2;
 	`
 
-	rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 1})
+	rt, err := qngg.New(qngg.WithMaxAOTTableSlots(1))
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -357,11 +363,11 @@ func TestBindSharedTableCapFallback(t *testing.T) {
 	defer binding.Close()
 
 	// f1 takes the 1 available shared-memory slot; f2 falls back to isolated wrapper.
-	ident, err := rt.EvalAs[bool](ctx, "ident.js", `f1 === o1 && f2 !== o2`)
+	ident, err := rt.EvalAs[bool](ctx, `f1 === o1 && f2 !== o2`, qngg.WithFilename("ident.js"))
 	require.NoError(t, err)
 	assert.True(t, ident)
 
-	got, err := rt.EvalAs[float64](ctx, "run.js", `f1(10) + f2(20)`)
+	got, err := rt.EvalAs[float64](ctx, `f1(10) + f2(20)`, qngg.WithFilename("run.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 33.0, got)
 	assert.Equal(t, uint64(2), binding.Stats().NativeCalls)
@@ -372,7 +378,7 @@ func TestBindSharedSnapshotRestoreAndClose(t *testing.T) {
 
 	const src = `function add(a, b) { return a + b; }`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -383,7 +389,7 @@ func TestBindSharedSnapshotRestoreAndClose(t *testing.T) {
 	require.NoError(t, err)
 	defer mod.Close()
 
-	got, err := rt.EvalAs[float64](ctx, "call1.js", `add(4, 5)`)
+	got, err := rt.EvalAs[float64](ctx, `add(4, 5)`, qngg.WithFilename("call1.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 9.0, got)
 	assert.Equal(t, uint64(1), binding.Stats().NativeCalls)
@@ -404,7 +410,7 @@ func TestBindSharedSnapshotRestoreAndClose(t *testing.T) {
 	binding2, err := mod.Bind(rt, BindConfig{TrustedBindings: true, SharedMemory: true})
 	require.NoError(t, err)
 
-	got2, err := rt.EvalAs[float64](ctx, "call2.js", `add(10, 20)`)
+	got2, err := rt.EvalAs[float64](ctx, `add(10, 20)`, qngg.WithFilename("call2.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 30.0, got2)
 
@@ -421,7 +427,7 @@ func TestBindSharedSnapshotRestoreAndClose(t *testing.T) {
 	assert.Equal(t, 0, active)
 
 	// Calls after Close run interpreted and do not increment stats.
-	got3, err := rt.EvalAs[float64](ctx, "call3.js", `add(1, 2)`)
+	got3, err := rt.EvalAs[float64](ctx, `add(1, 2)`, qngg.WithFilename("call3.js"))
 	require.NoError(t, err)
 	assert.Equal(t, 3.0, got3)
 	assert.Equal(t, uint64(1), binding2.Stats().NativeCalls)
@@ -443,7 +449,12 @@ func TestBindSharedInterruption(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
-			rt, err := qngg.New(qngg.Config{StrictInterruption: strict})
+			mode := qngg.InterruptDefault
+			if strict {
+				mode = qngg.InterruptStrict
+			}
+
+			rt, err := qngg.New(qngg.WithInterruption(mode))
 			require.NoError(t, err)
 			defer rt.Close()
 
@@ -469,7 +480,7 @@ func TestBindSharedInterruption(t *testing.T) {
 				timer = time.AfterFunc(25*time.Millisecond, cancel)
 			}))
 
-			_, err = rt.Eval(ctx, "inf.js", `armCancel(); spin(1e15);`)
+			_, err = rt.Eval(ctx, `armCancel(); spin(1e15);`, qngg.WithFilename("inf.js"))
 			require.ErrorIs(t, err, qngg.ErrInterrupted)
 
 			// Interrupted call must not be counted as NativeCalls/Declines/Deopts.

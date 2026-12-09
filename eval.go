@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"sync"
 )
 
 // QuickJS eval flags.
@@ -16,71 +17,195 @@ const (
 	jsEvalFlagCompileOnly = 1 << 5
 	jsEvalFlagAsync       = 1 << 7
 
-	bytecodeName = "<bytecode>"
+	defaultEvalName   = "<eval>"
+	defaultModuleName = "<module>"
+	bytecodeName      = "<bytecode>"
 )
 
 // EvalOption configures how code is evaluated or compiled.
 type EvalOption func(*evalConfig)
 
 type evalConfig struct {
-	flags uint64
+	flags    uint64
+	filename string
 }
 
-// AsModule evaluates the code as an ES module rather than a script. Eval
-// then returns the module's default export, or undefined.
-func AsModule() EvalOption {
+// WithFilename sets the source filename used for stack traces, source
+// transforms, and relative ES module imports. When omitted, scripts default to
+// "<eval>" and modules default to "<module>".
+func WithFilename(name string) EvalOption {
+	return func(c *evalConfig) { c.filename = name }
+}
+
+// WithModule evaluates or compiles the code as an ES module rather than a
+// script. Eval then returns the module's default export, or undefined.
+func WithModule() EvalOption {
 	return func(c *evalConfig) { c.flags |= jsEvalTypeModule }
 }
 
-// TopLevelAwait allows `await` at the top level of a script. Modules
+// WithTopLevelAwait allows `await` at the top level of a script. Modules
 // always allow it.
-func TopLevelAwait() EvalOption {
+func WithTopLevelAwait() EvalOption {
 	return func(c *evalConfig) { c.flags |= jsEvalFlagAsync }
+}
+
+// WithNonStrict evaluates or compiles a global script in classic non-strict
+// ("sloppy") mode instead of strict mode. Ignored when WithModule is set, since
+// ES modules are always strict.
+func WithNonStrict() EvalOption {
+	return func(c *evalConfig) { c.flags &^= jsEvalFlagStrict }
 }
 
 func newEvalConfig(opts []EvalOption) evalConfig {
 	c := evalConfig{flags: jsEvalTypeGlobal | jsEvalFlagStrict}
+
 	for _, opt := range opts {
-		opt(&c)
+		if opt != nil {
+			opt(&c)
+		}
+	}
+
+	if c.flags&jsEvalTypeModule != 0 {
+		c.flags |= jsEvalFlagStrict
 	}
 
 	return c
 }
 
+func (c evalConfig) resolvedName() string {
+	if c.filename != "" {
+		return c.filename
+	}
+
+	if c.flags&jsEvalTypeModule != 0 {
+		return defaultModuleName
+	}
+
+	return defaultEvalName
+}
+
+// Program is precompiled QuickJS bytecode produced by Compile, Runtime.Compile,
+// Runtime.CompileFile, or ProgramFromBytes. A Program is immutable and safe to
+// run concurrently across multiple Runtimes or Pools via Runtime.Run,
+// Runtime.RunAs, or Runtime.LoadModuleProgram.
+type Program struct {
+	bytecode []byte
+	name     string
+	module   bool
+}
+
+// ProgramFromBytes wraps previously serialized QuickJS bytecode (from
+// Program.Bytes) into a Program.
+func ProgramFromBytes(bytecode []byte) (*Program, error) {
+	if len(bytecode) == 0 {
+		return nil, errors.New("bytecode is empty")
+	}
+
+	return &Program{
+		bytecode: bytes.Clone(bytecode),
+		name:     bytecodeName,
+	}, nil
+}
+
+// Bytes returns a copy of the serialized QuickJS bytecode suitable for caching
+// on disk or passing to ProgramFromBytes.
+func (p *Program) Bytes() []byte {
+	if p == nil {
+		return nil
+	}
+
+	return bytes.Clone(p.bytecode)
+}
+
+// Name returns the filename the Program was compiled with, or "<bytecode>" if
+// created via ProgramFromBytes.
+func (p *Program) Name() string {
+	if p == nil {
+		return ""
+	}
+
+	return p.name
+}
+
+// IsModule reports whether the Program was compiled with WithModule.
+func (p *Program) IsModule() bool {
+	if p == nil {
+		return false
+	}
+
+	return p.module
+}
+
+var (
+	compilerMu sync.Mutex
+	compilerRT *Runtime
+)
+
+// Compile compiles JavaScript source into a reusable *Program without creating
+// a Runtime. The returned Program is immutable and safe to execute on any
+// Runtime or Pool via Runtime.Run, Runtime.RunAs, or Runtime.LoadModuleProgram.
+// Compile is safe for concurrent use.
+func Compile(src string, opts ...EvalOption) (*Program, error) {
+	compilerMu.Lock()
+	defer compilerMu.Unlock()
+
+	if compilerRT == nil {
+		rt, err := New(WithInterruption(InterruptDisabled))
+		if err != nil {
+			return nil, err
+		}
+
+		// Disable leak tracking on the shared internal compiler runtime so
+		// QNGG_LEAKCHECK never reports internal compiler state.
+		rt.leaks = nil
+		compilerRT = rt
+	}
+
+	return compilerRT.Compile(src, opts...)
+}
+
 // evalInput is the code to evaluate: source, bytecode, or neither to load
-// the file `name` from CWD.
+// the file `name` from CWD/FS.
 type evalInput struct {
 	name     string
 	source   *string
 	bytecode []byte
 }
 
-// Eval runs src, a script (or module with AsModule) named `name` for stack
-// traces and relative imports, and returns its completion value. Promises
-// are awaited, and pending jobs, timers and async Go calls (see Async and
-// NewPromise) run before Eval returns. A JavaScript exception is returned
-// as an *Error.
+// Eval runs src, a script (or module with WithModule), and returns its
+// completion value. Promises are awaited, and pending jobs, timers and async
+// Go calls (see Async and NewPromise) run before Eval returns. A JavaScript
+// exception is returned as an *Error.
+//
+// Pass WithFilename to set the source filename for stack traces and relative
+// imports; otherwise scripts default to "<eval>" and modules to "<module>".
 //
 // Cancelling ctx, or reaching its deadline, interrupts the code, after which
 // the runtime fails every call with ErrInterrupted until it is closed, or
 // reset with Runtime.Restore.
-func (r *Runtime) Eval(ctx context.Context, name, src string, opts ...EvalOption) (*Value, error) {
-	return r.eval(ctx, evalInput{name: name, source: &src}, newEvalConfig(opts))
+func (r *Runtime) Eval(ctx context.Context, src string, opts ...EvalOption) (*Value, error) {
+	cfg := newEvalConfig(opts)
+
+	return r.eval(ctx, evalInput{name: cfg.resolvedName(), source: &src}, cfg)
 }
 
-// EvalModuleNamespace evaluates src as an ES module named `name`, awaiting
-// top-level await and pending jobs, and returns its module namespace object
-// containing all named exports and any default export.
-func (r *Runtime) EvalModuleNamespace(ctx context.Context, name, src string) (*Value, error) {
-	return r.evalModuleNS(ctx, evalInput{name: name, source: &src}, false)
+// EvalModuleNamespace evaluates src as an ES module, awaiting top-level await
+// and pending jobs, and returns its module namespace object containing all
+// named exports and any default export.
+func (r *Runtime) EvalModuleNamespace(ctx context.Context, src string, opts ...EvalOption) (*Value, error) {
+	cfg := newEvalConfig(append([]EvalOption{WithModule()}, opts...))
+
+	return r.evalModuleNS(ctx, evalInput{name: cfg.resolvedName(), source: &src}, false)
 }
 
-// EvalModuleNamespaceSync evaluates src as a synchronous ES module named
-// `name` and returns its module namespace object. If the module or any of its
-// dependencies uses top-level await, it fails immediately with a TypeError
-// instead of awaiting the promise.
-func (r *Runtime) EvalModuleNamespaceSync(ctx context.Context, name, src string) (*Value, error) {
-	return r.evalModuleNS(ctx, evalInput{name: name, source: &src}, true)
+// EvalModuleNamespaceSync evaluates src as a synchronous ES module and returns
+// its module namespace object. If the module or any of its dependencies uses
+// top-level await, it fails immediately with a TypeError instead of awaiting
+// the promise.
+func (r *Runtime) EvalModuleNamespaceSync(ctx context.Context, src string, opts ...EvalOption) (*Value, error) {
+	cfg := newEvalConfig(append([]EvalOption{WithModule()}, opts...))
+
+	return r.evalModuleNS(ctx, evalInput{name: cfg.resolvedName(), source: &src}, true)
 }
 
 func (r *Runtime) evalModuleNS(ctx context.Context, in evalInput, syncOnly bool) (result *Value, err error) {
@@ -95,8 +220,8 @@ func (r *Runtime) evalModuleNS(ctx context.Context, in evalInput, syncOnly bool)
 
 // EvalAs evaluates src like Eval, converts the result to T, and frees the
 // intermediate JavaScript value.
-func (r *Runtime) EvalAs[T any](ctx context.Context, name, src string, opts ...EvalOption) (T, error) {
-	v, err := r.Eval(ctx, name, src, opts...)
+func (r *Runtime) EvalAs[T any](ctx context.Context, src string, opts ...EvalOption) (T, error) {
+	v, err := r.Eval(ctx, src, opts...)
 	if err != nil {
 		var zero T
 
@@ -107,35 +232,92 @@ func (r *Runtime) EvalAs[T any](ctx context.Context, name, src string, opts ...E
 	return v.As[T]()
 }
 
-// EvalFile is like Eval for the file at path, in Config.FS or relative to
-// Config.CWD. Path separators are converted to "/", the separator module names use.
+// EvalFile is like Eval for the file at path, in WithFS or relative to
+// WithDir. Path separators are converted to "/", the separator module names use.
 func (r *Runtime) EvalFile(ctx context.Context, path string, opts ...EvalOption) (*Value, error) {
 	return r.eval(ctx, evalInput{name: filepath.ToSlash(path)}, newEvalConfig(opts))
 }
 
-// EvalBytecode is like Eval for bytecode from Compile. The bytecode records
-// whether it is a module (AsModule) or a script with top-level await
-// (TopLevelAwait), so those options are not needed: it is evaluated the way
-// it was compiled, whatever they say.
-func (r *Runtime) EvalBytecode(ctx context.Context, bytecode []byte, opts ...EvalOption) (*Value, error) {
-	if len(bytecode) == 0 {
-		return nil, errors.New("bytecode is empty")
+// EvalFileAs evaluates the file at path like EvalFile, converts the result to
+// T, and frees the intermediate JavaScript value.
+func (r *Runtime) EvalFileAs[T any](ctx context.Context, path string, opts ...EvalOption) (T, error) {
+	v, err := r.EvalFile(ctx, path, opts...)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer v.Free()
+
+	return v.As[T]()
+}
+
+// Run evaluates a precompiled Program produced by Compile, Runtime.Compile,
+// Runtime.CompileFile, or ProgramFromBytes. The bytecode records whether it is
+// a module (WithModule) or a script with top-level await (WithTopLevelAwait),
+// so it runs the way it was compiled.
+func (r *Runtime) Run(ctx context.Context, prog *Program, opts ...EvalOption) (*Value, error) {
+	if prog == nil || len(prog.bytecode) == 0 {
+		return nil, errors.New("program is empty")
 	}
 
-	return r.eval(ctx, evalInput{name: bytecodeName, bytecode: bytecode}, newEvalConfig(opts))
+	name := prog.name
+	if name == "" {
+		name = bytecodeName
+	}
+
+	return r.eval(ctx, evalInput{name: name, bytecode: prog.bytecode}, newEvalConfig(opts))
 }
 
-// Compile compiles src, like Eval would, into bytecode for EvalBytecode or
-// LoadModuleBytecode, without running it. Since no JavaScript runs, it takes
-// no context and cannot be interrupted.
-func (r *Runtime) Compile(name, src string, opts ...EvalOption) ([]byte, error) {
-	return r.compile(evalInput{name: name, source: &src}, newEvalConfig(opts))
+// RunAs evaluates prog like Run, converts the result to T, and frees the
+// intermediate JavaScript value.
+func (r *Runtime) RunAs[T any](ctx context.Context, prog *Program, opts ...EvalOption) (T, error) {
+	v, err := r.Run(ctx, prog, opts...)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+	defer v.Free()
+
+	return v.As[T]()
 }
 
-// CompileFile is like Compile for the file at path, in Config.FS or relative
-// to Config.CWD.
-func (r *Runtime) CompileFile(path string, opts ...EvalOption) ([]byte, error) {
-	return r.compile(evalInput{name: filepath.ToSlash(path)}, newEvalConfig(opts))
+// Compile compiles src using this runtime's transform (if configured) into a
+// *Program for Run or LoadModuleProgram, without executing it. Since no
+// JavaScript runs, it takes no context and cannot be interrupted.
+func (r *Runtime) Compile(src string, opts ...EvalOption) (*Program, error) {
+	cfg := newEvalConfig(opts)
+	name := cfg.resolvedName()
+
+	bc, err := r.compile(evalInput{name: name, source: &src}, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Program{
+		bytecode: bc,
+		name:     name,
+		module:   cfg.flags&jsEvalTypeModule != 0,
+	}, nil
+}
+
+// CompileFile is like Compile for the file at path, in WithFS or relative to
+// WithDir.
+func (r *Runtime) CompileFile(path string, opts ...EvalOption) (*Program, error) {
+	cfg := newEvalConfig(opts)
+	name := filepath.ToSlash(path)
+
+	bc, err := r.compile(evalInput{name: name}, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Program{
+		bytecode: bc,
+		name:     name,
+		module:   cfg.flags&jsEvalTypeModule != 0,
+	}, nil
 }
 
 // LoadModule compiles the module src and registers it as `name`, so that
@@ -144,20 +326,25 @@ func (r *Runtime) LoadModule(ctx context.Context, name, src string) error {
 	return r.load(ctx, evalInput{name: name, source: &src})
 }
 
-// LoadModuleFile is like LoadModule for the file at path, in Config.FS or
-// relative to Config.CWD, registered under that path.
+// LoadModuleFile is like LoadModule for the file at path, in WithFS or
+// relative to WithDir, registered under that path.
 func (r *Runtime) LoadModuleFile(ctx context.Context, path string) error {
 	return r.load(ctx, evalInput{name: filepath.ToSlash(path)})
 }
 
-// LoadModuleBytecode is like LoadModule for module bytecode from Compile
-// with AsModule. The module keeps the name it was compiled with.
-func (r *Runtime) LoadModuleBytecode(ctx context.Context, bytecode []byte) error {
-	if len(bytecode) == 0 {
-		return errors.New("bytecode is empty")
+// LoadModuleProgram is like LoadModule for a module Program compiled with
+// WithModule. The module keeps the name it was compiled with.
+func (r *Runtime) LoadModuleProgram(ctx context.Context, prog *Program) error {
+	if prog == nil || len(prog.bytecode) == 0 {
+		return errors.New("program is empty")
 	}
 
-	return r.load(ctx, evalInput{name: bytecodeName, bytecode: bytecode})
+	name := prog.name
+	if name == "" {
+		name = bytecodeName
+	}
+
+	return r.load(ctx, evalInput{name: name, bytecode: prog.bytecode})
 }
 
 func (r *Runtime) eval(ctx context.Context, in evalInput, config evalConfig) (result *Value, err error) {

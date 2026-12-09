@@ -15,7 +15,7 @@ import (
 // eval evaluates code and frees the result when the test ends.
 func eval(t *testing.T, rt *Runtime, code string) *Value {
 	t.Helper()
-	v, err := rt.Eval(context.Background(), "test.js", code)
+	v, err := rt.Eval(context.Background(), code, WithFilename("test.js"))
 	require.NoError(t, err)
 	t.Cleanup(v.Free)
 	return v

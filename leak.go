@@ -31,8 +31,8 @@ type leakTracker struct {
 	live map[*Value][]uintptr // value -> program counters where it was created
 }
 
-func newLeakTracker(config Config) *leakTracker {
-	if !config.LeakCheck {
+func newLeakTracker(config runtimeConfig) *leakTracker {
+	if !config.leakCheck {
 		if env := os.Getenv(LeakCheckEnv); env == "" || env == "0" {
 			return nil
 		}

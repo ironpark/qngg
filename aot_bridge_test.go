@@ -14,7 +14,7 @@ import (
 func TestAOTBridgeABIOffsets(t *testing.T) {
 	t.Parallel()
 
-	rt1, err := qngg.New(qngg.Config{})
+	rt1, err := qngg.New()
 	require.NoError(t, err)
 	defer rt1.Close()
 
@@ -84,7 +84,7 @@ func TestAOTBridgeABIOffsets(t *testing.T) {
 	assert.Equal(t, abi1.Hash, abi1Again.Hash)
 
 	// Independent runtime produces the exact same deterministic ABI hash.
-	rt2, err := qngg.New(qngg.Config{})
+	rt2, err := qngg.New()
 	require.NoError(t, err)
 	defer rt2.Close()
 
@@ -102,16 +102,17 @@ func TestAOTBridgeCallIndirectPoC(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
 	// Sentinel +1_000_000 in the JS body proves call_indirect ran the compiled
 	// Wasm function rather than the QuickJS interpreter.
-	v, err := rt.Eval(ctx, "poc.js", `
+	v, err := rt.Eval(ctx, `
 		function add(a, b) { return a + b + 1000000; }
 		function nop() { return 999; }
-	`)
+	`, qngg.WithFilename("poc.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -156,49 +157,50 @@ func TestAOTBridgeCallIndirectPoC(t *testing.T) {
 	assert.Equal(t, 2, active)
 
 	// Inline int32 fast path (positive, negative, zero).
-	got, err := rt.EvalAs[int64](ctx, "fast.js", `add(20, 22)`)
+	got, err := rt.EvalAs[int64](ctx, `add(20, 22)`, qngg.WithFilename("fast.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), got)
 
-	gotNeg, err := rt.EvalAs[int64](ctx, "neg.js", `add(-100, 37)`)
+	gotNeg, err := rt.EvalAs[int64](ctx, `add(-100, 37)`, qngg.WithFilename("neg.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(-63), gotNeg)
 
 	// Int32 overflow falls back to imported qjs.qjs_rt_add slow path.
-	gotOverflow, err := rt.EvalAs[float64](ctx, "overflow.js", `add(2147483647, 1)`)
+	gotOverflow, err := rt.EvalAs[float64](ctx, `add(2147483647, 1)`, qngg.WithFilename("overflow.js"))
 	require.NoError(t, err)
 	assert.Equal(t, float64(2147483648), gotOverflow)
 
 	// String concatenation exercises refcounted borrowed args + qjs_rt_dup_value + qjs_rt_add.
-	gotStr, err := rt.EvalAs[string](ctx, "str.js", `add("hello, ", "aot")`)
+	gotStr, err := rt.EvalAs[string](ctx, `add("hello, ", "aot")`, qngg.WithFilename("str.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "hello, aot", gotStr)
 
 	// Missing argument (argc < 2) exercises JS_UNDEFINED slow path.
-	gotMissing, err := rt.EvalAs[string](ctx, "missing.js", `add("x")`)
+	gotMissing, err := rt.EvalAs[string](ctx, `add("x")`, qngg.WithFilename("missing.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "xundefined", gotMissing)
 
 	// 1,000,000 calls from JS through JS_CallInternal -> call_indirect.
-	sum, err := rt.EvalAs[int64](ctx, "million.js", `
+	sum, err := rt.EvalAs[int64](ctx, `
 		let s = 0;
 		for (let i = 0; i < 1000000; i++) {
 			s = add(s, 1);
 		}
 		s;
-	`)
+	`, qngg.WithFilename("million.js"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1_000_000), sum)
 
 	// Nop function returns 0 instead of JS sentinel 999.
-	nopRes, err := rt.EvalAs[int64](ctx, "nop.js", `nop()`)
+	nopRes, err := rt.EvalAs[int64](ctx, `nop()`, qngg.WithFilename("nop.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), nopRes)
 
 	// Forced GC after refcounted slow-path calls stays healthy.
 	rt.GC()
 
-	gotAfterGC, err := rt.EvalAs[string](ctx, "after_gc.js", `add("gc", "-ok")`)
+	gotAfterGC, err := rt.EvalAs[string](ctx, `add("gc", "-ok")`, qngg.WithFilename("after_gc.js"))
 	require.NoError(t, err)
 	assert.Equal(t, "gc-ok", gotAfterGC)
 
@@ -214,7 +216,7 @@ func TestAOTBridgeCallIndirectPoC(t *testing.T) {
 	assert.Equal(t, 0, active)
 	assert.Equal(t, 0, host.Table().Allocated())
 
-	gotInterp, err := rt.EvalAs[int64](ctx, "interp.js", `add(20, 22)`)
+	gotInterp, err := rt.EvalAs[int64](ctx, `add(20, 22)`, qngg.WithFilename("interp.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1_000_042), gotInterp)
 
@@ -223,7 +225,7 @@ func TestAOTBridgeCallIndirectPoC(t *testing.T) {
 	defer numVal.Free()
 	assert.ErrorIs(t, host.Binder().BindValue(numVal, base, 0), aotbridge.ErrInvalidTarget)
 
-	mathSin, err := rt.Eval(ctx, "native.js", `Math.sin`)
+	mathSin, err := rt.Eval(ctx, `Math.sin`, qngg.WithFilename("native.js"))
 	require.NoError(t, err)
 	defer mathSin.Free()
 	assert.ErrorIs(t, host.Binder().BindValue(mathSin, base, 0), aotbridge.ErrInvalidTarget)
@@ -234,16 +236,17 @@ func TestAOTBridgeBytecodeTreeAndMemory(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, err := rt.Eval(ctx, "tree.js", `
+	v, err := rt.Eval(ctx, `
 		function outer(x) {
 			function inner(a, b) { return a + b + 500; }
 			return inner(x, 10);
 		}
-	`)
+	`, qngg.WithFilename("tree.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -307,7 +310,7 @@ func TestAOTBridgeBytecodeTreeAndMemory(t *testing.T) {
 	require.NoError(t, host.Binder().BindBytecodePtr(innerBC, slots[0], 1))
 
 	// Calling outer(32) invokes nested inner(32, 10) via AOT slot -> 42 (not 542).
-	got, err := rt.EvalAs[int64](ctx, "call_outer.js", `outer(32)`)
+	got, err := rt.EvalAs[int64](ctx, `outer(32)`, qngg.WithFilename("call_outer.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), got)
 
@@ -315,7 +318,7 @@ func TestAOTBridgeBytecodeTreeAndMemory(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, unbound)
 
-	gotInterp, err := rt.EvalAs[int64](ctx, "call_outer_interp.js", `outer(32)`)
+	gotInterp, err := rt.EvalAs[int64](ctx, `outer(32)`, qngg.WithFilename("call_outer_interp.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(542), gotInterp)
 }
@@ -328,7 +331,7 @@ func TestAOTBridgeLoader(t *testing.T) {
 	t.Run("SloppyScriptAndPreEvalBind", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -410,7 +413,7 @@ func TestAOTBridgeLoader(t *testing.T) {
 	t.Run("ModuleAndFreeWithoutEval", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
@@ -442,15 +445,16 @@ func TestAOTBridgeLoader(t *testing.T) {
 	t.Run("UnbindSlotsSelectiveAndGCRootSafe", func(t *testing.T) {
 		t.Parallel()
 
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, err := rt.Eval(ctx, "fns.js", `
+		v, err := rt.Eval(ctx, `
 			function f1(a, b) { return a + b + 100; }
 			function f2(a, b) { return a + b + 200; }
 			var ephemeral = function(a, b) { return a + b + 300; };
-		`)
+		`, qngg.WithFilename("fns.js"),
+		)
 		require.NoError(t, err)
 		v.Free()
 
@@ -479,7 +483,7 @@ func TestAOTBridgeLoader(t *testing.T) {
 		}
 
 		// Drop ephemeral and collect it before UnbindSlots runs.
-		dropV, err := rt.Eval(ctx, "drop.js", `ephemeral = null;`)
+		dropV, err := rt.Eval(ctx, `ephemeral = null;`, qngg.WithFilename("drop.js"))
 		require.NoError(t, err)
 		dropV.Free()
 		rt.GC()
@@ -489,11 +493,11 @@ func TestAOTBridgeLoader(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, unbound, "only live f1 should be unbound; collected ephemeral skipped safely")
 
-		got1, err := rt.EvalAs[int64](ctx, "check1.js", `f1(1, 2)`)
+		got1, err := rt.EvalAs[int64](ctx, `f1(1, 2)`, qngg.WithFilename("check1.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(103), got1)
 
-		got2, err := rt.EvalAs[int64](ctx, "check2.js", `f2(1, 2)`)
+		got2, err := rt.EvalAs[int64](ctx, `f2(1, 2)`, qngg.WithFilename("check2.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(3), got2, "f2 must remain AOT-bound")
 	})
@@ -502,10 +506,10 @@ func TestAOTBridgeLoader(t *testing.T) {
 func TestAOTBridgeTableCap(t *testing.T) {
 	t.Parallel()
 
-	_, err := qngg.New(qngg.Config{MaxAOTTableSlots: -1})
+	_, err := qngg.New(qngg.WithMaxAOTTableSlots(-1))
 	require.Error(t, err)
 
-	rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 3})
+	rt, err := qngg.New(qngg.WithMaxAOTTableSlots(3))
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -572,11 +576,11 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 
 	ctx := context.Background()
 
-	base, err := qngg.New(qngg.Config{MaxAOTTableSlots: 4})
+	base, err := qngg.New(qngg.WithMaxAOTTableSlots(4))
 	require.NoError(t, err)
 	defer base.Close()
 
-	v, err := base.Eval(ctx, "init.js", `function add(a, b) { return a + b + 1000; }`)
+	v, err := base.Eval(ctx, `function add(a, b) { return a + b + 1000; }`, qngg.WithFilename("init.js"))
 	require.NoError(t, err)
 	v.Free()
 
@@ -613,7 +617,7 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 
 	// Bind on base before Snapshot and verify AOT path runs.
 	oldSlots, oldGen := bindAdd(base)
-	got, err := base.EvalAs[int64](ctx, "pre_snap.js", `add(2, 3)`)
+	got, err := base.EvalAs[int64](ctx, `add(2, 3)`, qngg.WithFilename("pre_snap.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), got)
 
@@ -631,13 +635,13 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 	baseHost.Table().FreeSlots(oldSlots, oldGen)
 
 	// Original runtime remains usable on interpreter after Snapshot.
-	got, err = base.EvalAs[int64](ctx, "post_snap.js", `add(2, 3)`)
+	got, err = base.EvalAs[int64](ctx, `add(2, 3)`, qngg.WithFilename("post_snap.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1005), got)
 
 	// Fresh runtime restored from snapshot has no dangling table slots and
 	// runs cleanly on the interpreter, then accepts fresh AOT bindings.
-	restored, err := snap.New(qngg.Config{MaxAOTTableSlots: 2})
+	restored, err := snap.New(qngg.WithMaxAOTTableSlots(2))
 	require.NoError(t, err)
 	defer restored.Close()
 
@@ -648,7 +652,7 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, active)
 
-	got, err = restored.EvalAs[int64](ctx, "restored_interp.js", `add(2, 3)`)
+	got, err = restored.EvalAs[int64](ctx, `add(2, 3)`, qngg.WithFilename("restored_interp.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1005), got)
 
@@ -673,7 +677,7 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 		require.NoError(t, h.Binder().BindValue(jsFn, slots[0], 2))
 		jsFn.Free()
 
-		got, err := restored.EvalAs[int64](ctx, "loop_aot.js", `add(4, 5)`)
+		got, err := restored.EvalAs[int64](ctx, `add(4, 5)`, qngg.WithFilename("loop_aot.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(9), got)
 
@@ -685,7 +689,7 @@ func TestAOTBridgeSnapshotRestoreSafety(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, active)
 
-		got, err = restored.EvalAs[int64](ctx, "loop_interp.js", `add(4, 5)`)
+		got, err = restored.EvalAs[int64](ctx, `add(4, 5)`, qngg.WithFilename("loop_interp.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(1009), got)
 	}
@@ -697,7 +701,7 @@ func BenchmarkAOTCallIndirect(b *testing.B) {
 	const callsPerOp = 1_000_000
 
 	b.Run("DirectCallIndirect_1M", func(b *testing.B) {
-		rt, err := qngg.New(qngg.Config{DisableInterruption: true})
+		rt, err := qngg.New(qngg.WithInterruption(qngg.InterruptDisabled))
 		require.NoError(b, err)
 		defer rt.Close()
 
@@ -744,11 +748,11 @@ func BenchmarkAOTCallIndirect(b *testing.B) {
 	})
 
 	b.Run("JSCallAOTAdd_1M", func(b *testing.B) {
-		rt, err := qngg.New(qngg.Config{DisableInterruption: true})
+		rt, err := qngg.New(qngg.WithInterruption(qngg.InterruptDisabled))
 		require.NoError(b, err)
 		defer rt.Close()
 
-		v, err := rt.Eval(ctx, "bench.js", `
+		v, err := rt.Eval(ctx, `
 			function add(a, b) { return a + b; }
 			function run() {
 				let s = 0;
@@ -757,7 +761,8 @@ func BenchmarkAOTCallIndirect(b *testing.B) {
 				}
 				return s;
 			}
-		`)
+		`, qngg.WithFilename("bench.js"),
+		)
 		require.NoError(b, err)
 		v.Free()
 
@@ -804,11 +809,11 @@ func BenchmarkAOTCallIndirect(b *testing.B) {
 	})
 
 	b.Run("JSCallInterpAdd_1M", func(b *testing.B) {
-		rt, err := qngg.New(qngg.Config{DisableInterruption: true})
+		rt, err := qngg.New(qngg.WithInterruption(qngg.InterruptDisabled))
 		require.NoError(b, err)
 		defer rt.Close()
 
-		v, err := rt.Eval(ctx, "bench.js", `
+		v, err := rt.Eval(ctx, `
 			function add(a, b) { return a + b; }
 			function run() {
 				let s = 0;
@@ -817,7 +822,8 @@ func BenchmarkAOTCallIndirect(b *testing.B) {
 				}
 				return s;
 			}
-		`)
+		`, qngg.WithFilename("bench.js"),
+		)
 		require.NoError(b, err)
 		v.Free()
 
@@ -1059,7 +1065,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
@@ -1084,10 +1090,11 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 	// Define add with sentinel +1000000 in JS body: calls 1..4 run interpreted,
 	// call 5 triggers env.jsHostTierUp, installs buildPhase0PoCModule().add
 	// synchronously inside the host callback, and dispatches it immediately.
-	v, err := rt.Eval(ctx, "tierup.js", `
+	v, err := rt.Eval(ctx, `
 		function add(a, b) { return a + b + 1000000; }
 		function declined(x) { return x * 3 + 1; }
-	`)
+	`, qngg.WithFilename("tierup.js"),
+	)
 	require.NoError(t, err)
 	v.Free()
 
@@ -1148,7 +1155,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 
 	// Calls 1..4 stay on QuickJS interpreter (+1000000 sentinel).
 	for i := 1; i <= 4; i++ {
-		got, err := rt.EvalAs[int64](ctx, "cold.js", `add(20, 22)`)
+		got, err := rt.EvalAs[int64](ctx, `add(20, 22)`, qngg.WithFilename("cold.js"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(1_000_042), got, "call %d should remain interpreted", i)
 		assert.Equal(t, 0, tierUpCalls)
@@ -1156,7 +1163,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 
 	// Call 5 hits threshold=5, compiles synchronously inside jsHostTierUp, and
 	// runs compiled Wasm add immediately (returning 42 instead of 1000042).
-	got5, err := rt.EvalAs[int64](ctx, "hot5.js", `add(20, 22)`)
+	got5, err := rt.EvalAs[int64](ctx, `add(20, 22)`, qngg.WithFilename("hot5.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), got5)
 	assert.Equal(t, 1, tierUpCalls)
@@ -1167,7 +1174,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 	assert.Equal(t, 1, active)
 
 	// Subsequent calls stay compiled without re-invoking jsHostTierUp.
-	got6, err := rt.EvalAs[int64](ctx, "hot6.js", `add(10, 5)`)
+	got6, err := rt.EvalAs[int64](ctx, `add(10, 5)`, qngg.WithFilename("hot6.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(15), got6)
 	assert.Equal(t, 1, tierUpCalls)
@@ -1195,7 +1202,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 
 	require.NoError(t, host.Binder().BindValue(declinedJS, dSlots[0], 0))
 
-	gotDeclined, err := rt.EvalAs[int64](ctx, "decline.js", `declined(7)`)
+	gotDeclined, err := rt.EvalAs[int64](ctx, `declined(7)`, qngg.WithFilename("decline.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(22), gotDeclined)
 
@@ -1235,7 +1242,7 @@ func TestAOTBridgePhase4TierUpDeclineAndEnsureModule(t *testing.T) {
 	assert.Equal(t, 0, active)
 
 	// After snapshot, add runs interpreted again.
-	gotAfterSnap, err := rt.EvalAs[int64](ctx, "after_snap.js", `add(1, 2)`)
+	gotAfterSnap, err := rt.EvalAs[int64](ctx, `add(1, 2)`, qngg.WithFilename("after_snap.js"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(1_000_003), gotAfterSnap)
 

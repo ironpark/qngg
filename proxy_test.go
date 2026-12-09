@@ -27,7 +27,7 @@ type proxyErrorTestCase struct {
 
 // setupTestRuntime creates a runtime with cleanup for proxy tests
 func setupProxyTestRuntime(t *testing.T) *Runtime {
-	runtime := must(New(Config{}))
+	runtime := must(New())
 	t.Cleanup(func() { runtime.Close() })
 	return runtime
 }
@@ -46,10 +46,11 @@ func TestBasicFunctionCall(t *testing.T) {
 		return this.Runtime().NewInt32(a + b), nil
 	})
 
-	val, err := runtime.Eval(context.Background(), "test.js", `
+	val, err := runtime.Eval(context.Background(), `
         const result = add(5, 7);
         result;
-    `)
+    `, WithFilename("test.js"),
+	)
 	defer val.Free()
 
 	require.NoError(t, err)
@@ -116,7 +117,7 @@ func TestBasicFunctionCalls(t *testing.T) {
 			runtime := setupProxyTestRuntime(t)
 			tc.setupFn(runtime)
 
-			val, err := runtime.Eval(context.Background(), "test.js", tc.testCode)
+			val, err := runtime.Eval(context.Background(), tc.testCode, WithFilename("test.js"))
 			defer func() {
 				if val != nil {
 					val.Free()
@@ -152,7 +153,7 @@ func TestArgumentValidation(t *testing.T) {
 	})
 
 	t.Run("valid_arguments", func(t *testing.T) {
-		val, err := runtime.Eval(context.Background(), "test.js", `validateArgs("test", 123)`)
+		val, err := runtime.Eval(context.Background(), `validateArgs("test", 123)`, WithFilename("test.js"))
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -160,19 +161,19 @@ func TestArgumentValidation(t *testing.T) {
 	})
 
 	t.Run("insufficient_arguments", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "test.js", `validateArgs("test")`)
+		_, err := runtime.Eval(context.Background(), `validateArgs("test")`, WithFilename("test.js"))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "requires at least 2 arguments")
 	})
 
 	t.Run("wrong_argument_type", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "test.js", `validateArgs("test", "not a number")`)
+		_, err := runtime.Eval(context.Background(), `validateArgs("test", "not a number")`, WithFilename("test.js"))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "second argument must be a number")
 	})
 
 	t.Run("missing_first_argument", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "test.js", `validateArgs()`)
+		_, err := runtime.Eval(context.Background(), `validateArgs()`, WithFilename("test.js"))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "requires at least 2 arguments")
 	})
@@ -265,7 +266,7 @@ func TestReturnValueTypes(t *testing.T) {
 			runtime := setupProxyTestRuntime(t)
 			tc.setupFn(runtime)
 
-			val, err := runtime.Eval(context.Background(), "test.js", tc.testCode)
+			val, err := runtime.Eval(context.Background(), tc.testCode, WithFilename("test.js"))
 			defer val.Free()
 
 			require.NoError(t, err)
@@ -279,14 +280,15 @@ func TestComplexReturnTypes(t *testing.T) {
 	runtime := setupProxyTestRuntime(t)
 
 	t.Run("return_object", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "setup.js", `
+		_, err := runtime.Eval(context.Background(), `
 			function returnObject() {
 				return {name: "test", id: 123};
 			}
-		`)
+		`, WithFilename("setup.js"),
+		)
 		require.NoError(t, err)
 
-		val, err := runtime.Eval(context.Background(), "test.js", "returnObject()")
+		val, err := runtime.Eval(context.Background(), "returnObject()", WithFilename("test.js"))
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -299,14 +301,15 @@ func TestComplexReturnTypes(t *testing.T) {
 	})
 
 	t.Run("return_array", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "setup.js", `
+		_, err := runtime.Eval(context.Background(), `
 			function returnArray() {
 				return [1, 2, 3];
 			}
-		`)
+		`, WithFilename("setup.js"),
+		)
 		require.NoError(t, err)
 
-		val, err := runtime.Eval(context.Background(), "test.js", "returnArray()")
+		val, err := runtime.Eval(context.Background(), "returnArray()", WithFilename("test.js"))
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -320,17 +323,18 @@ func TestComplexReturnTypes(t *testing.T) {
 	})
 
 	t.Run("return_nested_object", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "setup.js", `
+		_, err := runtime.Eval(context.Background(), `
 			function returnNestedObject() {
 				return {
 					user: {name: "john", age: 30},
 					meta: {created: true, version: 1}
 				};
 			}
-		`)
+		`, WithFilename("setup.js"),
+		)
 		require.NoError(t, err)
 
-		val, err := runtime.Eval(context.Background(), "test.js", "returnNestedObject()")
+		val, err := runtime.Eval(context.Background(), "returnNestedObject()", WithFilename("test.js"))
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -400,7 +404,7 @@ func TestProxyErrorHandling(t *testing.T) {
 			runtime := setupProxyTestRuntime(t)
 			tc.setupFn(runtime)
 
-			_, err := runtime.Eval(context.Background(), "test.js", tc.testCode)
+			_, err := runtime.Eval(context.Background(), tc.testCode, WithFilename("test.js"))
 
 			if tc.expectError {
 				assert.Error(t, err)
@@ -422,13 +426,14 @@ func TestPanicRecovery(t *testing.T) {
 			panic("this function panics")
 		})
 
-		_, err := runtime.Eval(context.Background(), "test.js", `
+		_, err := runtime.Eval(context.Background(), `
 			try {
 				panicFunction();
 			} catch (e) {
 				throw new Error("Caught: " + e.message);
 			}
-		`)
+		`, WithFilename("test.js"),
+		)
 
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "this function panics")
@@ -439,7 +444,7 @@ func TestPanicRecovery(t *testing.T) {
 			panic(errors.New("panic error"))
 		})
 
-		_, err := runtime.Eval(context.Background(), "test.js", "panicWithError()")
+		_, err := runtime.Eval(context.Background(), "panicWithError()", WithFilename("test.js"))
 
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "panic error")
@@ -454,10 +459,10 @@ func TestPanicRecovery(t *testing.T) {
 		})
 
 		// Test that after a panic, we can still call functions
-		_, err1 := runtime.Eval(context.Background(), "test1.js", "sometimesPanics(true)")
+		_, err1 := runtime.Eval(context.Background(), "sometimesPanics(true)", WithFilename("test1.js"))
 		assert.Error(t, err1)
 
-		val2, err2 := runtime.Eval(context.Background(), "test2.js", "sometimesPanics(false)")
+		val2, err2 := runtime.Eval(context.Background(), "sometimesPanics(false)", WithFilename("test2.js"))
 		defer val2.Free()
 		require.NoError(t, err2)
 		assert.Equal(t, "success", val2.String())
@@ -473,13 +478,13 @@ func TestAsyncFunctions(t *testing.T) {
 			return this.Runtime().NewString("async success"), nil
 		}))
 
-		val, err := runtime.Eval(context.Background(), "test.js", `
+		val, err := runtime.Eval(context.Background(), `
 			async function test() {
 				const result = await asyncSuccess();
 				return result;
 			}
 			await test();
-		`, TopLevelAwait())
+		`, WithFilename("test.js"), WithTopLevelAwait())
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -491,7 +496,7 @@ func TestAsyncFunctions(t *testing.T) {
 			return nil, errors.New("async failure")
 		}))
 
-		_, err := runtime.Eval(context.Background(), "test.js", `await asyncFailure();`, TopLevelAwait())
+		_, err := runtime.Eval(context.Background(), `await asyncFailure();`, WithFilename("test.js"), WithTopLevelAwait())
 		assert.ErrorContains(t, err, "async failure")
 	})
 
@@ -503,13 +508,13 @@ func TestAsyncFunctions(t *testing.T) {
 			return this.Runtime().NewString(fmt.Sprintf("processed: %s", this.Arg(0).String())), nil
 		}))
 
-		val, err := runtime.Eval(context.Background(), "test.js", `await asyncWithData("test data");`, TopLevelAwait())
+		val, err := runtime.Eval(context.Background(), `await asyncWithData("test data");`, WithFilename("test.js"), WithTopLevelAwait())
 		defer val.Free()
 
 		require.NoError(t, err)
 		assert.Equal(t, "processed: test data", val.String())
 
-		_, err = runtime.Eval(context.Background(), "test.js", `await asyncWithData();`, TopLevelAwait())
+		_, err = runtime.Eval(context.Background(), `await asyncWithData();`, WithFilename("test.js"), WithTopLevelAwait())
 		assert.ErrorContains(t, err, "no data provided")
 	})
 
@@ -518,7 +523,7 @@ func TestAsyncFunctions(t *testing.T) {
 			return this.Runtime().NewString("async result"), nil
 		}))
 
-		result := must(runtime.Eval(context.Background(), "test.js", `({ promise: later() })`))
+		result := must(runtime.Eval(context.Background(), `({ promise: later() })`, WithFilename("test.js")))
 		defer result.Free()
 
 		promise := must(result.Get("promise"))
@@ -546,11 +551,12 @@ func TestThisContext(t *testing.T) {
 			return prop, nil
 		})
 
-		val, err := runtime.Eval(context.Background(), "test.js", `
+		val, err := runtime.Eval(context.Background(), `
 			const obj = { name: "test object" };
 			const result = getThisProperty.call(obj);
 			result;
-		`)
+		`, WithFilename("test.js"),
+		)
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -569,11 +575,12 @@ func TestThisContext(t *testing.T) {
 			return this.Runtime().NewString("modified"), nil
 		})
 
-		val, err := runtime.Eval(context.Background(), "test_modify.js", `
+		val, err := runtime.Eval(context.Background(), `
 			const testObj = { name: "test" };
 			modifyThis.call(testObj);
 			testObj.modified;
-		`)
+		`, WithFilename("test_modify.js"),
+		)
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -586,7 +593,7 @@ func TestThisContext(t *testing.T) {
 			return this.Runtime().NewBool(this.This().IsObject()), nil
 		})
 
-		val, err := runtime.Eval(context.Background(), "test.js", "checkGlobalThis()")
+		val, err := runtime.Eval(context.Background(), "checkGlobalThis()", WithFilename("test.js"))
 		defer val.Free()
 
 		require.NoError(t, err)
@@ -629,15 +636,15 @@ func TestMultipleFunctionInteraction(t *testing.T) {
 	})
 
 	t.Run("function_chain_interaction", func(t *testing.T) {
-		_, err := runtime.Eval(context.Background(), "test.js", `setGlobalValue("global test value")`)
+		_, err := runtime.Eval(context.Background(), `setGlobalValue("global test value")`, WithFilename("test.js"))
 		require.NoError(t, err)
 
-		val, err := runtime.Eval(context.Background(), "test.js", `getGlobalValue()`)
+		val, err := runtime.Eval(context.Background(), `getGlobalValue()`, WithFilename("test.js"))
 		defer val.Free()
 		require.NoError(t, err)
 		assert.Equal(t, "global test value", val.String())
 
-		processedVal, err := runtime.Eval(context.Background(), "test.js", `processGlobalValue()`)
+		processedVal, err := runtime.Eval(context.Background(), `processGlobalValue()`, WithFilename("test.js"))
 		defer processedVal.Free()
 		require.NoError(t, err)
 		assert.Equal(t, "processed: global test value", processedVal.String())
@@ -645,11 +652,11 @@ func TestMultipleFunctionInteraction(t *testing.T) {
 
 	t.Run("function_state_persistence", func(t *testing.T) {
 		// Set initial value
-		_, err := runtime.Eval(context.Background(), "test1.js", `setGlobalValue("persistent value")`)
+		_, err := runtime.Eval(context.Background(), `setGlobalValue("persistent value")`, WithFilename("test1.js"))
 		require.NoError(t, err)
 
 		// Access from different eval call
-		val, err := runtime.Eval(context.Background(), "test2.js", `getGlobalValue()`)
+		val, err := runtime.Eval(context.Background(), `getGlobalValue()`, WithFilename("test2.js"))
 		defer val.Free()
 		require.NoError(t, err)
 		assert.Equal(t, "persistent value", val.String())
@@ -759,10 +766,11 @@ func TestFunctionWithDifferentArgTypes(t *testing.T) {
 		return this.Runtime().NewString(result), nil
 	})
 
-	val, err := runtime.Eval(context.Background(), "test.js", `
+	val, err := runtime.Eval(context.Background(), `
         const result = concat("test", 42);
         result;
-    `)
+    `, WithFilename("test.js"),
+	)
 	defer val.Free()
 
 	require.NoError(t, err)
@@ -784,11 +792,12 @@ func TestFunctionWithThis(t *testing.T) {
 		return prop, nil
 	})
 
-	val, err := runtime.Eval(context.Background(), "test.js", `
+	val, err := runtime.Eval(context.Background(), `
         const obj = { name: "test object" };
         const result = getThisProperty.call(obj);
         result;
-    `)
+    `, WithFilename("test.js"),
+	)
 	defer val.Free()
 
 	require.NoError(t, err)
@@ -803,13 +812,14 @@ func TestPanicHandling(t *testing.T) {
 		panic("this function panics")
 	})
 
-	_, err := runtime.Eval(context.Background(), "test.js", `
+	_, err := runtime.Eval(context.Background(), `
 			try {
 					panicFunction();
 			} catch (e) {
 					throw new Error("Caught: " + e.message);
 			}
-	`)
+	`, WithFilename("test.js"),
+	)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "this function panics")
@@ -842,14 +852,16 @@ func TestMultipleFunctions(t *testing.T) {
 		},
 	)
 
-	_, err := runtime.Eval(context.Background(), "test.js", `
+	_, err := runtime.Eval(context.Background(), `
 		setGlobalValue("global test value");
-	`)
+	`, WithFilename("test.js"),
+	)
 	require.NoError(t, err)
 
-	val, err := runtime.Eval(context.Background(), "test.js", `
+	val, err := runtime.Eval(context.Background(), `
 		getGlobalValue();
-	`)
+	`, WithFilename("test.js"),
+	)
 	defer val.Free()
 
 	require.NoError(t, err)

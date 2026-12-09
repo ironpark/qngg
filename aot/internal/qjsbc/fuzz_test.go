@@ -428,7 +428,7 @@ func fuzzRuntime(t *testing.T) *qngg.Runtime {
 	fuzzRuns++
 
 	if fuzzRT == nil {
-		rt, err := qngg.New(qngg.Config{})
+		rt, err := qngg.New()
 		if err != nil {
 			t.Fatalf("qngg.New: %v", err)
 		}
@@ -458,12 +458,12 @@ func fuzzCompiledOne(t *testing.T, data []byte) bool {
 	src, names := g.program()
 	rt := fuzzRuntime(t)
 
-	bc, err := rt.Compile("gen.js", src)
+	prog, err := rt.Compile(src, qngg.WithFilename("gen.js"))
 	if err != nil {
 		return false // the generator may produce invalid programs
 	}
 
-	file, err := Decode(bc, Limits{})
+	file, err := Decode(prog.Bytes(), Limits{})
 	if err != nil {
 		t.Fatalf("Decode of compiled program failed: %v\n%s", err, src)
 	}
@@ -472,7 +472,7 @@ func fuzzCompiledOne(t *testing.T, data []byte) bool {
 		t.Fatalf("invariant violated: %v\n%s", err, src)
 	}
 
-	checkAgainstQuickJS(t, rt, bc, file, names, src)
+	checkAgainstQuickJS(t, rt, prog, file, names, src)
 
 	return true
 }
@@ -504,13 +504,13 @@ func TestGeneratedPrograms(t *testing.T) {
 
 // checkAgainstQuickJS compares each top-level function's decoded name and
 // DefinedArgCount with fn.name and fn.length as QuickJS reports them.
-func checkAgainstQuickJS(t *testing.T, rt *qngg.Runtime, bc []byte, file *File, names []string, src string) {
+func checkAgainstQuickJS(t *testing.T, rt *qngg.Runtime, prog *qngg.Program, file *File, names []string, src string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	v, err := rt.EvalBytecode(ctx, bc)
+	v, err := rt.Run(ctx, prog)
 	if err != nil {
 		fuzzRT = nil // possibly interrupted: start afresh next time
 
@@ -521,7 +521,7 @@ func checkAgainstQuickJS(t *testing.T, rt *qngg.Runtime, bc []byte, file *File, 
 
 	expr := "JSON.stringify([" + strings.Join(names, ",") + "].map(f => [f.name, f.length]))"
 
-	res, err := rt.Eval(ctx, "oracle.js", expr)
+	res, err := rt.Eval(ctx, expr, qngg.WithFilename("oracle.js"))
 	if err != nil {
 		t.Fatalf("oracle: %v\n%s", err, src)
 	}

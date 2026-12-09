@@ -62,7 +62,7 @@ func TestTransform(t *testing.T) {
 
 	newRuntime := func(t *testing.T) (*Runtime, *upperTransform) {
 		u := &upperTransform{}
-		rt := must(New(Config{CWD: dir, Transform: u.transform}))
+		rt := must(New(WithTransform(u.transform), WithDir(dir)))
 		t.Cleanup(func() { _ = rt.Close() })
 
 		return rt, u
@@ -73,7 +73,7 @@ func TestTransform(t *testing.T) {
 	t.Run("eval_file_and_imports", func(t *testing.T) {
 		rt, u := newRuntime(t)
 
-		v := must(rt.EvalFile(ctx, "main.up", AsModule()))
+		v := must(rt.EvalFile(ctx, "main.up", WithModule()))
 		defer v.Free()
 		assert.Equal(t, int64(84), v.Int64())
 		assert.Equal(t, []string{"main.up", "lib.up"}, u.names)
@@ -82,7 +82,7 @@ func TestTransform(t *testing.T) {
 	t.Run("eval_source", func(t *testing.T) {
 		rt, _ := newRuntime(t)
 
-		v := must(rt.Eval(ctx, "inline.up", "NUMBER * 2"))
+		v := must(rt.Eval(ctx, "NUMBER * 2", WithFilename("inline.up")))
 		defer v.Free()
 		assert.Equal(t, int64(84), v.Int64())
 
@@ -94,11 +94,11 @@ func TestTransform(t *testing.T) {
 	t.Run("compile", func(t *testing.T) {
 		rt, _ := newRuntime(t)
 
-		bytecode := must(rt.Compile("compiled.up", "NUMBER"))
-		other := must(New(Config{}))
+		bytecode := must(rt.Compile("NUMBER", WithFilename("compiled.up")))
+		other := must(New())
 		defer other.Close()
 
-		v := must(other.EvalBytecode(ctx, bytecode))
+		v := must(other.Run(ctx, bytecode))
 		defer v.Free()
 		assert.Equal(t, int64(42), v.Int64())
 	})
@@ -106,7 +106,7 @@ func TestTransform(t *testing.T) {
 	t.Run("unchanged_code", func(t *testing.T) {
 		rt, _ := newRuntime(t)
 
-		v := must(rt.EvalFile(ctx, "plain.js", AsModule()))
+		v := must(rt.EvalFile(ctx, "plain.js", WithModule()))
 		defer v.Free()
 		assert.Equal(t, "NUMBER", v.String())
 	})
@@ -114,7 +114,7 @@ func TestTransform(t *testing.T) {
 	t.Run("json_and_typed_imports_are_not_transformed", func(t *testing.T) {
 		rt, u := newRuntime(t)
 
-		v := must(rt.EvalFile(ctx, "importer.mjs", AsModule()))
+		v := must(rt.EvalFile(ctx, "importer.mjs", WithModule()))
 		defer v.Free()
 		assert.Equal(t, "NUMBERNUMBER", v.String())
 		assert.Equal(t, []string{"importer.mjs"}, u.names)
@@ -123,17 +123,17 @@ func TestTransform(t *testing.T) {
 	t.Run("errors_are_thrown", func(t *testing.T) {
 		rt, _ := newRuntime(t)
 
-		_, err := rt.EvalFile(ctx, "fail.up", AsModule())
+		_, err := rt.EvalFile(ctx, "fail.up", WithModule())
 		var jsErr *Error
 		require.ErrorAs(t, err, &jsErr)
 		assert.Equal(t, "SyntaxError", jsErr.Name)
 		assert.Equal(t, "FAIL in fail.up", jsErr.Message)
 
-		_, err = rt.EvalFile(ctx, "bad-dep.up", AsModule())
+		_, err = rt.EvalFile(ctx, "bad-dep.up", WithModule())
 		require.ErrorAs(t, err, &jsErr)
 		assert.Equal(t, "FAIL in fail.up", jsErr.Message)
 
-		v := must(rt.Eval(ctx, "dyn.js", "import('./fail.up').then(() => 'loaded', e => e.name + ': ' + e.message)"))
+		v := must(rt.Eval(ctx, "import('./fail.up').then(() => 'loaded', e => e.name + ': ' + e.message)", WithFilename("dyn.js")))
 		defer v.Free()
 		assert.Equal(t, "SyntaxError: FAIL in fail.up", v.String())
 	})
@@ -141,12 +141,12 @@ func TestTransform(t *testing.T) {
 	t.Run("panics_are_thrown", func(t *testing.T) {
 		rt, _ := newRuntime(t)
 
-		_, err := rt.EvalFile(ctx, "panic.up", AsModule())
+		_, err := rt.EvalFile(ctx, "panic.up", WithModule())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "panic in Config.Transform: transform panicked")
 
 		// The runtime is still usable.
-		v := must(rt.Eval(ctx, "after.js", "1 + 1"))
+		v := must(rt.Eval(ctx, "1 + 1", WithFilename("after.js")))
 		defer v.Free()
 		assert.Equal(t, int64(2), v.Int64())
 	})
@@ -166,20 +166,20 @@ func TestTypeScriptResolution(t *testing.T) {
 		"missing.mjs":  "import './none.js'",
 	})
 
-	rt := must(New(Config{CWD: dir}))
+	rt := must(New(WithDir(dir)))
 	defer rt.Close()
 
 	ctx := context.Background()
 
-	v := must(rt.EvalFile(ctx, "main.mjs", AsModule()))
+	v := must(rt.EvalFile(ctx, "main.mjs", WithModule()))
 	defer v.Free()
 	assert.Equal(t, "a,b,c,d", v.String())
 
-	x := must(rt.EvalFile(ctx, "js-first.mjs", AsModule()))
+	x := must(rt.EvalFile(ctx, "js-first.mjs", WithModule()))
 	defer x.Free()
 	assert.Equal(t, "js", x.String())
 
-	_, err := rt.EvalFile(ctx, "missing.mjs", AsModule())
+	_, err := rt.EvalFile(ctx, "missing.mjs", WithModule())
 	var jsErr *Error
 	require.True(t, errors.As(err, &jsErr), "%v", err)
 	assert.Contains(t, jsErr.Message, "none.js")

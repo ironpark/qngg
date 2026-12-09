@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/dop251/goja"
-	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
 	v8 "github.com/tommie/v8go"
 )
@@ -73,7 +72,7 @@ func BenchmarkSIMDTypedArray(b *testing.B) {
 				anyArgs[i] = a
 			}
 
-			refRT, refFn := qnggFuncNamed(b, qngg.Config{}, nil, w.src, w.fnName)
+			refRT, refFn := qnggFuncNamed(b, nil, nil, w.src, w.fnName)
 			want, err := refFn.CallAs[float64](ctx, nil, anyArgs...)
 			if err != nil {
 				b.Fatal(err)

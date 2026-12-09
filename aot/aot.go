@@ -285,16 +285,20 @@ func Compile(rt *qngg.Runtime, name, src string, cfg Config) (*Module, error) {
 	}
 
 	var opts []qngg.EvalOption
-	if cfg.AsModule {
-		opts = append(opts, qngg.AsModule())
+	if name != "" {
+		opts = append(opts, qngg.WithFilename(name))
 	}
 
-	bc, err := rt.Compile(name, src, opts...)
+	if cfg.AsModule {
+		opts = append(opts, qngg.WithModule())
+	}
+
+	prog, err := rt.Compile(src, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("aot: quickjs compile: %w", err)
 	}
 
-	return CompileBytecode(bc, cfg)
+	return CompileBytecode(prog.Bytes(), cfg)
 }
 
 // CompileBytecode translates every supported function of a QuickJS-NG

@@ -12,10 +12,10 @@ import (
 func analyzeNamedFunc(t *testing.T, rt *qngg.Runtime, src, funcName string) (*qjsbc.File, *qjsbc.Func, *funcTypeInfo) {
 	t.Helper()
 
-	bc, err := rt.Compile("typeinfo.js", src)
+	bc, err := rt.Compile(src, qngg.WithFilename("typeinfo.js"))
 	require.NoError(t, err)
 
-	file, err := qjsbc.Decode(bc, qjsbc.Limits{})
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
 	require.NoError(t, err)
 
 	for _, fn := range file.Funcs() {
@@ -95,7 +95,7 @@ func TestTypeInferenceLocalPromotion(t *testing.T) {
 		}
 	`
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 

@@ -81,7 +81,7 @@ func BenchmarkOctane(b *testing.B) {
 
 		b.Run(suite.name, func(b *testing.B) {
 			b.Run("qngg", func(b *testing.B) {
-				rt, err := qngg.New(qngg.Config{})
+				rt, err := qngg.New()
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -135,15 +135,13 @@ func BenchmarkOctane(b *testing.B) {
 			})
 
 			b.Run("qngg-aot", func(b *testing.B) {
-				rt, err := qngg.New(qngg.Config{})
+				rt, err := qngg.New()
 				if err != nil {
 					b.Fatal(err)
 				}
 				b.Cleanup(func() { rt.Close() })
 
-				v, binding, err := aot.EvalBaseline(ctx, rt, suite.name+".js", src, aot.BaselineConfig{
-					NonStrict: true,
-				})
+				v, binding, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: suite.name + ".js", NonStrict: true})
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -67,19 +67,20 @@ import (
 )
 
 func main() {
-	rt, err := qngg.New(qngg.Config{MemoryLimit: 32 << 20}) // 32 MiB JavaScript heap
+	rt, err := qngg.New(qngg.WithMemoryLimit(32 << 20)) // 32 MiB JavaScript heap
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rt.Close()
 
-	// Go functions become JavaScript functions; a returned error is thrown in JS.
+	// Go functions become JavaScript functions; returned errors keep their Go cause across JS!
+	errUnknownSKU := errors.New("unknown SKU")
 	prices := map[string]float64{"apple": 1.25, "pear": 2}
 	if err := rt.Set("price", func(sku string) (float64, error) {
 		if p, ok := prices[sku]; ok {
 			return p, nil
 		}
-		return 0, fmt.Errorf("unknown SKU %q", sku)
+		return 0, fmt.Errorf("%w: %q", errUnknownSKU, sku)
 	}); err != nil {
 		log.Fatal(err)
 	}
@@ -88,14 +89,15 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	total, err := rt.EvalAs[float64](ctx, "rule.js", `3 * price("apple") + price("pear")`)
+	total, err := rt.EvalAs[float64](ctx, `3 * price("apple") + price("pear")`)
 	fmt.Println(total, err) // 5.75 <nil>
 
-	_, err = rt.Eval(ctx, "rule.js", `price("kiwi")`)
+	_, err = rt.Eval(ctx, `price("kiwi")`, qngg.WithFilename("rule.js"))
 	var jsErr *qngg.Error
-	fmt.Println(errors.As(err, &jsErr), jsErr.Message) // true unknown SKU "kiwi"
+	fmt.Println(errors.As(err, &jsErr), errors.Is(err, errUnknownSKU), jsErr.Message)
+	// true true unknown SKU: "kiwi"
 
-	_, err = rt.Eval(ctx, "rule.js", `for (;;) {}`)
+	_, err = rt.Eval(ctx, `for (;;) {}`)
 	fmt.Println(errors.Is(err, qngg.ErrInterrupted)) // true
 }
 ```
@@ -118,10 +120,10 @@ func main() {
 
 1. **Use `Pool`** for concurrent workloads to reuse warm runtimes.
 2. **Use `Runtime.Snapshot` + `Runtime.Restore` (or `WithSnapshotReset()`)** when you need strict per-request isolation with preloaded JS libraries (~31 µs per reset, ~117× faster than re-evaluating a 125 KB bundle).
-3. **Pre-compile scripts to bytecode** with `Compile` / `EvalBytecode` for frequently executed code.
+3. **Pre-compile scripts to a reusable `*Program`** with `qngg.Compile` / `rt.Run` for frequently executed code.
 4. **Use `ProxyValue`** for large structs or shared Go state to avoid copying across the boundary.
-5. **Set `Config.CacheDir`** so the compiled QuickJS WebAssembly module is reused across process restarts.
-6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`StrictInterruption: true`).
+5. **Set `qngg.WithCacheDir(dir)`** so the compiled QuickJS WebAssembly module is reused across process restarts.
+6. **Keep default interruption** (zero compute overhead via QuickJS's interrupt handler) unless deadlines must hold even inside long-running C built-ins, as for untrusted code: then use Wasmtime epoch interruption (`qngg.WithInterruption(qngg.InterruptStrict)`).
 7. **Accelerate hot JS with the 2-tier [`aot` package](#aot-compilation)**: use `aot.EvalBaseline` (with `CacheDir` for **21×** faster warm loads) or `aot.EnableTierUp` (zero compile cost for cold scripts) for general dynamic JS, and `aot.Load` with `BindConfig{SharedMemory: true, TrustedBindings: true}` (26–28 ns/call, zero-copy `Float64Array`) or direct Go `Func.CallFloat64` calls for numeric/`Float64Array` hotspots (15×–71× faster).
 
 ## Contents
@@ -154,21 +156,20 @@ JavaScript values live in the QuickJS heap rather than Go's, so the Go garbage c
 - **`rt.Close()`** frees all remaining values and causes subsequent runtime or value operations to fail with `ErrRuntimeClosed`. Using a freed value fails with `ErrFreed`.
 
 ```go
+s := rt.Scope()
+defer s.Close() // automatically frees user, name, and tags on return
+
 user := rt.NewObject()
-defer user.Free()
-
 name := rt.NewString("Alice")
-defer name.Free()
 
-if err := user.Set("name", name); err != nil { // name is still yours
+if err := user.Set("name", name); err != nil {
 	return err
 }
 
-tags, err := rt.Eval(ctx, "tags.js", `["admin", "editor"]`)
+tags, err := rt.Eval(ctx, `["admin", "editor"]`)
 if err != nil {
 	return err
 }
-defer tags.Free()
 
 if err := user.Set("tags", tags); err != nil {
 	return err
@@ -182,14 +183,14 @@ keys, err := user.Keys()       // [name tags age]
 out, err := json.Marshal(user) // {"name":"Alice","tags":["admin","editor"],"age":30}
 ```
 
-Use `Value.Type()` to get a type name (`"String"`, `"Array"`, `"Map"`, `"Object"`, ...) and the `Is*` methods to inspect values. Coercing getters like `String()`, `Int32()`, and `Float64()` convert like JavaScript; use `Value.As[T]()` for strict conversions that return errors. For one-shot conversions without managing the intermediate `*Value`, use `rt.EvalAs[T]`, `v.CallAs[T]`, or `v.InvokeAs[T]`. Call `rt.GC()` to run QuickJS garbage collection and `rt.MemoryUsage()` to inspect QuickJS heap statistics.
+Use `rt.Scope()` (with `defer s.Close()` and `s.Keep(v)` to promote values out) or `rt.WithScope` / `rt.WithScopeAs[T]` to free intermediate `*Value` handles automatically without per-value `defer v.Free()`. For one-shot conversions without touching `*Value` at all, use `rt.EvalAs[T]`, `rt.EvalFileAs[T]`, `rt.RunAs[T]`, `rt.GetAs[T]`, `v.GetAs[T]`, `v.IndexAs[T]`, `v.CallAs[T]`, or `v.InvokeAs[T]`. Use `Value.Type()`, `Is*` predicates (`IsRegExp`, `IsProxyValue`, `IsNullOrUndefined`, ...), `Equals`/`StrictEquals`, `InstanceOf`, `Prototype`/`SetPrototype`, `DefineProperty`, `ForOf`, and `Export()` to inspect and manipulate JS values directly. Call `rt.GC()` to run QuickJS garbage collection and `rt.MemoryUsage()` to inspect QuickJS heap statistics.
 
 #### Finding Leaks
 
 Values that are never freed remain in the QuickJS heap until the runtime is closed. Enable leak checking to pinpoint where unfreed values were allocated: `UnfreedValues()` lists live values, and `Close()` returns a `*LeakError` (matching `ErrLeakedValues`).
 
 ```go
-rt, _ := qngg.New(qngg.Config{LeakCheck: true})
+rt, _ := qngg.New(qngg.WithLeakCheck())
 name := rt.NewString("Alice") // never freed
 
 err := rt.Close()
@@ -208,10 +209,10 @@ QNGG_LEAKCHECK=1 go test ./...
 
 ### Errors
 
-Thrown JavaScript exceptions are returned as `*qngg.Error` with `Name`, `Message`, and `Stack`. Evaluating to an `Error` object without throwing it is not a Go error.
+Thrown JavaScript exceptions are returned as `*qngg.Error` with `Name`, `Message`, `Stack`, `Cause` (with `Unwrap()`, preserving original Go errors across Go → JS → Go for `errors.Is`/`errors.As`), and `Value` (for thrown non-Error values or custom own enumerable properties on Error objects). Evaluating to an `Error` object without throwing it is not a Go error.
 
 ```go
-_, err := rt.Eval(ctx, "main.js", `JSON.parse("{")`)
+_, err := rt.Eval(ctx, `JSON.parse("{")`, qngg.WithFilename("main.js"))
 
 var jsErr *qngg.Error
 if errors.As(err, &jsErr) {
@@ -242,7 +243,7 @@ Every call that runs JavaScript takes a `context.Context`. When canceled or expi
 ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 defer cancel()
 
-_, err := rt.Eval(ctx, "untrusted.js", `for (;;) {}`)
+_, err := rt.Eval(ctx, `for (;;) {}`, qngg.WithFilename("untrusted.js"))
 fmt.Println(errors.Is(err, qngg.ErrInterrupted))      // true
 fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 ```
@@ -250,10 +251,10 @@ fmt.Println(errors.Is(err, context.DeadlineExceeded)) // true
 > [!WARNING]
 > After interruption, the runtime's state is undefined. All subsequent calls on it fail until it is closed or reset from a snapshot with `Runtime.Restore`, which recovers it. `Pool` discards interrupted runtimes automatically, or with `WithSnapshotReset()` restores them for reuse.
 
-By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. It cannot stop a built-in function midway, so a call returns late by the rest of the built-in running at the deadline: seconds for `indexOf` or `JSON.stringify` on a string of hundreds of megabytes, or for `indexOf` of a long pattern in a string of a few hundred kilobytes. `Config.MemoryLimit` bounds the first case but not the second. Set `Config.StrictInterruption: true` to use Wasmtime epoch interruption instead (adds ~20–30% compute overhead, but also interrupts long-running native C built-ins, within a millisecond); use it when a deadline must hold for untrusted code. Set `Config.DisableInterruption: true` to check contexts only before a call starts.
+By default, interruption uses QuickJS's built-in interrupt handler (with zero compute overhead), which stops JavaScript loops, recursion, catastrophic RegExp backtracking, timers, and async Go calls. It cannot stop a built-in function midway, so a call returns late by the rest of the built-in running at the deadline: seconds for `indexOf` or `JSON.stringify` on a string of hundreds of megabytes, or for `indexOf` of a long pattern in a string of a few hundred kilobytes. `WithMemoryLimit` bounds the first case but not the second. Pass `qngg.WithInterruption(qngg.InterruptStrict)` to use Wasmtime epoch interruption instead (adds ~20–30% compute overhead, but also interrupts long-running native C built-ins, within a millisecond); use it when a deadline must hold for untrusted code. Pass `qngg.WithInterruption(qngg.InterruptDisabled)` to check contexts only before a call starts.
 
 > [!NOTE]
-> Exceeding `Config.MemoryLimit` throws `InternalError: out of memory`, which QuickJS-NG does not let `try`/`catch` catch: the call fails with a `*qngg.Error` named `InternalError`, and the runtime stays usable.
+> Exceeding `WithMemoryLimit` throws `InternalError: out of memory`, which QuickJS-NG does not let `try`/`catch` catch: the call fails with a `*qngg.Error` named `InternalError`, and the runtime stays usable.
 
 ---
 
@@ -278,25 +279,21 @@ if err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `lookup(String(add(40, 2)))`)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.String() == "user:42"
+result, err := rt.EvalAs[string](ctx, `lookup(String(add(40, 2)))`)
+// result == "user:42"
 ```
 
 Call conversion rules:
 - **Parameters**: arguments are converted using the same rules as `Value.As`. Missing arguments become zero values, extra arguments are ignored, and variadic parameters collect the rest. Incompatible arguments (such as `"x"` for an `int`) throw an error in JavaScript.
 - **Context**: a leading `context.Context` parameter receives the context of the active call.
-- **Returns**: a trailing non-nil `error` is thrown in JavaScript. A single non-error result is returned directly; multiple results are returned as an array.
+- **Returns**: a trailing non-nil `error` is thrown in JavaScript (and preserved in `Error.Cause` for `errors.Is`/`errors.As`). A single non-error result is returned directly; multiple results are returned as an array.
 
-For direct access to `*qngg.Value` arguments or throwing specific JS error types, register a `qngg.Function` with `SetFunc`:
+For direct access to `*qngg.Value` arguments or throwing specific JS error types (`NewTypeError`, `NewRangeError`, `NewReferenceError`, `NewSyntaxError`), register a `qngg.Function` with `SetFunc`:
 
 ```go
 err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error) {
 	if len(call.Args()) == 0 {
-		return nil, &qngg.Error{Name: "TypeError", Message: "describe needs an argument"}
+		return nil, qngg.NewTypeError("describe needs an argument")
 	}
 	return call.Runtime().NewString(call.Arg(0).Type()), nil
 })
@@ -308,7 +305,7 @@ err := rt.SetFunc("describe", func(call *qngg.FunctionCall) (*qngg.Value, error)
 Invoke methods directly with `Invoke` (or `Call` for standalone functions), or wrap a JS function as a typed Go function with `As`:
 
 ```go
-calc, err := rt.Eval(ctx, "calc.js", `({
+calc, err := rt.Eval(ctx, `({
 	add: (a, b) => a + b,
 	fail: () => { throw new RangeError("out of range") },
 })`)
@@ -379,20 +376,16 @@ if err := rt.Set("user", User{ID: 1, Name: "Alice"}); err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `({
+post, err := rt.EvalAs[Post](ctx, `({
 	id: 10,
 	title: "Hello from " + user.name,
 	author: user,
 	created: new Date("2026-01-02T03:04:05Z"),
 })`)
-if err != nil {
-	return err
-}
-defer result.Free()
-
-post, err := result.As[Post]()
 // post.Author.Name == "Alice", post.Created.Year() == 2026
 ```
+
+To customize struct field and method names (for example camelCase methods via `qngg.TagFieldNameMapper("json", true)` or `qngg.UncapFieldNameMapper()`), pass `qngg.WithFieldNameMapper(...)` to `qngg.New`. To back a JavaScript object with dynamic Go traps (`get`/`set`/`has`/`delete`/`ownKeys`), implement `qngg.DynamicObject` and call `rt.NewDynamicObject(d)`.
 
 ### ProxyValue
 
@@ -412,12 +405,8 @@ if err := rt.Global().Set("counter", proxy); err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `bump(counter); bump(counter)`)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.Int32() == 2, counter.hits == 2
+result, err := rt.EvalAs[int32](ctx, `bump(counter); bump(counter)`)
+// result == 2, counter.hits == 2
 ```
 
 ---
@@ -437,10 +426,10 @@ rt.Set("fetchUser", qngg.Async(func(ctx context.Context, id int) (User, error) {
 	return db.LoadUser(ctx, id) // runs on its own goroutine
 }))
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[string](ctx, `
 	const [a, b] = await Promise.all([fetchUser(1), fetchUser(2)]); // runs in parallel
 	a.name + " & " + b.name;
-`, qngg.TopLevelAwait())
+`, qngg.WithTopLevelAwait())
 ```
 
 Arguments are converted on the runtime's goroutine before spawning, and results are converted back on the runtime's goroutine after completion. The wrapped Go function must not access the runtime or its `*Value`s directly. A leading `context.Context` parameter receives the call's context and is canceled with it.
@@ -476,7 +465,7 @@ rt.SetFunc("download", func(call *qngg.FunctionCall) (*qngg.Value, error) {
 Use `Value.Await` when calling an async JavaScript function from Go:
 
 ```go
-fn, _ := rt.Eval(ctx, "main.js", `async (x) => x * 2`)
+fn, _ := rt.Eval(ctx, `async (x) => x * 2`)
 defer fn.Free()
 
 promise, _ := fn.Call(ctx, nil, 21)
@@ -495,16 +484,18 @@ defer doubled.Free()
 A single `Runtime` is not safe for concurrent use. Use `Pool` to serve concurrent goroutines with dedicated, reusable runtimes. Runtimes that panic during `Do`, or are interrupted in a pool without `WithSnapshotReset()`, are automatically discarded rather than returned to the pool. Pass `qngg.WithMaxActive(n)` to bound concurrent runtimes and make excess callers wait until a slot opens or their context is done.
 
 ```go
-pool, err := qngg.NewPool(8, qngg.Config{}, func(rt *qngg.Runtime) error {
-	// Runs once for each newly created runtime.
-	v, err := rt.Eval(context.Background(), "setup.js",
-		`globalThis.greet = (name) => "Hello, " + name + "!"`)
-	if err != nil {
-		return err
-	}
-	v.Free()
-	return nil
-}, qngg.WithMaxActive(8))
+pool, err := qngg.NewPool(8,
+	qngg.WithSetup(func(rt *qngg.Runtime) error {
+		// Runs once for each newly created runtime.
+		v, err := rt.Eval(context.Background(), `globalThis.greet = (name) => "Hello, " + name + "!"`)
+		if err != nil {
+			return err
+		}
+		v.Free()
+		return nil
+	}),
+	qngg.WithMaxActive(8),
+)
 if err != nil {
 	log.Fatal(err)
 }
@@ -540,7 +531,7 @@ http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 
 ### ES Modules
 
-Register in-memory modules with `LoadModule` and evaluate module code with `qngg.AsModule()`:
+Register in-memory modules with `LoadModule` and evaluate module code with `qngg.WithModule()`:
 
 ```go
 err := rt.LoadModule(ctx, "math.js", `
@@ -551,26 +542,24 @@ if err != nil {
 	return err
 }
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[float64](ctx, `
 	import square, { PI } from "math.js";
 	export default square(2) * PI;
-`, qngg.AsModule())
-// result.Float64() == 12.56636
+`, qngg.WithModule())
+// result == 12.56636
 ```
 
-`EvalFile` and `LoadModuleFile` load files from `Config.CWD` or `Config.FS`. Relative imports resolve against the importing module's path.
+`EvalFile` and `LoadModuleFile` load files from `WithDir` or `WithFS`. Relative imports resolve against the importing module's path (set with `WithFilename` for in-memory code).
 
-For dynamic or in-memory module resolution without a virtual filesystem, set `Config.ModuleLoader` (returning `fs.ErrNotExist` falls back to `Config.FS`/`Config.CWD`; loaded source is still passed through `Config.Transform`):
+For dynamic or in-memory module resolution without a virtual filesystem, pass `qngg.WithModuleLoader` (returning `fs.ErrNotExist` falls back to `WithFS`/`WithDir`; loaded source is still passed through `WithTransform`):
 
 ```go
-rt, err := qngg.New(qngg.Config{
-	ModuleLoader: func(ctx context.Context, name string) (string, error) {
-		if name == "virtual:config" {
-			return `export const env = "prod";`, nil
-		}
-		return "", fs.ErrNotExist
-	},
-})
+rt, err := qngg.New(qngg.WithModuleLoader(func(ctx context.Context, name string) (string, error) {
+	if name == "virtual:config" {
+		return `export const env = "prod";`, nil
+	}
+	return "", fs.ErrNotExist
+}))
 ```
 
 ### Module Registry (CJS + ESM)
@@ -612,22 +601,22 @@ All per-runtime module caches live inside the JavaScript heap (zero leaked `*qng
 
 ### TypeScript
 
-Import the optional `github.com/ironpark/qngg/typescript` package and set `Config.Transform: typescript.Transform` to compile `.ts` and `.mts` sources automatically — whether passed to `Eval`, loaded via `EvalFile`/`LoadModuleFile`, or imported from other modules. Imports follow TypeScript's resolution rules, so both `"./util"` and `"./util.js"` resolve `./util.ts`.
+Import the optional `github.com/ironpark/qngg/typescript` package and pass `qngg.WithTransform(typescript.Transform)` to compile `.ts` and `.mts` sources automatically — whether passed to `Eval`, loaded via `EvalFile`/`LoadModuleFile`, or imported from other modules. Imports follow TypeScript's resolution rules, so both `"./util"` and `"./util.js"` resolve `./util.ts`.
 
 ```go
 import "github.com/ironpark/qngg/typescript"
 
-rt, err := qngg.New(qngg.Config{
-	CWD:       "./scripts",
-	Transform: typescript.Transform,
-})
+rt, err := qngg.New(
+	qngg.WithDir("./scripts"),
+	qngg.WithTransform(typescript.Transform),
+)
 if err != nil {
 	return err
 }
 defer rt.Close()
 
 // main.ts: import { area, type Shape } from "./shapes.js"; ...
-result, err := rt.EvalFile(ctx, "main.ts", qngg.AsModule())
+result, err := rt.EvalFile(ctx, "main.ts", qngg.WithModule())
 ```
 
 Details to keep in mind:
@@ -647,23 +636,19 @@ fsys := afero.NewMemMapFs()
 if err := afero.WriteFile(fsys, "/input.txt", []byte("hello"), 0o644); err != nil {
 	return err
 }
-rt, err := qngg.New(qngg.Config{FS: qngg.AdaptFS(fsys), WritableFS: true})
+rt, err := qngg.New(qngg.WithWritableFS(qngg.AdaptFS(fsys)))
 if err != nil {
 	return err
 }
 defer rt.Close()
 
-result, err := rt.Eval(ctx, "main.js", `
+result, err := rt.EvalAs[string](ctx, `
 	const file = std.open("/output.txt", "w");
 	file.puts(std.loadFile("/input.txt").toUpperCase());
 	file.close();
 	std.loadFile("/output.txt");
 `)
-if err != nil {
-	return err
-}
-defer result.Free()
-// result.String() == "HELLO"; /output.txt is also visible to Go through fsys.
+// result == "HELLO"; /output.txt is also visible to Go through fsys.
 ```
 
 `AdaptFS` accepts any `qngg.FSBackend[F]`; backends whose files already implement `qngg.File` can implement `qngg.FS` directly.
@@ -680,22 +665,22 @@ Constraints and behavior:
 
 ### Bytecode Compilation
 
-Compile scripts once and execute the bytecode in any runtime, skipping parsing:
+Compile scripts once (even without creating a `Runtime`) into a reusable, concurrency-safe `*qngg.Program` and execute it in any runtime, skipping parsing:
 
 ```go
-bytecode, err := rt.Compile("fib.js", `
+prog, err := qngg.Compile(`
 	function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 	fib(20);
-`)
+`, qngg.WithFilename("fib.js"))
 if err != nil {
 	return err
 }
 
-result, err := other.EvalBytecode(ctx, bytecode)
-// result.Int32() == 6765
+result, err := rt.RunAs[int32](ctx, prog)
+// result == 6765
 ```
 
-Pass `qngg.AsModule()` to `Compile` for ES modules (`EvalBytecode` reads from the bytecode whether it is a module or uses top-level await), or register module bytecode with `LoadModuleBytecode`.
+Pass `qngg.WithModule()` to `Compile` for ES modules (`Run` reads from the bytecode whether it is a module or uses top-level await), register module programs with `LoadModuleProgram`, or serialize/restore bytecode bytes with `prog.Bytes()` and `qngg.ProgramFromBytes`.
 
 ### Runtime Snapshots
 
@@ -703,18 +688,18 @@ When each request needs a fresh, isolated runtime with a preloaded JavaScript li
 
 ```go
 // Initialize your JS bundle once and take an immutable snapshot.
-base, err := qngg.New(qngg.Config{})
+base, err := qngg.New()
 if err != nil {
 	return err
 }
 
-v, err := base.Eval(ctx, "bundle.js", `
+v, err := base.Eval(ctx, `
 	globalThis.count = 0;
 	globalThis.greet = (name) => {
 		globalThis.count++;
 		return prefix() + " " + name + " (#" + globalThis.count + ")";
 	};
-`)
+`, qngg.WithFilename("bundle.js"))
 if err != nil {
 	return err
 }
@@ -727,7 +712,7 @@ if err != nil {
 base.Close()
 
 // Restore an isolated runtime per request and attach request-specific Go bindings.
-rt, err := snap.New(qngg.Config{MemoryLimit: 16 << 20})
+rt, err := snap.New(qngg.WithMemoryLimit(16 << 20))
 if err != nil {
 	return err
 }
@@ -737,19 +722,18 @@ if err := rt.Set("prefix", func() string { return "[TenantA]" }); err != nil {
 	return err
 }
 
-msg, err := rt.EvalAs[string](ctx, "req.js", `greet("Alice")`)
+msg, err := rt.EvalAs[string](ctx, `greet("Alice")`)
 // msg == "[TenantA] Alice (#1)"
 ```
 
-`Snapshot` also plugs directly into `Config.Snapshot` for `qngg.New` and `qngg.NewPool`, and `Runtime.Restore(snap)` resets an existing runtime in place without recreating the Wasmtime store. Pass `qngg.WithSnapshotReset()` to `NewPool` to reset reused workers automatically before every `Do` call:
+`Snapshot` also plugs directly into `qngg.WithSnapshot(snap)` for `qngg.New` and `qngg.NewPool`, and `Runtime.Restore(snap)` resets an existing runtime in place without recreating the Wasmtime store. Pass `qngg.WithSnapshotReset()` to `NewPool` to reset reused workers automatically before every `Do` call:
 
 ```go
-pool, err := qngg.NewPool(
-	8,
-	qngg.Config{Snapshot: snap},
-	func(rt *qngg.Runtime) error {
+pool, err := qngg.NewPool(8,
+	qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)),
+	qngg.WithSetup(func(rt *qngg.Runtime) error {
 		return rt.Set("prefix", func() string { return "[Worker]" })
-	},
+	}),
 	qngg.WithSnapshotReset(),
 )
 ```
@@ -769,7 +753,8 @@ Behavior and constraints:
 
 ```go
 // Tier 1a: Eager Baseline + Shape IC for any dynamic JS script (with on-disk native cache).
-val, baseBind, err := aot.EvalBaseline(ctx, rt, "app.js", dynamicSrc, aot.BaselineConfig{
+val, baseBind, err := aot.EvalBaseline(ctx, rt, dynamicSrc, aot.BaselineConfig{
+	Filename: "app.js",
 	CacheDir: "/path/to/aot-cache",
 })
 if err != nil {
@@ -811,7 +796,7 @@ if err != nil {
 defer mod.Close()
 defer binding.Close()
 
-out, err := rt.EvalAs[string](ctx, "main.js", `
+out, err := rt.EvalAs[string](ctx, `
 	const w = new Float64Array([1, 2, 5]);
 	[normalize(w), w.join(" "), factorial(10), label(3), normalize([1, 3])].join(", ")
 `)
@@ -839,29 +824,24 @@ res, err := inst.Call(ctx, "normalize", aot.Float64s(w)) // sum == 8; w is now [
 
 ## Configuration and API
 
-See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete generated API documentation covering `Runtime`, `Value`, `Function`, `Error`, `Pool`, `Snapshot`, and the optional `aot` and `typescript` subpackages.
+See [pkg.go.dev](https://pkg.go.dev/github.com/ironpark/qngg) for complete generated API documentation covering `Runtime`, `Scope`, `Value`, `Program`, `Function`, `Error`, `Pool`, `Snapshot`, and the optional `registry`, `aot`, and `typescript` subpackages.
 
-```go
-type Config struct {
-	CWD                 string    // Host directory mounted as "/" (default: no filesystem)
-	WritableCWD         bool      // Allow JS writes under CWD (default: read-only)
-	FS                  qngg.FS   // Virtual filesystem mounted as "/"; mutually exclusive with CWD
-	WritableFS          bool      // Allow JS writes to FS (default: read-only)
-	Transform           func(name, src string) (string, error) // Rewrites code before compile (e.g. typescript.Transform)
-	ModuleLoader        func(ctx context.Context, name string) (string, error) // Custom module resolver (before FS/CWD)
-	Stdout, Stderr      io.Writer // Output for console.log and friends (default: discarded)
-	MemoryLimit         int       // QuickJS heap limit in bytes (exceeding it throws an uncatchable InternalError)
-	MaxStackSize        int       // QuickJS stack limit in bytes (default 96 KiB with 8 MiB thread stacks, at most 224 KiB)
-	GCThreshold         int       // GC trigger threshold in bytes
-	DisableInterruption bool      // Skip interruption checks while JS runs (contexts checked before calls only)
-	StrictInterruption  bool      // Use Wasmtime epoch interruption (~25% overhead; also stops native C built-ins)
-	CacheDir            string    // On-disk cache directory for the compiled QuickJS Wasm module
-	DisableBuildCache   bool      // Recompile the QuickJS module for every runtime
-	LeakCheck           bool      // Record value allocation sites and report leaks on Close
-	Snapshot            *Snapshot // Restore initialized JS state from a Runtime.Snapshot
-	MaxAOTTableSlots    int       // Max dynamic __indirect_function_table slots for shared-memory AOT (default 16,384)
-}
-```
+| Option | Purpose |
+| --- | --- |
+| `WithDir(dir)` / `WithWritableDir(dir)` | Mount a host directory as `"/"` (read-only or writable; mutually exclusive with `WithFS`) |
+| `WithFS(fsys)` / `WithWritableFS(fsys)` | Mount a virtual `qngg.FS` as `"/"` (use `AdaptFS` for `afero.Fs`) |
+| `WithTransform(fn)` | Rewrite source before compilation (e.g. `typescript.Transform`) |
+| `WithModuleLoader(fn)` | Custom ES module resolver (falls back to `WithFS`/`WithDir` on `fs.ErrNotExist`) |
+| `WithStdout(w)` / `WithStderr(w)` | Route `console` and `std.out`/`std.err` output (default: discarded) |
+| `WithConsoleHandler(fn)` | Structured JS `console.{log,info,warn,error,debug}` callback |
+| `WithTimeSource(fn)` / `WithRandSource(fn)` | Deterministic `Date.now()`/`new Date()` and `Math.random()` hooks |
+| `WithFieldNameMapper(m)` | Customize Go struct field & method names (`TagFieldNameMapper`, `UncapFieldNameMapper`) |
+| `WithMemoryLimit(n)` / `WithGCThreshold(n)` / `WithMaxStackSize(n)` | QuickJS heap, GC, and call stack limits in bytes |
+| `WithInterruption(mode)` | `InterruptDefault`, `InterruptStrict` (Wasmtime epochs), or `InterruptDisabled` |
+| `WithCacheDir(dir)` / `WithDisableBuildCache()` | On-disk / in-memory compiled QuickJS Wasm module cache control |
+| `WithSnapshot(snap)` | Restore initialized JS state from a `Runtime.Snapshot` |
+| `WithLeakCheck()` | Record `*Value` allocation sites and report leaks on `Close()` |
+| `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 16,384) |
 
 ---
 

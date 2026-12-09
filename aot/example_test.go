@@ -14,7 +14,7 @@ import (
 func ExampleCompile() {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func ExampleCompile() {
 // A compiled function that would throw in JavaScript stops with a
 // *TrapError and leaves its arguments untouched.
 func ExampleTrapError() {
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func ExampleTrapError() {
 func ExampleLoad() {
 	ctx := context.Background()
 
-	rt, err := qngg.New(qngg.Config{})
+	rt, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func ExampleLoad() {
 	fmt.Println("bound:", binding.BoundFunctions())
 
 	// label is not compiled; the norm it calls is.
-	out, err := rt.EvalAs[string](ctx, "main.js", `label(new Float64Array([3, 4]))`)
+	out, err := rt.EvalAs[string](ctx, `label(new Float64Array([3, 4]))`, qngg.WithFilename("main.js"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func ExampleLoad() {
 	// Anything the compiled code was not compiled for runs on QuickJS, with
 	// the result QuickJS gives: a plain Array is not a Float64Array, neither
 	// for norm nor for the dot it then calls.
-	out, err = rt.EvalAs[string](ctx, "main.js", `String(norm([3, 4]))`)
+	out, err = rt.EvalAs[string](ctx, `String(norm([3, 4]))`, qngg.WithFilename("main.js"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func ExampleModule_Bind() {
 	// The base runtime evaluates the script once. Its snapshot is taken
 	// before any Bind: a bound runtime holds Go functions and cannot be
 	// snapshotted.
-	base, err := qngg.New(qngg.Config{})
+	base, err := qngg.New()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func ExampleModule_Bind() {
 	}
 	defer mod.Close()
 
-	v, err := base.Eval(ctx, "stats.js", src)
+	v, err := base.Eval(ctx, src, qngg.WithFilename("stats.js"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -231,19 +231,19 @@ func ExampleModule_Bind() {
 		log.Fatal(err)
 	}
 
-	pool, err := qngg.NewPool(4, qngg.Config{Snapshot: snap}, func(rt *qngg.Runtime) error {
+	pool, err := qngg.NewPool(4, qngg.WithRuntimeOptions(qngg.WithSnapshot(snap)), qngg.WithSetup(func(rt *qngg.Runtime) error {
 		// The Binding lives as long as the runtime uses it.
 		_, err := mod.Bind(rt)
 
 		return err
-	})
+	}))
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer pool.Close()
 
 	mean, err := pool.DoAs[float64](ctx, func(ctx context.Context, rt *qngg.Runtime) (float64, error) {
-		return rt.EvalAs[float64](ctx, "main.js", `mean(new Float64Array([1, 2, 6]))`)
+		return rt.EvalAs[float64](ctx, `mean(new Float64Array([1, 2, 6]))`, qngg.WithFilename("main.js"))
 	})
 	if err != nil {
 		log.Fatal(err)
