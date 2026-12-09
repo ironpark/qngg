@@ -1,0 +1,140 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v0.4.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check-ci:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      ci_passed: ${{ steps.check.outputs.ci_passed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and target commit
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} does not exist" >&2
+            exit 1
+          fi
+
+          HEAD_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+          # Latest commit at or before TAG that modified any path not ignored by ci.yml.
+          CODE_SHA="$(git log -n 1 --format=%H "$HEAD_SHA" -- . ':!docs/**' ':!examples/**' ':!*.md' ':!LICENSE')"
+          if [ -z "$CODE_SHA" ]; then
+            CODE_SHA="$HEAD_SHA"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "code_sha=${CODE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${TAG}: head_sha=${HEAD_SHA}, code_sha=${CODE_SHA}"
+
+      - name: Check existing CI status for commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          CODE_SHA: ${{ steps.resolve.outputs.code_sha }}
+        run: |
+          check_sha() {
+            local sha="$1"
+            local runs_json
+            runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${sha}&per_page=20")"
+
+            local passed_id
+            passed_id="$(printf '%s' "$runs_json" | jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id' | head -n 1)"
+            if [ -n "$passed_id" ]; then
+              echo "Found passing CI run ${passed_id} for ${sha}; skipping duplicate CI."
+              echo "ci_passed=true" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+
+            local active_id
+            active_id="$(printf '%s' "$runs_json" | jq -r '.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting") | .id' | head -n 1)"
+            if [ -n "$active_id" ]; then
+              echo "Waiting for in-progress CI run ${active_id} for ${sha}..."
+              gh run watch "$active_id" --exit-status
+              echo "ci_passed=true" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+
+            return 1
+          }
+
+          if check_sha "$HEAD_SHA"; then
+            exit 0
+          fi
+
+          if [ "$CODE_SHA" != "$HEAD_SHA" ]; then
+            echo "No CI run on doc-only commit ${HEAD_SHA}; checking latest code commit ${CODE_SHA}."
+            if check_sha "$CODE_SHA"; then
+              exit 0
+            fi
+          fi
+
+          if [ "$HEAD_SHA" != "${GITHUB_SHA}" ]; then
+            echo "No passing CI run found for ${TAG} (${HEAD_SHA}), and workflow_dispatch is running on ${GITHUB_SHA}. Re-run workflow_dispatch from tag ${TAG} so verify checks out the exact tag commit." >&2
+            exit 1
+          fi
+
+          echo "No passing CI run found; will execute ci.yml before releasing."
+          echo "ci_passed=false" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: check-ci
+    if: needs.check-ci.outputs.ci_passed != 'true'
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  release:
+    needs: [check-ci, verify]
+    if: always() && needs.check-ci.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-ci.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+
+          args=(--verify-tag --generate-notes --title "$TAG")
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "$TAG" "${args[@]}"

@@ -16,6 +16,7 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'LICENSE'
+  workflow_call:
 
 jobs:
   lint:
