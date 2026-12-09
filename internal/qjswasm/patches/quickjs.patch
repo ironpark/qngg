@@ -1,6 +1,6 @@
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -427,6 +427,12 @@
+@@ -427,6 +427,15 @@
      void *user_opaque;
      void *libc_opaque;
      JSRuntimeFinalizerState *finalizers;
@@ -9,11 +9,14 @@
 +    uint32_t proto_epoch;
 +    uint32_t aot_spec_threshold;
 +    uint16_t aot_tierup_threshold;
++    uint16_t aot_regexp_threshold;
 +    void *aot_shape_id_cache;
++    void *aot_regexp_cache;
++    uint32_t *aot_regexp_stack;
  };
  
  typedef struct JSStackFrame {
-@@ -888,6 +894,14 @@
+@@ -888,6 +897,14 @@
      int pc2line_len;
      uint8_t *pc2line_buf;
      char *source;
@@ -28,7 +31,7 @@
  } JSFunctionBytecode;
  
  typedef struct JSBoundFunction {
-@@ -1124,6 +1138,7 @@
+@@ -1124,6 +1141,7 @@
      int deleted_prop_count;
      JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
      JSObject *proto;
@@ -36,7 +39,7 @@
      uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
  };
  
-@@ -1282,6 +1297,17 @@
+@@ -1282,6 +1300,23 @@
  static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
@@ -50,11 +53,17 @@
 +static void qjs_invalidate_shape_id_proto(JSRuntime *rt, JSObject *proto);
 +static void qjs_invalidate_shape_id_atom(JSRuntime *rt, uint32_t atom);
 +static void qjs_free_shape_id_cache(JSRuntime *rt);
++static void qjs_free_regexp_cache(JSRuntime *rt);
++static void qjs_regexp_invalidate_bc(JSRuntime *rt, const uint8_t *bc_buf);
++static int qjs_lre_exec(JSContext *ctx, uint8_t **capture,
++                        const uint8_t *bc_buf, uint32_t bc_len,
++                        const uint8_t *cbuf, int cindex, int clen,
++                        int cbuf_type);
 +static void qjs_bump_proto_epoch(JSRuntime *rt);
  static JSValue JS_CallConstructorInternal(JSContext *ctx,
                                            JSValueConst func_obj,
                                            JSValueConst new_target,
-@@ -2408,6 +2434,7 @@
+@@ -2408,6 +2443,7 @@
      JS_UpdateStackTop(rt);
  
      rt->current_exception = JS_UNINITIALIZED;
@@ -62,17 +71,19 @@
  
      return rt;
   fail:
-@@ -2522,6 +2549,25 @@
+@@ -2520,8 +2556,27 @@
+ {
+     rt->interrupt_handler = cb;
      rt->interrupt_opaque = opaque;
- }
- 
++}
++
 +/* The countdown to the next interrupt handler call of ctx. Storing 0 makes
 +   the next interrupt check call the handler. */
 +int *JS_GetInterruptCounter(JSContext *ctx)
 +{
 +    return &ctx->interrupt_counter;
-+}
-+
+ }
+ 
 +/* Whether val, the function bytecode of a script as JS_ReadObject returns
 +   it, was compiled with JS_EVAL_FLAG_ASYNC (top-level await). */
 +bool JS_IsAsyncFunctionBytecode(JSValueConst val)
@@ -88,15 +99,34 @@
  void JS_SetCanBlock(JSRuntime *rt, bool can_block)
  {
      rt->can_block = can_block;
-@@ -2702,6 +2748,7 @@
+@@ -2666,11 +2721,17 @@
+         list_del(&str->link);
+ #endif
+         switch (str->kind) {
++        case JS_STRING_KIND_NORMAL:
++            if (unlikely(rt->aot_regexp_cache != NULL))
++                qjs_regexp_invalidate_bc(rt, (const uint8_t *)&str[1]);
++            break;
+         case JS_STRING_KIND_SLICE:
+             slice = (void *)&str[1];
+             js_free_string(rt, slice->parent); // safe, recurses only 1 level
+             break;
+         case JS_STRING_KIND_INDIRECT:
++            if (unlikely(rt->aot_regexp_cache != NULL))
++                qjs_regexp_invalidate_bc(rt, (const uint8_t *)strv(str));
+             js_free_rt(rt, strv(str));
+             break;
+         }
+@@ -2702,6 +2763,8 @@
      init_list_head(&rt->job_list);
  
      JS_RunGC(rt);
 +    qjs_free_shape_id_cache(rt);
++    qjs_free_regexp_cache(rt);
  
  #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
      /* leaking objects */
-@@ -3850,6 +3897,7 @@
+@@ -3850,6 +3913,7 @@
              }
          }
      }
@@ -104,7 +134,7 @@
      /* insert in free atom list */
      rt->atom_array[i] = atom_set_free(rt->atom_free_index);
      rt->atom_free_index = i;
-@@ -5430,7 +5478,7 @@
+@@ -5430,7 +5494,7 @@
          depth = max_int(depth, r2->depth);
      }
      if (len > JS_STRING_LEN_MAX) {
@@ -113,7 +143,7 @@
          goto fail;
      }
      r = js_malloc(ctx, sizeof(*r));
-@@ -5895,8 +5943,10 @@
+@@ -5895,8 +5959,10 @@
      sh = get_shape_from_alloc(sh_alloc, hash_size);
      JS_REF_COUNT(sh) = 1;
      add_gc_object(rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
@@ -125,7 +155,7 @@
      sh->proto = proto;
      // prop_hash_end() depends on prop_hash_mask
      sh->prop_hash_mask = hash_size - 1;
-@@ -5907,6 +5957,7 @@
+@@ -5907,6 +5973,7 @@
      sh->deleted_prop_count = 0;
      sh->is_hashed = false;
      sh->prop_hash_seed = rt->prop_hash_seed;
@@ -133,7 +163,7 @@
      return sh;
  }
  
-@@ -5930,6 +5981,7 @@
+@@ -5930,6 +5997,7 @@
      sh->hash = shape_initial_hash(proto);
      sh->is_hashed = true;
      js_shape_hash_link(ctx->rt, sh);
@@ -141,7 +171,7 @@
      return sh;
  }
  
-@@ -5994,6 +6046,7 @@
+@@ -5994,6 +6062,7 @@
      JS_REF_COUNT(sh) = 1;
      add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
      sh->is_hashed = false;
@@ -149,7 +179,7 @@
      if (sh->proto) {
          js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
      }
-@@ -6015,8 +6068,10 @@
+@@ -6015,8 +6084,10 @@
      JSShapeProperty *pr;
  
      assert(JS_REF_COUNT(sh) == 0);
@@ -161,7 +191,7 @@
      if (sh->proto != NULL) {
          JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
      }
-@@ -6232,6 +6287,7 @@
+@@ -6232,6 +6303,7 @@
      h = hash_atom(atom, hash_mask, sh->prop_hash_seed);
      pr->hash_next = prop_hash_end(sh)[-h - 1];
      prop_hash_end(sh)[-h - 1] = sh->prop_count;
@@ -169,7 +199,7 @@
      return 0;
  }
  
-@@ -7247,6 +7303,15 @@
+@@ -7247,6 +7319,15 @@
      JSShape *sh;
      JSShapeProperty *pr;
  
@@ -185,7 +215,7 @@
      p->free_mark = 1; /* used to tell the object is invalid when
                           freeing cycles */
      /* free all the fields */
-@@ -8947,6 +9012,7 @@
+@@ -8947,6 +9028,7 @@
      if (proto)
          proto->is_prototype = true;
      if (p->is_prototype) {
@@ -193,7 +223,7 @@
          /* track modification of Array.prototype */
          if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
              ctx->std_array_prototype = false;
-@@ -10347,6 +10413,7 @@
+@@ -10347,6 +10429,7 @@
      JSShape *sh, *new_sh;
  
      if (unlikely(p->is_prototype)) {
@@ -201,7 +231,7 @@
          /* track addition of small integer properties to
             Array.prototype and Object.prototype */
          if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-@@ -11391,6 +11457,9 @@
+@@ -11391,6 +11473,9 @@
              sh->is_hashed = false;
          }
      }
@@ -211,7 +241,7 @@
      return 0;
  }
  
-@@ -18301,6 +18370,14 @@
+@@ -18301,6 +18386,14 @@
                           argv, flags);
      }
      b = p->u.func.function_bytecode;
@@ -226,7 +256,7 @@
  
      if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
          arg_allocated_size = b->arg_count;
-@@ -21029,6 +21106,11 @@
+@@ -21029,6 +21122,11 @@
                          break;
                      }
                      pc += diff - 5;
@@ -238,7 +268,7 @@
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
-@@ -37545,6 +37627,9 @@
+@@ -37545,6 +37643,9 @@
      JS_FreeAtomRT(rt, b->filename);
      js_free_rt(rt, b->pc2line_buf);
      js_free_rt(rt, b->source);
@@ -248,7 +278,105 @@
  
      remove_gc_object(&b->header);
      if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
-@@ -65390,3 +65475,5 @@
+@@ -50101,6 +50202,7 @@
+     JSValue indices, indices_groups;
+     uint8_t *re_bytecode;
+     uint8_t **capture, *str_buf;
++    uint8_t *capture_buf[32];
+     int64_t last_index;
+     const char *group_name_ptr;
+     JSAtom group_name;
+@@ -50135,18 +50237,21 @@
+     // capture[] also holds the registers
+     alloc_count = lre_get_alloc_count(re_bytecode);
+     if (alloc_count > 0) {
+-        capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+-        if (!capture)
+-            goto fail;
++        if ((unsigned)alloc_count <= countof(capture_buf)) {
++            capture = capture_buf;
++        } else {
++            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
++            if (!capture)
++                goto fail;
++        }
+     }
+     shift = str->is_wide_char;
+     str_buf = str8(str);
+     if (last_index > str->len) {
+         rc = 2;
+     } else {
+-        rc = lre_exec(capture, re_bytecode,
+-                      str_buf, last_index, str->len,
+-                      shift, ctx);
++        rc = qjs_lre_exec(ctx, capture, re_bytecode, re->bytecode->len,
++                          str_buf, last_index, str->len, shift);
+     }
+     if (rc != 1) {
+         if (rc >= 0) {
+@@ -50310,7 +50415,8 @@
+     JS_FreeValue(ctx, str_val);
+     JS_FreeValue(ctx, groups);
+     JS_FreeValue(ctx, obj);
+-    js_free(ctx, capture);
++    if (capture != capture_buf)
++        js_free(ctx, capture);
+     return ret;
+ }
+ 
+@@ -50323,6 +50429,7 @@
+     uint8_t *re_bytecode;
+     int ret;
+     uint8_t **capture, *str_buf;
++    uint8_t *capture_buf[32];
+     int alloc_count, shift, re_flags;
+     int next_src_pos, start, end;
+     int64_t last_index;
+@@ -50349,9 +50456,13 @@
+     // capture[] also holds the registers
+     alloc_count = lre_get_alloc_count(re_bytecode);
+     if (alloc_count > 0) {
+-        capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
+-        if (!capture)
+-            goto fail;
++        if ((unsigned)alloc_count <= countof(capture_buf)) {
++            capture = capture_buf;
++        } else {
++            capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
++            if (!capture)
++                goto fail;
++        }
+     }
+     shift = str->is_wide_char;
+     str_buf = str8(str);
+@@ -50360,8 +50471,8 @@
+         if (last_index > str->len)
+             break;
+ 
+-        ret = lre_exec(capture, re_bytecode,
+-                       str_buf, last_index, str->len, shift, ctx);
++        ret = qjs_lre_exec(ctx, capture, re_bytecode, re->bytecode->len,
++                           str_buf, last_index, str->len, shift);
+         if (ret != 1) {
+             if (ret >= 0) {
+                 if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
+@@ -50413,11 +50524,13 @@
+     if (string_buffer_concat(b, str, next_src_pos, str->len))
+         goto fail;
+     JS_FreeValue(ctx, str_val);
+-    js_free(ctx, capture);
++    if (capture != capture_buf)
++        js_free(ctx, capture);
+     return string_buffer_end(b);
+ fail:
+     JS_FreeValue(ctx, str_val);
+-    js_free(ctx, capture);
++    if (capture != capture_buf)
++        js_free(ctx, capture);
+     string_buffer_free(b);
+     return JS_EXCEPTION;
+ }
+@@ -65390,3 +65503,5 @@
  #undef malloc
  #undef free
  #undef realloc

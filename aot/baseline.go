@@ -60,6 +60,15 @@ type BaselineConfig struct {
 	// warmup in short loops.
 	SyncSpeculate bool
 
+	// DisableRegExpJIT disables dedicated WebAssembly JIT compilation for hot
+	// QuickJS RegExp patterns.
+	DisableRegExpJIT bool
+
+	// RegExpThreshold is the per-pattern execution count before compiling a hot
+	// RegExp to WebAssembly. Zero selects DefaultRegExpThreshold unless
+	// DisableRegExpJIT is true.
+	RegExpThreshold uint16
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -124,6 +133,7 @@ type BaselineBinding struct {
 	mod       *wasmtime.Module
 	slots     []uint32
 	specMgr   *specManager
+	regexpMgr *regexpManager
 	specMods  []*wasmtime.Module
 	specSlots []uint32
 	gen       uint64
@@ -250,6 +260,11 @@ func (b *BaselineBinding) Close() error {
 		b.specMgr = nil
 	}
 
+	if b.regexpMgr != nil {
+		b.regexpMgr.unregisterOwner(b)
+		b.regexpMgr = nil
+	}
+
 	if b.host != nil && b.host.Table().Generation() == b.gen {
 		allSlots := make([]uint32, 0, len(b.slots)+len(b.specSlots))
 		allSlots = append(allSlots, b.slots...)
@@ -370,6 +385,7 @@ func compileAndBindBaseline(
 	}
 
 	parsedABI, specMgr := initBaselineSpeculate(host, abiOffsets, cfg, &opt)
+	regexpMgr := initBaselineRegExp(host, cfg)
 
 	mod, meta, hit, err := loadOrCompileBaseline(
 		host, cache, abiOffsets, parsedABI, host.Loader().EngineProfile(), bcBytes, opt, cfg.Limits, false,
@@ -384,12 +400,17 @@ func compileAndBindBaseline(
 	}
 
 	binding := &BaselineBinding{
-		host:  host,
-		skips: skips,
+		host:      host,
+		regexpMgr: regexpMgr,
+		skips:     skips,
 		stats: BaselineStats{
 			SkippedFunctions: len(skips),
 			CacheHit:         hit,
 		},
+	}
+
+	if regexpMgr != nil {
+		regexpMgr.registerOwner(binding)
 	}
 
 	if len(meta.Funcs) == 0 || mod == nil {
@@ -406,6 +427,7 @@ func compileAndBindBaseline(
 	rootBC, err := loaded.RootBytecodePtr()
 	if err != nil {
 		mod.Close()
+		_ = binding.Close()
 
 		return nil, fmt.Errorf("aot: baseline root bytecode: %w", err)
 	}
@@ -413,12 +435,14 @@ func compileAndBindBaseline(
 	bcPtrs, err := collectBytecodePreorder(host.Binder(), rootBC)
 	if err != nil {
 		mod.Close()
+		_ = binding.Close()
 
 		return nil, fmt.Errorf("aot: baseline walk bytecode tree: %w", err)
 	}
 
 	if len(bcPtrs) != int(meta.TotalFuncs) {
 		mod.Close()
+		_ = binding.Close()
 
 		return nil, &InternalError{
 			Stage: baselineStage,
@@ -426,34 +450,12 @@ func compileAndBindBaseline(
 		}
 	}
 
-	inst, err := host.Instantiate(mod)
+	slots, gen, err := instantiateAndInstallBaseline(host, mod, toBind)
 	if err != nil {
 		mod.Close()
+		_ = binding.Close()
 
-		return nil, &InternalError{Stage: instantiateStage, Cause: err}
-	}
-
-	wasmFuncs := make([]*wasmtime.Func, len(toBind))
-	for i, cf := range toBind {
-		fn := inst.GetFunc(host.Store(), cf.ExportName)
-		if fn == nil {
-			mod.Close()
-
-			return nil, &InternalError{
-				Func:  cf.Name,
-				Stage: instantiateStage,
-				Cause: fmt.Errorf("missing exported baseline function %q", cf.ExportName),
-			}
-		}
-
-		wasmFuncs[i] = fn
-	}
-
-	slots, gen, err := host.Table().InstallFuncs(wasmFuncs)
-	if err != nil {
-		mod.Close()
-
-		return nil, fmt.Errorf("aot: baseline install table slots: %w", err)
+		return nil, err
 	}
 
 	icSites := 0
@@ -463,6 +465,7 @@ func compileAndBindBaseline(
 			_, _ = host.Binder().UnbindSlots(slots[:i])
 			host.Table().FreeSlots(slots, gen)
 			mod.Close()
+			_ = binding.Close()
 
 			return nil, fmt.Errorf("aot: baseline bind %q (slot %d): %w", cf.Name, slots[i], err)
 		}
@@ -483,6 +486,38 @@ func compileAndBindBaseline(
 	}
 
 	return binding, nil
+}
+
+func instantiateAndInstallBaseline(
+	host aotbridge.Host,
+	mod *wasmtime.Module,
+	toBind []baseline.CompiledFunc,
+) ([]uint32, uint64, error) {
+	inst, err := host.Instantiate(mod)
+	if err != nil {
+		return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+	}
+
+	wasmFuncs := make([]*wasmtime.Func, len(toBind))
+	for i, cf := range toBind {
+		fn := inst.GetFunc(host.Store(), cf.ExportName)
+		if fn == nil {
+			return nil, 0, &InternalError{
+				Func:  cf.Name,
+				Stage: instantiateStage,
+				Cause: fmt.Errorf("missing exported baseline function %q", cf.ExportName),
+			}
+		}
+
+		wasmFuncs[i] = fn
+	}
+
+	slots, gen, err := host.Table().InstallFuncs(wasmFuncs)
+	if err != nil {
+		return nil, 0, fmt.Errorf("aot: baseline install table slots: %w", err)
+	}
+
+	return slots, gen, nil
 }
 
 func capBaselineFuncs(binding *BaselineBinding, funcs []baseline.CompiledFunc, avail int) []baseline.CompiledFunc {
@@ -587,4 +622,17 @@ func initBaselineSpeculate(
 	}
 
 	return &abi, mgr
+}
+
+func initBaselineRegExp(host aotbridge.Host, cfg BaselineConfig) *regexpManager {
+	if cfg.DisableRegExpJIT {
+		return nil
+	}
+
+	mgr, err := getOrCreateRegExpManager(host, cfg.RegExpThreshold, 0)
+	if err != nil {
+		return nil
+	}
+
+	return mgr
 }

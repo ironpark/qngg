@@ -522,6 +522,26 @@ type TierUpHandler func(bc []byte, existingSlots []uint32) (newSlots, icCounts [
 // inlinedBCs is marked aot_inlined = 1 for GC/ABA epoch invalidation.
 type SpeculateHandler func(ctxPtr, bcPtr uint32) (newSlot uint32, inlinedBCs []uint32)
 
+// RegExpCompileHandler compiles a hot QuickJS libregexp bytecode buffer into
+// a Core Wasm function linked against qjs.wasm's memory and exports.
+//
+// It runs synchronously inside env.jsHostCompileRegExp and MUST NOT call back
+// into qjs.wasm exports (Host.CompileModule, Host.Instantiate, Host.Store, and
+// Host.Table() are safe). Returning slot == 0 declines compilation and leaves
+// the pattern on QuickJS's lre_exec interpreter. If an older RegExp table slot
+// was evicted to stay within cache or table caps, evictedSlot is non-zero so C
+// clears any cached reference to that slot before installing slot.
+type RegExpCompileHandler func(bc []byte) (slot, evictedSlot uint32)
+
+// RegExpLoader is an optional extension implemented by Loader when the runtime
+// supports dedicated WebAssembly RegExp JIT compilation.
+type RegExpLoader interface {
+	// SetRegExpJIT sets QuickJS's hot RegExp execution threshold (0 disables
+	// RegExp JIT and frees C-side cache/stack memory) and registers handler for
+	// env.jsHostCompileRegExp.
+	SetRegExpJIT(threshold uint16, handler RegExpCompileHandler) error
+}
+
 // Loader compiles or reads QuickJS scripts and modules into un-evaluated
 // LoadedScript handles so AOT slots can be bound before execution, configures
 // automatic hot-function tier-up, and links companion modules (such as libm)

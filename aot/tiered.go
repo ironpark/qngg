@@ -47,6 +47,15 @@ type TieredConfig struct {
 	// warmup in short loops.
 	SyncSpeculate bool
 
+	// DisableRegExpJIT disables dedicated WebAssembly JIT compilation for hot
+	// QuickJS RegExp patterns.
+	DisableRegExpJIT bool
+
+	// RegExpThreshold is the per-pattern execution count before compiling a hot
+	// RegExp to WebAssembly. Zero selects DefaultRegExpThreshold unless
+	// DisableRegExpJIT is true.
+	RegExpThreshold uint16
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules. Takes precedence over CacheDir.
 	Cache Cache
@@ -119,6 +128,7 @@ type TieredController struct {
 	enableSpec    bool
 	disableInts   bool
 	specMgr       *specManager
+	regexpMgr     *regexpManager
 	gen           uint64
 	mods          []*wasmtime.Module
 	slots         []uint32
@@ -194,9 +204,20 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		}
 	}
 
+	if !c.DisableRegExpJIT {
+		if mgr, rerr := getOrCreateRegExpManager(host, c.RegExpThreshold, 0); rerr == nil {
+			ctrl.regexpMgr = mgr
+			mgr.registerOwner(ctrl)
+		}
+	}
+
 	if err := host.Loader().SetTierUp(threshold, ctrl.handleTierUp); err != nil {
 		if ctrl.specMgr != nil {
 			ctrl.specMgr.unregisterOwner(ctrl)
+		}
+
+		if ctrl.regexpMgr != nil {
+			ctrl.regexpMgr.unregisterOwner(ctrl)
 		}
 
 		return nil, fmt.Errorf("aot: enable tier-up: %w", err)
@@ -229,6 +250,11 @@ func (c *TieredController) Close() error {
 	if c.specMgr != nil {
 		c.specMgr.unregisterOwner(c)
 		c.specMgr = nil
+	}
+
+	if c.regexpMgr != nil {
+		c.regexpMgr.unregisterOwner(c)
+		c.regexpMgr = nil
 	}
 
 	if c.host != nil && c.host.Table().Generation() == c.gen {

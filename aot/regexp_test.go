@@ -1,0 +1,686 @@
+package aot_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
+)
+
+const regexpDiffHarnessJS = `
+function runCase(pat, flags, inputs) {
+	var re = new RegExp(pat, flags);
+	var out = [];
+	// Run twice per input so threshold=1/2 hits JIT and exercises warm path too.
+	for (var round = 0; round < 2; round++) {
+		for (var i = 0; i < inputs.length; i++) {
+			var s = inputs[i];
+			re.lastIndex = 0;
+			var execRes = [];
+			if (re.global || re.sticky) {
+				for (var iter = 0; iter < 32; iter++) {
+					var m = re.exec(s);
+					if (!m) {
+						execRes.push(null, re.lastIndex);
+						break;
+					}
+					var row = [m.index, re.lastIndex];
+					for (var k = 0; k < m.length; k++) row.push(m[k] === undefined ? "<undef>" : m[k]);
+					if (m.groups) row.push(JSON.stringify(m.groups));
+					if (m.indices) row.push(JSON.stringify(m.indices));
+					execRes.push(row);
+					if (m[0] === "") {
+						re.lastIndex++;
+						if (re.lastIndex > s.length) break;
+					}
+				}
+			} else {
+				var m = re.exec(s);
+				if (!m) {
+					execRes.push(null);
+				} else {
+					var row = [m.index];
+					for (var k = 0; k < m.length; k++) row.push(m[k] === undefined ? "<undef>" : m[k]);
+					if (m.groups) row.push(JSON.stringify(m.groups));
+					if (m.indices) row.push(JSON.stringify(m.indices));
+					execRes.push(row);
+				}
+			}
+			re.lastIndex = 0;
+			var matched = s.match(re);
+			re.lastIndex = 0;
+			var repEmpty = s.replace(re, "");
+			re.lastIndex = 0;
+			var repX = s.replace(re, "[$&]");
+			re.lastIndex = 0;
+			var searched = s.search(re);
+			re.lastIndex = 0;
+			var tested = re.test(s);
+			re.lastIndex = 0;
+			var splitted = s.split(re);
+			if (round === 1) {
+				out.push({
+					e: execRes,
+					m: matched,
+					r0: repEmpty,
+					rx: repX,
+					sc: searched,
+					t: tested,
+					sp: splitted,
+				});
+			}
+		}
+	}
+	return JSON.stringify(out);
+}
+`
+
+func evalString(t *testing.T, rt *qngg.Runtime, src string) string {
+	t.Helper()
+
+	v, err := rt.Eval(context.Background(), "test.js", src)
+	if err != nil {
+		t.Fatalf("eval %q: %v", src, err)
+	}
+	defer v.Free()
+
+	return v.String()
+}
+
+func TestRegExpJITDifferentialParity(t *testing.T) {
+	t.Parallel()
+
+	refRT, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatalf("new ref runtime: %v", err)
+	}
+	defer refRT.Close()
+
+	jitRT, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatalf("new jit runtime: %v", err)
+	}
+	defer jitRT.Close()
+
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	if err != nil {
+		t.Fatalf("EnableRegExpJIT: %v", err)
+	}
+	defer ctrl.Close()
+
+	evalString(t, refRT, regexpDiffHarnessJS)
+	evalString(t, jitRT, regexpDiffHarnessJS)
+
+	type tc struct {
+		pat    string
+		flags  string
+		inputs []string
+	}
+
+	cases := []tc{
+		// Pure literals & anchors
+		{`abc`, ``, []string{``, `a`, `ab`, `abc`, `zzabczz`, `ABC`}},
+		{`abc`, `g`, []string{`abcabc`, `xabcyabcz`, `nope`}},
+		{`abc`, `i`, []string{`ABC`, `aBc`, `zzAbCzz`, `ab`}},
+		{`abc`, `gi`, []string{`AbC-aBc-ABC`, `none`}},
+		{`^ba`, ``, []string{`ba`, `bar`, `aba`, ``, `b`}},
+		{`ba$`, ``, []string{`ba`, `aba`, `bar`, ``}},
+		{`^abc$`, ``, []string{`abc`, `abcd`, `xabc`, ``}},
+		{`\bfoo\b`, `g`, []string{`foo`, `foobar`, `a foo bar`, `foo_bar`, `_foo`, `foo-bar`}},
+		{`\Bfoo\B`, `g`, []string{`afoob`, `foo`, `afoo`, `foob`}},
+
+		// Character classes, ranges, dot, dotAll, space/not_space
+		{`a.b`, ``, []string{"axb", "a\nb", "a\rb", "a\u2028b", "a\u2029b", "a😀b"}},
+		{`a.b`, `s`, []string{"axb", "a\nb", "a\rb", "a\u2028b", "a\u2029b"}},
+		{`a.b`, `u`, []string{"a😀b", "a\nb", "axb"}},
+		{`a.b`, `su`, []string{"a😀b", "a\nb", "a\u2028b"}},
+		{`\s+`, `g`, []string{"a  b\t\nc\u00a0d\u2000e\u3000f\ufeffg", "nospace", ""}},
+		{`\S+`, `g`, []string{"  hello \t world\u00a0!\u3000ok  ", "   ", ""}},
+		{`[a-z0-9_]+`, `g`, []string{"abc_123-XYZ", "!!!", "a1_b2"}},
+		{`[^a-z]+`, `gi`, []string{"123abc456DEF789", "abc", "😀123"}},
+		{`[^a]`, `u`, []string{"a", "b", "😀", "\uffff"}},
+		{`[\s\xa0]+`, `g`, []string{" \t\r\n\u00a0abc\u00a0 "}},
+
+		// Multiline ^ and $
+		{`^foo`, `gm`, []string{"foo\nfoo\rfoo\u2028foo\u2029foo", "bar\nfoo", "xfoo"}},
+		{`foo$`, `gm`, []string{"foo\nfoo\rfoo\u2028foo\u2029foo", "foo\nbar", "foox"}},
+		{`^\s*|\s*$`, `g`, []string{"  hello  ", "hello", "", "   "}},
+		{`^\s+|\s+$`, `g`, []string{"  hello  ", "hello", "", "   "}},
+
+		// Captures, optional captures, save_reset, named groups, indices
+		{`(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?`, ``, []string{
+			"http://example.com:8080/path?q=1#frag",
+			"https://www.facebook.com/login.php",
+			"/relative/path",
+			"",
+		}},
+		{`(?:(a)|(b))+`, ``, []string{"ab", "ba", "aa", "bb", "aba"}},
+		{`(?<word>\w+)-(?<num>\d+)`, `d`, []string{"foo-42", "bar-0", "nope"}},
+		{`(?<x>a)|(?<x>b)`, `d`, []string{"a", "b", "c"}},
+		{`(\d*)(\D*)`, `g`, []string{"528", "528.9", "abc", ""}},
+		{`^\s*(\S*(\s+\S+)*)\s*$`, ``, []string{"  foo   bar  baz  ", "single", "   ", ""}},
+
+		// Required literal optimization pattern (Octane re17) on both 8-bit and 16-bit strings
+		{`(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"`, `g`, []string{
+			`{"a":"\/Qngr(12345)\/","b":"\u2030"}`,
+			`{"a":"\/Qngr(-62135568000000)\/","c":"\\\/Qngr(99)\/"}`,
+			`"\/Qngr(0)\/"`,
+			`no match here \u2030`,
+		}},
+
+		// Alternation & backtracking
+		{`qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l`, `g`, []string{"qqqq, ZZZ q, llll", "xyz"}},
+		{`(a+)+b`, ``, []string{"aaab", "aaaaac", "b", "ab"}},
+		{`a+?b`, `g`, []string{"aaabaaab", "ab", "aaa"}},
+		{`(a*)*b`, ``, []string{"aaab", "b", "aaa"}},
+		{`(?:a*)+b`, ``, []string{"aaab", "b", "aaaa"}},
+
+		// Bounded quantifiers {n}, {n,m}, {n,} (REOP_set_i32 / REOP_loop* / check_advance)
+		{`a{3}`, `g`, []string{"aa", "aaa", "aaaaaa"}},
+		{`a{2,4}`, `g`, []string{"a", "aa", "aaa", "aaaa", "aaaaa"}},
+		{`a{2,4}?`, `g`, []string{"a", "aa", "aaa", "aaaa", "aaaaa"}},
+		{`(a?){2,5}b`, ``, []string{"b", "ab", "aaab", "aaaaab"}},
+		{`(a*){2,4}b`, ``, []string{"b", "ab", "aaab", "aaaaab", "aaa"}},
+		{`\|p:([a-z]{2})`, `i`, []string{"|p:en", "|P:FR", "|p:a"}},
+
+		// Lookahead & negative lookahead (including captures inside lookahead)
+		{`HF(?=;)`, `i`, []string{"hf;", "HF;", "hf:", "xxxHF;yyy"}},
+		{`a(?=(b+))b`, ``, []string{"abbb", "ab", "ac"}},
+		{`a(?=(b+))c|a(b+)`, ``, []string{"abbb", "ac"}},
+		{`a(?!b)c`, ``, []string{"ac", "abc", "axc"}},
+		{`^(?!foo)\w+`, ``, []string{"bar", "foo", "foobar", "fo"}},
+		{`(?=(a+))a+b`, ``, []string{"aaab", "aaa"}},
+
+		// Sticky (/y)
+		{`foo`, `y`, []string{"foo", "xfoo", "foofoo"}},
+		{`\s?;\s?`, `y`, []string{"; ", " ; ", "a;b", ";"}},
+
+		// Latin-1 & Unicode case-folding edge cases (0x80..0xff, ſ U+017F, K U+212A, emoji)
+		{`é`, `i`, []string{"é", "É", "e", "xÉy"}},
+		{`é`, `iu`, []string{"é", "É", "e", "xÉy"}},
+		{`[a-z]`, `iu`, []string{"a", "Z", "\u017f", "\u212a", "0"}},
+		{`s`, `iu`, []string{"s", "S", "\u017f", "x\u017fy"}},
+		{`k`, `iu`, []string{"k", "K", "\u212a", "x\u212ay"}},
+		{`s`, `i`, []string{"s", "S", "\u017f"}},
+		{`k`, `i`, []string{"k", "K", "\u212a"}},
+		{`\bkelvin\b`, `iu`, []string{"\u212aelvin", "kelvin", "a\u212aelvin"}},
+		{`😀+`, `u`, []string{"😀😀", "a😀b", "x"}},
+		{`[😀-🙏]+`, `gu`, []string{"a😀😁😂b🙏c", "plain"}},
+		{`a`, `u`, []string{"😀a😀", "x😀y"}},
+
+		// Declined patterns (backreferences & lookbehind) must still match identically via fallback
+		{`(\w+)\s+\1`, `g`, []string{"the the cat", "a b c", "foo foo"}},
+		{`(?<=foo)bar`, `g`, []string{"foobar", "bazbar", "foo_bar"}},
+		{`(?<!foo)bar`, `g`, []string{"foobar", "bazbar"}},
+	}
+
+	for _, c := range cases {
+		var sb strings.Builder
+		sb.WriteString("runCase(")
+		fmt.Fprintf(&sb, "%q, %q, [", c.pat, c.flags)
+		for i, in := range c.inputs {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+
+			fmt.Fprintf(&sb, "%q", in)
+		}
+
+		sb.WriteString("])")
+
+		callSrc := sb.String()
+		want := evalString(t, refRT, callSrc)
+		got := evalString(t, jitRT, callSrc)
+		if got != want {
+			t.Errorf("parity mismatch for /%s/%s:\n got: %s\nwant: %s", c.pat, c.flags, got, want)
+		}
+	}
+
+	stats := ctrl.Stats()
+	if stats.CompiledPatterns < 40 {
+		t.Fatalf("expected >= 40 compiled patterns, got %+v", stats)
+	}
+
+	if stats.DeclinedPatterns < 3 {
+		t.Fatalf("expected >= 3 declined patterns (backref/lookbehind), got %+v", stats)
+	}
+}
+
+func TestRegExpJITMidSurrogateLastIndex(t *testing.T) {
+	t.Parallel()
+
+	script := `
+	(function() {
+		var s = "a😀b";
+		var out = [];
+		var re = /😀/gu;
+		for (var r = 0; r < 3; r++) {
+			re.lastIndex = 2; // middle of surrogate pair (indices 1..2)
+			var m = re.exec(s);
+			out.push(m ? [m.index, m[0], re.lastIndex] : null);
+		}
+		var re2 = /a/gu;
+		for (var r = 0; r < 3; r++) {
+			re2.lastIndex = 2;
+			var m2 = re2.exec(s);
+			out.push(m2 ? [m2.index, m2[0], re2.lastIndex] : null);
+		}
+		return JSON.stringify(out);
+	})()
+	`
+
+	refRT, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refRT.Close()
+
+	jitRT, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jitRT.Close()
+
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+
+	want := evalString(t, refRT, script)
+	got := evalString(t, jitRT, script)
+	if got != want {
+		t.Fatalf("mid-surrogate parity mismatch:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stack overflow falls back cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		// Deep nested alternation pushes > 8192 stack words on a long input,
+		// triggering QJS_REGEXP_JIT_FALLBACK (-100) and seamless lre_exec fallback.
+		script := `
+		(function() {
+			var re = /(?:a|a){0,5000}b/;
+			var s = "a".repeat(3000) + "b";
+			var r1 = re.exec(s);
+			var r2 = re.exec(s);
+			return (r1 && r1[0].length === 3001 && r2 && r2[0].length === 3001) ? "ok" : "bad";
+		})()
+		`
+
+		rt, err := qngg.New(qngg.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		if got := evalString(t, rt, script); got != "ok" {
+			t.Fatalf("got %q, want ok", got)
+		}
+	})
+
+	t.Run("catastrophic backtracking honors context timeout", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		// Warm up the pattern so it compiles to Wasm first.
+		evalString(t, rt, `var evil = /(a+)+b/; evil.test("aab"); evil.test("aaab");`)
+		if ctrl.Stats().CompiledPatterns == 0 {
+			t.Fatal("expected evil regex to compile")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		_, err = rt.Eval(ctx, "timeout.js", `evil.test("a".repeat(40) + "X")`)
+		if err == nil {
+			t.Fatal("expected interruption error on catastrophic backtracking")
+		}
+	})
+}
+
+func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
+	t.Parallel()
+
+	t.Run("LRU eviction stays bounded and ABA-safe", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{MaxAOTTableSlots: 32})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, MaxSlots: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		script := `
+		(function() {
+			var res = [];
+			for (var i = 0; i < 20; i++) {
+				res.push(new RegExp("pat_" + i + "_(\\d+)"));
+			}
+			for (var round = 0; round < 3; round++) {
+				for (var i = 0; i < res.length; i++) {
+					var m = res[i].exec("xx pat_" + i + "_99 yy");
+					if (!m || m[1] !== "99") return "fail-match-" + i;
+					if (res[i].test("xx pat_" + ((i + 1) % 20) + "_99 yy")) return "fail-wrong-" + i;
+				}
+			}
+			return "ok";
+		})()
+		`
+
+		if got := evalString(t, rt, script); got != "ok" {
+			t.Fatalf("got %q, want ok", got)
+		}
+
+		st := ctrl.Stats()
+		if st.ActiveSlots > 4 {
+			t.Fatalf("active slots %d exceeded MaxSlots 4", st.ActiveSlots)
+		}
+
+		if st.EvictedPatterns == 0 {
+			t.Fatalf("expected LRU evictions, got stats %+v", st)
+		}
+	})
+
+	t.Run("GC finalization ABA safety", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		for round := range 5 {
+			src := fmt.Sprintf(`
+			(function() {
+				for (var i = 0; i < 40; i++) {
+					var r = new RegExp("r%d_k" + i + "_([a-z]+)");
+					for (var k = 0; k < 3; k++) {
+						var m = r.exec("prefix r%d_k" + i + "_hello suffix");
+						if (!m || m[1] !== "hello") return "mismatch-" + i;
+						if (r.test("prefix r%d_k" + (i + 1) + "_hello suffix")) return "aba-" + i;
+					}
+				}
+				return "ok";
+			})()
+			`, round, round, round)
+			if got := evalString(t, rt, src); got != "ok" {
+				t.Fatalf("round %d: got %q, want ok", round, got)
+			}
+
+			rt.GC()
+		}
+	})
+}
+
+func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
+	t.Parallel()
+
+	rt, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	v, binding, err := aot.EvalBaseline(context.Background(), rt, "snap.js", `
+		var re = /user_(\d+)/g;
+		function findUsers(s) {
+			re.lastIndex = 0;
+			var out = [];
+			var m;
+			while ((m = re.exec(s)) !== null) out.push(m[1]);
+			return out.join(",");
+		}
+		findUsers("user_1 user_2");
+		findUsers("user_3 user_4");
+	`, aot.BaselineConfig{})
+	if err != nil {
+		t.Fatalf("EvalBaseline: %v", err)
+	}
+
+	if v.String() != "3,4" {
+		t.Fatalf("got %q, want 3,4", v.String())
+	}
+	v.Free()
+
+	snap, err := rt.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	// Closing binding after Snapshot must be a safe no-op.
+	if err := binding.Close(); err != nil {
+		t.Fatalf("binding.Close after Snapshot: %v", err)
+	}
+
+	// Original runtime still works after Snapshot (with RegExp JIT disabled by snapshot).
+	if got := evalString(t, rt, `findUsers("user_5 user_6")`); got != "5,6" {
+		t.Fatalf("post-snapshot original runtime: got %q, want 5,6", got)
+	}
+
+	// Restored fresh runtime works without and with RegExp JIT re-enabled.
+	rt2, err := snap.New(qngg.Config{})
+	if err != nil {
+		t.Fatalf("snap.New: %v", err)
+	}
+	defer rt2.Close()
+
+	if got := evalString(t, rt2, `findUsers("user_7 user_8")`); got != "7,8" {
+		t.Fatalf("snap.New before re-enable: got %q, want 7,8", got)
+	}
+
+	ctrl2, err := aot.EnableRegExpJIT(rt2, aot.RegExpConfig{Threshold: 1})
+	if err != nil {
+		t.Fatalf("EnableRegExpJIT on restored runtime: %v", err)
+	}
+	defer ctrl2.Close()
+
+	if got := evalString(t, rt2, `findUsers("user_9 user_10")`); got != "9,10" {
+		t.Fatalf("snap.New with RegExp JIT: got %q, want 9,10", got)
+	}
+
+	// In-place Restore on rt2 resets JIT state cleanly.
+	if err := rt2.Restore(snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if got := evalString(t, rt2, `findUsers("user_11 user_12")`); got != "11,12" {
+		t.Fatalf("after in-place Restore: got %q, want 11,12", got)
+	}
+}
+
+func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
+	t.Parallel()
+
+	baseBytes, err := os.ReadFile(filepath.Join("..", "benchmarks", "octane", "base.js"))
+	if err != nil {
+		t.Skipf("octane base.js unavailable: %v", err)
+	}
+
+	reBytes, err := os.ReadFile(filepath.Join("..", "benchmarks", "octane", "regexp.js"))
+	if err != nil {
+		t.Skipf("octane regexp.js unavailable: %v", err)
+	}
+
+	src := string(baseBytes) + "\n" + string(reBytes) + `
+		BenchmarkSuite.ResetRNG();
+		var bench = new RegExpBenchmark();
+		bench.run();
+		"ok";
+	`
+
+	rt, err := qngg.New(qngg.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+
+	v, binding, err := aot.EvalBaseline(context.Background(), rt, "octane_regexp.js", src, aot.BaselineConfig{
+		NonStrict: true,
+	})
+	if err != nil {
+		t.Fatalf("EvalBaseline Octane RegExp: %v", err)
+	}
+	defer binding.Close()
+	defer v.Free()
+
+	if v.String() != "ok" {
+		t.Fatalf("got %q, want ok", v.String())
+	}
+
+	st := ctrl.Stats()
+	t.Logf("Octane RegExp JIT stats: %+v", st)
+
+	if st.CompiledPatterns < 150 {
+		t.Fatalf("expected >= 150 compiled Octane RegExp patterns, got %+v", st)
+	}
+}
+
+func FuzzRegExpDifferential(f *testing.F) {
+	seeds := []struct {
+		pat, flags, input string
+	}{
+		{`abc`, `g`, `abcxabc`},
+		{`(a+)+b`, ``, `aaab`},
+		{`^foo|bar$`, `gm`, "foo\nbar"},
+		{`(?=(a+))a+b`, ``, `aaab`},
+		{`[a-z0-9_]+`, `gi`, `Hello_123`},
+		{`s|k`, `iu`, "\u017f\u212a"},
+		{`a.b`, `su`, "a😀b\na\nb"},
+		{`(\w{1,3})-(\d{2,4})`, `g`, `ab-123 cd-45`},
+	}
+
+	for _, s := range seeds {
+		f.Add(s.pat, s.flags, s.input)
+	}
+
+	f.Fuzz(func(t *testing.T, pat, flags, input string) {
+		if len(pat) > 64 || len(input) > 128 {
+			return
+		}
+
+		// Filter to valid JS flag characters without duplicates.
+		var cleanFlags strings.Builder
+		seen := map[rune]bool{}
+		for _, r := range flags {
+			if strings.ContainsRune("gimsuyd", r) && !seen[r] {
+				seen[r] = true
+				cleanFlags.WriteRune(r)
+			}
+		}
+
+		fStr := cleanFlags.String()
+
+		refRT, err := qngg.New(qngg.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer refRT.Close()
+
+		jitRT, err := qngg.New(qngg.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jitRT.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		src := fmt.Sprintf(`
+		(function() {
+			var re;
+			try {
+				re = new RegExp(%q, %q);
+			} catch (e) {
+				return "SYNTAX_ERR";
+			}
+			var s = %q;
+			var out = [];
+			for (var r = 0; r < 2; r++) {
+				re.lastIndex = 0;
+				var m = re.exec(s);
+				out.push(m ? [m.index, re.lastIndex, Array.from(m)] : [null, re.lastIndex]);
+				re.lastIndex = 0;
+				out.push(s.replace(re, "X"));
+				re.lastIndex = 0;
+				out.push(s.search(re));
+			}
+			return JSON.stringify(out);
+		})()
+		`, pat, fStr, input)
+
+		refCtx, refCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		refVal, refErr := refRT.Eval(refCtx, "fuzz.js", src)
+		refCancel()
+		if refErr != nil {
+			// Skip pathological patterns that time out in QuickJS itself.
+			return
+		}
+
+		want := refVal.String()
+		refVal.Free()
+
+		jitCtx, jitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		jitVal, jitErr := jitRT.Eval(jitCtx, "fuzz.js", src)
+		jitCancel()
+		if jitErr != nil {
+			t.Fatalf("jit error for /%s/%s on %q (ref=%s): %v", pat, fStr, input, want, jitErr)
+		}
+
+		got := jitVal.String()
+		jitVal.Free()
+
+		if got != want {
+			t.Fatalf("mismatch for /%s/%s on %q:\n got: %s\nwant: %s", pat, fStr, input, got, want)
+		}
+	})
+}

@@ -35,9 +35,10 @@ func resolveAOTHost(v any) (aotbridge.Host, error) {
 // and cached QJS_GetABIOffsets metadata.
 type aotState struct {
 	table         *wasmtime.Table
-	activeCaller  *wasmtime.Caller // non-nil only inside env.jsHostTierUp / env.jsHostSpeculate
+	activeCaller  *wasmtime.Caller // non-nil only inside synchronous AOT host imports
 	tierUpHandler aotbridge.TierUpHandler
 	specHandler   aotbridge.SpeculateHandler
+	regexpHandler aotbridge.RegExpCompileHandler
 	definedMods   map[string]bool
 	baseSlot      uint32 // initial qjs.wasm table size; never overwritten
 	grownEnd      uint32 // current table size (>= baseSlot)
@@ -57,6 +58,7 @@ func (s *aotState) clearOnRelease() {
 	s.activeCaller = nil
 	s.tierUpHandler = nil
 	s.specHandler = nil
+	s.regexpHandler = nil
 	s.definedMods = nil
 	s.baseSlot = 0
 	s.grownEnd = 0
@@ -97,6 +99,7 @@ func (r *Runtime) resetAOTSlots() {
 
 	s.tierUpHandler = nil
 	s.specHandler = nil
+	s.regexpHandler = nil
 	s.nextSlot = s.baseSlot
 	s.freeSlots = s.freeSlots[:0]
 	clear(s.live)
@@ -203,6 +206,36 @@ func (r *Runtime) handleSpeculate(
 	}
 
 	return newSlot
+}
+
+// handleCompileRegExp services the env.jsHostCompileRegExp host import
+// synchronously from inside qjs_lre_exec_jit without re-entering qjs.wasm.
+func (r *Runtime) handleCompileRegExp(
+	caller *wasmtime.Caller, bcBuf, bcLen, evictedSlotPtr uint32,
+) uint32 {
+	handler := r.aot.regexpHandler
+	if handler == nil || bcBuf == 0 || bcLen == 0 || r.mem == nil {
+		return 0
+	}
+
+	bcView, ok := r.mem.viewStore(caller, bcBuf, bcLen)
+	if !ok {
+		return 0
+	}
+
+	bcCopy := bytes.Clone(bcView)
+
+	r.aot.activeCaller = caller
+	defer func() { r.aot.activeCaller = nil }()
+
+	slot, evictedSlot := handler(bcCopy)
+	if evictedSlot != 0 && evictedSlotPtr != 0 {
+		if view, ok := r.mem.viewStore(caller, evictedSlotPtr, 4); ok {
+			binary.LittleEndian.PutUint32(view, evictedSlot)
+		}
+	}
+
+	return slot
 }
 
 func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
@@ -883,6 +916,18 @@ func (l aotLoader) SetSpeculate(threshold uint32, handler aotbridge.SpeculateHan
 			l.rt.aot.specHandler = handler
 		} else {
 			l.rt.aot.specHandler = nil
+		}
+	})
+}
+
+// SetRegExpJIT sets QuickJS's hot RegExp execution threshold and registers
+// handler for env.jsHostCompileRegExp.
+func (l aotLoader) SetRegExpJIT(threshold uint16, handler aotbridge.RegExpCompileHandler) error {
+	return l.setHotHook(xSetRegExpThreshold, uint64(threshold), threshold != 0 && handler != nil, func(on bool) {
+		if on {
+			l.rt.aot.regexpHandler = handler
+		} else {
+			l.rt.aot.regexpHandler = nil
 		}
 	})
 }

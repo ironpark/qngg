@@ -1,0 +1,384 @@
+package aot
+
+import (
+	"container/list"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/regexpjit"
+	"github.com/ironpark/qngg/internal/aotbridge"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
+)
+
+const (
+	// DefaultRegExpThreshold is the default number of executions of a RegExp
+	// bytecode before it is JIT-compiled to Core WebAssembly.
+	DefaultRegExpThreshold uint16 = 2
+
+	// DefaultMaxRegExpSlots is the default per-runtime bound on indirect table
+	// slots used by compiled RegExp Wasm functions.
+	DefaultMaxRegExpSlots = 512
+
+	maxDeclinedRegExps = 2048
+)
+
+// RegExpConfig configures dedicated WebAssembly RegExp JIT compilation.
+type RegExpConfig struct {
+	// Threshold is the per-pattern execution count before QuickJS triggers
+	// synchronous RegExp JIT compilation. Zero selects DefaultRegExpThreshold.
+	Threshold uint16
+
+	// MaxSlots bounds the number of __indirect_function_table slots held by
+	// compiled RegExp functions in this runtime. Zero selects
+	// DefaultMaxRegExpSlots. The runtime's MaxAOTTableSlots cap is always
+	// respected.
+	MaxSlots int
+}
+
+// RegExpStats reports compilation and cache activity for the RegExp JIT.
+type RegExpStats struct {
+	// CompiledPatterns is the total number of distinct RegExp bytecodes
+	// compiled to Wasm and installed in __indirect_function_table.
+	CompiledPatterns int
+	// DeclinedPatterns is the number of RegExp bytecodes declined (for example
+	// backreferences, lookbehind, or oversized patterns) and left on lre_exec.
+	DeclinedPatterns int
+	// CacheHits is the number of host compilation requests satisfied directly
+	// from the per-runtime content-addressed RegExp slot cache.
+	CacheHits int
+	// EvictedPatterns is the number of least-recently-used compiled RegExp
+	// slots evicted and recycled to stay within MaxSlots or MaxAOTTableSlots.
+	EvictedPatterns int
+	// ActiveSlots is the number of compiled RegExp table slots currently live.
+	ActiveSlots int
+}
+
+// RegExpController manages standalone WebAssembly RegExp JIT compilation on a
+// qngg.Runtime.
+//
+// A RegExpController follows the single-goroutine discipline of its owning
+// Runtime. Calling Close disables the RegExp JIT (unless another active owner
+// such as a BaselineBinding is using it), unbinds compiled RegExp slots,
+// recycles their table slots, and closes their Wasmtime modules. Close is
+// idempotent and safe after Runtime.Close, Runtime.Snapshot, or
+// Runtime.Restore.
+type RegExpController struct {
+	mgr    *regexpManager
+	closed bool
+}
+
+// EnableRegExpJIT enables dedicated WebAssembly JIT compilation for hot QuickJS
+// RegExp patterns on rt. At most one RegExpConfig may be supplied.
+func EnableRegExpJIT(rt *qngg.Runtime, cfg ...RegExpConfig) (*RegExpController, error) {
+	if rt == nil {
+		return nil, errors.New("aot: nil runtime")
+	}
+
+	var c RegExpConfig
+
+	switch len(cfg) {
+	case 0:
+	case 1:
+		c = cfg[0]
+	default:
+		return nil, errors.New("aot: more than one RegExpConfig")
+	}
+
+	host, err := aotbridge.HostFor(rt)
+	if err != nil {
+		return nil, fmt.Errorf("aot: regexp jit host: %w", err)
+	}
+
+	mgr, err := getOrCreateRegExpManager(host, c.Threshold, c.MaxSlots)
+	if err != nil {
+		return nil, err
+	}
+
+	ctrl := &RegExpController{mgr: mgr}
+	mgr.registerOwner(ctrl)
+
+	return ctrl, nil
+}
+
+// Stats returns a snapshot of RegExp JIT compilation and cache metrics.
+func (c *RegExpController) Stats() RegExpStats {
+	if c == nil || c.closed || c.mgr == nil {
+		return RegExpStats{}
+	}
+
+	return c.mgr.stats
+}
+
+// Close releases this controller's hold on the runtime's RegExp JIT. Close is
+// idempotent.
+func (c *RegExpController) Close() error {
+	if c == nil || c.closed {
+		return nil
+	}
+
+	c.closed = true
+	if c.mgr != nil {
+		c.mgr.unregisterOwner(c)
+		c.mgr = nil
+	}
+
+	return nil
+}
+
+type regexpEntry struct {
+	key  string
+	slot uint32
+	mod  *wasmtime.Module
+	elem *list.Element
+}
+
+type regexpManager struct {
+	host       aotbridge.Host
+	gen        uint64
+	threshold  uint16
+	maxSlots   int
+	byBytecode map[string]*regexpEntry
+	lru        *list.List
+	declined   map[string]bool
+	owners     map[any]bool
+	stats      RegExpStats
+}
+
+var (
+	regexpManagersMu sync.Mutex
+	regexpManagers   = map[aotbridge.Table]*regexpManager{}
+)
+
+func getOrCreateRegExpManager(
+	host aotbridge.Host,
+	threshold uint16,
+	maxSlots int,
+) (*regexpManager, error) {
+	if threshold == 0 {
+		threshold = DefaultRegExpThreshold
+	}
+
+	if maxSlots <= 0 {
+		maxSlots = DefaultMaxRegExpSlots
+	}
+
+	reLoader, ok := host.Loader().(aotbridge.RegExpLoader)
+	if !ok {
+		return nil, aotbridge.ErrNotSupported
+	}
+
+	tbl := host.Table()
+	gen := tbl.Generation()
+	created := false
+
+	regexpManagersMu.Lock()
+
+	mgr := regexpManagers[tbl]
+	if mgr != nil && mgr.gen != gen {
+		mgr.closeModulesOnly()
+		delete(regexpManagers, tbl)
+
+		mgr = nil
+	}
+
+	if mgr == nil {
+		mgr = &regexpManager{
+			host:       host,
+			gen:        gen,
+			threshold:  threshold,
+			maxSlots:   maxSlots,
+			byBytecode: make(map[string]*regexpEntry),
+			lru:        list.New(),
+			declined:   make(map[string]bool),
+			owners:     make(map[any]bool),
+		}
+		regexpManagers[tbl] = mgr
+		created = true
+	} else {
+		if threshold < mgr.threshold {
+			mgr.threshold = threshold
+		}
+
+		if maxSlots < mgr.maxSlots {
+			mgr.maxSlots = maxSlots
+		}
+	}
+
+	regexpManagersMu.Unlock()
+
+	if err := reLoader.SetRegExpJIT(mgr.threshold, mgr.handleCompileRegExp); err != nil {
+		if created {
+			regexpManagersMu.Lock()
+			if regexpManagers[tbl] == mgr && len(mgr.owners) == 0 {
+				delete(regexpManagers, tbl)
+			}
+			regexpManagersMu.Unlock()
+		}
+
+		return nil, fmt.Errorf("aot: enable regexp jit: %w", err)
+	}
+
+	return mgr, nil
+}
+
+func (m *regexpManager) registerOwner(owner any) {
+	if m == nil || owner == nil {
+		return
+	}
+
+	m.owners[owner] = true
+}
+
+func (m *regexpManager) unregisterOwner(owner any) {
+	if m == nil {
+		return
+	}
+
+	delete(m.owners, owner)
+
+	if len(m.owners) > 0 {
+		return
+	}
+
+	if m.host != nil && m.host.Table().Generation() == m.gen {
+		if reLoader, ok := m.host.Loader().(aotbridge.RegExpLoader); ok {
+			_ = reLoader.SetRegExpJIT(0, nil)
+		}
+
+		if len(m.byBytecode) > 0 {
+			slots := make([]uint32, 0, len(m.byBytecode))
+			for _, e := range m.byBytecode {
+				slots = append(slots, e.slot)
+			}
+
+			_, _ = m.host.Binder().UnbindSlots(slots)
+			m.host.Table().FreeSlots(slots, m.gen)
+		}
+	}
+
+	m.closeModulesOnly()
+
+	regexpManagersMu.Lock()
+	if m.host != nil && regexpManagers[m.host.Table()] == m {
+		delete(regexpManagers, m.host.Table())
+	}
+	regexpManagersMu.Unlock()
+}
+
+func (m *regexpManager) closeModulesOnly() {
+	for _, e := range m.byBytecode {
+		if e.mod != nil {
+			e.mod.Close()
+		}
+	}
+
+	clear(m.byBytecode)
+	m.lru.Init()
+	clear(m.declined)
+	m.stats.ActiveSlots = 0
+}
+
+func (m *regexpManager) evictLRU() *regexpEntry {
+	back := m.lru.Back()
+	if back == nil {
+		return nil
+	}
+
+	victim, _ := back.Value.(*regexpEntry)
+	m.lru.Remove(back)
+	delete(m.byBytecode, victim.key)
+	m.stats.ActiveSlots = len(m.byBytecode)
+
+	return victim
+}
+
+func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
+	if m == nil || len(bc) == 0 || m.host.Table().Generation() != m.gen {
+		return 0, 0
+	}
+
+	key := string(bc)
+
+	if entry, ok := m.byBytecode[key]; ok {
+		m.lru.MoveToFront(entry.elem)
+		m.stats.CacheHits++
+
+		return entry.slot, 0
+	}
+
+	if m.declined[key] {
+		return 0, 0
+	}
+
+	wasmBytes, err := regexpjit.Compile(bc)
+	if err != nil {
+		if len(m.declined) < maxDeclinedRegExps {
+			m.declined[key] = true
+		}
+
+		m.stats.DeclinedPatterns++
+
+		return 0, 0
+	}
+
+	mod, err := m.host.CompileModule(wasmBytes)
+	if err != nil {
+		return 0, 0
+	}
+
+	inst, err := m.host.Instantiate(mod)
+	if err != nil {
+		mod.Close()
+
+		return 0, 0
+	}
+
+	fn := inst.GetFunc(m.host.Store(), "exec")
+	if fn == nil {
+		mod.Close()
+
+		return 0, 0
+	}
+
+	var evictedSlot uint32
+
+	if len(m.byBytecode) >= m.maxSlots || m.host.Table().Available() == 0 {
+		if victim := m.evictLRU(); victim != nil {
+			evictedSlot = victim.slot
+			m.host.Table().FreeSlots([]uint32{victim.slot}, m.gen)
+
+			if victim.mod != nil {
+				victim.mod.Close()
+			}
+
+			m.stats.EvictedPatterns++
+		} else if m.host.Table().Available() == 0 {
+			mod.Close()
+
+			return 0, 0
+		}
+	}
+
+	slots, gen, err := m.host.Table().InstallFuncs([]*wasmtime.Func{fn})
+	if err != nil {
+		mod.Close()
+
+		return 0, evictedSlot
+	}
+
+	slot := slots[0]
+	entry := &regexpEntry{
+		key:  key,
+		slot: slot,
+		mod:  mod,
+	}
+	entry.elem = m.lru.PushFront(entry)
+	m.byBytecode[key] = entry
+	m.gen = gen
+	m.stats.CompiledPatterns++
+	m.stats.ActiveSlots = len(m.byBytecode)
+
+	return slot, evictedSlot
+}

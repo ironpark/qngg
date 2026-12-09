@@ -43,14 +43,15 @@ type moduleKey struct {
 }
 
 type proxyFuncTypes struct {
-	call       *wasmtime.FuncType
-	release    *wasmtime.FuncType
-	wait       *wasmtime.FuncType
-	pending    *wasmtime.FuncType
-	transform  *wasmtime.FuncType
-	loadModule *wasmtime.FuncType
-	tierUp     *wasmtime.FuncType
-	speculate  *wasmtime.FuncType
+	call          *wasmtime.FuncType
+	release       *wasmtime.FuncType
+	wait          *wasmtime.FuncType
+	pending       *wasmtime.FuncType
+	transform     *wasmtime.FuncType
+	loadModule    *wasmtime.FuncType
+	tierUp        *wasmtime.FuncType
+	speculate     *wasmtime.FuncType
+	compileRegExp *wasmtime.FuncType
 }
 
 var (
@@ -105,14 +106,15 @@ func getProxyTypes(interruptible bool) *proxyFuncTypes {
 		i64 := wasmtime.NewValType(wasmtime.KindI64)
 
 		proxyTypes[idx] = &proxyFuncTypes{
-			call:       wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
-			release:    wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil),
-			wait:       wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32}),
-			pending:    wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
-			transform:  wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
-			loadModule: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i64}),
-			tierUp:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
-			speculate:  wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
+			call:          wasmtime.NewFuncType([]*wasmtime.ValType{i32, i64, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			release:       wasmtime.NewFuncType([]*wasmtime.ValType{i32}, nil),
+			wait:          wasmtime.NewFuncType([]*wasmtime.ValType{i32}, []*wasmtime.ValType{i32}),
+			pending:       wasmtime.NewFuncType(nil, []*wasmtime.ValType{i32}),
+			transform:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i64}),
+			loadModule:    wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i64}),
+			tierUp:        wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
+			speculate:     wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32, i32}, []*wasmtime.ValType{i32}),
+			compileRegExp: wasmtime.NewFuncType([]*wasmtime.ValType{i32, i32, i32}, []*wasmtime.ValType{i32}),
 		}
 	}
 
@@ -537,6 +539,27 @@ func (r *Runtime) defineAOTProxy(tys *proxyFuncTypes, weakRuntime weak.Pointer[R
 
 	if err := r.linker.FuncNewUnchecked("env", "jsHostSpeculate", tys.speculate, speculate); err != nil {
 		return fmt.Errorf("failed to define jsHostSpeculate: %w", err)
+	}
+
+	compileRegExp := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
+		rt := weakRuntime.Value()
+		if rt == nil {
+			vals[0] = wasmtime.ValRawI32(0)
+
+			return nil
+		}
+
+		slot := rt.handleCompileRegExp(
+			caller,
+			uint32(vals[0].I32()), uint32(vals[1].I32()), uint32(vals[2].I32()),
+		)
+		vals[0] = wasmtime.ValRawI32(int32(slot))
+
+		return nil
+	}
+
+	if err := r.linker.FuncNewUnchecked("env", "jsHostCompileRegExp", tys.compileRegExp, compileRegExp); err != nil {
+		return fmt.Errorf("failed to define jsHostCompileRegExp: %w", err)
 	}
 
 	return nil

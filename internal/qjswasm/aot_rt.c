@@ -742,6 +742,10 @@ QJS_AOT_EXPORT int32_t QJS_UnbindAOT(JSContext *ctx, JSValueConst func_or_bc)
     return qjs_bind_aot_bc(ctx, b, 0, 0);
 }
 
+static void qjs_clear_regexp_cache(JSRuntime *rt);
+static uint32_t qjs_unbind_regexp_slots(JSRuntime *rt, const uint32_t *slots,
+                                        uint32_t count, bool sorted);
+
 QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -771,6 +775,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
     }
     qjs_clear_shape_id_cache(rt);
     qjs_clear_ctor_cache();
+    qjs_clear_regexp_cache(rt);
     return count;
 }
 
@@ -844,6 +849,7 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindSlots(JSContext *ctx, const uint32_t *slots,
             }
         }
     }
+    unbound += qjs_unbind_regexp_slots(rt, slots, count, sorted);
     return unbound;
 }
 
@@ -914,6 +920,9 @@ __attribute__((import_module("env"), import_name("jsHostSpeculate")))
 extern uint32_t jsHostSpeculate(
     uint32_t ctx_ptr, uint32_t bc_ptr,
     uint32_t *inlined_bcs, uint32_t max_inlined);
+__attribute__((import_module("env"), import_name("jsHostCompileRegExp")))
+extern uint32_t jsHostCompileRegExp(
+    const uint8_t *bc_buf, uint32_t bc_len, uint32_t *evicted_slot);
 #else
 static int32_t jsHostTierUp(
     const uint8_t *bc_buf, uint32_t bc_len,
@@ -927,6 +936,12 @@ static uint32_t jsHostSpeculate(
     uint32_t *inlined_bcs, uint32_t max_inlined)
 {
     (void)ctx_ptr; (void)bc_ptr; (void)inlined_bcs; (void)max_inlined;
+    return 0;
+}
+static uint32_t jsHostCompileRegExp(
+    const uint8_t *bc_buf, uint32_t bc_len, uint32_t *evicted_slot)
+{
+    (void)bc_buf; (void)bc_len; (void)evicted_slot;
     return 0;
 }
 #endif
@@ -3335,4 +3350,350 @@ QJS_AOT_EXPORT JSValue qjs_rt_iterator_call(JSContext *ctx, JSValueConst iter,
         return JS_EXCEPTION;
     *(JSValue *)(uintptr_t)out_ret = JS_FALSE;
     return ret;
+}
+
+/* --- Dedicated WebAssembly RegExp JIT runtime support --- */
+
+typedef int32_t (*JSAOTRegExpFunc)(
+    JSContext *ctx,
+    uint32_t *capture,
+    const uint8_t *cbuf,
+    uint32_t cindex,
+    uint32_t clen,
+    uint32_t cbuf_type,
+    uint32_t *bt_stack,
+    uint32_t bt_cap);
+
+#define QJS_REGEXP_CACHE_SETS      256u
+#define QJS_REGEXP_CACHE_WAYS      4u
+#define QJS_REGEXP_CACHE_TOTAL     (QJS_REGEXP_CACHE_SETS * QJS_REGEXP_CACHE_WAYS)
+#define QJS_REGEXP_CONTENT_SETS    64u
+#define QJS_REGEXP_CONTENT_WAYS    2u
+#define QJS_REGEXP_CONTENT_TOTAL   (QJS_REGEXP_CONTENT_SETS * QJS_REGEXP_CONTENT_WAYS)
+#define QJS_REGEXP_CONTENT_MAX_BC  64u
+#define QJS_REGEXP_SLOT_DECLINED   0xFFFFFFFFu
+#define QJS_REGEXP_JIT_FALLBACK    (-100)
+#define QJS_REGEXP_BT_STACK_WORDS  8192u
+
+typedef struct QJSRegExpCacheEntry {
+    const uint8_t *bc_buf;
+    uint32_t bc_len;
+    uint32_t aot_slot;
+    uint16_t call_count;
+    uint16_t lru;
+} QJSRegExpCacheEntry;
+
+typedef struct QJSRegExpContentEntry {
+    uint32_t hash;
+    uint32_t aot_slot;
+    uint16_t bc_len;
+    uint16_t lru;
+    uint8_t  bc[QJS_REGEXP_CONTENT_MAX_BC];
+} QJSRegExpContentEntry;
+
+typedef struct QJSRegExpCache {
+    uint32_t active_entries;
+    uint16_t lru_clock;
+    uint16_t pad;
+    QJSRegExpCacheEntry entries[QJS_REGEXP_CACHE_TOTAL];
+    QJSRegExpContentEntry content[QJS_REGEXP_CONTENT_TOTAL];
+} QJSRegExpCache;
+
+static inline uint32_t qjs_regexp_hash(const uint8_t *bc_buf)
+{
+    return (((uint32_t)(uintptr_t)bc_buf) * 2654435761u) >> 24;
+}
+
+static uint32_t qjs_regexp_content_hash(const uint8_t *bc_buf, uint32_t bc_len)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < bc_len; i++) {
+        h ^= bc_buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t qjs_regexp_content_lookup(QJSRegExpCache *cache,
+                                          const uint8_t *bc_buf,
+                                          uint32_t bc_len, uint16_t now)
+{
+    if (bc_len == 0 || bc_len > QJS_REGEXP_CONTENT_MAX_BC)
+        return 0;
+    uint32_t h = qjs_regexp_content_hash(bc_buf, bc_len);
+    uint32_t base = (h & (QJS_REGEXP_CONTENT_SETS - 1u)) * QJS_REGEXP_CONTENT_WAYS;
+    for (uint32_t w = 0; w < QJS_REGEXP_CONTENT_WAYS; w++) {
+        QJSRegExpContentEntry *c = &cache->content[base + w];
+        if (c->aot_slot != 0 && c->hash == h && c->bc_len == bc_len &&
+            memcmp(c->bc, bc_buf, bc_len) == 0) {
+            c->lru = now;
+            return c->aot_slot;
+        }
+    }
+    return 0;
+}
+
+static void qjs_regexp_content_store(QJSRegExpCache *cache,
+                                     const uint8_t *bc_buf,
+                                     uint32_t bc_len, uint32_t slot,
+                                     uint16_t now)
+{
+    if (slot == 0 || bc_len == 0 || bc_len > QJS_REGEXP_CONTENT_MAX_BC)
+        return;
+    uint32_t h = qjs_regexp_content_hash(bc_buf, bc_len);
+    uint32_t base = (h & (QJS_REGEXP_CONTENT_SETS - 1u)) * QJS_REGEXP_CONTENT_WAYS;
+    QJSRegExpContentEntry *target = &cache->content[base];
+    uint16_t best_age = 0;
+    for (uint32_t w = 0; w < QJS_REGEXP_CONTENT_WAYS; w++) {
+        QJSRegExpContentEntry *c = &cache->content[base + w];
+        if (c->aot_slot == 0 ||
+            (c->hash == h && c->bc_len == bc_len && memcmp(c->bc, bc_buf, bc_len) == 0)) {
+            target = c;
+            break;
+        }
+        uint16_t age = (uint16_t)(now - c->lru);
+        if (age >= best_age) {
+            best_age = age;
+            target = c;
+        }
+    }
+    target->hash = h;
+    target->aot_slot = slot;
+    target->bc_len = (uint16_t)bc_len;
+    target->lru = now;
+    memcpy(target->bc, bc_buf, bc_len);
+}
+
+static void qjs_clear_regexp_cache(JSRuntime *rt)
+{
+    if (rt && rt->aot_regexp_cache) {
+        memset(rt->aot_regexp_cache, 0, sizeof(QJSRegExpCache));
+    }
+}
+
+static void qjs_free_regexp_cache(JSRuntime *rt)
+{
+    if (!rt)
+        return;
+    if (rt->aot_regexp_cache) {
+        free(rt->aot_regexp_cache);
+        rt->aot_regexp_cache = NULL;
+    }
+    if (rt->aot_regexp_stack) {
+        free(rt->aot_regexp_stack);
+        rt->aot_regexp_stack = NULL;
+    }
+}
+
+static void qjs_regexp_invalidate_bc(JSRuntime *rt, const uint8_t *bc_buf)
+{
+    if (likely(!rt || !rt->aot_regexp_cache || !bc_buf))
+        return;
+    QJSRegExpCache *cache = (QJSRegExpCache *)rt->aot_regexp_cache;
+    if (cache->active_entries == 0)
+        return;
+    uint32_t base = qjs_regexp_hash(bc_buf) * QJS_REGEXP_CACHE_WAYS;
+    for (uint32_t w = 0; w < QJS_REGEXP_CACHE_WAYS; w++) {
+        QJSRegExpCacheEntry *e = &cache->entries[base + w];
+        if (e->bc_buf == bc_buf) {
+            e->bc_buf = NULL;
+            e->bc_len = 0;
+            e->aot_slot = 0;
+            e->call_count = 0;
+            if (cache->active_entries > 0)
+                cache->active_entries--;
+            return;
+        }
+    }
+}
+
+static void qjs_regexp_invalidate_slot(JSRuntime *rt, uint32_t slot)
+{
+    if (!rt || !rt->aot_regexp_cache || slot == 0)
+        return;
+    QJSRegExpCache *cache = (QJSRegExpCache *)rt->aot_regexp_cache;
+    for (uint32_t i = 0; i < QJS_REGEXP_CACHE_TOTAL; i++) {
+        QJSRegExpCacheEntry *e = &cache->entries[i];
+        if (e->aot_slot == slot) {
+            e->aot_slot = 0;
+            e->call_count = 0;
+        }
+    }
+    for (uint32_t i = 0; i < QJS_REGEXP_CONTENT_TOTAL; i++) {
+        if (cache->content[i].aot_slot == slot)
+            cache->content[i].aot_slot = 0;
+    }
+}
+
+static uint32_t qjs_unbind_regexp_slots(JSRuntime *rt, const uint32_t *slots,
+                                        uint32_t count, bool sorted)
+{
+    if (!rt || !rt->aot_regexp_cache || !slots || count == 0)
+        return 0;
+    QJSRegExpCache *cache = (QJSRegExpCache *)rt->aot_regexp_cache;
+    uint32_t unbound = 0;
+    for (uint32_t i = 0; i < QJS_REGEXP_CACHE_TOTAL; i++) {
+        QJSRegExpCacheEntry *e = &cache->entries[i];
+        if (e->aot_slot != 0 && e->aot_slot != QJS_REGEXP_SLOT_DECLINED &&
+            qjs_slot_in_list(e->aot_slot, slots, count, sorted)) {
+            e->aot_slot = 0;
+            e->call_count = 0;
+            unbound++;
+        }
+    }
+    for (uint32_t i = 0; i < QJS_REGEXP_CONTENT_TOTAL; i++) {
+        uint32_t s = cache->content[i].aot_slot;
+        if (s != 0 && s != QJS_REGEXP_SLOT_DECLINED &&
+            qjs_slot_in_list(s, slots, count, sorted)) {
+            cache->content[i].aot_slot = 0;
+        }
+    }
+    return unbound;
+}
+
+QJS_AOT_EXPORT void QJS_SetRegExpThreshold(JSContext *ctx, uint32_t threshold)
+{
+    if (!ctx || !ctx->rt)
+        return;
+    if (threshold == 0) {
+        ctx->rt->aot_regexp_threshold = 0;
+        qjs_free_regexp_cache(ctx->rt);
+        return;
+    }
+    if (threshold >= 0xFFFFu)
+        threshold = 0xFFFEu;
+    ctx->rt->aot_regexp_threshold = (uint16_t)threshold;
+}
+
+QJS_AOT_EXPORT uint32_t QJS_GetRegExpThreshold(JSContext *ctx)
+{
+    if (!ctx || !ctx->rt)
+        return 0;
+    return (uint32_t)ctx->rt->aot_regexp_threshold;
+}
+
+QJS_AOT_EXPORT uint32_t qjs_rt_lre_canonicalize(uint32_t c, int32_t is_unicode)
+{
+    return (uint32_t)lre_canonicalize(c, is_unicode != 0);
+}
+
+QJS_AOT_EXPORT int32_t qjs_rt_lre_is_space_non_ascii(uint32_t c)
+{
+    return lre_is_space_non_ascii(c);
+}
+
+QJS_AOT_EXPORT int32_t qjs_rt_lre_check_timeout(JSContext *ctx)
+{
+    return lre_check_timeout(ctx);
+}
+
+static int qjs_lre_exec_jit(JSContext *ctx, JSRuntime *rt, uint8_t **capture,
+                            const uint8_t *bc_buf, uint32_t bc_len,
+                            const uint8_t *cbuf, int cindex, int clen,
+                            int cbuf_type)
+{
+    QJSRegExpCache *cache = (QJSRegExpCache *)rt->aot_regexp_cache;
+    if (unlikely(!cache)) {
+        cache = (QJSRegExpCache *)calloc(1, sizeof(QJSRegExpCache));
+        if (!cache)
+            return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+        rt->aot_regexp_cache = cache;
+    }
+
+    uint32_t base = qjs_regexp_hash(bc_buf) * QJS_REGEXP_CACHE_WAYS;
+    QJSRegExpCacheEntry *entry = NULL;
+    QJSRegExpCacheEntry *empty_slot = NULL;
+    QJSRegExpCacheEntry *lru_slot = &cache->entries[base];
+    uint16_t best_age = 0;
+    uint16_t now = ++cache->lru_clock;
+
+    for (uint32_t w = 0; w < QJS_REGEXP_CACHE_WAYS; w++) {
+        QJSRegExpCacheEntry *e = &cache->entries[base + w];
+        if (e->bc_buf == bc_buf && e->bc_len == bc_len) {
+            entry = e;
+            break;
+        }
+        if (e->bc_buf == NULL) {
+            if (!empty_slot)
+                empty_slot = e;
+        } else {
+            uint16_t age = (uint16_t)(now - e->lru);
+            if (age >= best_age) {
+                best_age = age;
+                lru_slot = e;
+            }
+        }
+    }
+
+    if (!entry) {
+        entry = empty_slot ? empty_slot : lru_slot;
+        if (entry->bc_buf == NULL)
+            cache->active_entries++;
+        entry->bc_buf = bc_buf;
+        entry->bc_len = bc_len;
+        entry->aot_slot = qjs_regexp_content_lookup(cache, bc_buf, bc_len, now);
+        entry->call_count = 0;
+    }
+    entry->lru = now;
+
+    uint32_t slot = entry->aot_slot;
+    if (unlikely(slot == 0)) {
+        if (entry->call_count < 0xFFFFu)
+            entry->call_count++;
+        if (entry->call_count >= rt->aot_regexp_threshold && !aot_in_tierup) {
+            aot_in_tierup = true;
+            uint32_t evicted_slot = 0;
+            slot = jsHostCompileRegExp(bc_buf, bc_len, &evicted_slot);
+            aot_in_tierup = false;
+            if (evicted_slot != 0)
+                qjs_regexp_invalidate_slot(rt, evicted_slot);
+            if (slot != 0) {
+                entry->aot_slot = slot;
+                qjs_regexp_content_store(cache, bc_buf, bc_len, slot, now);
+            } else {
+                entry->aot_slot = QJS_REGEXP_SLOT_DECLINED;
+                qjs_regexp_content_store(cache, bc_buf, bc_len, QJS_REGEXP_SLOT_DECLINED, now);
+                return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+            }
+        } else {
+            return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+        }
+    } else if (unlikely(slot == QJS_REGEXP_SLOT_DECLINED)) {
+        return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+    }
+
+    uint32_t *bt_stack = rt->aot_regexp_stack;
+    if (unlikely(!bt_stack)) {
+        bt_stack = (uint32_t *)malloc(QJS_REGEXP_BT_STACK_WORDS * sizeof(uint32_t));
+        if (!bt_stack)
+            return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+        rt->aot_regexp_stack = bt_stack;
+    }
+
+    int eff_type = cbuf_type;
+    if (eff_type == 1 &&
+        (lre_get_flags(bc_buf) & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS))) {
+        eff_type = 2;
+    }
+
+    int32_t ret = ((JSAOTRegExpFunc)(uintptr_t)slot)(
+        ctx, (uint32_t *)capture, cbuf,
+        (uint32_t)cindex, (uint32_t)clen, (uint32_t)eff_type,
+        bt_stack, QJS_REGEXP_BT_STACK_WORDS);
+    if (likely(ret != QJS_REGEXP_JIT_FALLBACK))
+        return ret;
+
+    return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+}
+
+static int qjs_lre_exec(JSContext *ctx, uint8_t **capture,
+                        const uint8_t *bc_buf, uint32_t bc_len,
+                        const uint8_t *cbuf, int cindex, int clen,
+                        int cbuf_type)
+{
+    JSRuntime *rt = ctx->rt;
+    if (likely(rt->aot_regexp_threshold == 0))
+        return lre_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, ctx);
+    return qjs_lre_exec_jit(ctx, rt, capture, bc_buf, bc_len,
+                            cbuf, cindex, clen, cbuf_type);
 }
