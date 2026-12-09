@@ -3086,3 +3086,485 @@ func TestNumbersBoxedInGo(t *testing.T) {
 		got.Free()
 	}
 }
+
+type nonComparableTestMapper struct {
+	prefix []string
+}
+
+func (m nonComparableTestMapper) FieldName(_ reflect.Type, f reflect.StructField) string {
+	if !f.IsExported() {
+		return ""
+	}
+
+	if len(m.prefix) > 0 {
+		return m.prefix[0] + f.Name
+	}
+
+	return f.Name
+}
+
+func (m nonComparableTestMapper) MethodName(_ reflect.Type, method reflect.Method) string {
+	if len(m.prefix) > 0 {
+		return m.prefix[0] + method.Name
+	}
+
+	return method.Name
+}
+
+type structErrorImpl struct {
+	Msg string
+}
+
+func (e structErrorImpl) Error() string { return e.Msg }
+
+func TestStructPlanCacheAndNestedConversion(t *testing.T) {
+	type innerItem struct {
+		SKU   string  `json:"sku"`
+		Price float64 `json:"price"`
+		Qty   int     `json:"qty"`
+	}
+
+	type orderDoc struct {
+		ID       int             `json:"id"`
+		Customer string          `json:"customer"`
+		Pending  bool            `json:"pending"`
+		Items    []innerItem     `json:"items"`
+		Meta     map[string]any  `json:"meta"`
+		Err      structErrorImpl `json:"err"`
+	}
+
+	t.Run("NestedStructAndErrorFieldWithLeakCheck", func(t *testing.T) {
+		rt := must(New(WithLeakCheck()))
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		in := orderDoc{
+			ID:       7,
+			Customer: "alice",
+			Pending:  true,
+			Items:    []innerItem{{SKU: "A-1", Price: 2.5, Qty: 4}},
+			Meta:     map[string]any{"tags": []string{"vip", "fast"}, "nums": []int{1, 2}},
+			Err:      structErrorImpl{Msg: "boom"},
+		}
+		require.NoError(t, rt.Set("doc", in))
+
+		res := must(rt.Eval(context.Background(), `({
+			id: doc.id,
+			customer: doc.customer,
+			pending: doc.pending,
+			total: doc.items[0].price * doc.items[0].qty,
+			tag0: doc.meta.tags[0],
+			num1: doc.meta.nums[1],
+			errIsError: doc.err instanceof Error,
+			errMsg: doc.err.message,
+		})`, WithFilename("plan.js")))
+		defer res.Free()
+
+		out := must(res.As[map[string]any]())
+		assert.Equal(t, int64(7), out["id"])
+		assert.Equal(t, "alice", out["customer"])
+		assert.Equal(t, true, out["pending"])
+		assert.Equal(t, int64(10), out["total"])
+		assert.Equal(t, "vip", out["tag0"])
+		assert.Equal(t, int64(2), out["num1"])
+		assert.Equal(t, true, out["errIsError"])
+		assert.Equal(t, "boom", out["errMsg"])
+	})
+
+	t.Run("NonComparableMapperWorksUncached", func(t *testing.T) {
+		mapper := nonComparableTestMapper{prefix: []string{"x_"}}
+		rt := must(New(WithFieldNameMapper(mapper), WithLeakCheck()))
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		s := StructWithMethods{Value: 9}
+		require.NoError(t, rt.Set("s", s))
+
+		got := must(rt.Eval(context.Background(), `s.x_Value + ":" + s.x_GetDoubleValue()`, WithFilename("nc.js")))
+		defer got.Free()
+		assert.Equal(t, "9:18", got.String())
+	})
+
+	t.Run("ConcurrentPlanCacheRaceSafe", func(t *testing.T) {
+		var wg sync.WaitGroup
+		mappers := []FieldNameMapper{
+			nil,
+			TagFieldNameMapper("json", true),
+			UncapFieldNameMapper(),
+			nonComparableTestMapper{prefix: []string{"p_"}},
+		}
+
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+
+				mapper := mappers[id%len(mappers)]
+				for range 50 {
+					plan := structPlanFor(reflect.TypeFor[orderDoc](), mapper)
+					assert.NotNil(t, plan)
+					assert.NotEmpty(t, plan.fields.list)
+
+					ptrPlan := structPlanFor(reflect.TypeFor[*StructWithPointerMethods](), mapper)
+					assert.NotNil(t, ptrPlan)
+					assert.NotEmpty(t, ptrPlan.methods)
+				}
+			}(g)
+		}
+
+		wg.Wait()
+	})
+}
+
+func TestFastFuncExpandedSignatures(t *testing.T) {
+	rt := must(New(WithLeakCheck()))
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "tok")
+
+	var sideInt int
+	var sideStr string
+	var sideBool bool
+	var sideI64 int64
+	var sideF64 float64
+	boom := errors.New("boom")
+
+	funcs := map[string]any{
+		"zeroIntErr":    func() (int, error) { return 41, nil },
+		"zeroIntErrBad": func() (int, error) { return 0, boom },
+		"zeroI32":       func() int32 { return -5 },
+		"zeroI64":       func() int64 { return 1 << 40 },
+		"zeroI64Err":    func() (int64, error) { return 99, nil },
+		"zeroStrErr":    func() (string, error) { return "ok", nil },
+		"zeroBoolErr":   func() (bool, error) { return true, nil },
+		"zeroF64Err":    func() (float64, error) { return 3.5, nil },
+		"setInt":        func(a int) { sideInt = a },
+		"intErr": func(a int) error {
+			if a < 0 {
+				return boom
+			}
+			return nil
+		},
+		"intIntErr": func(a int) (int, error) { return a + 1, nil },
+		"intBool":   func(a int) bool { return a > 0 },
+		"intStr":    func(a int) string { return fmt.Sprintf("#%d", a) },
+		"int2Void":  func(a, b int) { sideInt = a + b },
+		"int2Err": func(a, b int) error {
+			if a == b {
+				return boom
+			}
+			return nil
+		},
+		"int2Bool":   func(a, b int) bool { return a < b },
+		"i32Add":     func(a, b int32) int32 { return a + b },
+		"i32Neg":     func(a int32) int32 { return -a },
+		"i64Void":    func(a int64) { sideI64 = a },
+		"i64Inc":     func(a int64) int64 { return a + 1 },
+		"i64IncErr":  func(a int64) (int64, error) { return a + 2, nil },
+		"i64AddErr":  func(a, b int64) (int64, error) { return a + b, nil },
+		"f64Void":    func(a float64) { sideF64 = a },
+		"f64Half":    func(a float64) float64 { return a / 2 },
+		"f64HalfErr": func(a float64) (float64, error) { return a / 2, nil },
+		"f64AddErr":  func(a, b float64) (float64, error) { return a + b, nil },
+		"boolVoid":   func(a bool) { sideBool = a },
+		"boolNot":    func(a bool) bool { return !a },
+		"boolErr": func(a bool) error {
+			if !a {
+				return boom
+			}
+			return nil
+		},
+		"strVoid": func(s string) { sideStr = s },
+		"strErr": func(s string) error {
+			if s == "" {
+				return boom
+			}
+			return nil
+		},
+		"strBool":   func(s string) bool { return len(s) > 2 },
+		"strLen":    func(s string) int { return len(s) },
+		"strLenErr": func(s string) (int, error) { return len(s), nil },
+		"str2Void":  func(a, b string) { sideStr = a + b },
+		"str2Err": func(a, b string) error {
+			if a == b {
+				return boom
+			}
+			return nil
+		},
+		"str2JoinErr": func(a, b string) (string, error) { return a + "-" + b, nil },
+		"str2Eq":      func(a, b string) bool { return a == b },
+		"ctxErr": func(c context.Context) error {
+			if c.Value(ctxKey{}) != "tok" {
+				return boom
+			}
+			return nil
+		},
+		"ctxStr":    func(c context.Context) (string, error) { return c.Value(ctxKey{}).(string), nil },
+		"ctxInt":    func(c context.Context) (int, error) { return len(c.Value(ctxKey{}).(string)), nil },
+		"ctxInt1":   func(c context.Context, a int) (int, error) { return a + len(c.Value(ctxKey{}).(string)), nil },
+		"ctxInt2":   func(c context.Context, a, b int) (int, error) { return a + b, nil },
+		"ctxI64":    func(c context.Context, a, b int64) (int64, error) { return a * b, nil },
+		"ctxF64":    func(c context.Context, a, b float64) (float64, error) { return a + b, nil },
+		"ctxStrErr": func(c context.Context, s string) error { sideStr = s + ":" + c.Value(ctxKey{}).(string); return nil },
+		"ctxStr2": func(c context.Context, a, b string) (string, error) {
+			return a + ":" + b + ":" + c.Value(ctxKey{}).(string), nil
+		},
+		"typedNil":      (func(int32, int32) int32)(nil),
+		"typedNilCtx":   (func(context.Context, int, int) (int, error))(nil),
+		"generic3":      func(a, b, c int) (int, string) { return a + b + c, "sum" },
+		"genericStruct": func(name string) SimpleStruct { return SimpleStruct{Name: name, Age: 21} },
+	}
+
+	for name, fn := range funcs {
+		require.NoError(t, rt.Set(name, fn), name)
+	}
+
+	v := must(rt.Eval(ctx, `(() => {
+		setInt(11);
+		int2Void(3, 4);
+		i64Void(123);
+		f64Void(2.25);
+		boolVoid(true);
+		strVoid("hi");
+		str2Void("ab", "cd");
+		ctxStrErr("x");
+		return {
+			zInt: zeroIntErr(),
+			zI32: zeroI32(),
+			zI64: zeroI64(),
+			zI64E: zeroI64Err(),
+			zStr: zeroStrErr(),
+			zBool: zeroBoolErr(),
+			zF64: zeroF64Err(),
+			int1: intIntErr(5),
+			intB: intBool(5),
+			intS: intStr(5),
+			int2B: int2Bool(1, 2),
+			i32A: i32Add(10, 20),
+			i32N: i32Neg(7),
+			i64I: i64Inc(10),
+			i64IE: i64IncErr(10),
+			i64AE: i64AddErr(10, 20),
+			f64H: f64Half(5),
+			f64HE: f64HalfErr(5),
+			f64AE: f64AddErr(1.5, 2.25),
+			bNot: boolNot(false),
+			sB: strBool("abc"),
+			sL: strLen("abcd"),
+			sLE: strLenErr("ab"),
+			s2E: str2JoinErr("a", "b"),
+			s2Eq: str2Eq("a", "a"),
+			cStr: ctxStr(),
+			cInt: ctxInt(),
+			cInt1: ctxInt1(7),
+			cInt2: ctxInt2(8, 9),
+			cI64: ctxI64(6, 7),
+			cF64: ctxF64(1.25, 2.5),
+			cStr2: ctxStr2("p", "q"),
+			nilOk: typedNil === null && typedNilCtx === null,
+			g3: generic3(1, 2),
+			gS: genericStruct("bob"),
+		};
+	})()`, WithFilename("fastfuncs.js")))
+	defer v.Free()
+
+	out := must(v.As[map[string]any]())
+	assert.Equal(t, int64(41), out["zInt"])
+	assert.Equal(t, int64(-5), out["zI32"])
+	assert.Equal(t, int64(1<<40), out["zI64"])
+	assert.Equal(t, int64(99), out["zI64E"])
+	assert.Equal(t, "ok", out["zStr"])
+	assert.Equal(t, true, out["zBool"])
+	assert.Equal(t, 3.5, out["zF64"])
+	assert.Equal(t, int64(6), out["int1"])
+	assert.Equal(t, true, out["intB"])
+	assert.Equal(t, "#5", out["intS"])
+	assert.Equal(t, true, out["int2B"])
+	assert.Equal(t, int64(30), out["i32A"])
+	assert.Equal(t, int64(-7), out["i32N"])
+	assert.Equal(t, int64(11), out["i64I"])
+	assert.Equal(t, int64(12), out["i64IE"])
+	assert.Equal(t, int64(30), out["i64AE"])
+	assert.Equal(t, 2.5, out["f64H"])
+	assert.Equal(t, 2.5, out["f64HE"])
+	assert.Equal(t, 3.75, out["f64AE"])
+	assert.Equal(t, true, out["bNot"])
+	assert.Equal(t, true, out["sB"])
+	assert.Equal(t, int64(4), out["sL"])
+	assert.Equal(t, int64(2), out["sLE"])
+	assert.Equal(t, "a-b", out["s2E"])
+	assert.Equal(t, true, out["s2Eq"])
+	assert.Equal(t, "tok", out["cStr"])
+	assert.Equal(t, int64(3), out["cInt"])
+	assert.Equal(t, int64(10), out["cInt1"])
+	assert.Equal(t, int64(17), out["cInt2"])
+	assert.Equal(t, int64(42), out["cI64"])
+	assert.Equal(t, 3.75, out["cF64"])
+	assert.Equal(t, "p:q:tok", out["cStr2"])
+	assert.Equal(t, true, out["nilOk"])
+	assert.Equal(t, []any{int64(3), "sum"}, out["g3"])
+	assert.Equal(t, map[string]any{"Name": "bob", "Age": int64(21)}, out["gS"])
+
+	assert.Equal(t, 7, sideInt)
+	assert.Equal(t, int64(123), sideI64)
+	assert.Equal(t, 2.25, sideF64)
+	assert.True(t, sideBool)
+	assert.Equal(t, "x:tok", sideStr)
+
+	_, err := rt.Eval(ctx, `zeroIntErrBad()`, WithFilename("err.js"))
+	require.ErrorContains(t, err, "boom")
+
+	_, err = rt.Eval(ctx, `boolErr(false)`, WithFilename("err2.js"))
+	require.ErrorContains(t, err, "boom")
+}
+
+func BenchmarkStructToJS(b *testing.B) {
+	type benchItem struct {
+		SKU   string  `json:"sku"`
+		Price float64 `json:"price"`
+		Qty   int     `json:"qty"`
+	}
+
+	type benchOrder struct {
+		ID       int         `json:"id"`
+		Customer string      `json:"customer"`
+		Pending  bool        `json:"pending"`
+		Items    []benchItem `json:"items"`
+	}
+
+	sample := benchOrder{
+		ID: 42, Customer: "alice", Pending: true,
+		Items: []benchItem{{"A-1", 9.5, 2}, {"B-2", 20, 1}, {"C-3", 1.25, 8}, {"D-4", 3, 3}},
+	}
+
+	rt := must(New())
+	defer rt.Close()
+
+	for b.Loop() {
+		v, err := rt.ToValue(sample)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		v.Free()
+	}
+}
+
+func BenchmarkJSToStruct(b *testing.B) {
+	type benchItem struct {
+		SKU   string  `json:"sku"`
+		Price float64 `json:"price"`
+		Qty   int     `json:"qty"`
+	}
+
+	type benchOrder struct {
+		ID       int         `json:"id"`
+		Customer string      `json:"customer"`
+		Pending  bool        `json:"pending"`
+		Items    []benchItem `json:"items"`
+	}
+
+	rt := must(New())
+	defer rt.Close()
+
+	obj := must(rt.Eval(context.Background(), `({
+		id: 42, customer: "alice", pending: true,
+		items: [
+			{sku: "A-1", price: 9.5, qty: 2},
+			{sku: "B-2", price: 20, qty: 1},
+			{sku: "C-3", price: 1.25, qty: 8},
+			{sku: "D-4", price: 3, qty: 3},
+		]
+	})`, WithFilename("bench.js")))
+	defer obj.Free()
+
+	for b.Loop() {
+		out, err := obj.As[benchOrder]()
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		if out.ID != 42 || len(out.Items) != 4 {
+			b.Fatalf("unexpected result: %+v", out)
+		}
+	}
+}
+
+func BenchmarkJSToGoMap(b *testing.B) {
+	rt := must(New())
+	defer rt.Close()
+
+	obj := must(rt.Eval(context.Background(), `({
+		id: 42, customer: "ALICE", total: 58,
+		skus: ["A-1", "B-2", "C-3", "D-4"], paid: true
+	})`, WithFilename("bench.js")))
+	defer obj.Free()
+
+	for b.Loop() {
+		out, err := obj.As[map[string]any]()
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		if out["id"] != int64(42) {
+			b.Fatalf("unexpected result: %+v", out)
+		}
+	}
+}
+
+func BenchmarkGoCallFastPaths(b *testing.B) {
+	ctx := context.Background()
+
+	b.Run("int_add", func(b *testing.B) {
+		rt := must(New())
+		defer rt.Close()
+
+		require.NoError(b, rt.Set("add", func(a, b int) int { return a + b }))
+		run := must(rt.Eval(ctx, `function run() { let s = 0; for (let i = 0; i < 1000; i++) s = add(s, 1); return s }; run`, WithFilename("b.js")))
+		defer run.Free()
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+		}
+	})
+
+	b.Run("string_echo", func(b *testing.B) {
+		rt := must(New())
+		defer rt.Close()
+
+		require.NoError(b, rt.Set("echo", func(s string) string { return s }))
+		run := must(rt.Eval(ctx, `function run() { let s = "hi"; for (let i = 0; i < 1000; i++) s = echo(s); return s }; run`, WithFilename("b.js")))
+		defer run.Free()
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+		}
+	})
+
+	b.Run("float64_err", func(b *testing.B) {
+		rt := must(New())
+		defer rt.Close()
+
+		require.NoError(b, rt.Set("fadd", func(a, b float64) (float64, error) { return a + b, nil }))
+		run := must(rt.Eval(ctx, `function run() { let s = 0.5; for (let i = 0; i < 1000; i++) s = fadd(s, 0.25); return s }; run`, WithFilename("b.js")))
+		defer run.Free()
+
+		for b.Loop() {
+			v, err := run.Call(ctx, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			v.Free()
+		}
+	})
+}

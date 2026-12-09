@@ -2,6 +2,7 @@ package qngg
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -185,135 +187,258 @@ func createGoBindFuncType(target reflect.Type) (fnType reflect.Type, err error) 
 	return fnType, nil
 }
 
-// jsArrayToGoConverter handles array conversions with better error handling and performance.
-type jsArrayToGoConverter struct {
-	tracker    *convTracker
-	input      *Value
-	targetType reflect.Type // nil for any
+var (
+	anySliceType            = reflect.TypeFor[[]any]()
+	stringSliceType         = reflect.TypeFor[[]string]()
+	intSliceType            = reflect.TypeFor[[]int]()
+	int64SliceType          = reflect.TypeFor[[]int64]()
+	float64SliceType        = reflect.TypeFor[[]float64]()
+	boolSliceType           = reflect.TypeFor[[]bool]()
+	byteSliceType           = reflect.TypeFor[[]byte]()
+	mapStringAnyType        = reflect.TypeFor[map[string]any]()
+	mapStringStrType        = reflect.TypeFor[map[string]string]()
+	mapStringIntType        = reflect.TypeFor[map[string]int]()
+	mapStringI64Type        = reflect.TypeFor[map[string]int64]()
+	mapStringF64Type        = reflect.TypeFor[map[string]float64]()
+	mapStringBolType        = reflect.TypeFor[map[string]bool]()
+	timeType                = reflect.TypeFor[time.Time]()
+	timePtrType             = reflect.TypeFor[*time.Time]()
+	asyncFuncType           = reflect.TypeFor[AsyncFunc]()
+	jsonUnmarshalerType     = reflect.TypeFor[json.Unmarshaler]()
+	jsonUnmarshalerFromType = reflect.TypeFor[json.UnmarshalerFrom]()
+)
+
+func isSpecialStructType(t reflect.Type) bool {
+	return t == timeType || t == bigIntType || t == asyncFuncType || t == valueType
 }
 
-func (ac *jsArrayToGoConverter) Convert() (any, error) {
-	jsArray := ac.input
+// jsArrayToGoValue converts a JavaScript array into a Go slice, array, or JSON-unmarshaled value.
+func jsArrayToGoValue(tracker *convTracker, jsArray *Value, targetType reflect.Type) (any, error) {
 	if !jsArray.IsArray() {
-		return nil, newJsToGoErr(ac.input, newInvalidJsInputErr("array", jsArray), "Array")
+		return nil, newJsToGoErr(jsArray, newInvalidJsInputErr("array", jsArray), "Array")
 	}
 
-	if ac.targetType == nil {
-		return ac.convertToInterface(jsArray)
+	if targetType == nil || targetType == anySliceType {
+		return jsArrayToAnySlice(tracker, jsArray)
 	}
 
-	switch ac.targetType.Kind() {
+	switch targetType.Kind() {
 	case reflect.Slice:
-		return ac.convertToSlice(jsArray)
+		return jsArrayToSlice(tracker, jsArray, targetType)
 	case reflect.Array:
-		return ac.convertToArray(jsArray)
+		return jsArrayToArray(tracker, jsArray, targetType)
 	default:
-		return ac.convertViaJSON(jsArray)
+		return jsArrayViaJSON(jsArray, targetType)
 	}
 }
 
-// forEachElem converts each element of jsArray to elemType: it calls start
-// with the number of elements, then set with the index and Go value of each.
-func (ac *jsArrayToGoConverter) forEachElem(
-	jsArray *Value,
-	elemType reflect.Type,
-	start func(n int) error,
-	set func(i int, goElem any),
-) error {
+func jsArrayToAnySlice(tracker *convTracker, jsArray *Value) ([]any, error) {
 	items, err := jsArray.arrayItems()
 	if err != nil {
-		return newJsToGoErr(jsArray, err, "array/set elements")
+		return nil, newJsToGoErr(jsArray, err, "array/set elements")
 	}
 	defer jsArray.rt.freeBulk(items)
 
-	if err := start(len(items.vals)); err != nil {
-		return err
-	}
-
+	result := make([]any, len(items.vals))
 	for i := range items.vals {
-		goElem, err := elemToGo(ac.tracker, &items.vals[i], elemType)
+		goElem, err := elemToGoAny(tracker, &items.vals[i])
 		if err != nil {
-			return newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
+			return nil, newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
 		}
 
-		set(i, goElem)
-	}
-
-	return nil
-}
-
-func (ac *jsArrayToGoConverter) convertToInterface(jsArray *Value) (any, error) {
-	var result []any
-
-	err := ac.forEachElem(jsArray, nil,
-		func(n int) error {
-			result = make([]any, n)
-
-			return nil
-		},
-		func(i int, goElem any) { result[i] = goElem })
-	if err != nil {
-		return nil, err
+		result[i] = goElem
 	}
 
 	return result, nil
 }
 
-func (ac *jsArrayToGoConverter) convertToSlice(jsArray *Value) (any, error) {
-	elemType := ac.targetType.Elem()
-
-	var sliceValue reflect.Value
-
-	err := ac.forEachElem(jsArray, elemType,
-		func(n int) error {
-			sliceValue = reflect.MakeSlice(ac.targetType, n, n)
-
-			return nil
-		},
-		func(i int, goElem any) {
-			if goElem != nil {
-				sliceValue.Index(i).Set(reflect.ValueOf(goElem))
-			}
-		})
+func jsArrayToTypedSlice[T any](
+	tracker *convTracker,
+	jsArray *Value,
+	elemType reflect.Type,
+	fast func(item *Value) (T, bool),
+) ([]T, error) {
+	items, err := jsArray.arrayItems()
 	if err != nil {
-		return nil, err
+		return nil, newJsToGoErr(jsArray, err, "array/set elements")
+	}
+	defer jsArray.rt.freeBulk(items)
+
+	result := make([]T, len(items.vals))
+	for i := range items.vals {
+		item := &items.vals[i]
+		if v, ok := fast(item); ok {
+			result[i] = v
+
+			continue
+		}
+
+		goElem, err := elemToGo(tracker, item, elemType)
+		if err != nil {
+			return nil, newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
+		}
+
+		if goElem != nil {
+			result[i], _ = goElem.(T)
+		}
+	}
+
+	return result, nil
+}
+
+func fastElemString(item *Value) (string, bool) {
+	if isStringTag(tagOf(item.ref)) {
+		return item.String(), true
+	}
+
+	return "", false
+}
+
+func fastElemInt(item *Value) (int, bool) {
+	if tagOf(item.ref) == tagInt {
+		return int(int32(item.ref)), true
+	}
+
+	return 0, false
+}
+
+func fastElemInt64(item *Value) (int64, bool) {
+	if tagOf(item.ref) == tagInt {
+		return int64(int32(item.ref)), true
+	}
+
+	return 0, false
+}
+
+func fastElemFloat64(item *Value) (float64, bool) {
+	switch tag := tagOf(item.ref); {
+	case tag == tagInt:
+		return float64(int32(item.ref)), true
+	case isFloat64Tag(tag):
+		f := float64Of(item.ref)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+
+	return 0, false
+}
+
+func fastElemBool(item *Value) (bool, bool) {
+	if tagOf(item.ref) == tagBool {
+		return int32(item.ref) != 0, true
+	}
+
+	return false, false
+}
+
+func jsArrayToStringSlice(tracker *convTracker, jsArray *Value) ([]string, error) {
+	return jsArrayToTypedSlice(tracker, jsArray, stringType, fastElemString)
+}
+
+func jsArrayToIntSlice(tracker *convTracker, jsArray *Value) ([]int, error) {
+	return jsArrayToTypedSlice(tracker, jsArray, intType, fastElemInt)
+}
+
+func jsArrayToInt64Slice(tracker *convTracker, jsArray *Value) ([]int64, error) {
+	return jsArrayToTypedSlice(tracker, jsArray, int64Type, fastElemInt64)
+}
+
+func jsArrayToFloat64Slice(tracker *convTracker, jsArray *Value) ([]float64, error) {
+	return jsArrayToTypedSlice(tracker, jsArray, float64Type, fastElemFloat64)
+}
+
+func jsArrayToBoolSlice(tracker *convTracker, jsArray *Value) ([]bool, error) {
+	return jsArrayToTypedSlice(tracker, jsArray, boolType, fastElemBool)
+}
+
+func jsArrayToSlice(tracker *convTracker, jsArray *Value, targetType reflect.Type) (any, error) {
+	switch targetType {
+	case stringSliceType:
+		return jsArrayToStringSlice(tracker, jsArray)
+	case intSliceType:
+		return jsArrayToIntSlice(tracker, jsArray)
+	case int64SliceType:
+		return jsArrayToInt64Slice(tracker, jsArray)
+	case float64SliceType:
+		return jsArrayToFloat64Slice(tracker, jsArray)
+	case boolSliceType:
+		return jsArrayToBoolSlice(tracker, jsArray)
+	}
+
+	items, err := jsArray.arrayItems()
+	if err != nil {
+		return nil, newJsToGoErr(jsArray, err, "array/set elements")
+	}
+	defer jsArray.rt.freeBulk(items)
+
+	elemType := targetType.Elem()
+	sliceValue := reflect.MakeSlice(targetType, len(items.vals), len(items.vals))
+
+	var structElemFields *structFields
+	if elemType.Kind() == reflect.Struct && !isSpecialStructType(elemType) && !implementsJSONUnmarshaler(elemType) {
+		structElemFields = structFieldsFor(elemType, jsArray.rt.config.fieldNameMapper)
+	}
+
+	for i := range items.vals {
+		item := &items.vals[i]
+		if structElemFields != nil && item.kind() == kindObject {
+			if err := decodeObjectIntoStruct(tracker, item, sliceValue.Index(i), structElemFields); err != nil {
+				return nil, newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
+			}
+
+			continue
+		}
+
+		goElem, err := elemToGo(tracker, item, elemType)
+		if err != nil {
+			return nil, newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
+		}
+
+		if goElem != nil {
+			sliceValue.Index(i).Set(reflect.ValueOf(goElem))
+		}
 	}
 
 	return sliceValue.Interface(), nil
 }
 
-func (ac *jsArrayToGoConverter) convertToArray(jsArray *Value) (any, error) {
-	elemType := ac.targetType.Elem()
-	goArrayLen := ac.targetType.Len()
-	goArrayValue := reflect.New(ac.targetType).Elem()
-
-	err := ac.forEachElem(jsArray, elemType,
-		func(n int) error {
-			if n > goArrayLen {
-				return fmt.Errorf("JS array/set length (%d) exceeds Go array length (%d)", n, goArrayLen)
-			}
-
-			return nil
-		},
-		func(i int, goElem any) {
-			if goElem != nil {
-				goArrayValue.Index(i).Set(reflect.ValueOf(goElem))
-			}
-		})
+func jsArrayToArray(tracker *convTracker, jsArray *Value, targetType reflect.Type) (any, error) {
+	items, err := jsArray.arrayItems()
 	if err != nil {
-		return nil, err
+		return nil, newJsToGoErr(jsArray, err, "array/set elements")
+	}
+	defer jsArray.rt.freeBulk(items)
+
+	goArrayLen := targetType.Len()
+	if len(items.vals) > goArrayLen {
+		return nil, fmt.Errorf("JS array/set length (%d) exceeds Go array length (%d)", len(items.vals), goArrayLen)
+	}
+
+	elemType := targetType.Elem()
+	goArrayValue := reflect.New(targetType).Elem()
+
+	for i := range items.vals {
+		goElem, err := elemToGo(tracker, &items.vals[i], elemType)
+		if err != nil {
+			return nil, newJsToGoErr(jsArray, err, fmt.Sprintf("array/set element at index %d", i))
+		}
+
+		if goElem != nil {
+			goArrayValue.Index(i).Set(reflect.ValueOf(goElem))
+		}
 	}
 
 	return goArrayValue.Interface(), nil
 }
 
-func (ac *jsArrayToGoConverter) convertViaJSON(jsArray *Value) (any, error) {
+func jsArrayViaJSON(jsArray *Value, targetType reflect.Type) (any, error) {
 	jsonString, err := jsArray.jsonStringify()
 	if err != nil {
 		return nil, newJsStringifyErr("array", err)
 	}
 
-	temp := reflect.New(ac.targetType).Interface()
+	temp := reflect.New(targetType).Interface()
 	if err = unmarshalJSON(jsonString, temp); err != nil {
 		return nil, fmt.Errorf("can not unmarshal json: %w, input=%s", err, jsonString)
 	}
@@ -856,8 +981,21 @@ func uncapitalize(name string) string {
 type structField struct {
 	reflect.StructField
 
-	name  string // property name: mapped name, json tag name, or field name
-	index []int  // path from the outer struct, through exported embedded structs
+	name            string       // property name: mapped name, json tag name, or field name
+	index           []int        // path from the outer struct, through exported embedded structs
+	singleIndex     int          // index[0] when len(index) == 1, else -1
+	keyRec          []byte       // pre-encoded objectBuilder key record ([4B LE len][utf8])
+	kind            reflect.Kind // field.Type.Kind()
+	isBuiltin       bool         // field.Type.PkgPath() == ""
+	jsonUnmarshaler bool         // implementsJSONUnmarshaler(field.Type)
+}
+
+// structMethod is a precomputed method descriptor for Go struct -> JS conversion.
+type structMethod struct {
+	index   int
+	name    string // mapped JS property name
+	rawName string // Go method name, for error messages
+	keyRec  []byte // pre-encoded objectBuilder key record
 }
 
 // structFields lists the fields of a struct type in declaration order, with
@@ -865,6 +1003,14 @@ type structField struct {
 type structFields struct {
 	list   []structField
 	byName map[string]int // index in list
+}
+
+// structPlan caches the complete Go <-> JS conversion plan for a struct or
+// pointer-to-struct type under a FieldNameMapper.
+type structPlan struct {
+	fields  *structFields
+	methods []structMethod
+	isError bool
 }
 
 type mappedFieldCacheKey struct {
@@ -875,7 +1021,104 @@ type mappedFieldCacheKey struct {
 var (
 	structFieldCache       sync.Map // reflect.Type -> *structFields (default mapper)
 	mappedStructFieldCache sync.Map // mappedFieldCacheKey -> *structFields
+	structPlanCache        sync.Map // reflect.Type -> *structPlan (default mapper)
+	mappedStructPlanCache  sync.Map // mappedFieldCacheKey -> *structPlan
 )
+
+func encodeBuilderKey(name string) []byte {
+	rec := make([]byte, 4+len(name))
+	binary.LittleEndian.PutUint32(rec, uint32(len(name)))
+	copy(rec[4:], name)
+
+	return rec
+}
+
+func isMapperComparable(mapper FieldNameMapper) bool {
+	switch mapper.(type) {
+	case tagFieldNameMapper, uncapFieldNameMapper:
+		return true
+	default:
+		return reflect.TypeOf(mapper).Comparable()
+	}
+}
+
+func loadMappedCache[T any](
+	defaultCache, mappedCache *sync.Map,
+	t reflect.Type,
+	mapper FieldNameMapper,
+	build func(reflect.Type, FieldNameMapper) *T,
+) *T {
+	if mapper == nil {
+		if v, ok := defaultCache.Load(t); ok {
+			return v.(*T) //nolint:forcetypeassert // only *T is stored
+		}
+
+		v := build(t, nil)
+		actual, _ := defaultCache.LoadOrStore(t, v)
+
+		return actual.(*T) //nolint:forcetypeassert // only *T is stored
+	}
+
+	if isMapperComparable(mapper) {
+		key := mappedFieldCacheKey{typ: t, mapper: mapper}
+		if v, ok := mappedCache.Load(key); ok {
+			return v.(*T) //nolint:forcetypeassert // only *T is stored
+		}
+
+		v := build(t, mapper)
+		actual, _ := mappedCache.LoadOrStore(key, v)
+
+		return actual.(*T) //nolint:forcetypeassert // only *T is stored
+	}
+
+	return build(t, mapper)
+}
+
+// structPlanFor returns the cached conversion plan for rtype (a struct or
+// pointer to struct) using mapper (or default encoding/json rules when nil).
+func structPlanFor(rtype reflect.Type, mapper FieldNameMapper) *structPlan {
+	return loadMappedCache(&structPlanCache, &mappedStructPlanCache, rtype, mapper, buildStructPlan)
+}
+
+func buildStructPlan(rtype reflect.Type, mapper FieldNameMapper) *structPlan {
+	structType := rtype
+	if structType.Kind() == reflect.Pointer {
+		structType = structType.Elem()
+	}
+
+	fields := structFieldsFor(structType, mapper)
+
+	var methods []structMethod
+
+	if n := rtype.NumMethod(); n > 0 {
+		methods = make([]structMethod, 0, n)
+
+		for i := range n {
+			method := rtype.Method(i)
+
+			name := method.Name
+			if mapper != nil {
+				name = mapper.MethodName(rtype, method)
+				if name == "" {
+					continue
+				}
+			}
+
+			methods = append(methods, structMethod{
+				index:   i,
+				name:    name,
+				rawName: method.Name,
+				keyRec:  encodeBuilderKey(name),
+			})
+		}
+	}
+
+	return &structPlan{
+		fields:  fields,
+		methods: methods,
+		isError: rtype.Implements(errRType),
+	}
+}
 
 // structFieldsOf returns the fields of the struct type t using the default
 // encoding/json naming rules.
@@ -886,31 +1129,7 @@ func structFieldsOf(t reflect.Type) *structFields {
 // structFieldsFor returns the fields of struct type t using mapper (or the
 // default encoding/json rules when mapper is nil).
 func structFieldsFor(t reflect.Type, mapper FieldNameMapper) *structFields {
-	if mapper == nil {
-		if fields, ok := structFieldCache.Load(t); ok {
-			return fields.(*structFields) //nolint:forcetypeassert // only *structFields is stored
-		}
-
-		fields := buildStructFields(t, nil)
-		actual, _ := structFieldCache.LoadOrStore(t, fields)
-
-		return actual.(*structFields) //nolint:forcetypeassert // only *structFields is stored
-	}
-
-	comparableMapper := reflect.TypeOf(mapper).Comparable()
-	if comparableMapper {
-		key := mappedFieldCacheKey{typ: t, mapper: mapper}
-		if fields, ok := mappedStructFieldCache.Load(key); ok {
-			return fields.(*structFields) //nolint:forcetypeassert // only *structFields is stored
-		}
-
-		fields := buildStructFields(t, mapper)
-		actual, _ := mappedStructFieldCache.LoadOrStore(key, fields)
-
-		return actual.(*structFields) //nolint:forcetypeassert // only *structFields is stored
-	}
-
-	return buildStructFields(t, mapper)
+	return loadMappedCache(&structFieldCache, &mappedStructFieldCache, t, mapper, buildStructFields)
 }
 
 func buildStructFields(t reflect.Type, mapper FieldNameMapper) *structFields {
@@ -918,8 +1137,11 @@ func buildStructFields(t reflect.Type, mapper FieldNameMapper) *structFields {
 
 	collectFields(t, nil, map[reflect.Type]bool{t: true}, mapper, &candidates)
 
-	fields := &structFields{byName: make(map[string]int)}
-	depth := make(map[string]int)
+	fields := &structFields{
+		list:   make([]structField, 0, len(candidates)),
+		byName: make(map[string]int, len(candidates)),
+	}
+	depth := make(map[string]int, len(candidates))
 
 	for _, f := range candidates {
 		if d, seen := depth[f.name]; seen && d <= len(f.index) {
@@ -931,6 +1153,16 @@ func buildStructFields(t reflect.Type, mapper FieldNameMapper) *structFields {
 
 	for _, f := range candidates {
 		if _, taken := fields.byName[f.name]; !taken && depth[f.name] == len(f.index) {
+			f.singleIndex = -1
+			if len(f.index) == 1 {
+				f.singleIndex = f.index[0]
+			}
+
+			f.keyRec = encodeBuilderKey(f.name)
+			f.kind = f.Type.Kind()
+			f.isBuiltin = f.Type.PkgPath() == ""
+			f.jsonUnmarshaler = implementsJSONUnmarshaler(f.Type)
+
 			fields.byName[f.name] = len(fields.list)
 			fields.list = append(fields.list, f)
 		}
@@ -1007,18 +1239,19 @@ func jsonFieldName(field reflect.StructField) string {
 }
 
 func isImplementError(rtype reflect.Type) bool {
-	return rtype.Implements(reflect.TypeFor[error]())
+	return rtype.Implements(errRType)
 }
 
 // implementsJSONUnmarshaler checks if a type implements json.Unmarshaler
 // or json.UnmarshalerFrom.
 func implementsJSONUnmarshaler(t reflect.Type) bool {
-	implements := func(t reflect.Type) bool {
-		return t.Implements(reflect.TypeFor[json.Unmarshaler]()) ||
-			t.Implements(reflect.TypeFor[json.UnmarshalerFrom]())
+	if t.Implements(jsonUnmarshalerType) || t.Implements(jsonUnmarshalerFromType) {
+		return true
 	}
 
-	return implements(t) || implements(reflect.PointerTo(t))
+	pt := reflect.PointerTo(t)
+
+	return pt.Implements(jsonUnmarshalerType) || pt.Implements(jsonUnmarshalerFromType)
 }
 
 // unmarshalJSON decodes the output of JS JSON.stringify into out. Strings in

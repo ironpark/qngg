@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"time"
@@ -13,16 +14,211 @@ import (
 // toGo converts a JS value to T. A sample of T's dynamic type may be given
 // when T is an interface.
 func toGo[T any](input *Value, samples ...T) (T, error) {
-	result, err := toGoValue(newConvTracker(), input, targetOf(samples...))
+	var tracker convTracker
+
+	if len(samples) == 0 {
+		var zero T
+
+		if ok, err := toGoFast(&tracker, input, any(&zero)); ok {
+			return zero, err
+		}
+
+		result, err := toGoValue(&tracker, input, reflect.TypeFor[T]())
+		v, _ := result.(T)
+
+		return v, err
+	}
+
+	result, err := toGoValue(&tracker, input, targetOf(samples...))
 	v, _ := result.(T)
 
 	return v, err
+}
+
+// toGoFast handles the most common concrete target types without reflect or
+// boxing overhead. It returns (false, nil) to fall back to the generic path.
+//
+//nolint:gocognit,gocyclo // fast concrete type switch for common Go targets
+func toGoFast(tracker *convTracker, input *Value, dst any) (bool, error) {
+	raw := input.raw()
+	tag := tagOf(raw)
+
+	switch p := dst.(type) {
+	case *any:
+		val, err := elemToGoAny(tracker, input)
+		if err != nil {
+			return true, fmt.Errorf("[ToGoValue] %w", err)
+		}
+
+		*p = val
+
+		return true, nil
+	case *map[string]any:
+		if tag == tagObject {
+			if k := input.kind(); k == kindObject || k == kindMap {
+				m, err := jsObjectToMapStringAny(tracker, input)
+				if err != nil {
+					return true, fmt.Errorf("[ToGoValue] %w", err)
+				}
+
+				*p = m
+
+				return true, nil
+			}
+		}
+	case *string:
+		if isStringTag(tag) {
+			*p = input.String()
+
+			return true, nil
+		}
+	case *bool:
+		if tag == tagBool {
+			*p = int32(raw) != 0
+
+			return true, nil
+		}
+	case *int:
+		if tag == tagInt {
+			*p = int(int32(raw))
+
+			return true, nil
+		}
+	case *int32:
+		if tag == tagInt {
+			*p = int32(raw)
+
+			return true, nil
+		}
+	case *int64:
+		if tag == tagInt {
+			*p = int64(int32(raw))
+
+			return true, nil
+		}
+	case *float64:
+		switch {
+		case tag == tagInt:
+			*p = float64(int32(raw))
+
+			return true, nil
+		case isFloat64Tag(tag):
+			f := float64Of(raw)
+			if !math.IsNaN(f) && !math.IsInf(f, 0) {
+				*p = f
+
+				return true, nil
+			}
+		}
+	case *[]any:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToAnySlice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	case *[]string:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToStringSlice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	case *[]int:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToIntSlice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	case *[]int64:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToInt64Slice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	case *[]float64:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToFloat64Slice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	case *[]bool:
+		if tag == tagObject && input.kind() == kindArray {
+			s, err := jsArrayToBoolSlice(tracker, input)
+			if err != nil {
+				return true, fmt.Errorf("[ToGoValue] %w", err)
+			}
+
+			*p = s
+
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 var (
 	valueType    = reflect.TypeFor[Value]()
 	valuePtrType = reflect.TypeFor[*Value]()
 )
+
+// elemToGoAny converts a JS value to its natural Go any representation without
+// reflection or convertResult overhead for primitives, plain objects, and arrays.
+func elemToGoAny(tracker *convTracker, v *Value) (any, error) {
+	raw := v.ref
+	switch tag := tagOf(raw); {
+	case tag == tagInt:
+		return int64(int32(raw)), nil
+	case isStringTag(tag):
+		return v.String(), nil
+	case tag == tagBool:
+		return int32(raw) != 0, nil
+	case tag == tagNull || tag == tagUndefined:
+		return nil, nil
+	case isFloat64Tag(tag):
+		f := float64Of(raw)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if isFloatWholeNumber(f) {
+				return int64(f), nil
+			}
+
+			return f, nil
+		}
+	case tag == tagObject:
+		switch v.kind() {
+		case kindArray:
+			return jsArrayToAnySlice(tracker, v)
+		case kindObject:
+			return jsObjectToMapStringAny(tracker, v)
+		}
+	}
+
+	return toGoValue(tracker, v, nil)
+}
 
 // toGoValue converts a JS value to the Go type target, or to whatever Go
 // value fits it best when target is nil or an interface.
@@ -80,6 +276,8 @@ func toGoValue(tracker *convTracker, input *Value, target reflect.Type) (result 
 // targets get a clone that the caller owns.
 func elemToGo(tracker *convTracker, input *Value, target reflect.Type) (any, error) {
 	switch target {
+	case nil:
+		return elemToGoAny(tracker, input)
 	case valuePtrType:
 		return input.Clone(), nil
 	case valueType:
@@ -259,7 +457,166 @@ func jsSetToGo(tracker *convTracker, input *Value, target reflect.Type) (any, er
 }
 
 func jsArrayToGo(tracker *convTracker, input *Value, target reflect.Type) (any, error) {
-	return (&jsArrayToGoConverter{tracker: tracker, input: input, targetType: target}).Convert()
+	return jsArrayToGoValue(tracker, input, target)
+}
+
+func mapKeyToString(tracker *convTracker, jsKey *Value) (string, error) {
+	if isStringTag(tagOf(jsKey.ref)) {
+		return jsKey.String(), nil
+	}
+
+	goKey, err := elemToGo(tracker, jsKey, stringType)
+	if err != nil {
+		return "", newJsToGoErr(jsKey, err, "map key")
+	}
+
+	s, _ := goKey.(string)
+
+	return s, nil
+}
+
+func jsObjectToMapStringAny(tracker *convTracker, input *Value) (map[string]any, error) {
+	raw := input.raw()
+	if tracker.track(raw) {
+		return nil, newJsToGoErr(input, nil, "circular reference")
+	}
+	defer tracker.untrack(raw)
+
+	if !input.IsMap() {
+		entries, err := input.rt.bulkValues(2, xGetOwnEntries, input.ref, gpnString|gpnSymbol|gpnPrivate|gpnNoLength)
+		if err != nil {
+			// Objects whose keys cannot be listed, such as revoked proxies,
+			// have no entries.
+			return make(map[string]any), nil
+		}
+		defer input.rt.freeBulk(entries)
+
+		vals := entries.vals
+		resultMap := make(map[string]any, len(vals)/2)
+
+		for i := 0; i < len(vals); i += 2 {
+			k, err := mapKeyToString(tracker, &vals[i])
+			if err != nil {
+				return nil, err
+			}
+
+			val, err := elemToGoAny(tracker, &vals[i+1])
+			if err != nil {
+				return nil, newJsToGoErr(&vals[i+1], err, "map value")
+			}
+
+			resultMap[k] = val
+		}
+
+		return resultMap, nil
+	}
+
+	resultMap := make(map[string]any)
+
+	err := input.entries(func(key, value *Value) error {
+		k, err := mapKeyToString(tracker, key)
+		if err != nil {
+			return err
+		}
+
+		val, err := elemToGoAny(tracker, value)
+		if err != nil {
+			return newJsToGoErr(value, err, "map value")
+		}
+
+		resultMap[k] = val
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return resultMap, nil
+}
+
+func jsObjectToTypedStringMap[V any](
+	tracker *convTracker,
+	input *Value,
+	valType reflect.Type,
+	fast func(v *Value) (V, bool),
+) (map[string]V, error) {
+	raw := input.raw()
+	if tracker.track(raw) {
+		return nil, newJsToGoErr(input, nil, "circular reference")
+	}
+	defer tracker.untrack(raw)
+
+	decodeVal := func(jsVal *Value) (V, error) {
+		if v, ok := fast(jsVal); ok {
+			return v, nil
+		}
+
+		var zero V
+
+		goVal, err := elemToGo(tracker, jsVal, valType)
+		if err != nil {
+			return zero, newJsToGoErr(jsVal, err, "map value")
+		}
+
+		if goVal == nil {
+			return zero, nil
+		}
+
+		v, _ := goVal.(V)
+
+		return v, nil
+	}
+
+	if !input.IsMap() {
+		entries, err := input.rt.bulkValues(2, xGetOwnEntries, input.ref, gpnString|gpnSymbol|gpnPrivate|gpnNoLength)
+		if err != nil {
+			return make(map[string]V), nil
+		}
+		defer input.rt.freeBulk(entries)
+
+		vals := entries.vals
+		resultMap := make(map[string]V, len(vals)/2)
+
+		for i := 0; i < len(vals); i += 2 {
+			k, err := mapKeyToString(tracker, &vals[i])
+			if err != nil {
+				return nil, err
+			}
+
+			val, err := decodeVal(&vals[i+1])
+			if err != nil {
+				return nil, err
+			}
+
+			resultMap[k] = val
+		}
+
+		return resultMap, nil
+	}
+
+	resultMap := make(map[string]V)
+
+	err := input.entries(func(key, value *Value) error {
+		k, err := mapKeyToString(tracker, key)
+		if err != nil {
+			return err
+		}
+
+		val, err := decodeVal(value)
+		if err != nil {
+			return err
+		}
+
+		resultMap[k] = val
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return resultMap, nil
 }
 
 func mapEntryToGo(
@@ -287,9 +644,43 @@ func mapEntryToGo(
 	return k, v, nil
 }
 
+func jsObjectToFastGoMap(tracker *convTracker, input *Value, target reflect.Type) (any, bool, error) {
+	var (
+		res any
+		err error
+	)
+
+	switch target {
+	case nil, mapStringAnyType:
+		res, err = jsObjectToMapStringAny(tracker, input)
+	case mapStringStrType:
+		res, err = jsObjectToTypedStringMap(tracker, input, stringType, fastElemString)
+	case mapStringIntType:
+		res, err = jsObjectToTypedStringMap(tracker, input, intType, fastElemInt)
+	case mapStringI64Type:
+		res, err = jsObjectToTypedStringMap(tracker, input, int64Type, fastElemInt64)
+	case mapStringF64Type:
+		res, err = jsObjectToTypedStringMap(tracker, input, float64Type, fastElemFloat64)
+	case mapStringBolType:
+		res, err = jsObjectToTypedStringMap(tracker, input, boolType, fastElemBool)
+	default:
+		return nil, false, nil
+	}
+
+	if err != nil {
+		return nil, true, fmt.Errorf("[JsObjectOrMapToGoMap] %w", err)
+	}
+
+	return res, true, nil
+}
+
 func jsObjectOrMapToGoMap(tracker *convTracker, input *Value, target reflect.Type) (result any, err error) {
 	if !input.IsObject() {
 		return nil, newInvalidJsInputErr("object", input)
+	}
+
+	if res, ok, err := jsObjectToFastGoMap(tracker, input, target); ok {
+		return res, err
 	}
 
 	defer func() {
@@ -302,13 +693,32 @@ func jsObjectOrMapToGoMap(tracker *convTracker, input *Value, target reflect.Typ
 	defer tracker.untrack(input.raw())
 
 	mapType := target
-	if mapType == nil {
-		mapType = reflect.TypeFor[map[string]any]()
+	targetKeyType := mapType.Key()
+	targetValueType := mapType.Elem()
+
+	if !input.IsMap() {
+		entries, err := input.rt.bulkValues(2, xGetOwnEntries, input.ref, gpnString|gpnSymbol|gpnPrivate|gpnNoLength)
+		if err != nil {
+			return reflect.MakeMap(mapType).Interface(), nil
+		}
+		defer input.rt.freeBulk(entries)
+
+		vals := entries.vals
+		resultMap := reflect.MakeMapWithSize(mapType, len(vals)/2)
+
+		for i := 0; i < len(vals); i += 2 {
+			targetKey, targetValue, err := mapEntryToGo(tracker, &vals[i], &vals[i+1], targetKeyType, targetValueType)
+			if err != nil {
+				return nil, err
+			}
+
+			resultMap.SetMapIndex(targetKey, targetValue)
+		}
+
+		return resultMap.Interface(), nil
 	}
 
 	resultMap := reflect.MakeMap(mapType)
-	targetKeyType := mapType.Key()
-	targetValueType := mapType.Elem()
 
 	err = input.entries(func(key, value *Value) error {
 		targetKey, targetValue, err := mapEntryToGo(tracker, key, value, targetKeyType, targetValueType)
@@ -338,11 +748,6 @@ func jsObjectOrMapToGoStruct(tracker *convTracker, input *Value, target reflect.
 		result, err = convertResult("JsObjectOrMapToGoStruct", result, err, target)
 	}()
 
-	if tracker.track(input.raw()) {
-		return nil, newJsToGoErr(input, nil, "circular reference")
-	}
-	defer tracker.untrack(input.raw())
-
 	structType := target
 	if structType.Kind() == reflect.Pointer {
 		structType = structType.Elem()
@@ -351,7 +756,7 @@ func jsObjectOrMapToGoStruct(tracker *convTracker, input *Value, target reflect.
 	structPtr := reflect.New(structType)
 	fields := structFieldsFor(structType, input.rt.config.fieldNameMapper)
 
-	if err := processObjectFields(tracker, input, structPtr.Elem(), fields); err != nil {
+	if err := decodeObjectIntoStruct(tracker, input, structPtr.Elem(), fields); err != nil {
 		return nil, err
 	}
 
@@ -362,6 +767,21 @@ func jsObjectOrMapToGoStruct(tracker *convTracker, input *Value, target reflect.
 	return structPtr.Elem().Interface(), nil
 }
 
+func decodeObjectIntoStruct(
+	tracker *convTracker,
+	input *Value,
+	structValue reflect.Value,
+	fields *structFields,
+) error {
+	raw := input.raw()
+	if tracker.track(raw) {
+		return newJsToGoErr(input, nil, "circular reference")
+	}
+	defer tracker.untrack(raw)
+
+	return processObjectFields(tracker, input, structValue, fields)
+}
+
 // processObjectFields processes each field in the JavaScript object.
 func processObjectFields(
 	tracker *convTracker,
@@ -369,6 +789,42 @@ func processObjectFields(
 	structValue reflect.Value,
 	fields *structFields,
 ) error {
+	if !obj.IsMap() {
+		entries, err := obj.rt.bulkValues(2, xGetOwnEntries, obj.ref, gpnString|gpnSymbol|gpnPrivate|gpnNoLength)
+		if err != nil {
+			return nil
+		}
+		defer obj.rt.freeBulk(entries)
+
+		vals := entries.vals
+		for i := 0; i < len(vals); i += 2 {
+			val := &vals[i+1]
+			if tag := tagOf(val.ref); tag == tagNull || tag == tagUndefined {
+				continue
+			}
+
+			idx, ok := fields.byName[vals[i].String()]
+			if !ok {
+				continue
+			}
+
+			field := &fields.list[idx]
+
+			var fv reflect.Value
+			if field.singleIndex >= 0 {
+				fv = structValue.Field(field.singleIndex)
+			} else {
+				fv = fieldByIndexAlloc(structValue, field.index)
+			}
+
+			if err := setFieldValue(tracker, fv, val, field); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
 	return obj.entries(func(key, value *Value) error {
 		if value.IsNull() || value.IsUndefined() {
 			return nil
@@ -381,7 +837,14 @@ func processObjectFields(
 
 		field := &fields.list[i]
 
-		return setFieldValue(tracker, fieldByIndexAlloc(structValue, field.index), value, field)
+		var fv reflect.Value
+		if field.singleIndex >= 0 {
+			fv = structValue.Field(field.singleIndex)
+		} else {
+			fv = fieldByIndexAlloc(structValue, field.index)
+		}
+
+		return setFieldValue(tracker, fv, value, field)
 	})
 }
 
@@ -404,10 +867,115 @@ func fieldByIndexAlloc(structValue reflect.Value, index []int) reflect.Value {
 	return fieldValue
 }
 
+// trySetBuiltinField sets fieldValue directly from jsValue without boxing when
+// the JS tag directly matches the Go builtin field kind.
+//
+//nolint:gocognit,gocyclo // handles all Go builtin primitive kinds directly
+func trySetBuiltinField(fieldValue reflect.Value, jsValue *Value, kind reflect.Kind) bool {
+	raw := jsValue.ref
+	tag := tagOf(raw)
+
+	switch kind {
+	case reflect.String:
+		if isStringTag(tag) {
+			fieldValue.SetString(jsValue.String())
+
+			return true
+		}
+	case reflect.Bool:
+		if tag == tagBool {
+			fieldValue.SetBool(int32(raw) != 0)
+
+			return true
+		}
+	case reflect.Int, reflect.Int64, reflect.Int32:
+		if tag == tagInt {
+			fieldValue.SetInt(int64(int32(raw)))
+
+			return true
+		}
+
+		if isFloat64Tag(tag) {
+			f := float64Of(raw)
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && numericBoundsCheck(f, kind) == nil {
+				fieldValue.SetInt(int64(f))
+
+				return true
+			}
+		}
+	case reflect.Int8:
+		if tag == tagInt {
+			if n := int32(raw); n >= math.MinInt8 && n <= math.MaxInt8 {
+				fieldValue.SetInt(int64(n))
+
+				return true
+			}
+		}
+	case reflect.Int16:
+		if tag == tagInt {
+			if n := int32(raw); n >= math.MinInt16 && n <= math.MaxInt16 {
+				fieldValue.SetInt(int64(n))
+
+				return true
+			}
+		}
+	case reflect.Uint, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if tag == tagInt {
+			if n := int32(raw); n >= 0 {
+				fieldValue.SetUint(uint64(n))
+
+				return true
+			}
+		}
+
+		if isFloat64Tag(tag) {
+			f := float64Of(raw)
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && numericBoundsCheck(f, kind) == nil {
+				fieldValue.SetUint(uint64(f))
+
+				return true
+			}
+		}
+	case reflect.Uint8:
+		if tag == tagInt {
+			if n := int32(raw); n >= 0 && n <= math.MaxUint8 {
+				fieldValue.SetUint(uint64(n))
+
+				return true
+			}
+		}
+	case reflect.Uint16:
+		if tag == tagInt {
+			if n := int32(raw); n >= 0 && n <= math.MaxUint16 {
+				fieldValue.SetUint(uint64(n))
+
+				return true
+			}
+		}
+	case reflect.Float32, reflect.Float64:
+		if tag == tagInt {
+			fieldValue.SetFloat(float64(int32(raw)))
+
+			return true
+		}
+
+		if isFloat64Tag(tag) {
+			f := float64Of(raw)
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && numericBoundsCheck(f, kind) == nil {
+				fieldValue.SetFloat(f)
+
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // setFieldValue sets a struct field from a JS value, through JSON if the
 // field implements json.Unmarshaler.
 func setFieldValue(tracker *convTracker, fieldValue reflect.Value, jsValue *Value, field *structField) error {
-	if implementsJSONUnmarshaler(field.Type) {
+	if field.jsonUnmarshaler {
 		jsonStr, err := jsValue.jsonStringify()
 		if err != nil {
 			return newJsStringifyErr("object/map field "+field.Name, err)
@@ -415,6 +983,22 @@ func setFieldValue(tracker *convTracker, fieldValue reflect.Value, jsValue *Valu
 
 		if err := unmarshalJSON(jsonStr, fieldValue.Addr().Interface()); err != nil {
 			return fmt.Errorf("cannot unmarshal json: %w, %s=%s", err, field.Name, jsonStr)
+		}
+
+		return nil
+	}
+
+	if field.isBuiltin && trySetBuiltinField(fieldValue, jsValue, field.kind) {
+		return nil
+	}
+
+	if field.kind == reflect.Struct && !isSpecialStructType(field.Type) && jsValue.kind() == kindObject {
+		nestedFields := structFieldsFor(field.Type, jsValue.rt.config.fieldNameMapper)
+		if err := decodeObjectIntoStruct(tracker, jsValue, fieldValue, nestedFields); err != nil {
+			return newJsToGoErr(
+				jsValue, err,
+				fmt.Sprintf("object/map field '%s':", field.Name),
+			)
 		}
 
 		return nil
@@ -483,7 +1067,9 @@ func jsFuncToGo(input *Value, target reflect.Type) (result any, err error) {
 	jsFn.freeWhenCollected()
 
 	goFunc := func(args []reflect.Value) (results []reflect.Value) {
-		return createJsFunctionHandler(jsFn, newConvTracker(), fnType, args)
+		var tracker convTracker
+
+		return createJsFunctionHandler(jsFn, &tracker, fnType, args)
 	}
 
 	return reflect.MakeFunc(fnType, goFunc).Interface(), nil
@@ -637,6 +1223,10 @@ func jsStringToGo(input *Value, targetType reflect.Type) (any, error) {
 	stringVal := input.String()
 
 	if targetType != nil {
+		if targetType == stringType {
+			return stringVal, nil
+		}
+
 		if isNumericType(targetType) {
 			return stringToNumeric(stringVal, targetType)
 		}

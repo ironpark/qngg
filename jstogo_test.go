@@ -2815,3 +2815,103 @@ func TestNestedValueTargets(t *testing.T) {
 		val.Free()
 	}
 }
+
+func TestJSToGoFastPaths(t *testing.T) {
+	rt := must(New(WithLeakCheck()))
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	ctx := context.Background()
+
+	t.Run("TypedMapsAndSlices", func(t *testing.T) {
+		v := must(rt.Eval(ctx, `({
+			ms: {a: "x", b: "y"},
+			mi: {a: 1, b: 2},
+			mi64: {a: 10, b: 20},
+			mf64: {a: 1.5, b: 2},
+			mb: {a: true, b: false},
+			ss: ["p", "q"],
+			si: [1, 2, 3],
+			si64: [4, 5],
+			sf64: [1.5, 2, 3.25],
+			sb: [true, false, true],
+		})`, WithFilename("fast.js")))
+		defer v.Free()
+
+		assert.Equal(t, map[string]string{"a": "x", "b": "y"}, must(v.GetAs[map[string]string]("ms")))
+		assert.Equal(t, map[string]int{"a": 1, "b": 2}, must(v.GetAs[map[string]int]("mi")))
+		assert.Equal(t, map[string]int64{"a": 10, "b": 20}, must(v.GetAs[map[string]int64]("mi64")))
+		assert.Equal(t, map[string]float64{"a": 1.5, "b": 2}, must(v.GetAs[map[string]float64]("mf64")))
+		assert.Equal(t, map[string]bool{"a": true, "b": false}, must(v.GetAs[map[string]bool]("mb")))
+		assert.Equal(t, []string{"p", "q"}, must(v.GetAs[[]string]("ss")))
+		assert.Equal(t, []int{1, 2, 3}, must(v.GetAs[[]int]("si")))
+		assert.Equal(t, []int64{4, 5}, must(v.GetAs[[]int64]("si64")))
+		assert.Equal(t, []float64{1.5, 2, 3.25}, must(v.GetAs[[]float64]("sf64")))
+		assert.Equal(t, []bool{true, false, true}, must(v.GetAs[[]bool]("sb")))
+	})
+
+	t.Run("NestedStructInPlaceAndAllPrimitives", func(t *testing.T) {
+		type inner struct {
+			Code string  `json:"code"`
+			Rate float32 `json:"rate"`
+		}
+
+		type allFields struct {
+			S   string  `json:"s"`
+			B   bool    `json:"b"`
+			I8  int8    `json:"i8"`
+			I16 int16   `json:"i16"`
+			I32 int32   `json:"i32"`
+			I64 int64   `json:"i64"`
+			U8  uint8   `json:"u8"`
+			U16 uint16  `json:"u16"`
+			U32 uint32  `json:"u32"`
+			U64 uint64  `json:"u64"`
+			F64 float64 `json:"f64"`
+			In  inner   `json:"in"`
+			Arr []inner `json:"arr"`
+		}
+
+		v := must(rt.Eval(ctx, `({
+			s: "ok", b: true,
+			i8: -12, i16: -300, i32: 40000, i64: 9007199254740990,
+			u8: 200, u16: 60000, u32: 70000, u64: 123456,
+			f64: 3.125,
+			in: {code: "X", rate: 1.5},
+			arr: [{code: "A", rate: 2.5}, {code: "B", rate: 3.5}],
+		})`, WithFilename("struct.js")))
+		defer v.Free()
+
+		got := must(v.As[allFields]())
+		assert.Equal(t, allFields{
+			S: "ok", B: true,
+			I8: -12, I16: -300, I32: 40000, I64: 9007199254740990,
+			U8: 200, U16: 60000, U32: 70000, U64: 123456,
+			F64: 3.125,
+			In:  inner{Code: "X", Rate: 1.5},
+			Arr: []inner{{Code: "A", Rate: 2.5}, {Code: "B", Rate: 3.5}},
+		}, got)
+
+		// Overflow must still fail cleanly through fallback.
+		bad := must(rt.Eval(ctx, `({i8: 200})`, WithFilename("bad.js")))
+		defer bad.Free()
+		_, err := bad.As[allFields]()
+		require.ErrorContains(t, err, "overflows")
+	})
+
+	t.Run("ProxyValueNotBypassedByFastPaths", func(t *testing.T) {
+		origMap := map[string]any{"k": "v"}
+		pm := rt.NewProxyValue(origMap)
+		defer pm.Free()
+
+		gotMap := must(pm.As[map[string]any]())
+		assert.Equal(t, origMap, gotMap)
+
+		ps := rt.NewProxyValue("proxied")
+		defer ps.Free()
+		assert.Equal(t, "proxied", must(ps.As[string]()))
+
+		pi := rt.NewProxyValue(42)
+		defer pi.Free()
+		assert.Equal(t, 42, must(pi.As[int]()))
+	})
+}
