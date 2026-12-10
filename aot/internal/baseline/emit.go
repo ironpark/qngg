@@ -179,6 +179,20 @@ const (
 	helperCount
 )
 
+// helperNames name the internal helpers in Output.FuncNames.
+var helperNames = [helperCount]string{
+	helperTAGet:       "$ta_get",
+	helperTAPut:       "$ta_put",
+	helperArrAppend:   "$arr_append",
+	helperCall0:       "$call0",
+	helperCall1:       "$call1",
+	helperCall2:       "$call2",
+	helperCall3:       "$call3",
+	helperCallN:       "$callN",
+	helperIntrArrPush: "$intr_arr_push",
+	helperIntrArrPop:  "$intr_arr_pop",
+}
+
 type callFixupKind uint8
 
 const (
@@ -316,6 +330,7 @@ func (c *wasmCode) resolve(rtIndex, helperIndex []uint32, funcBase, extraBase ui
 // wasmFunc is one compiled baseline function or internal helper in a module.
 type wasmFunc struct {
 	name   string
+	debug  string  // names an internal helper in Output.FuncNames; not encoded
 	sig    FuncSig // non-empty only for internal helpers; exported funcs use AOTFuncSig
 	locals []byte
 	body   *wasmCode
@@ -362,9 +377,10 @@ func (m *wasmModule) addExtraHelper(wf wasmFunc) uint32 {
 	return idx
 }
 
-// encode emits the complete Core WebAssembly binary and the ordered list of
-// imported qjs_rt_* helper names (for manifest / cache keying).
-func (m *wasmModule) encode() ([]byte, []string) {
+// encode emits the complete Core WebAssembly binary, the ordered list of
+// imported qjs_rt_* helper names (for manifest / cache keying), and the names
+// of the functions the module defines (see Output.FuncNames).
+func (m *wasmModule) encode() ([]byte, []string, []string) {
 	var (
 		types       []FuncSig
 		funcImports []rtImport
@@ -458,7 +474,26 @@ func (m *wasmModule) encode() ([]byte, []string) {
 	out = wasmenc.AppendSection(out, secExport, m.encodeExports(funcBase))
 	out = wasmenc.AppendSection(out, secCode, encodeCodeList(allFuncs, rtIndex, helperIndex, funcBase, extraBase))
 
-	return out, importNames
+	names := make([]string, len(allFuncs))
+
+	for i, f := range allFuncs {
+		switch {
+		case i < len(m.funcs):
+			names[i] = f.name
+		case f.debug != "":
+			names[i] = f.debug
+		default:
+			names[i] = "$helper"
+		}
+	}
+
+	for h := range helperCount {
+		if m.helperUsed[h] {
+			names[helperIndex[h]-funcBase] = helperNames[h]
+		}
+	}
+
+	return out, importNames, names
 }
 
 func (m *wasmModule) encodeImports(funcImports []rtImport, importTypes []uint32, total int) []byte {

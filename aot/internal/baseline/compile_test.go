@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/internal/wasmnames"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -34,6 +35,8 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 	if len(out.Wasm) == 0 {
 		return out
 	}
+
+	checkFuncNames(t, name, file, out)
 
 	mod, err := wasmtime.NewModule(eng, out.Wasm)
 	if err != nil {
@@ -78,6 +81,54 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 	}
 
 	return out
+}
+
+// checkFuncNames checks that Output.FuncNames names the exports at their
+// defined function indices, and that the bytecode's source locations decode.
+func checkFuncNames(t *testing.T, name string, file *qjsbc.File, out *Output) {
+	t.Helper()
+
+	exports, _, err := wasmnames.Funcs(out.Wasm)
+	if err != nil {
+		t.Fatalf("%s: wasmnames.Funcs: %v", name, err)
+	}
+
+	if len(exports) != len(out.Funcs) {
+		t.Fatalf("%s: %d named functions, want %d exports", name, len(exports), len(out.Funcs))
+	}
+
+	for idx, export := range exports {
+		if int(idx) >= len(out.FuncNames) || out.FuncNames[idx] != export {
+			t.Fatalf("%s: FuncNames does not name export %q at defined index %d: %q", name, export, idx, out.FuncNames)
+		}
+	}
+
+	for i, n := range out.FuncNames {
+		if n == "" {
+			t.Fatalf("%s: FuncNames[%d] is empty", name, i)
+		}
+	}
+
+	// Synthetic functions (such as class field initializers) may have no
+	// location; the others are in the compiled file.
+	located := 0
+
+	for _, cf := range out.Funcs {
+		fn := file.Funcs()[cf.PreorderIndex]
+		if fn.Line == 0 {
+			continue
+		}
+
+		located++
+
+		if got := file.AtomString(fn.FileName); got != name {
+			t.Fatalf("%s: func %s in file %q", name, cf.Name, got)
+		}
+	}
+
+	if located == 0 {
+		t.Fatalf("%s: no compiled function has a source location", name)
+	}
 }
 
 func TestCompileAndValidateJSFeatures(t *testing.T) {
@@ -387,7 +438,7 @@ func TestCompileIrreducibleCFG(t *testing.T) {
 	}
 
 	mod.funcs = append(mod.funcs, wf)
-	wasmBytes, _ := mod.encode()
+	wasmBytes, _, _ := mod.encode()
 
 	eng := wasmtime.NewEngine()
 	defer eng.Close()

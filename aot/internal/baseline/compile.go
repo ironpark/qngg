@@ -57,10 +57,15 @@ type SkippedFunc struct {
 
 // Output is the compiled single-module result for a whole script or ES module.
 type Output struct {
-	Wasm             []byte
-	Funcs            []CompiledFunc
-	Skipped          []SkippedFunc
-	Imports          []string // ordered qjs_rt_* export names imported from "qjs"
+	Wasm    []byte
+	Funcs   []CompiledFunc
+	Skipped []SkippedFunc
+	Imports []string // ordered qjs_rt_* export names imported from "qjs"
+	// FuncNames names the functions the module defines, by defined function
+	// index (imports excluded), for profilers: exported functions by export
+	// name, the fast-ABI body of export fN as "fN.fast" ("itemN.fast" for
+	// item N of a speculative batch), and internal helpers as "$name".
+	FuncNames        []string
 	NeedMemory       bool
 	NeedStackPointer bool
 	NeedTable        bool
@@ -145,7 +150,7 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 	}
 
 	if len(mod.funcs) > 0 {
-		out.Wasm, out.Imports = mod.encode()
+		out.Wasm, out.Imports, out.FuncNames = mod.encode()
 		out.NeedMemory = mod.needMemory
 		out.NeedStackPointer = mod.needSP
 		out.NeedTable = mod.needTable
@@ -352,6 +357,7 @@ func compileFuncTier1(
 
 			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache, false)
 			if err == nil {
+				wfFast.debug = exportName + ".fast"
 				mod.extraHelpers[spec.extraIdx] = wfFast
 				tier1Self = &spec
 			} else {

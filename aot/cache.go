@@ -840,6 +840,11 @@ func loadOrCompileBaseline(
 
 		mod, meta, cacheErr := loadCachedBaseline(host.Engine(), cache, key)
 		if cacheErr == nil {
+			describeModule(host, mod, aotbridge.ModuleInfo{
+				Kind:   profileKindBaseline,
+				Labels: baselineLabels(bcBytes, limits, detached, meta.Funcs),
+			})
+
 			return mod, meta, true, nil
 		}
 
@@ -912,6 +917,12 @@ func loadOrCompileBaseline(
 			cache.Put(key, encodeBaselineArtifact(&meta, native))
 		}
 	}
+
+	describeModule(host, mod, aotbridge.ModuleInfo{
+		Kind:      profileKindBaseline,
+		FuncNames: out.FuncNames,
+		Labels:    func() map[string]string { return baselineFileLabels(file, out.Funcs) },
+	})
 
 	return mod, meta, false, nil
 }

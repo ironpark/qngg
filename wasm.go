@@ -413,7 +413,13 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 	// callbacks can locate r without keeping an unclosed Runtime alive.
 	r.store = wasmtime.NewStoreWithData(r.engine, weak.Make(r))
 
-	if r.config.strictInterruption() {
+	switch {
+	case r.config.profiling:
+		// The engine epoch is also bumped by profiles; see onEpoch.
+		r.profiles = &profileState{}
+		r.store.SetEpochDeadline(1)
+		r.store.SetEpochDeadlineCallback(r.onEpoch)
+	case r.config.strictInterruption():
 		// Wasm reaches its epoch deadline whenever the shared engine epoch is
 		// bumped, which happens when the context of a call in any runtime is
 		// done. The interrupter then stops this store only if its own call's
@@ -442,11 +448,11 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 			return fmt.Errorf("failed to setup filesystem: %w", err)
 		}
 
-		if err := defineProxyFuncs(linker, getProxyTypes(r.config.strictInterruption())); err != nil {
+		if err := defineProxyFuncs(linker, getProxyTypes(r.config.epochInterruption())); err != nil {
 			return fmt.Errorf("failed to setup host module: %w", err)
 		}
 	} else {
-		linker, err = getSharedLinker(r.config.strictInterruption())
+		linker, err = getSharedLinker(r.config.epochInterruption())
 		if err != nil {
 			return err
 		}
@@ -455,6 +461,8 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 	if r.instance, err = linker.Instantiate(r.store, module); err != nil {
 		return fmt.Errorf("failed to instantiate module: %w", err)
 	}
+
+	r.profiles.add(module, "qjs")
 
 	r.stack = r.resolveStack()
 

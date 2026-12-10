@@ -547,7 +547,7 @@ func (r *Runtime) restoreSnapshot(snap *Snapshot, fresh bool) error {
 	// The memory and stack pointer are now those of a runtime between
 	// calls: one that was interrupted or trapped can run again.
 	r.interrupt.err = nil
-	if r.config.strictInterruption() {
+	if r.config.epochInterruption() {
 		r.store.SetEpochDeadline(1)
 	}
 

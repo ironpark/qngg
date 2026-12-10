@@ -3,6 +3,7 @@ package baseline
 import (
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
@@ -394,12 +395,14 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			return nil, ft.prepIdx
 		}
 
+		wfFast.debug = "item" + strconv.Itoa(p.itemIdx) + ".fast"
 		mod.extraHelpers[ft.spec.extraIdx] = wfFast
 	}
 
-	wasmBytes, imports := mod.encode()
+	wasmBytes, imports, names := mod.encode()
 	out.Wasm = wasmBytes
 	out.Imports = imports
+	out.FuncNames = names
 	out.NeedMemory = mod.needMemory
 	out.NeedStackPointer = mod.needSP
 	out.NeedTable = mod.needTable

@@ -880,6 +880,7 @@ func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
 		wf = fc.buildBatchDirectCallVarHelper(dc, fallbackHID)
 	}
 
+	wf.debug = "$batch_direct_call"
 	idx := fc.mod.addExtraHelper(wf)
 	fc.batchCtx.helperCache[key] = idx
 

@@ -387,7 +387,7 @@ func TestCompileTier1SelfRecursionFastABIValidation(t *testing.T) {
 		// Both modes should emit the Tier 1 fast-ABI self-recursion helper when icCount == 0.
 		assert.NotEmpty(t, mod.extraHelpers)
 
-		wasmBytes, _ := mod.encode()
+		wasmBytes, _, _ := mod.encode()
 		validateWasmModule(t, wasmBytes)
 	}
 
@@ -430,6 +430,6 @@ func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	wf, err := compileFuncTier1(mod, cfg, &badLayout, Options{EnableICFastPath: true}, "f0", &lazyFrameHelperCache{})
 	require.NoError(t, err)
 	mod.funcs = append(mod.funcs, wf)
-	wasmBytes, _ := mod.encode()
+	wasmBytes, _, _ := mod.encode()
 	validateWasmModule(t, wasmBytes)
 }

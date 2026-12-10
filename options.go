@@ -63,6 +63,7 @@ type runtimeConfig struct {
 	cacheDir          string
 	disableBuildCache bool
 	leakCheck         bool
+	profiling         bool
 	snapshot          *Snapshot
 	maxAOTTableSlots  int
 	fieldNameMapper   FieldNameMapper
@@ -91,6 +92,12 @@ func (c *runtimeConfig) disableInterruption() bool {
 
 func (c *runtimeConfig) strictInterruption() bool {
 	return c.interruption == InterruptStrict
+}
+
+// epochInterruption reports whether the runtime runs on the engine with
+// Wasmtime epoch interruption, which strict interruption and profiling need.
+func (c *runtimeConfig) epochInterruption() bool {
+	return c.strictInterruption() || c.profiling
 }
 
 // stackSizeArg returns maxStackSize as the size_t argument of New_QJS and
@@ -224,6 +231,16 @@ func WithDisableBuildCache() Option {
 // *LeakError. Setting the QNGG_LEAKCHECK environment variable also enables it.
 func WithLeakCheck() Option {
 	return func(c *runtimeConfig) { c.leakCheck = true }
+}
+
+// WithProfiling lets Runtime.StartProfile take sampling profiles of the
+// runtime's WebAssembly. It runs the runtime on the engine with Wasmtime epoch
+// interruption (as WithInterruption(InterruptStrict) does), which makes
+// compiled code somewhat slower, and records every module instantiated in the
+// runtime's store. It does not change how context cancellation interrupts
+// JavaScript.
+func WithProfiling() Option {
+	return func(c *runtimeConfig) { c.profiling = true }
 }
 
 // WithSnapshot restores the new runtime from a previously captured Snapshot

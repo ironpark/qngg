@@ -69,9 +69,10 @@ type Runtime struct {
 	moduleNormalizer func(ctx context.Context, base, name string) (string, error)
 	moduleLoader     func(ctx context.Context, name, attrType string) (string, error)
 	extCleanups      []func() error
-	leaks            *leakTracker // nil unless leak checking is on
-	draining         bool         // freeing the released queue
-	internalEval     bool         // bypasses user Transform for internal helpers
+	leaks            *leakTracker  // nil unless leak checking is on
+	profiles         *profileState // nil unless profiling is enabled
+	draining         bool          // freeing the released queue
+	internalEval     bool          // bypasses user Transform for internal helpers
 	closed           bool
 }
 
@@ -108,7 +109,7 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 	}
 
 	engine, module, meta, err := getCompiledModule(
-		config.strictInterruption(),
+		config.epochInterruption(),
 		config.disableBuildCache,
 		config.cache,
 		config.cacheDir,
@@ -294,6 +295,7 @@ func (r *Runtime) Close() (err error) {
 	r.moduleNormalizer = nil
 	r.moduleLoader = nil
 	r.interrupt.disable()
+	r.profiles.close()
 	r.async.close()
 	r.release()
 	r.registry.Clear()
