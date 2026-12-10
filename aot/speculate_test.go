@@ -905,3 +905,60 @@ func TestSpeculateInlineGetLengthExtendedArray(t *testing.T) {
 	assert.Equal(t, strings.Join(wantParts, ","), got)
 	assert.Positive(t, binding.Stats().InlinedCallSites)
 }
+
+func TestSpeculateInlineStringLengthAndEquality(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	const script = `
+		function getLen(v) { return v.length; }
+		function sameStr(a, b) { return a === b; }
+		function diffStr(a, b) { return a !== b; }
+		function looseEq(a, b) { return a == b; }
+		function runLen(arr, s, rope, custom) {
+			return getLen(arr) + getLen(s) + getLen(rope) + getLen(custom);
+		}
+		function runEq(a, b, c, d) {
+			return (sameStr(a, b) ? 1 : 0) +
+				(sameStr(a, c) ? 2 : 0) +
+				(diffStr(a, d) ? 4 : 0) +
+				(looseEq(null, undefined) ? 8 : 0) +
+				(looseEq(NaN, NaN) ? 16 : 0) +
+				(looseEq(-0, 0) ? 32 : 0);
+		}
+	`
+
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		Filename:           "inline_unified.js",
+		SpeculateThreshold: 8,
+		SyncSpeculate:      true,
+	})
+	require.NoError(t, err)
+	v.Free()
+	defer func() { require.NoError(t, binding.Close()) }()
+
+	got, err := rt.EvalAs[string](ctx, `
+		const arr = [1, 2, 3];
+		const dyn1 = "hel" + "lo";
+		const dyn2 = "he" + "llo";
+		const rope = "abcdef0123456789" + "ghijkl0123456789";
+		const custom = { length: 100 };
+		let lenSum = 0;
+		let eqSum = 0;
+		for (let i = 0; i < 40; i++) {
+			lenSum += runLen(arr, dyn1, rope, custom);
+			eqSum += runEq(dyn1, dyn2, "world", "hi");
+		}
+		lenSum + ":" + eqSum;
+	`)
+	require.NoError(t, err)
+	// runLen = 3 + 5 + 32 + 100 = 140; 40 * 140 = 5600
+	// runEq  = 1 (dyn1===dyn2) + 0 (dyn1==="world") + 4 (dyn1!=="hi") + 8 (null==undef) + 0 (NaN==NaN) + 32 (-0==0) = 45; 40 * 45 = 1800
+	assert.Equal(t, "5600:1800", got)
+	assert.GreaterOrEqual(t, binding.Stats().InlinedCallSites, 4)
+}
