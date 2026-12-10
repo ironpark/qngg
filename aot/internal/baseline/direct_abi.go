@@ -1336,12 +1336,16 @@ func compileFuncFastABI(
 
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
 		return wasmFunc{}, fmt.Errorf(
-			"allocated %d locals exceeding %d", len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
+			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
 	}
 
 	fc.emitFastABIPrologue()
 	fc.emitBodyAndEpilogue()
+
+	if err := fc.checkSSACost(); err != nil {
+		return wasmFunc{}, err
+	}
 
 	return wasmFunc{
 		sig:    fastSpec.wasmSig(),

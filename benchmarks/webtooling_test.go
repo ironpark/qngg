@@ -31,9 +31,11 @@ var webToolingSkip = map[string]string{
 	// loop) returns 0 instead of the tab width, so the output is
 	// over-indented.
 	"lebab/qngg-aot": "aot: miscompiles recast's guessTabWidth (wrong output)",
-	// The process dies with SIGTRAP while running the module factory of a
-	// minified parser bundled in prettier (a 13,806-instruction function).
-	"prettier/qngg-aot": "aot: process crash (SIGTRAP) in a huge minified function",
+	// prettier also hits the invalid Wasm above (5 functions). Its huge
+	// module factories, whose compilation used to abort the process
+	// (SIGTRAP), now stay on the interpreter; with the invalid functions
+	// left out as well it passes.
+	"prettier/qngg-aot": "aot: invalid Wasm (type mismatch: expected f64, found i32)",
 }
 
 // webToolingEngines runs one Web Tooling Benchmark workload script (bundle +

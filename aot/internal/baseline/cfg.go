@@ -14,7 +14,36 @@ const (
 	maxBaselineLocals = 45_000
 	maxGosubDepth     = 6
 	maxGosubInsts     = 65_536
+
+	// maxBaselineInsts caps the QuickJS bytecode instructions of a function.
+	// Wasmtime compiles each function in one piece, and Cranelift's time and
+	// memory grow faster than linearly with function size: a 39,416-instruction
+	// webpack module factory in prettier took 57 s to compile (mostly in
+	// register allocation), coffeescript's 38,404-instruction Jison parser
+	// tables 40 s, and an 88,166-instruction function over 37 GB. Such
+	// functions are module factories and generated tables that run once, so
+	// the interpreter loses nothing on them.
+	maxBaselineInsts = 32_768
+
+	// maxBaselineSSACost caps ssaCost, the emitted Wasm locals times the
+	// structured control constructs of a function. Cranelift turns Wasm
+	// locals into SSA values while translating: when a local is first read
+	// after many joins, it adds a block parameter at each one (removed again
+	// when redundant, but still allocated), so the IR grows with
+	// locals x joins before optimization even starts. A minified module
+	// factory in prettier with 3,224 captured variables (one Wasm local each)
+	// and 32,032 control constructs made 40 million SSA values and took
+	// 6.4 GB to compile; one allocation of over 2 GiB in Cranelift's e-graph
+	// pass aborted the process where the allocator refuses such sizes. The
+	// prettier functions above this limit took 12 s or more and 6 to 37 GB
+	// each; those below it at most 2 s and 2 GB.
+	maxBaselineSSACost = 1 << 24
 )
+
+// errFuncTooLarge marks a function whose emitted Wasm exceeds a
+// per-function limit. Compile leaves such a function on the interpreter
+// instead of failing, and the speculative batch compiler drops it.
+var errFuncTooLarge = errors.New("function too large")
 
 // catchFrame describes one active JS_TAG_CATCH_OFFSET marker on the operand
 // stack: either a try/catch handler (isIter == false) or a for..of iterator
@@ -97,6 +126,10 @@ func unsupportedReason(fn *qjsbc.Func) (string, int) {
 	estLocals := fn.ArgCount + fn.VarCount + fn.StackSize + fn.VarRefCount + 32
 	if estLocals > maxBaselineLocals {
 		return fmt.Sprintf("local count %d exceeds limit %d", estLocals, maxBaselineLocals), -1
+	}
+
+	if len(fn.Insts) > maxBaselineInsts {
+		return fmt.Sprintf("%d bytecode instructions exceed limit %d", len(fn.Insts), maxBaselineInsts), -1
 	}
 
 	for _, in := range fn.Insts {
