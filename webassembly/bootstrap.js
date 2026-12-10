@@ -123,7 +123,7 @@
 
   const moduleState = new WeakMapCtor();   // Module -> { handle, imports, exports }
   const instanceState = new WeakMapCtor(); // Instance -> { handle, exports, imports }
-  const memoryState = new WeakMapCtor();   // Memory -> { id, handle, buf, view, byteLen, ref }
+  const memoryState = new WeakMapCtor();   // Memory -> { id, handle, buf }
   const tableState = new WeakMapCtor();    // Table -> { id, handle, elemKind }
   const globalState = new WeakMapCtor();   // Global -> { id, handle, valKind, mutable }
   const funcState = new WeakMapCtor();     // ExportedFunc -> { id, handle, params, results, hasV128, imports }
@@ -134,8 +134,14 @@
   const tableWrappers = new MapCtor();
   const globalWrappers = new MapCtor();
 
-  // Env-wide WeakRef set of Memory objects with an exposed shadow ArrayBuffer.
-  const exposedMemories = new SetCtor();
+  // Env-wide registry of exposed shadow ArrayBuffers, keyed by memory entity
+  // ID: id -> { id, ref: WeakRef<ArrayBuffer>, byteLen }. Entries track the
+  // buffer itself, not the Memory wrapper, so syncing continues as long as JS
+  // can reach the buffer (or any view over it), even after the Memory object
+  // and the instance exports are gone. A Memory wrapper keeps its buffer alive
+  // through its state's `buf`, and nothing here holds the buffer (or a view
+  // of it) strongly, so an entry is pruned once both are unreachable.
+  const exposedBuffers = new MapCtor();
 
   // Externref handle map (slotID -> JS value; undefined gets a real slot, null -> null).
   let nextExternID = 0;
@@ -288,57 +294,56 @@
 
   // --- Memory synchronization hook (invoked by Go at JS<->Wasm boundaries) ---
 
-  function detachMemoryBuffer(st) {
-    if (st.buf) {
-      if (!isBufferDetached(st.buf) && abTransfer) {
-        try {
-          abTransfer.call(st.buf, 0);
-        } catch (_) {}
-      }
-      st.buf = null;
-      st.view = null;
-      st.byteLen = 0;
+  // Returns the live, attached buffer exposed for memory `id`, pruning a
+  // collected or detached entry; null if there is none.
+  function exposedBufferFor(id) {
+    const ent = exposedBuffers.get(id);
+    if (!ent) return null;
+    const buf = ent.ref.deref();
+    if (!buf || isBufferDetached(buf)) {
+      exposedBuffers.delete(id);
+      return null;
     }
-    if (st.ref) {
-      exposedMemories.delete(st.ref);
-      st.ref = null;
+    return buf;
+  }
+
+  // Detaches the buffer exposed for memory `id` (if still reachable) and stops
+  // tracking it.
+  function detachExposedBuffer(id) {
+    const ent = exposedBuffers.get(id);
+    if (!ent) return;
+    exposedBuffers.delete(id);
+    const buf = ent.ref.deref();
+    if (buf && !isBufferDetached(buf) && abTransfer) {
+      try {
+        abTransfer.call(buf, 0);
+      } catch (_) {}
     }
   }
 
   // Returns whether any memory is still exposed, so Go can skip this hook
   // (and its round trips) until Memory.prototype.buffer exposes one again.
+  //
+  // The Uint8Array passed to Go is created per sync: caching it would hold
+  // the buffer strongly. That is one small allocation next to copying the
+  // whole memory.
   function syncHook(mode) {
-    if (exposedMemories.size === 0) return false;
-    for (const ref of exposedMemories) {
-      const mem = ref.deref();
-      if (!mem) {
-        exposedMemories.delete(ref);
+    if (exposedBuffers.size === 0) return false;
+    for (const ent of exposedBuffers.values()) {
+      const buf = ent.ref.deref();
+      if (!buf || isBufferDetached(buf)) {
+        exposedBuffers.delete(ent.id);
         continue;
       }
-      const st = memoryState.get(mem);
-      if (!st || !st.buf) {
-        exposedMemories.delete(ref);
-        continue;
-      }
-      if (isBufferDetached(st.buf)) {
-        st.buf = null;
-        st.view = null;
-        st.byteLen = 0;
-        st.ref = null;
-        exposedMemories.delete(ref);
-        continue;
-      }
+      const view = new Uint8ArrayCtor(buf);
       if (mode === 0) {
-        bridge.memSyncToWasm(st.id, st.view);
-      } else {
-        const ok = bridge.memSyncFromWasm(st.id, st.view, st.byteLen);
-        if (!ok) {
-          // Guest Wasm grew memory internally -> detach old buffer lazily.
-          detachMemoryBuffer(st);
-        }
+        bridge.memSyncToWasm(ent.id, view);
+      } else if (!bridge.memSyncFromWasm(ent.id, view, ent.byteLen)) {
+        // Guest Wasm grew memory internally -> detach old buffer lazily.
+        detachExposedBuffer(ent.id);
       }
     }
-    return exposedMemories.size !== 0;
+    return exposedBuffers.size !== 0;
   }
 
   function importDispatch(importID, encodedArgs) {
@@ -576,14 +581,7 @@
         throw new TypeErrorCtor("Shared WebAssembly.Memory is not supported");
       }
       const created = callBridge(() => bridge.newMemory(initial, hasMax, maximum));
-      memoryState.set(this, {
-        id: created.id,
-        handle: created.handle,
-        buf: null,
-        view: null,
-        byteLen: 0,
-        ref: null,
-      });
+      memoryState.set(this, { id: created.id, handle: created.handle, buf: null });
       memWrappers.set(created.id, new WeakRefCtor(this));
     }
 
@@ -593,16 +591,14 @@
       if (st.buf && !isBufferDetached(st.buf)) {
         return st.buf;
       }
-      if (st.ref) {
-        exposedMemories.delete(st.ref);
-        st.ref = null;
+      // Reuse a buffer still exposed for this memory through an earlier,
+      // since collected wrapper: it is kept in sync, and JS may still hold it.
+      let ab = exposedBufferFor(st.id);
+      if (!ab) {
+        ab = callBridge(() => bridge.memReadAll(st.handle));
+        exposedBuffers.set(st.id, { id: st.id, ref: new WeakRefCtor(ab), byteLen: abByteLength.call(ab) });
       }
-      const ab = callBridge(() => bridge.memReadAll(st.handle));
       st.buf = ab;
-      st.view = new Uint8ArrayCtor(ab);
-      st.byteLen = abByteLength.call(ab);
-      st.ref = new WeakRefCtor(this);
-      exposedMemories.add(st.ref);
       return ab;
     }
 
@@ -610,11 +606,13 @@
       const st = memoryState.get(this);
       if (!st) throw new TypeErrorCtor("WebAssembly.Memory.prototype.grow called on incompatible receiver");
       const pages = toEnforceRangeUint32(delta, "delta");
-      if (st.buf && !isBufferDetached(st.buf)) {
-        callBridge(() => bridge.memSyncToWasm(st.id, st.view));
+      const exposed = exposedBufferFor(st.id);
+      if (exposed) {
+        callBridge(() => bridge.memSyncToWasm(st.id, new Uint8ArrayCtor(exposed)));
       }
       const oldPages = callBridge(() => bridge.memGrow(st.handle, pages));
-      detachMemoryBuffer(st);
+      detachExposedBuffer(st.id);
+      st.buf = null;
       return oldPages;
     }
   }
@@ -628,7 +626,7 @@
       memWrappers.delete(id);
     }
     const mem = new Memory(internalToken);
-    memoryState.set(mem, { id, handle, buf: null, view: null, byteLen: 0, ref: null });
+    memoryState.set(mem, { id, handle, buf: null });
     memWrappers.set(id, new WeakRefCtor(mem));
     return mem;
   }
