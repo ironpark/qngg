@@ -60,8 +60,13 @@ type TieredConfig struct {
 	// DisableRegExpJIT is true.
 	RegExpThreshold uint16
 
+	// SyncRegExpJIT compiles cold RegExp patterns on the Runtime goroutine
+	// instead of in the background (see RegExpConfig.SyncCompile).
+	SyncRegExpJIT bool
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
-	// compiled baseline modules. Takes precedence over CacheDir.
+	// compiled baseline modules and hot RegExp patterns. Takes precedence over
+	// CacheDir.
 	Cache Cache
 
 	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
@@ -213,7 +218,12 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 	}
 
 	if !c.DisableRegExpJIT {
-		if mgr, rerr := getOrCreateRegExpManager(host, c.RegExpThreshold, 0); rerr == nil {
+		mgr, rerr := getOrCreateRegExpManager(host, regexpManagerConfig{
+			threshold: c.RegExpThreshold,
+			cache:     cache,
+			sync:      c.SyncRegExpJIT,
+		})
+		if rerr == nil {
 			ctrl.regexpMgr = mgr
 			mgr.registerOwner(ctrl)
 		}

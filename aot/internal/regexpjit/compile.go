@@ -19,6 +19,12 @@ const (
 	simdChunkBytes = 16384
 )
 
+// CompilerVersion identifies the RegExp Wasm code generator revision. It is
+// part of every RegExp JIT module cache key (in memory and on disk), so bump
+// it whenever the emitted Wasm for some bytecode changes (enforced by
+// TestRegExpCompilerVersionMatchesCodegenFingerprint in package aot).
+const CompilerVersion = "regexpjit-v1"
+
 // CompileOptions configures optional QuickJS runtime ABI metadata used to
 // inline timeout checks during RegExp Wasm execution.
 type CompileOptions struct {

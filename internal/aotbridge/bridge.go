@@ -32,6 +32,12 @@ const (
 	// table used for C -> Wasm call_indirect dispatch.
 	IndirectTableExport = "__indirect_function_table"
 
+	// RegExpPollModule and RegExpPollFunc name the () -> () host function
+	// defined in every runtime's AOT linker that runs the handler registered
+	// with RegExpLoader.SetRegExpPoll.
+	RegExpPollModule = "qngg"
+	RegExpPollFunc   = "regexp_poll"
+
 	// ABIVersion is the QJS_GetABIOffsets schema version expected by Go.
 	ABIVersion = 1
 
@@ -271,6 +277,12 @@ type SpeculateHandler func(ctxPtr, bcPtr uint32) (newSlot uint32, inlinedBCs []u
 // clears any cached reference to that slot before installing slot.
 type RegExpCompileHandler func(bc []byte) (slot, evictedSlot uint32)
 
+// RegExpPollHandler runs synchronously on the runtime goroutine when AOT code
+// calls the RegExpPollModule.RegExpPollFunc import. Like
+// RegExpCompileHandler it MUST NOT call back into qjs.wasm exports
+// (Host.Instantiate, Host.Store, and Host.Table() are safe).
+type RegExpPollHandler func()
+
 // RegExpLoader is an optional extension implemented by Loader when the runtime
 // supports dedicated WebAssembly RegExp JIT compilation.
 type RegExpLoader interface {
@@ -278,6 +290,9 @@ type RegExpLoader interface {
 	// RegExp JIT and frees C-side cache/stack memory) and registers handler for
 	// env.jsHostCompileRegExp.
 	SetRegExpJIT(threshold uint16, handler RegExpCompileHandler) error
+	// SetRegExpPoll registers handler (nil unregisters) for the
+	// RegExpPollModule.RegExpPollFunc import of the runtime's AOT linker.
+	SetRegExpPoll(handler RegExpPollHandler)
 }
 
 // Loader compiles or reads QuickJS scripts and modules into un-evaluated
@@ -361,6 +376,10 @@ type Table interface {
 	// returns them to the free list if gen still matches Generation().
 	// FreeSlots is idempotent and a no-op after Close, Snapshot, or Restore.
 	FreeSlots(slots []uint32, gen uint64)
+	// SetFunc replaces the function installed in the live slot, which must
+	// have been returned by InstallFuncs in generation gen. Code that cached
+	// the slot index calls fn from then on.
+	SetFunc(slot uint32, fn *wasmtime.Func, gen uint64) error
 }
 
 // Binder attaches compiled AOT table slots to QuickJS JSFunctionBytecode

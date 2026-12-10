@@ -106,7 +106,7 @@ func TestRegExpJITDifferentialParity(t *testing.T) {
 	}
 	defer jitRT.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatalf("EnableRegExpJIT: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestRegExpJITMidSurrogateLastIndex(t *testing.T) {
 	}
 	defer jitRT.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		}
 		defer rt.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -417,7 +417,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		}
 		defer rt.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -445,7 +445,7 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		}
 		defer rt.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +481,7 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 		}
 		defer rt.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, MaxSlots: 4})
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, MaxSlots: 4, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -525,7 +525,7 @@ func TestRegExpJITLRUEvictionTableCapAndGCABA(t *testing.T) {
 		}
 		defer rt.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -608,7 +608,7 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 		t.Fatalf("snap.New before re-enable: got %q, want 7,8", got)
 	}
 
-	ctrl2, err := aot.EnableRegExpJIT(rt2, aot.RegExpConfig{Threshold: 1})
+	ctrl2, err := aot.EnableRegExpJIT(rt2, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatalf("EnableRegExpJIT on restored runtime: %v", err)
 	}
@@ -652,7 +652,7 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 	}
 	defer rt.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 2})
+	ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 2, SyncCompile: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func TestRegExpJITSIMDBoundaries(t *testing.T) {
 	}
 	defer jitRT.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -903,7 +903,7 @@ func BenchmarkRegExpJIT(b *testing.B) {
 					b.Cleanup(func() { rt.Close() })
 
 					if enableJIT {
-						ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+						ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -989,7 +989,7 @@ func FuzzRegExpDifferential(f *testing.F) {
 		}
 		defer jitRT.Close()
 
-		ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+		ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 		if err != nil {
 			t.Fatal(err)
 		}
