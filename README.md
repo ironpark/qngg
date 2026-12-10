@@ -19,7 +19,7 @@
   <strong>English</strong> | <a href="README.ko.md">한국어</a>
 </p>
 
-QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeScript) runtime for Go powered by [QuickJS-NG](https://github.com/quickjs-ng/quickjs) and [Wasmtime](https://wasmtime.dev/). It pairs `~44 µs` startup, `~30 µs` snapshot resets, strict context interruption, and pure-Go AOT compilation with a modern Go API.
+QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeScript) runtime for Go powered by [QuickJS-NG](https://github.com/quickjs-ng/quickjs) and [Wasmtime](https://wasmtime.dev/). It pairs `~48 µs` startup, `~31 µs` snapshot resets, strict context interruption, and pure-Go AOT compilation with a modern Go API.
 
 > Coming from `fastschema/qjs`? See [FORK.md](docs/FORK.md).
 
@@ -33,9 +33,9 @@ QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeSc
 | Built-in TypeScript support | ✅ (`typescript`) | ❌ (external transpile) | ❌ (external transpile) |
 | Per-runtime memory & stack limits | ✅ (Wasm isolation) | ✅ | ❌ |
 | Interrupt `for (;;) {}` via `context.Context` | ✅ | Manual `Terminate` | Manual `Interrupt` |
-| Isolated heap snapshot reset | ✅ (**~30 µs**) | ❌ | ❌ |
-| Dynamic JS speed (Octane 2.0, vs. `goja`) | `3.3×` (**`13.7×`** with `aot`) | **`~142×`** (V8 JIT) | `1×` (baseline) |
-| Startup latency | ~44 µs (`~30 µs` restore) | ~478 µs | **~1.7 µs** |
+| Isolated heap snapshot reset | ✅ (**~31 µs**) | ❌ | ❌ |
+| Dynamic JS speed (Octane 2.0, vs. `goja`) | `3.3×` (**`15.6×`** with `aot`) | **`~147×`** (V8 JIT) | `1×` (baseline) |
+| Startup latency | ~48 µs (`~31 µs` restore) | ~542 µs | **~1.5 µs** |
 | Minimum Go version | Go 1.27+ | Go 1.19+ | Go 1.26+ |
 
 QNGG is built for **plugin systems, multi-tenant user scripts, rule/formula engines, and untrusted code** where you want modern JS + sandboxing without shipping cgo/V8.
@@ -115,9 +115,9 @@ func main() {
 
 ### Trade-offs
 
-- **QNGG**: no cgo, per-runtime Wasm isolation, memory limits, `~44 µs` startup / `~30 µs` snapshot resets, and low JS→Go call overhead (`4.7×` faster than `v8go`). Runs Octane 2.0 **~3.3×** faster than `goja` interpreted and **~13.7×** faster with [`aot`](#precompiled-programs-and-aot) (**4.22×** over QuickJS-NG), while Tier 2 AOT + 4× unrolling + SIMD128 matches or beats V8 on numeric/TypedArray kernels with 0-ULP QuickJS parity (and beats V8 `2.3×` on `Trig100k` with opt-in `aot.WithFastMath()`).
-- **v8go**: V8's optimizing JIT is still **~10× faster** than QNGG `aot` on general dynamic JS (Octane 2.0) and **~2.6× faster** on exact 0-ULP `Trig100k`, at the cost of cgo, prebuilt V8 binaries per platform, slower startup (`~478 µs`), and higher Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup (**1.7 µs** vs. 44 µs) and direct Go heap interop, at the cost of ~13.7× slower Octane 2.0 execution and no per-script memory limits.
+- **QNGG**: no cgo, per-runtime Wasm isolation, memory limits, `~48 µs` startup / `~31 µs` snapshot resets, and low JS→Go call overhead (`4.7×` faster than `v8go`). Runs Octane 2.0 **~3.3×** faster than `goja` interpreted and **~15.6×** faster with [`aot`](#precompiled-programs-and-aot) (**4.73×** over QuickJS-NG), while Tier 2 AOT + 4× unrolling + SIMD128 matches or beats V8 on numeric/TypedArray kernels with 0-ULP QuickJS parity (and beats V8 `2.2×` on `Trig100k` with opt-in `aot.WithFastMath()`).
+- **v8go**: V8's optimizing JIT is still **~9.4× faster** than QNGG `aot` on general dynamic JS (Octane 2.0) and **~2.7× faster** on exact 0-ULP `Trig100k`, at the cost of cgo, prebuilt V8 binaries per platform, slower startup (`~542 µs`), and higher Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup (**1.5 µs** vs. 48 µs) and direct Go heap interop, at the cost of ~15.6× slower Octane 2.0 execution and no per-script memory limits.
 
 > Full benchmark tables and reproduction steps: [benchmarks/README.md](benchmarks/README.md).
 
@@ -226,9 +226,9 @@ out, _ := rt.EvalAs[string](ctx, `
 `, qngg.WithTopLevelAwait())
 ```
 
-### Runtime Pool + `~30 µs` Snapshot Isolation
+### Runtime Pool + `~31 µs` Snapshot Isolation
 
-A `Runtime` belongs to one goroutine at a time. Capture an immutable `Snapshot` once after loading your JS libraries, then hand it to `Pool` with `WithSnapshotReset()` to give every concurrent request a clean, isolated heap in **~30 µs** (while reusing Wasmtime stores and recovering interrupted runtimes automatically):
+A `Runtime` belongs to one goroutine at a time. Capture an immutable `Snapshot` once after loading your JS libraries, then hand it to `Pool` with `WithSnapshotReset()` to give every concurrent request a clean, isolated heap in **~31 µs** (while reusing Wasmtime stores and recovering interrupted runtimes automatically):
 
 ```go
 // 1. Preload pure JS libraries once and capture an immutable Snapshot.
@@ -238,7 +238,7 @@ v.Free()
 snap, _ := base.Snapshot()
 base.Close()
 
-// 2. Serve concurrent requests with isolated ~30 µs snapshot resets.
+// 2. Serve concurrent requests with isolated ~31 µs snapshot resets.
 pool, _ := qngg.NewPool(8,
 	qngg.WithRuntimeOptions(qngg.WithSnapshot(snap), qngg.WithMemoryLimit(16<<20)),
 	qngg.WithSetup(func(rt *qngg.Runtime) error {
@@ -300,7 +300,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 Compiles QuickJS-NG bytecode directly to native code on Wasmtime Cranelift with `CGO_ENABLED=0` and bit-identical QuickJS semantics:
 
-- **Tier 1 / 1.5 — General dynamic JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~4.2× over QuickJS-NG (**13.7×** over `goja` on Octane 2.0). Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
+- **Tier 1 / 1.5 — General dynamic JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~4.7× over QuickJS-NG (**15.6×** over `goja` on Octane 2.0) and automatically promotes eligible numeric/TypedArray loops to Tier 2 SIMD128. Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
 - **Tier 2 — Numeric & TypedArray kernels** (`aot.Load`, `aot.Compile`): unboxed `f64`/`i32` + automatic Wasm SIMD128 (`v128`) vectorization — **15×–71×** scalar speedup and up to **79×** extra SIMD speedup on TypedArray loops, with zero-copy shared-memory JS dispatch or direct allocation-free Go `Func.CallFloat64` calls.
 
 ```go

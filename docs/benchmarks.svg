@@ -144,57 +144,57 @@
     <text x="448" y="466" class="mono sec-sub" text-anchor="middle">16×</text>
     <g transform="translate(0, 160)">
       <text x="42" y="12" class="font row-lbl">JS → Go (10k)</text>
-      <text x="42" y="25" class="mono row-sub">2.67ms vs 12.5ms</text>
+      <text x="42" y="25" class="mono row-sub">2.84ms vs 13.3ms</text>
       <rect x="316" y="4" width="73" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d1"/>
       <text x="396" y="15" class="mono val-aot fade fd1">4.7×</text>
     </g>
     <g transform="translate(0, 196)">
       <text x="42" y="12" class="font row-lbl">New Runtime</text>
-      <text x="42" y="25" class="mono row-sub">44µs vs 0.48ms</text>
-      <rect x="316" y="4" width="113" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d2"/>
-      <text x="436" y="15" class="mono val-aot fade fd1">10.8×</text>
+      <text x="42" y="25" class="mono row-sub">48µs vs 0.54ms</text>
+      <rect x="316" y="4" width="116" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d2"/>
+      <text x="439" y="15" class="mono val-aot fade fd1">11.3×</text>
     </g>
     <g transform="translate(0, 232)">
       <text x="42" y="12" class="font row-lbl">Factorial</text>
-      <text x="42" y="25" class="mono row-sub">1.36ms vs 1.69ms</text>
-      <rect x="316" y="4" width="10" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d3"/>
-      <text x="333" y="15" class="mono val-aot fade fd1">1.2×</text>
+      <text x="42" y="25" class="mono row-sub">1.42ms vs 1.79ms</text>
+      <rect x="316" y="4" width="11" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d3"/>
+      <text x="334" y="15" class="mono val-aot fade fd1">1.3×</text>
     </g>
     <g transform="translate(0, 268)">
       <text x="42" y="12" class="font row-lbl">Fib30</text>
-      <text x="42" y="25" class="mono row-sub">3.62ms vs 3.94ms</text>
-      <rect x="316" y="4" width="6" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d4"/>
-      <text x="329" y="15" class="mono val-aot fade fd2">1.1×</text>
+      <text x="42" y="25" class="mono row-sub">3.80ms vs 4.79ms</text>
+      <rect x="316" y="4" width="11" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d4"/>
+      <text x="334" y="15" class="mono val-aot fade fd2">1.3×</text>
     </g>
     <g transform="translate(0, 304)">
       <text x="42" y="12" class="font row-lbl">Sieve100k</text>
-      <text x="42" y="25" class="mono row-sub">0.24ms (0.22*) vs 1.11ms</text>
-      <rect x="316" y="4" width="73" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d5"/>
-      <text x="396" y="15" class="mono val-aot fade fd2">4.6×</text>
+      <text x="42" y="25" class="mono row-sub">0.25ms (0.22*) vs 0.30ms</text>
+      <rect x="316" y="4" width="8" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d5"/>
+      <text x="331" y="15" class="mono val-aot fade fd2">1.2×</text>
     </g>
     <g transform="translate(0, 340)">
       <text x="42" y="12" class="font row-lbl">FloatMath100k</text>
-      <text x="42" y="25" class="mono row-sub">71µs (70.7*) vs 71µs</text>
+      <text x="42" y="25" class="mono row-sub">69µs (68.2*) vs 71µs</text>
       <rect x="316" y="4" width="6" height="14" rx="3.5" fill="url(#aotGrad)" class="bar-l d6"/>
       <text x="329" y="15" class="mono val-aot fade fd2">1.0×</text>
     </g>
     <g transform="translate(0, 376)">
       <text x="42" y="12" class="font row-lbl">Trig100k (libm)</text>
-      <text x="42" y="25" class="mono row-sub">4.05ms vs 1.55ms</text>
-      <rect x="270" y="4" width="46" height="14" rx="3.5" fill="url(#v8Grad)" class="bar-r d7"/>
-      <text x="263" y="15" class="mono val-v8 fade fd3" text-anchor="end">2.6×</text>
+      <text x="42" y="25" class="mono row-sub">4.10ms vs 1.54ms</text>
+      <rect x="269" y="4" width="47" height="14" rx="3.5" fill="url(#v8Grad)" class="bar-r d7"/>
+      <text x="262" y="15" class="mono val-v8 fade fd3" text-anchor="end">2.7×</text>
     </g>
     <g transform="translate(0, 412)">
       <text x="42" y="12" class="font row-lbl">Octane 2.0 (8)</text>
       <text x="42" y="25" class="mono row-sub">dynamic JS geomean</text>
-      <rect x="205" y="4" width="111" height="14" rx="3.5" fill="url(#v8Grad)" class="bar-r d7"/>
-      <text x="215" y="15" class="mono badge-txt fade fd3" fill="#052e16">~10× faster</text>
+      <rect x="209" y="4" width="107" height="14" rx="3.5" fill="url(#v8Grad)" class="bar-r d7"/>
+      <text x="219" y="15" class="mono badge-txt fade fd3" fill="#052e16">~9× faster</text>
     </g>
 
     <!-- RIGHT TOP PANEL: Octane 2.0 -->
     <rect x="506" y="86" width="430" height="232" rx="10" fill="#161b22" stroke="#262c36" stroke-width="1"/>
     <text x="524" y="110" class="font sec-title">OCTANE 2.0 (DYNAMIC JS) — FULL PICTURE</text>
-    <text x="524" y="127" class="font sec-sub">QNGG (aot) beats goja 13.7× (no cgo), while V8 JIT remains ~10× faster</text>
+    <text x="524" y="127" class="font sec-sub">QNGG (aot) beats goja 15.6× (no cgo), while V8 JIT remains ~9× faster</text>
 
     <text x="616" y="147" class="font row-sub" text-anchor="end">Suite</text>
     <text x="626" y="147" class="font badge-txt" fill="#38bdf8">QNGG (aot) vs goja</text>
@@ -203,47 +203,47 @@
     <line x1="524" y1="154" x2="920" y2="154" stroke="#21262d" stroke-width="1"/>
     <g transform="translate(0, 162)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">Geomean (8)</text>
-      <rect x="626" y="2" width="102" height="12" rx="3" fill="url(#aotGrad)" class="bar-l d1"/>
-      <rect x="626" y="2" width="102" height="12" rx="3" fill="url(#shimmer)" class="sweep"/>
-      <text x="734" y="12" class="mono val-aot fade fd1">13.7×</text>
-      <text x="852" y="12" class="mono val-dim fade fd1" text-anchor="end">4.22× QJS</text>
-      <text x="920" y="12" class="mono val-v8 fade fd1" text-anchor="end">~10×↑</text>
+      <rect x="626" y="2" width="112" height="12" rx="3" fill="url(#aotGrad)" class="bar-l d1"/>
+      <rect x="626" y="2" width="112" height="12" rx="3" fill="url(#shimmer)" class="sweep"/>
+      <text x="744" y="12" class="mono val-aot fade fd1">15.6×</text>
+      <text x="852" y="12" class="mono val-dim fade fd1" text-anchor="end">4.73× QJS</text>
+      <text x="920" y="12" class="mono val-v8 fade fd1" text-anchor="end">~9×↑</text>
     </g>
     <g transform="translate(0, 189)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">NavierStokes</text>
       <rect x="626" y="2" width="112" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d2"/>
       <path d="M721,1 L717,14 M727,1 L723,14" stroke="#161b22" stroke-width="2.2"/>
-      <text x="744" y="12" class="mono val-aot fade fd1">70.0×</text>
-      <text x="852" y="12" class="mono val-dim fade fd1" text-anchor="end">3.67 ms</text>
-      <text x="920" y="12" class="mono val-v8 fade fd1" text-anchor="end">1.81 ms</text>
+      <text x="744" y="12" class="mono val-aot fade fd1">76.9×</text>
+      <text x="852" y="12" class="mono val-dim fade fd1" text-anchor="end">3.33 ms</text>
+      <text x="920" y="12" class="mono val-v8 fade fd1" text-anchor="end">1.82 ms</text>
     </g>
     <g transform="translate(0, 215)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">RayTrace</text>
-      <rect x="626" y="2" width="106" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d3"/>
-      <text x="738" y="12" class="mono val-aot fade fd2">14.2×</text>
-      <text x="852" y="12" class="mono val-dim fade fd2" text-anchor="end">7.19 ms</text>
-      <text x="920" y="12" class="mono val-v8 fade fd2" text-anchor="end">0.28 ms</text>
+      <rect x="626" y="2" width="112" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d3"/>
+      <text x="744" y="12" class="mono val-aot fade fd2">15.2×</text>
+      <text x="852" y="12" class="mono val-dim fade fd2" text-anchor="end">7.49 ms</text>
+      <text x="920" y="12" class="mono val-v8 fade fd2" text-anchor="end">0.29 ms</text>
     </g>
     <g transform="translate(0, 241)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">Richards</text>
-      <rect x="626" y="2" width="98" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d4"/>
-      <text x="730" y="12" class="mono val-aot fade fd2">13.2×</text>
-      <text x="852" y="12" class="mono val-dim fade fd2" text-anchor="end">0.53 ms</text>
+      <rect x="626" y="2" width="92" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d4"/>
+      <text x="724" y="12" class="mono val-aot fade fd2">12.4×</text>
+      <text x="852" y="12" class="mono val-dim fade fd2" text-anchor="end">0.55 ms</text>
       <text x="920" y="12" class="mono val-v8 fade fd2" text-anchor="end">0.06 ms</text>
     </g>
     <g transform="translate(0, 267)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">DeltaBlue</text>
-      <rect x="626" y="2" width="66" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d5"/>
-      <text x="698" y="12" class="mono val-aot fade fd3">8.9×</text>
-      <text x="852" y="12" class="mono val-dim fade fd3" text-anchor="end">1.18 ms</text>
+      <rect x="626" y="2" width="78" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d5"/>
+      <text x="710" y="12" class="mono val-aot fade fd3">10.5×</text>
+      <text x="852" y="12" class="mono val-dim fade fd3" text-anchor="end">1.16 ms</text>
       <text x="920" y="12" class="mono val-v8 fade fd3" text-anchor="end">0.03 ms</text>
     </g>
     <g transform="translate(0, 293)">
       <text x="616" y="12" class="font row-lbl" text-anchor="end">RegExp (JIT)</text>
-      <rect x="626" y="2" width="90" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d6"/>
-      <text x="722" y="12" class="mono val-aot fade fd3">12.1×</text>
-      <text x="852" y="12" class="mono val-dim fade fd3" text-anchor="end">15.1 ms</text>
-      <text x="920" y="12" class="mono val-v8 fade fd3" text-anchor="end">3.47 ms</text>
+      <rect x="626" y="2" width="87" height="11" rx="3" fill="url(#aotGrad)" class="bar-l d6"/>
+      <text x="719" y="12" class="mono val-aot fade fd3">11.6×</text>
+      <text x="852" y="12" class="mono val-dim fade fd3" text-anchor="end">16.6 ms</text>
+      <text x="920" y="12" class="mono val-v8 fade fd3" text-anchor="end">3.48 ms</text>
     </g>
 
     <!-- RIGHT BOTTOM PANEL: Tier 2 Wasm SIMD128 -->
@@ -254,22 +254,22 @@
       <text x="636" y="12" class="font row-lbl" text-anchor="end">U8 XOR (i8x16)</text>
       <rect x="646" y="2" width="142" height="12" rx="3" fill="url(#simdGrad)" class="bar-l d3"/>
       <rect x="646" y="2" width="142" height="12" rx="3" fill="url(#shimmer)" class="sweep"/>
-      <text x="795" y="12" class="mono val-aot fade fd2">81.2× <tspan fill="#94a3b8" font-weight="400">50.9 GB/s</tspan></text>
+      <text x="795" y="12" class="mono val-aot fade fd2">81.3× <tspan fill="#94a3b8" font-weight="400">51.0 GB/s</tspan></text>
     </g>
     <g transform="translate(0, 394)">
       <text x="636" y="12" class="font row-lbl" text-anchor="end">I32 Sum (i32x4)</text>
-      <rect x="646" y="2" width="51" height="12" rx="3" fill="url(#simdGrad)" class="bar-l d4"/>
-      <text x="704" y="12" class="mono val-aot fade fd2">28.9× <tspan fill="#94a3b8" font-weight="400">32.0 GB/s</tspan></text>
+      <rect x="646" y="2" width="50" height="12" rx="3" fill="url(#simdGrad)" class="bar-l d4"/>
+      <text x="703" y="12" class="mono val-aot fade fd2">28.9× <tspan fill="#94a3b8" font-weight="400">32.1 GB/s</tspan></text>
     </g>
     <g transform="translate(0, 420)">
       <text x="636" y="12" class="font row-lbl" text-anchor="end">I32 Add (i32x4)</text>
       <rect x="646" y="2" width="21" height="12" rx="3" fill="url(#simdGrad)" class="bar-l d5"/>
-      <text x="674" y="12" class="mono val-aot fade fd3">12.2× <tspan fill="#94a3b8" font-weight="400">39.3 GB/s</tspan></text>
+      <text x="674" y="12" class="mono val-aot fade fd3">12.3× <tspan fill="#94a3b8" font-weight="400">39.4 GB/s</tspan></text>
     </g>
     <g transform="translate(0, 446)">
       <text x="636" y="12" class="font row-lbl" text-anchor="end">F64 SAXPY (f64x2)</text>
       <rect x="646" y="2" width="10" height="12" rx="3" fill="url(#simdGrad)" class="bar-l d6"/>
-      <text x="663" y="12" class="mono val-aot fade fd3">5.5× <tspan fill="#94a3b8" font-weight="400">51.2 GB/s</tspan></text>
+      <text x="663" y="12" class="mono val-aot fade fd3">5.3× <tspan fill="#94a3b8" font-weight="400">49.2 GB/s</tspan></text>
     </g>
 
     <!-- BOTTOM SUMMARY STRIP -->
@@ -287,7 +287,7 @@
         <text x="14" y="28" class="font card-hdr" fill="#f1f5f9">QNGG</text>
         <rect x="214" y="15" width="54" height="17" rx="8.5" fill="#0c2d48" stroke="#1e4976" stroke-width="0.8"/>
         <text x="241" y="27" class="font card-pill" fill="#38bdf8" text-anchor="middle">No cgo</text>
-        <text x="0" y="53" class="font card-body"><tspan class="mono hi-aot">13.7×</tspan> Octane vs goja · <tspan class="mono card-hi">30µs</tspan> reset</text>
+        <text x="0" y="53" class="font card-body"><tspan class="mono hi-aot">15.6×</tspan> Octane vs goja · <tspan class="mono card-hi">31µs</tspan> reset</text>
         <text x="0" y="73" class="font card-body"><tspan class="mono hi-aot">4.7×</tspan> JS→Go vs v8go · Wasm + SIMD</text>
       </g>
 
@@ -297,8 +297,8 @@
         <text x="14" y="28" class="font card-hdr" fill="#f1f5f9">v8go (V8)</text>
         <rect x="206" y="15" width="62" height="17" rx="8.5" fill="#052e16" stroke="#166534" stroke-width="0.8"/>
         <text x="237" y="27" class="font card-pill" fill="#34d399" text-anchor="middle">cgo + V8</text>
-        <text x="0" y="53" class="font card-body"><tspan class="mono hi-v8">~10×</tspan> Octane vs QNGG aot (V8 JIT)</text>
-        <text x="0" y="73" class="font card-body"><tspan class="mono hi-v8">1.0–2.6×</tspan> FloatMath / Trig loops</text>
+        <text x="0" y="53" class="font card-body"><tspan class="mono hi-v8">~9×</tspan> Octane vs QNGG aot (V8 JIT)</text>
+        <text x="0" y="73" class="font card-body"><tspan class="mono hi-v8">1.0–2.7×</tspan> FloatMath / Trig loops</text>
       </g>
 
       <!-- Col 3: goja -->
@@ -307,7 +307,7 @@
         <text x="14" y="28" class="font card-hdr" fill="#f1f5f9">goja</text>
         <rect x="210" y="15" width="58" height="17" rx="8.5" fill="#451a03" stroke="#92400e" stroke-width="0.8"/>
         <text x="239" y="27" class="font card-pill" fill="#fbbf24" text-anchor="middle">Pure Go</text>
-        <text x="0" y="53" class="font card-body"><tspan class="mono hi-goja">1.7µs</tspan> startup (vs 44µs QNGG)</text>
+        <text x="0" y="53" class="font card-body"><tspan class="mono hi-goja">1.5µs</tspan> startup (vs 48µs QNGG)</text>
         <text x="0" y="73" class="font card-body">Direct Go heap · No mem limit</text>
       </g>
     </g>
