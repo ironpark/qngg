@@ -66,11 +66,12 @@ verify-wasm: build
 
 # Builds qjs.wasm in a Linux container, with the toolchain installed by
 # scripts/install-wasm-toolchain.sh, like CI does. Run it on macOS before
-# committing a change to the C sources.
+# committing a change to the C sources. git config runs outside /src: in a
+# git worktree, /src/.git points to a directory the container cannot see.
 build-linux:
 	docker run --rm -v "$(CURDIR)":/src -w /src golang:1.27 sh -c '\
 		apt-get update -qq && apt-get install -y -qq cmake >/dev/null && \
-		git config --global --add safe.directory "*" && \
+		(cd / && git config --global --add safe.directory "*") && \
 		scripts/install-wasm-toolchain.sh /tmp/toolchain && \
 		make build WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binaryen/bin/wasm-opt'
 
