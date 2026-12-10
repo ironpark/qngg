@@ -135,6 +135,17 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 		exportName := fmt.Sprintf("f%d", len(mod.funcs))
 
 		wf, err := compileFuncTier1(mod, cfg, &abi, opt, exportName, lazyCache)
+		if errors.Is(err, errFuncTooLarge) {
+			out.Skipped = append(out.Skipped, SkippedFunc{
+				PreorderIndex: preIdx,
+				Name:          name,
+				PC:            -1,
+				Reason:        err.Error(),
+			})
+
+			continue
+		}
+
 		if err != nil {
 			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
 		}
@@ -368,6 +379,15 @@ func compileFuncTier1(
 	}
 
 	wf, _, err := compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, nil, nil, 0, tier1Self)
+	if err != nil && tier1Self != nil {
+		// Nothing calls the fast variant now. Stub it out rather than
+		// remove it: later helpers may already have been added after it.
+		mod.extraHelpers[tier1Self.extraIdx] = wasmFunc{
+			debug: exportName + ".fast",
+			sig:   tier1Self.wasmSig(),
+			body:  &wasmCode{b: []byte{opUnreachable}},
+		}
+	}
 
 	return wf, err
 }
@@ -448,18 +468,40 @@ func compileFuncSpecWithBatch(
 
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
 		return wasmFunc{}, specCompileMetrics{}, fmt.Errorf(
-			"allocated %d locals exceeding %d", len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
+			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
 	}
 
 	fc.emitPrologue()
 	fc.emitBodyAndEpilogue()
 
+	if err := fc.checkSSACost(); err != nil {
+		return wasmFunc{}, specCompileMetrics{}, err
+	}
+
 	return wasmFunc{
 		name:   exportName,
 		locals: fc.locals,
 		body:   fc.c,
 	}, metrics, nil
+}
+
+// ssaCost estimates the SSA construction work Cranelift does for the
+// emitted function (see maxBaselineSSACost): its Wasm locals, parameters
+// included, times its structured control constructs.
+func (fc *funcCompiler) ssaCost() int {
+	return (len(fc.locals) + int(fc.paramCount)) * fc.c.ctrl
+}
+
+// checkSSACost reports an errFuncTooLarge error if the emitted function
+// exceeds maxBaselineSSACost.
+func (fc *funcCompiler) checkSSACost() error {
+	if cost := fc.ssaCost(); cost > maxBaselineSSACost {
+		return fmt.Errorf("%w: %d Wasm locals x %d control constructs exceed %d",
+			errFuncTooLarge, len(fc.locals)+int(fc.paramCount), fc.c.ctrl, maxBaselineSSACost)
+	}
+
+	return nil
 }
 
 func (fc *funcCompiler) allocLocal(typ byte) uint32 {

@@ -14,15 +14,9 @@ import (
 )
 
 // webToolingSkip lists workload/engine combinations that cannot run, with the
-// reason. Keys are "<workload>/<engine>". goja and the QuickJS interpreter run
-// all 18 workloads.
-//
-// TODO(aot): remove these once the baseline compiler bugs are fixed.
-var webToolingSkip = map[string]string{
-	// The process dies with SIGTRAP while running the module factory of a
-	// minified parser bundled in prettier (a 13,806-instruction function).
-	"prettier/qngg-aot": "aot: process crash (SIGTRAP) in a huge minified function",
-}
+// reason. Keys are "<workload>/<engine>". Every engine currently runs all 18
+// workloads.
+var webToolingSkip = map[string]string{}
 
 // webToolingEngines runs one Web Tooling Benchmark workload script (bundle +
 // driver, see package webtooling) on each engine. Each returns run and

@@ -214,6 +214,9 @@ type callFixup struct {
 type wasmCode struct {
 	b      []byte
 	fixups []callFixup
+	// ctrl counts the structured control constructs (block, loop, if)
+	// opened, for the per-function compile cost limit (see ssaCost).
+	ctrl int
 }
 
 func (c *wasmCode) op(o ...byte) { c.b = append(c.b, o...) }
@@ -251,9 +254,9 @@ func (c *wasmCode) localTee(i uint32) { c.op(opLocalTee); c.u32(i) }
 func (c *wasmCode) globalGet(i uint32) { c.op(opGlobalGet); c.u32(i) }
 func (c *wasmCode) globalSet(i uint32) { c.op(opGlobalSet); c.u32(i) }
 
-func (c *wasmCode) block(bt byte)  { c.op(opBlock, bt) }
-func (c *wasmCode) loop(bt byte)   { c.op(opLoop, bt) }
-func (c *wasmCode) ifOpen(bt byte) { c.op(opIf, bt) }
+func (c *wasmCode) block(bt byte)  { c.ctrl++; c.op(opBlock, bt) }
+func (c *wasmCode) loop(bt byte)   { c.ctrl++; c.op(opLoop, bt) }
+func (c *wasmCode) ifOpen(bt byte) { c.ctrl++; c.op(opIf, bt) }
 func (c *wasmCode) elseOp()        { c.op(opElse) }
 func (c *wasmCode) end()           { c.op(opEnd) }
 
