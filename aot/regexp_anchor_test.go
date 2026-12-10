@@ -67,7 +67,7 @@ func TestRegExpJITStartAnchoredParity(t *testing.T) {
 	}
 	defer jitRT.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1})
+	ctrl, err := aot.EnableRegExpJIT(jitRT, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestRegExpJITStartAnchoredLinear(t *testing.T) {
 	}
 	defer rt.Close()
 
-	ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+	ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1, SyncCompile: true})
 	if err != nil {
 		t.Fatal(err)
 	}
