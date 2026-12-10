@@ -415,43 +415,79 @@ QJS_AOT_EXPORT JSValue qjs_rt_to_propkey(JSContext *ctx, JSValue v)
 
 /* Fields / Arrays / Globals / Refs */
 
-/* Borrows obj. Populates 2-way polymorphic IC on own or prototype data hit. */
+/* Records an own or prototype data hit of a get in the site's 4-way IC. */
+static inline void qjs_get_ic_fill(JSRuntime *rt, uint32_t ic, uint32_t sid,
+                                   JSObject *holder, JSObject *orig_p,
+                                   uint32_t slot_off, JSValueConst val)
+{
+    if (holder == orig_p) {
+        uint32_t val_hint = 4u;
+        int vtag = JS_VALUE_GET_TAG(val);
+        if (vtag == JS_TAG_INT)
+            val_hint = 1u;
+        else if (JS_TAG_IS_FLOAT64(vtag))
+            val_hint = 2u;
+        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic, sid, slot_off,
+                        val_hint, 0);
+    } else {
+        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic, sid, slot_off,
+                        qjs_aot_proto_fill_epoch(rt),
+                        (uint32_t)(uintptr_t)holder);
+    }
+}
+
+/* Calls the getter of the accessor property pr with this_obj, as
+ * JS_GetPropertyInternal does. */
+static inline JSValue qjs_call_getter(JSContext *ctx, JSProperty *pr,
+                                      JSValueConst this_obj)
+{
+    JSObject *getter = pr->u.getset.getter;
+    if (!getter)
+        return JS_UNDEFINED;
+    /* The getter may remove the property: hold the function. */
+    return JS_CallFree(ctx, js_dup(JS_MKPTR(JS_TAG_OBJECT, getter)),
+                       this_obj, 0, NULL);
+}
+
+/* Borrows obj. Looks the property up in the receiver, then in the
+ * megamorphic cache, then along the prototype chain; populates the site's
+ * 4-way IC on an own or prototype data hit and the megamorphic cache on a
+ * prototype data, prototype getter or absent result. Own properties are not
+ * put in the megamorphic cache: find_own_property on the receiver's shape,
+ * which the caller has just touched, is as cheap as a probe. */
 QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
                                            JSAtom atom, uint32_t ic)
 {
     JSValueConst orig_obj = obj;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSRuntime *rt = ctx->rt;
         JSObject *orig_p = JS_VALUE_GET_OBJ(obj);
         JSObject *p = orig_p;
         bool cacheable_chain = qjs_ic_obj_allows_atom(orig_p, atom);
+        uint32_t sid = orig_p->shape->shape_id;
         for (;;) {
             JSProperty *pr;
             JSShapeProperty *prs = find_own_property(&pr, p, atom);
             if (prs) {
-                if (unlikely(prs->flags & JS_PROP_TMASK))
-                    break;
-                if (ic && likely(cacheable_chain)) {
-                    uint32_t sid = orig_p->shape->shape_id;
-                    uint32_t slot_off = (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop);
-                    if (p == orig_p) {
-                        uint32_t val_hint = 4u;
-                        int vtag = JS_VALUE_GET_TAG(pr->u.value);
-                        if (vtag == JS_TAG_INT)
-                            val_hint = 1u;
-                        else if (JS_TAG_IS_FLOAT64(vtag))
-                            val_hint = 2u;
-                        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
-                                        sid, slot_off, val_hint, 0);
-                    } else if (qjs_ic_obj_allows_atom(p, atom)) {
-                        uint32_t epoch = ctx->rt->proto_epoch;
-                        if (unlikely(epoch == 0)) {
-                            ctx->rt->proto_epoch = 1;
-                            epoch = 1;
-                        }
-                        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
-                                        sid, slot_off, epoch,
-                                        (uint32_t)(uintptr_t)p);
-                    }
+                uint32_t slot_off = (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop);
+                bool cacheable = cacheable_chain &&
+                                 (p == orig_p || qjs_ic_obj_allows_atom(p, atom));
+                if (unlikely(prs->flags & JS_PROP_TMASK)) {
+                    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
+                        break;
+                    /* Cache before calling: the getter may change the chain. */
+                    if (cacheable && p != orig_p)
+                        qjs_mega_insert(rt, sid, atom, slot_off,
+                                        (uint32_t)(uintptr_t)p, prs->flags);
+                    return qjs_call_getter(ctx, pr, orig_obj);
+                }
+                if (likely(cacheable)) {
+                    if (ic)
+                        qjs_get_ic_fill(rt, ic, sid, p, orig_p, slot_off,
+                                        pr->u.value);
+                    if (p != orig_p)
+                        qjs_mega_insert(rt, sid, atom, slot_off,
+                                        (uint32_t)(uintptr_t)p, prs->flags);
                 }
                 return js_dup(pr->u.value);
             }
@@ -459,9 +495,31 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
                 obj = JS_MKPTR(JS_TAG_OBJECT, p);
                 break;
             }
+            if (p == orig_p && likely(cacheable_chain && sid != 0)) {
+                /* Not an own property: the rest of the lookup depends only
+                 * on sid and the prototype chain, which the megamorphic
+                 * cache validates. */
+                const QJSMegaCacheEntry *me = qjs_mega_find(rt, sid, atom);
+                if (me) {
+                    if (me->holder_ptr == QJS_MEGA_HOLDER_ABSENT)
+                        return JS_UNDEFINED;
+                    JSObject *holder = (JSObject *)(uintptr_t)me->holder_ptr;
+                    JSProperty *hpr = (JSProperty *)((uint8_t *)holder->prop +
+                                                     me->slot_offset);
+                    if ((me->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+                        return qjs_call_getter(ctx, hpr, orig_obj);
+                    if (ic)
+                        qjs_get_ic_fill(rt, ic, sid, holder, orig_p,
+                                        me->slot_offset, hpr->u.value);
+                    return js_dup(hpr->u.value);
+                }
+            }
             p = p->shape->proto;
-            if (!p)
+            if (!p) {
+                if (cacheable_chain)
+                    qjs_mega_insert(rt, sid, atom, 0, QJS_MEGA_HOLDER_ABSENT, 0);
                 return JS_UNDEFINED;
+            }
         }
     } else if (ic &&
                (JS_VALUE_GET_TAG(obj) == JS_TAG_STRING ||
@@ -633,6 +691,21 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                     js_free_shape(ctx->rt, old_sh);
                     p->shape = new_sh;
                     p->prop[new_sh->prop_count - 1].u.value = val;
+                    JS_FreeValue(ctx, obj);
+                    return 0;
+                }
+                if (new_sh == NULL) {
+                    /* No shape has this layout yet (the object is the first
+                     * to get it, or grows its own shape in place): add the
+                     * property as JS_SetPropertyInternal2 would, without
+                     * walking the chain again. */
+                    JSProperty *npr = add_property(ctx, p, atom, JS_PROP_C_W_E);
+                    if (unlikely(!npr)) {
+                        JS_FreeValue(ctx, val);
+                        JS_FreeValue(ctx, obj);
+                        return -1;
+                    }
+                    npr->u.value = val;
                     JS_FreeValue(ctx, obj);
                     return 0;
                 }

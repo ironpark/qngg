@@ -55,9 +55,12 @@ typedef struct QJSAOTPropIC {
 
 static void qjs_clear_ctor_cache(void);
 
+static void qjs_clear_mega_cache(JSRuntime *rt);
+
 static void qjs_invalidate_all_aot_ics(JSRuntime *rt)
 {
     qjs_clear_ctor_cache();
+    qjs_clear_mega_cache(rt);
     struct list_head *el;
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
@@ -71,141 +74,331 @@ static void qjs_invalidate_all_aot_ics(JSRuntime *rt)
     }
 }
 
-#define QJS_SHAPE_ID_CACHE_SETS  128u
-#define QJS_SHAPE_ID_CACHE_WAYS  2u
-#define QJS_SHAPE_ID_CACHE_TOTAL (QJS_SHAPE_ID_CACHE_SETS * QJS_SHAPE_ID_CACHE_WAYS)
-#define QJS_SHAPE_ID_CACHE_MAX_PROPS 16u
-
 /*
- * Fixed-size, zero-GC-reference cache mapping recently freed hashed JSShape
- * layouts back to their original shape_id. Keeps shape_ids stable across GC
- * cycles when all short-lived instances of a class are collected and then
- * recreated, preventing both Tier 1 IC megamorphization and Tier 1.5 guard
- * misses. Entries are invalidated immediately whenever their prototype object
- * is freed or any referenced JSAtom is freed, preserving strict ABA safety.
+ * Freed-layout shape_id cache: maps the exact layout (proto pointer, property
+ * atoms and flags, in order) of recently freed hashed JSShapes back to the
+ * shape_id they had, so a layout that dies and is rebuilt gets its old
+ * shape_id again instead of a fresh one.
+ *
+ * Without it every short-lived object graph (a parser's State, Token and Node
+ * objects, rebuilt for every input) gets new shape_ids each time it is
+ * rebuilt, and each AOT IC site sees one more shape per rebuild: after four
+ * rebuilds a monomorphic site goes megamorphic for good. Sites with more
+ * properties than a small cache can hold are exactly the hot ones (class
+ * instances with dozens of fields), so the cache holds layouts of up to
+ * QJS_SHAPE_ID_CACHE_MAX_PROPS properties, compared in full.
+ *
+ * Safety: a shape_id is reused only for a layout identical to the one it was
+ * first given to, so "shape_id -> layout" stays a function over the whole
+ * life of the runtime, which is what every IC entry and Tier 1.5 guard keyed
+ * by shape_id relies on.
+ *   - Atoms: each cached entry holds a reference to its non-constant atoms,
+ *     so an atom index in a cached layout cannot be freed and reused for a
+ *     different name while the entry exists. Layouts with symbol atoms are
+ *     not cached (holding a symbol would keep it alive past its last use).
+ *   - Prototype: the proto pointer is not referenced; when a prototype object
+ *     is freed every entry naming it is dropped (qjs_invalidate_shape_id_proto),
+ *     before the address can be reused.
  */
+#define QJS_SHAPE_ID_CACHE_SETS      1024u
+#define QJS_SHAPE_ID_CACHE_WAYS      4u
+#define QJS_SHAPE_ID_CACHE_TOTAL     (QJS_SHAPE_ID_CACHE_SETS * QJS_SHAPE_ID_CACHE_WAYS)
+#define QJS_SHAPE_ID_CACHE_MAX_PROPS 128u
+#define QJS_SHAPE_ID_PROTO_FILTER_BITS 1024u
+#define QJS_SHAPE_ID_HINT_BITS       12u
+_Static_assert(QJS_SHAPE_ID_CACHE_TOTAL == (1u << QJS_SHAPE_ID_HINT_BITS) &&
+               QJS_SHAPE_ID_CACHE_TOTAL <= 65536u,
+               "by_id holds a uint16_t index per entry");
+
 typedef struct QJSShapeIDCacheEntry {
-    uint32_t shape_id;
+    uint32_t shape_id;   /* 0 = empty */
     uint32_t hash;
     uint32_t proto;
     uint16_t prop_count;
-    uint8_t  flags[QJS_SHAPE_ID_CACHE_MAX_PROPS];
-    uint32_t atoms[QJS_SHAPE_ID_CACHE_MAX_PROPS];
+    uint16_t props_cap;
+    uint32_t stamp;      /* last insert or hit, for LRU replacement */
+    uint32_t *props;     /* prop_count atoms, then prop_count flag bytes */
 } QJSShapeIDCacheEntry;
+
+typedef struct QJSMegaCacheEntry QJSMegaCacheEntry;
+
+/* Per-runtime AOT caches, hung off rt->aot_shape_id_cache and allocated on
+ * first use. */
+typedef struct QJSShapeIDCache {
+    QJSMegaCacheEntry *mega; /* megamorphic property cache, see below */
+    uint32_t clock;
+    uint32_t live;       /* entries with shape_id != 0 */
+    /* Bloom filter of the proto pointers of live entries, so freeing a
+     * prototype that no entry names skips the scan. Rebuilt by each scan. */
+    uint32_t proto_filter[QJS_SHAPE_ID_PROTO_FILTER_BITS / 32];
+    /* Hint: index in e[] of an entry recently inserted or hit under a
+     * shape_id hashing here (qjs_shape_id_hint). Only a hint: the entry is
+     * checked on use. */
+    uint16_t by_id[QJS_SHAPE_ID_CACHE_TOTAL];
+    QJSShapeIDCacheEntry e[QJS_SHAPE_ID_CACHE_TOTAL];
+} QJSShapeIDCache;
+
+
+static inline uint32_t qjs_shape_id_proto_bit(uint32_t proto)
+{
+    return ((proto >> 4) * 2654435761u) >> (32 - 10);
+}
+
+static inline uint16_t *qjs_shape_id_hint(QJSShapeIDCache *c, uint32_t shape_id)
+{
+    return &c->by_id[(shape_id * 2654435761u) >> (32 - QJS_SHAPE_ID_HINT_BITS)];
+}
+
+/* Returns the cached entry for shape_id if the by_id hint names one, else
+ * NULL. Each shape_id is cached under one layout only, the layout it names
+ * (see above), so an entry carrying shape_id is the entry for its layout. */
+static inline QJSShapeIDCacheEntry *qjs_shape_id_find_by_id(QJSShapeIDCache *c,
+                                                           uint32_t shape_id)
+{
+    QJSShapeIDCacheEntry *e = &c->e[*qjs_shape_id_hint(c, shape_id)];
+    return e->shape_id == shape_id ? e : NULL;
+}
+
+static inline uint8_t *qjs_shape_id_entry_flags(QJSShapeIDCacheEntry *e)
+{
+    return (uint8_t *)(e->props + e->prop_count);
+}
+
+/* Drops e, releasing its atom references. Keeps its props buffer for reuse. */
+static void qjs_shape_id_entry_drop(JSRuntime *rt, QJSShapeIDCache *c,
+                                    QJSShapeIDCacheEntry *e)
+{
+    if (e->shape_id == 0)
+        return;
+    for (uint32_t k = 0; k < e->prop_count; k++)
+        JS_FreeAtomRT(rt, e->props[k]);
+    e->shape_id = 0;
+    e->prop_count = 0;
+    c->live--;
+}
+
+static QJSShapeIDCache *qjs_aot_rt_cache(JSRuntime *rt)
+{
+    QJSShapeIDCache *c = (QJSShapeIDCache *)rt->aot_shape_id_cache;
+    if (!c) {
+        c = (QJSShapeIDCache *)calloc(1, sizeof(QJSShapeIDCache));
+        rt->aot_shape_id_cache = c;
+    }
+    return c;
+}
+
+static void qjs_clear_mega_cache(JSRuntime *rt);
 
 static void qjs_clear_shape_id_cache(JSRuntime *rt)
 {
-    if (rt && rt->aot_shape_id_cache) {
-        memset(rt->aot_shape_id_cache, 0,
-               QJS_SHAPE_ID_CACHE_TOTAL * sizeof(QJSShapeIDCacheEntry));
-    }
+    QJSShapeIDCache *c = rt ? (QJSShapeIDCache *)rt->aot_shape_id_cache : NULL;
+    if (!c)
+        return;
+    qjs_clear_mega_cache(rt);
+    for (uint32_t i = 0; i < QJS_SHAPE_ID_CACHE_TOTAL; i++)
+        qjs_shape_id_entry_drop(rt, c, &c->e[i]);
+    memset(c->proto_filter, 0, sizeof(c->proto_filter));
 }
 
 static void qjs_free_shape_id_cache(JSRuntime *rt)
 {
     qjs_clear_ctor_cache();
-    if (rt && rt->aot_shape_id_cache) {
-        free(rt->aot_shape_id_cache);
-        rt->aot_shape_id_cache = NULL;
-    }
+    QJSShapeIDCache *c = rt ? (QJSShapeIDCache *)rt->aot_shape_id_cache : NULL;
+    if (!c)
+        return;
+    qjs_clear_shape_id_cache(rt);
+    for (uint32_t i = 0; i < QJS_SHAPE_ID_CACHE_TOTAL; i++)
+        free(c->e[i].props);
+    free(c->mega);
+    free(c);
+    rt->aot_shape_id_cache = NULL;
 }
 
 static void qjs_invalidate_shape_id_proto(JSRuntime *rt, JSObject *proto)
 {
-    if (!rt || !rt->aot_shape_id_cache || !proto)
+    QJSShapeIDCache *c = rt ? (QJSShapeIDCache *)rt->aot_shape_id_cache : NULL;
+    if (!c || !proto || c->live == 0)
         return;
     uint32_t ptr = (uint32_t)(uintptr_t)proto;
-    QJSShapeIDCacheEntry *entries = (QJSShapeIDCacheEntry *)rt->aot_shape_id_cache;
+    uint32_t bit = qjs_shape_id_proto_bit(ptr);
+    if (!(c->proto_filter[bit >> 5] & (1u << (bit & 31))))
+        return;
+    memset(c->proto_filter, 0, sizeof(c->proto_filter));
     for (uint32_t i = 0; i < QJS_SHAPE_ID_CACHE_TOTAL; i++) {
-        if (entries[i].shape_id != 0 && entries[i].proto == ptr)
-            entries[i].shape_id = 0;
+        QJSShapeIDCacheEntry *e = &c->e[i];
+        if (e->shape_id == 0)
+            continue;
+        if (e->proto == ptr) {
+            qjs_shape_id_entry_drop(rt, c, e);
+        } else {
+            uint32_t b = qjs_shape_id_proto_bit(e->proto);
+            c->proto_filter[b >> 5] |= 1u << (b & 31);
+        }
     }
 }
 
+/* Cached entries hold references to their non-constant atoms and never
+ * contain symbols, so no cached layout can name a freed atom. */
 static void qjs_invalidate_shape_id_atom(JSRuntime *rt, uint32_t atom)
 {
-    if (!rt || !rt->aot_shape_id_cache || atom == 0)
-        return;
-    QJSShapeIDCacheEntry *entries = (QJSShapeIDCacheEntry *)rt->aot_shape_id_cache;
-    for (uint32_t i = 0; i < QJS_SHAPE_ID_CACHE_TOTAL; i++) {
-        uint16_t n = entries[i].prop_count;
-        if (entries[i].shape_id == 0 || n == 0)
-            continue;
-        for (uint16_t k = 0; k < n; k++) {
-            if (entries[i].atoms[k] == atom) {
-                entries[i].shape_id = 0;
-                break;
-            }
-        }
+    (void)rt;
+    (void)atom;
+}
+
+static bool qjs_shape_id_props_cacheable(JSRuntime *rt,
+                                         const JSShapeProperty *pr, uint32_t n)
+{
+    if (n > QJS_SHAPE_ID_CACHE_MAX_PROPS)
+        return false;
+    for (uint32_t k = 0; k < n; k++) {
+        JSAtom a = pr[k].atom;
+        if (!__JS_AtomIsConst(a) &&
+            rt->atom_array[a]->atom_type == JS_ATOM_TYPE_SYMBOL)
+            return false;
     }
+    return true;
+}
+
+static bool qjs_shape_id_entry_matches(const QJSShapeIDCacheEntry *e,
+                                       uint32_t hash, uint32_t proto,
+                                       const JSShapeProperty *pr, uint32_t n)
+{
+    if (e->shape_id == 0 || e->hash != hash || e->proto != proto ||
+        e->prop_count != n)
+        return false;
+    const uint8_t *flags = (const uint8_t *)(e->props + e->prop_count);
+    for (uint32_t k = 0; k < n; k++) {
+        if (e->props[k] != pr[k].atom || flags[k] != pr[k].flags)
+            return false;
+    }
+    return true;
+}
+
+/* Records that shape_id names the hashed layout (proto, pr[0..n-1]) whose
+ * shape hash is hash. The caller guarantees that it does. */
+static void qjs_shape_id_cache_insert(JSRuntime *rt, uint32_t shape_id,
+                                      uint32_t hash, JSObject *proto_obj,
+                                      const JSShapeProperty *pr, uint32_t n)
+{
+    if (!rt || rt->in_free || shape_id == 0 || rt->next_shape_id >= 0xFFFFFFFEu)
+        return;
+    QJSShapeIDCache *c = qjs_aot_rt_cache(rt);
+    if (!c)
+        return;
+    QJSShapeIDCacheEntry *hit = qjs_shape_id_find_by_id(c, shape_id);
+    if (hit) {
+        hit->stamp = ++c->clock;
+        return;
+    }
+    if (n > QJS_SHAPE_ID_CACHE_MAX_PROPS)
+        return;
+    uint32_t proto = (uint32_t)(uintptr_t)proto_obj;
+    QJSShapeIDCacheEntry *set =
+        &c->e[(hash & (QJS_SHAPE_ID_CACHE_SETS - 1u)) * QJS_SHAPE_ID_CACHE_WAYS];
+    QJSShapeIDCacheEntry *victim = NULL;
+    for (uint32_t w = 0; w < QJS_SHAPE_ID_CACHE_WAYS; w++) {
+        QJSShapeIDCacheEntry *e = &set[w];
+        if (e->shape_id == shape_id ||
+            qjs_shape_id_entry_matches(e, hash, proto, pr, n)) {
+            /* Already cached (under this or another id of the same layout):
+             * either id is valid for the layout, keep the entry. */
+            e->stamp = ++c->clock;
+            *qjs_shape_id_hint(c, e->shape_id) = (uint16_t)(e - c->e);
+            return;
+        }
+        if (!victim || (victim->shape_id != 0 &&
+                        (e->shape_id == 0 || e->stamp < victim->stamp)))
+            victim = e;
+    }
+    if (!qjs_shape_id_props_cacheable(rt, pr, n))
+        return;
+    qjs_shape_id_entry_drop(rt, c, victim);
+    uint32_t words = (n * 5 + 3) / 4; /* n atoms, then n flag bytes */
+    if (words == 0)
+        words = 1;
+    if (victim->props_cap < words) {
+        uint32_t *buf = (uint32_t *)realloc(victim->props, (size_t)words * 4);
+        if (!buf)
+            return;
+        victim->props = buf;
+        victim->props_cap = (uint16_t)words;
+    }
+    victim->prop_count = (uint16_t)n;
+    uint8_t *flags = qjs_shape_id_entry_flags(victim);
+    for (uint32_t k = 0; k < n; k++) {
+        victim->props[k] = JS_DupAtomRT(rt, pr[k].atom);
+        flags[k] = (uint8_t)pr[k].flags;
+    }
+    victim->hash = hash;
+    victim->proto = proto;
+    victim->shape_id = shape_id;
+    victim->stamp = ++c->clock;
+    *qjs_shape_id_hint(c, shape_id) = (uint16_t)(victim - c->e);
+    c->live++;
+    uint32_t b = qjs_shape_id_proto_bit(proto);
+    c->proto_filter[b >> 5] |= 1u << (b & 31);
 }
 
 static void qjs_cache_freed_shape_id(JSRuntime *rt, const JSShape *sh)
 {
-    if (!rt || rt->in_free || !sh || !sh->is_hashed ||
-        sh->shape_id == 0 || sh->deleted_prop_count != 0 ||
-        (uint32_t)sh->prop_count > QJS_SHAPE_ID_CACHE_MAX_PROPS) {
+    if (!sh || !sh->is_hashed || sh->deleted_prop_count != 0)
         return;
-    }
-    if (rt->next_shape_id >= 0xFFFFFFFEu)
+    qjs_shape_id_cache_insert(rt, sh->shape_id, sh->hash, sh->proto,
+                              get_shape_prop((JSShape *)sh),
+                              (uint32_t)sh->prop_count);
+}
+
+/*
+ * add_shape_property() has just appended a property to the hashed shape sh,
+ * which still carries the shape_id of the layout it had before (its first
+ * prop_count - 1 properties): either sh was that shape, changed in place
+ * because only one object used it, or a fresh clone of it. That layout no
+ * longer exists in sh, so record its id like a freed shape's: an object
+ * built one property at a time (a constructor's this.a = ...; this.b = ...)
+ * then gets the same shape_id at every step when it is built again.
+ */
+static void qjs_retire_prefix_shape_id(JSRuntime *rt, const JSShape *sh)
+{
+    uint32_t n = (uint32_t)sh->prop_count - 1;
+    if (!sh->is_hashed || sh->deleted_prop_count != 0 || sh->shape_id == 0 ||
+        n > QJS_SHAPE_ID_CACHE_MAX_PROPS)
         return;
-    QJSShapeIDCacheEntry *entries = (QJSShapeIDCacheEntry *)rt->aot_shape_id_cache;
-    if (!entries) {
-        entries = (QJSShapeIDCacheEntry *)calloc(
-            QJS_SHAPE_ID_CACHE_TOTAL, sizeof(QJSShapeIDCacheEntry));
-        if (!entries)
+    QJSShapeIDCache *c = (QJSShapeIDCache *)rt->aot_shape_id_cache;
+    if (c) {
+        /* Usually cached already: the shape got its id from the cache when
+         * it had that layout. Skip recomputing the prefix hash. */
+        QJSShapeIDCacheEntry *hit = qjs_shape_id_find_by_id(c, sh->shape_id);
+        if (hit) {
+            hit->stamp = ++c->clock;
             return;
-        rt->aot_shape_id_cache = entries;
-    }
-    uint32_t base = (sh->hash & (QJS_SHAPE_ID_CACHE_SETS - 1u)) * QJS_SHAPE_ID_CACHE_WAYS;
-    uint32_t slot = base;
-    if (entries[base].shape_id != 0 && entries[base].shape_id != sh->shape_id) {
-        if (entries[base + 1].shape_id == 0 || entries[base + 1].shape_id == sh->shape_id) {
-            slot = base + 1;
-        } else {
-            entries[base + 1] = entries[base];
-            slot = base;
         }
     }
-    QJSShapeIDCacheEntry *e = &entries[slot];
-    e->shape_id = sh->shape_id;
-    e->hash = sh->hash;
-    e->proto = (uint32_t)(uintptr_t)sh->proto;
-    e->prop_count = (uint16_t)sh->prop_count;
     const JSShapeProperty *pr = get_shape_prop((JSShape *)sh);
-    for (int k = 0; k < sh->prop_count; k++) {
-        e->atoms[k] = pr[k].atom;
-        e->flags[k] = pr[k].flags;
-    }
+    uint32_t h = shape_initial_hash(sh->proto);
+    for (uint32_t k = 0; k < n; k++)
+        h = shape_hash(rt, h, pr[k].atom, pr[k].flags);
+    qjs_shape_id_cache_insert(rt, sh->shape_id, h, sh->proto, pr, n);
 }
 
 static uint32_t qjs_lookup_cached_shape_id(JSRuntime *rt, const JSShape *sh)
 {
-    if (!rt || !rt->aot_shape_id_cache || !sh || !sh->is_hashed ||
+    QJSShapeIDCache *c = rt ? (QJSShapeIDCache *)rt->aot_shape_id_cache : NULL;
+    if (!c || !sh || c->live == 0 || !sh->is_hashed ||
         sh->deleted_prop_count != 0 ||
-        (uint32_t)sh->prop_count > QJS_SHAPE_ID_CACHE_MAX_PROPS) {
+        (uint32_t)sh->prop_count > QJS_SHAPE_ID_CACHE_MAX_PROPS)
         return 0;
-    }
-    QJSShapeIDCacheEntry *entries = (QJSShapeIDCacheEntry *)rt->aot_shape_id_cache;
-    uint32_t base = (sh->hash & (QJS_SHAPE_ID_CACHE_SETS - 1u)) * QJS_SHAPE_ID_CACHE_WAYS;
     uint32_t proto = (uint32_t)(uintptr_t)sh->proto;
-    uint16_t n = (uint16_t)sh->prop_count;
     const JSShapeProperty *pr = get_shape_prop((JSShape *)sh);
+    QJSShapeIDCacheEntry *set =
+        &c->e[(sh->hash & (QJS_SHAPE_ID_CACHE_SETS - 1u)) * QJS_SHAPE_ID_CACHE_WAYS];
     for (uint32_t w = 0; w < QJS_SHAPE_ID_CACHE_WAYS; w++) {
-        QJSShapeIDCacheEntry *e = &entries[base + w];
-        if (e->shape_id == 0 || e->hash != sh->hash ||
-            e->proto != proto || e->prop_count != n) {
-            continue;
-        }
-        bool match = true;
-        for (uint16_t k = 0; k < n; k++) {
-            if (e->atoms[k] != pr[k].atom || e->flags[k] != pr[k].flags) {
-                match = false;
-                break;
-            }
-        }
-        if (match)
+        QJSShapeIDCacheEntry *e = &set[w];
+        if (qjs_shape_id_entry_matches(e, sh->hash, proto, pr,
+                                       (uint32_t)sh->prop_count)) {
+            e->stamp = ++c->clock;
+            *qjs_shape_id_hint(c, e->shape_id) = (uint16_t)(e - c->e);
             return e->shape_id;
+        }
     }
     return 0;
 }
@@ -225,11 +418,52 @@ static uint32_t qjs_next_shape_id(JSRuntime *rt)
     return ++rt->next_shape_id;
 }
 
+/*
+ * Returns the shape_id of another live hashed shape with the same layout as
+ * the hashed shape sh, or 0. QuickJS grows the shape of an object that is its
+ * only user in place, so objects built one property at a time (constructors,
+ * object literals) each get their own JSShape even when their layouts are
+ * identical; giving all of them the same shape_id keeps IC sites that see
+ * several such objects monomorphic. Two live shapes sharing a shape_id is
+ * fine: a shape_id names a layout, not a JSShape.
+ */
+static uint32_t qjs_live_twin_shape_id(JSRuntime *rt, const JSShape *sh)
+{
+    if (!sh->is_hashed || sh->deleted_prop_count != 0)
+        return 0;
+    uint32_t n = (uint32_t)sh->prop_count;
+    const JSShapeProperty *pr = get_shape_prop((JSShape *)sh);
+    uint32_t h1 = get_shape_hash(sh->hash, rt->shape_hash_bits);
+    for (JSShape *s = rt->shape_hash[h1]; s != NULL; s = s->shape_hash_next) {
+        if (s == sh || s->hash != sh->hash || s->proto != sh->proto ||
+            (uint32_t)s->prop_count != n || s->deleted_prop_count != 0 ||
+            s->shape_id == 0)
+            continue;
+        const JSShapeProperty *pr1 = get_shape_prop(s);
+        uint32_t k;
+        for (k = 0; k < n; k++) {
+            if (pr1[k].atom != pr[k].atom || pr1[k].flags != pr[k].flags)
+                break;
+        }
+        if (k == n)
+            return s->shape_id;
+    }
+    return 0;
+}
+
+/* Called by js_new_shape2() for a new empty hashed shape (prop_count 0, its
+ * shape_id not yet set) and by add_shape_property() after appending a
+ * property to sh (prop_count >= 1, shape_id still that of the shorter
+ * layout). sh is already linked in the shape hash table if hashed. */
 static uint32_t qjs_assign_shape_id(JSRuntime *rt, const JSShape *sh)
 {
-    uint32_t cached = qjs_lookup_cached_shape_id(rt, sh);
-    if (cached != 0)
-        return cached;
+    if (sh->prop_count > 0)
+        qjs_retire_prefix_shape_id(rt, sh);
+    uint32_t id = qjs_lookup_cached_shape_id(rt, sh);
+    if (id == 0)
+        id = qjs_live_twin_shape_id(rt, sh);
+    if (id != 0)
+        return id;
     return qjs_next_shape_id(rt);
 }
 
@@ -279,6 +513,130 @@ static inline bool qjs_ic_obj_allows_atom(const JSObject *p, JSAtom atom)
         return true;
     return (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_STRING) &&
            !__JS_AtomIsTaggedInt(atom);
+}
+
+/*
+ * Proto-hit validity. A cached prototype lookup (an IC entry or megamorphic
+ * cache entry with holder_ptr != 0) was filled with the rt->proto_epoch of
+ * that moment and stays valid while the epoch is unchanged: every change to
+ * a prototype object (property added or reconfigured, prototype set, object
+ * freed) bumps it. The inline IC check that aot/internal/baseline/ic.go
+ * emits performs the same comparison; keep the two in step.
+ */
+static inline uint32_t qjs_aot_proto_fill_epoch(JSRuntime *rt)
+{
+    if (unlikely(rt->proto_epoch == 0))
+        rt->proto_epoch = 1;
+    return rt->proto_epoch;
+}
+
+static inline bool qjs_aot_proto_entry_valid(JSRuntime *rt, uint32_t epoch)
+{
+    return epoch == rt->proto_epoch;
+}
+
+/*
+ * Megamorphic property cache: a per-runtime, direct-mapped table keyed by
+ * (receiver shape_id, atom) holding where a named property that is not an
+ * own property of the receiver was found: on a prototype (data or getter),
+ * or nowhere. qjs_rt_get_field_ic consults it after the receiver's own
+ * lookup fails and before it walks the prototype chain. It serves what the
+ * per-site 4-way IC cannot: prototype lookups at sites that saw more than 4
+ * shapes (megamorphic), inherited getters, and absent properties.
+ *
+ * Validity of an entry for a receiver whose shape_id matches: the
+ * receiver's own properties and prototype are fixed by its shape_id, which
+ * names one layout for the whole life of the runtime (qjs_assign_shape_id);
+ * the rest of the chain, and the holder's slot, are fixed while
+ * qjs_aot_proto_entry_valid holds, the check the per-site IC applies to its
+ * prototype entries. Values (and getters) are read live from the holder's
+ * slot. The receiver must pass qjs_ic_obj_allows_atom at lookup, because a
+ * shape_id does not name the object's class. An entry holds a reference to
+ * its atom, so the atom index cannot be freed and reused for another name
+ * while the entry exists; lookups of non-constant symbols are not cached
+ * (holding a symbol would keep it alive past its last use, which WeakRef
+ * can observe). Entries are dropped wholesale when the shape_id space or
+ * proto_epoch wraps (qjs_invalidate_all_aot_ics).
+ */
+#define QJS_MEGA_CACHE_BITS    12u
+#define QJS_MEGA_CACHE_SIZE    (1u << QJS_MEGA_CACHE_BITS)
+#define QJS_MEGA_HOLDER_ABSENT 1u
+
+struct QJSMegaCacheEntry {
+    uint32_t shape_id;    /* receiver shape_id; 0 = empty */
+    uint32_t atom;
+    uint32_t slot_offset; /* byte offset into holder->prop */
+    uint32_t holder_ptr;  /* ABSENT, or the prototype JSObject* */
+    uint32_t proto_epoch; /* rt->proto_epoch when filled */
+    uint32_t flags;       /* JSShapeProperty flags (0 when ABSENT) */
+};
+
+static void qjs_clear_mega_cache(JSRuntime *rt)
+{
+    QJSShapeIDCache *c = rt ? (QJSShapeIDCache *)rt->aot_shape_id_cache : NULL;
+    if (!c || !c->mega)
+        return;
+    for (uint32_t i = 0; i < QJS_MEGA_CACHE_SIZE; i++) {
+        QJSMegaCacheEntry *e = &c->mega[i];
+        if (e->shape_id != 0)
+            JS_FreeAtomRT(rt, e->atom);
+    }
+    memset(c->mega, 0, QJS_MEGA_CACHE_SIZE * sizeof(QJSMegaCacheEntry));
+}
+
+static inline QJSMegaCacheEntry *qjs_mega_slot(QJSMegaCacheEntry *tab,
+                                                uint32_t shape_id, JSAtom atom)
+{
+    uint32_t h = (shape_id * 0x9E3779B1u) ^ ((uint32_t)atom * 0x85EBCA77u);
+    return &tab[h >> (32u - QJS_MEGA_CACHE_BITS)];
+}
+
+/* Returns the entry for (shape_id, atom) or NULL. shape_id != 0. */
+static inline const QJSMegaCacheEntry *qjs_mega_find(JSRuntime *rt,
+                                                     uint32_t shape_id,
+                                                     JSAtom atom)
+{
+    QJSShapeIDCache *c = (QJSShapeIDCache *)rt->aot_shape_id_cache;
+    if (!c || !c->mega)
+        return NULL;
+    const QJSMegaCacheEntry *e = qjs_mega_slot(c->mega, shape_id, atom);
+    if (e->shape_id != shape_id || e->atom != atom)
+        return NULL;
+    if (!qjs_aot_proto_entry_valid(rt, e->proto_epoch))
+        return NULL;
+    return e;
+}
+
+static void qjs_mega_insert(JSRuntime *rt, uint32_t shape_id, JSAtom atom,
+                            uint32_t slot_offset, uint32_t holder_ptr,
+                            uint32_t flags)
+{
+    if (shape_id == 0 || shape_id == QJS_AOT_IC_MEGAMORPHIC ||
+        shape_id == QJS_AOT_IC_STRING_SHAPE || rt->in_free)
+        return;
+    if (!__JS_AtomIsConst(atom) &&
+        rt->atom_array[atom]->atom_type == JS_ATOM_TYPE_SYMBOL)
+        return;
+    QJSShapeIDCache *c = qjs_aot_rt_cache(rt);
+    if (!c)
+        return;
+    if (!c->mega) {
+        c->mega = (QJSMegaCacheEntry *)calloc(QJS_MEGA_CACHE_SIZE,
+                                              sizeof(QJSMegaCacheEntry));
+        if (!c->mega)
+            return;
+    }
+    QJSMegaCacheEntry *e = qjs_mega_slot(c->mega, shape_id, atom);
+    JSAtom old_atom = e->atom;
+    bool had_atom = e->shape_id != 0;
+    e->shape_id = shape_id;
+    e->atom = JS_DupAtomRT(rt, atom);
+    if (had_atom)
+        JS_FreeAtomRT(rt, old_atom);
+    e->slot_offset = slot_offset;
+    e->holder_ptr = holder_ptr;
+    e->proto_epoch = qjs_aot_proto_fill_epoch(rt);
+    e->flags = flags;
 }
 
 /* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect. */
