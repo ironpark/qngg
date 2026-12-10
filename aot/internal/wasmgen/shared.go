@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
 )
 
 // Shared-memory Tier 2 module names and exports.
@@ -1345,16 +1346,14 @@ func (w *sharedModuleWriter) bytes(
 		funcTypes[i] = w.typeIndex(f.sig)
 	}
 
-	out := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-	out = appendSection(out, secType, encodeTypeSection(w.types))
-	out = appendSection(out, secImport, w.importSection(pollIntType, libmTypes))
-	out = appendSection(out, secFunction, vector(funcTypes, func(dst []byte, t uint32) []byte {
-		return appendULEB(dst, uint64(t))
-	}))
-	out = appendSection(out, secGlobal, w.globalSection())
-	out = appendSection(out, secExport, w.exportSection(nFuncImports, setIntFlagLocalIdx))
+	out := wasmenc.AppendHeader(nil)
+	out = wasmenc.AppendSection(out, secType, encodeTypeSection(w.types))
+	out = wasmenc.AppendSection(out, secImport, w.importSection(pollIntType, libmTypes))
+	out = wasmenc.AppendSection(out, secFunction, wasmenc.AppendFuncTypeIndices(nil, funcTypes))
+	out = wasmenc.AppendSection(out, secGlobal, w.globalSection())
+	out = wasmenc.AppendSection(out, secExport, w.exportSection(nFuncImports, setIntFlagLocalIdx))
 
-	return appendSection(out, secCode, encodeCodeSection(w.funcs, index))
+	return wasmenc.AppendSection(out, secCode, encodeCodeSection(w.funcs, index))
 }
 
 func (w *sharedModuleWriter) importSection(pollIntType uint32, libmTypes []uint32) []byte {
@@ -1363,33 +1362,33 @@ func (w *sharedModuleWriter) importSection(pollIntType uint32, libmTypes []uint3
 		total++
 	}
 
-	sec := appendULEB(nil, uint64(total))
+	sec := wasmenc.AppendULEB(nil, uint64(total))
 
 	// Import 0 (memory 0): "qjs"."memory" {min: 1} (unbounded max to match qjs.wasm).
-	sec = appendName(sec, SharedQJSModule)
-	sec = appendName(sec, SharedMemoryName)
+	sec = wasmenc.AppendName(sec, SharedQJSModule)
+	sec = wasmenc.AppendName(sec, SharedMemoryName)
 	sec = append(sec, externMemory, 0x00)
-	sec = appendULEB(sec, 1)
+	sec = wasmenc.AppendULEB(sec, 1)
 
 	if w.needPollInt {
-		sec = appendName(sec, SharedQJSModule)
-		sec = appendName(sec, "qjs_rt_poll_interrupt")
+		sec = wasmenc.AppendName(sec, SharedQJSModule)
+		sec = wasmenc.AppendName(sec, "qjs_rt_poll_interrupt")
 		sec = append(sec, externFunc)
-		sec = appendULEB(sec, uint64(pollIntType))
+		sec = wasmenc.AppendULEB(sec, uint64(pollIntType))
 	}
 
 	for i, im := range w.libmImports {
-		sec = appendName(sec, SharedLibmModule)
-		sec = appendName(sec, im.Name)
+		sec = wasmenc.AppendName(sec, SharedLibmModule)
+		sec = wasmenc.AppendName(sec, im.Name)
 		sec = append(sec, externFunc)
-		sec = appendULEB(sec, uint64(libmTypes[i]))
+		sec = wasmenc.AppendULEB(sec, uint64(libmTypes[i]))
 	}
 
 	return sec
 }
 
 func (w *sharedModuleWriter) globalSection() []byte {
-	sec := appendULEB(nil, 6)
+	sec := wasmenc.AppendULEB(nil, 6)
 	// 0: $bail (mut i32 = 0)
 	// 1: $int_flag (mut i32 = 0)
 	// 2: $rec_depth (mut i32 = 0)
@@ -1408,26 +1407,26 @@ func (w *sharedModuleWriter) globalSection() []byte {
 }
 
 func (w *sharedModuleWriter) exportSection(nFuncImports, setIntFlagLocalIdx uint32) []byte {
-	sec := appendULEB(nil, uint64(4+len(w.guardExports)))
+	sec := wasmenc.AppendULEB(nil, uint64(4+len(w.guardExports)))
 
 	exportGlobal := func(name string, idx uint32) {
-		sec = appendName(sec, name)
+		sec = wasmenc.AppendName(sec, name)
 		sec = append(sec, externGlobal)
-		sec = appendULEB(sec, uint64(idx))
+		sec = wasmenc.AppendULEB(sec, uint64(idx))
 	}
 
 	exportGlobal(SharedExportNativeCalls, sharedGlobalNativeCalls)
 	exportGlobal(SharedExportGuardDeclines, sharedGlobalGuardDeclines)
 	exportGlobal(SharedExportDeoptBailouts, sharedGlobalDeoptBailouts)
 
-	sec = appendName(sec, SharedExportSetIntFlag)
+	sec = wasmenc.AppendName(sec, SharedExportSetIntFlag)
 	sec = append(sec, externFunc)
-	sec = appendULEB(sec, uint64(nFuncImports+setIntFlagLocalIdx))
+	sec = wasmenc.AppendULEB(sec, uint64(nFuncImports+setIntFlagLocalIdx))
 
 	for _, ex := range w.guardExports {
-		sec = appendName(sec, ex.name)
+		sec = wasmenc.AppendName(sec, ex.name)
 		sec = append(sec, externFunc)
-		sec = appendULEB(sec, uint64(nFuncImports+ex.localFuncIdx))
+		sec = wasmenc.AppendULEB(sec, uint64(nFuncImports+ex.localFuncIdx))
 	}
 
 	return sec

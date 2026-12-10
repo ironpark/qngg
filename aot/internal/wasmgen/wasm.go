@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
+
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
 )
 
 // Core WebAssembly binary encoding: the handful of section, type and opcode
@@ -13,243 +15,243 @@ import (
 
 // Value and block types.
 const (
-	tI32  byte = 0x7f
-	tI64  byte = 0x7e
-	tF32  byte = 0x7d
-	tF64  byte = 0x7c
-	tV128 byte = 0x7b
-	tVoid byte = 0x40
+	tI32  = wasmenc.TypeI32
+	tI64  = wasmenc.TypeI64
+	tF32  = wasmenc.TypeF32
+	tF64  = wasmenc.TypeF64
+	tV128 = wasmenc.TypeV128
+	tVoid = wasmenc.TypeVoid
 )
 
 // Sections and external kinds.
 const (
-	secType     byte = 1
-	secImport   byte = 2
-	secFunction byte = 3
-	secMemory   byte = 5
-	secGlobal   byte = 6
-	secExport   byte = 7
-	secCode     byte = 10
+	secType     = wasmenc.SecType
+	secImport   = wasmenc.SecImport
+	secFunction = wasmenc.SecFunction
+	secMemory   = wasmenc.SecMemory
+	secGlobal   = wasmenc.SecGlobal
+	secExport   = wasmenc.SecExport
+	secCode     = wasmenc.SecCode
 
-	externFunc   byte = 0x00
-	externMemory byte = 0x02
-	externGlobal byte = 0x03
+	externFunc   = wasmenc.ExternFunc
+	externMemory = wasmenc.ExternMemory
+	externGlobal = wasmenc.ExternGlobal
 )
 
 // Opcodes.
 const (
-	opUnreachable byte = 0x00
-	opBlock       byte = 0x02
-	opLoop        byte = 0x03
-	opIf          byte = 0x04
-	opElse        byte = 0x05
-	opEnd         byte = 0x0b
-	opBr          byte = 0x0c
-	opBrIf        byte = 0x0d
-	opReturn      byte = 0x0f
-	opCall        byte = 0x10
-	opReturnCall  byte = 0x12
-	opDrop        byte = 0x1a
-	opSelect      byte = 0x1b
+	opUnreachable = wasmenc.OpUnreachable
+	opBlock       = wasmenc.OpBlock
+	opLoop        = wasmenc.OpLoop
+	opIf          = wasmenc.OpIf
+	opElse        = wasmenc.OpElse
+	opEnd         = wasmenc.OpEnd
+	opBr          = wasmenc.OpBr
+	opBrIf        = wasmenc.OpBrIf
+	opReturn      = wasmenc.OpReturn
+	opCall        = wasmenc.OpCall
+	opReturnCall  = wasmenc.OpReturnCall
+	opDrop        = wasmenc.OpDrop
+	opSelect      = wasmenc.OpSelect
 
-	opLocalGet  byte = 0x20
-	opLocalSet  byte = 0x21
-	opLocalTee  byte = 0x22
-	opGlobalGet byte = 0x23
-	opGlobalSet byte = 0x24
+	opLocalGet  = wasmenc.OpLocalGet
+	opLocalSet  = wasmenc.OpLocalSet
+	opLocalTee  = wasmenc.OpLocalTee
+	opGlobalGet = wasmenc.OpGlobalGet
+	opGlobalSet = wasmenc.OpGlobalSet
 
-	opI32Load    byte = 0x28
-	opI64Load    byte = 0x29
-	opF32Load    byte = 0x2a
-	opF64Load    byte = 0x2b
-	opI32Load8S  byte = 0x2c
-	opI32Load8U  byte = 0x2d
-	opI32Load16S byte = 0x2e
-	opI32Load16U byte = 0x2f
-	opI32Store   byte = 0x36
-	opF32Store   byte = 0x38
-	opF64Store   byte = 0x39
-	opI32Store8  byte = 0x3a
-	opI32Store16 byte = 0x3b
-	opMemorySize byte = 0x3f
-	opMemoryGrow byte = 0x40
+	opI32Load    = wasmenc.OpI32Load
+	opI64Load    = wasmenc.OpI64Load
+	opF32Load    = wasmenc.OpF32Load
+	opF64Load    = wasmenc.OpF64Load
+	opI32Load8S  = wasmenc.OpI32Load8S
+	opI32Load8U  = wasmenc.OpI32Load8U
+	opI32Load16S = wasmenc.OpI32Load16S
+	opI32Load16U = wasmenc.OpI32Load16U
+	opI32Store   = wasmenc.OpI32Store
+	opF32Store   = wasmenc.OpF32Store
+	opF64Store   = wasmenc.OpF64Store
+	opI32Store8  = wasmenc.OpI32Store8
+	opI32Store16 = wasmenc.OpI32Store16
+	opMemorySize = wasmenc.OpMemorySize
+	opMemoryGrow = wasmenc.OpMemoryGrow
 
-	opI32Const byte = 0x41
-	opI64Const byte = 0x42
-	opF64Const byte = 0x44
+	opI32Const = wasmenc.OpI32Const
+	opI64Const = wasmenc.OpI64Const
+	opF64Const = wasmenc.OpF64Const
 
-	opI32Eqz byte = 0x45
-	opI32Eq  byte = 0x46
-	opI32Ne  byte = 0x47
-	opI32LtS byte = 0x48
-	opI32LtU byte = 0x49
-	opI32GtS byte = 0x4a
-	opI32GtU byte = 0x4b
-	opI32LeU byte = 0x4d
-	opI32GeS byte = 0x4e
-	opI32GeU byte = 0x4f
-	opI64Eqz byte = 0x50
-	opI64Eq  byte = 0x51
-	opI64Ne  byte = 0x52
-	opI64LtS byte = 0x53
-	opI64LtU byte = 0x54
-	opI64GtU byte = 0x56
-	opI64LeU byte = 0x58
-	opI64GeS byte = 0x59
-	opI64GeU byte = 0x5a
+	opI32Eqz = wasmenc.OpI32Eqz
+	opI32Eq  = wasmenc.OpI32Eq
+	opI32Ne  = wasmenc.OpI32Ne
+	opI32LtS = wasmenc.OpI32LtS
+	opI32LtU = wasmenc.OpI32LtU
+	opI32GtS = wasmenc.OpI32GtS
+	opI32GtU = wasmenc.OpI32GtU
+	opI32LeU = wasmenc.OpI32LeU
+	opI32GeS = wasmenc.OpI32GeS
+	opI32GeU = wasmenc.OpI32GeU
+	opI64Eqz = wasmenc.OpI64Eqz
+	opI64Eq  = wasmenc.OpI64Eq
+	opI64Ne  = wasmenc.OpI64Ne
+	opI64LtS = wasmenc.OpI64LtS
+	opI64LtU = wasmenc.OpI64LtU
+	opI64GtU = wasmenc.OpI64GtU
+	opI64LeU = wasmenc.OpI64LeU
+	opI64GeS = wasmenc.OpI64GeS
+	opI64GeU = wasmenc.OpI64GeU
 
-	opF64Eq byte = 0x61
-	opF64Ne byte = 0x62
-	opF64Lt byte = 0x63
-	opF64Gt byte = 0x64
-	opF64Le byte = 0x65
-	opF64Ge byte = 0x66
+	opF64Eq = wasmenc.OpF64Eq
+	opF64Ne = wasmenc.OpF64Ne
+	opF64Lt = wasmenc.OpF64Lt
+	opF64Gt = wasmenc.OpF64Gt
+	opF64Le = wasmenc.OpF64Le
+	opF64Ge = wasmenc.OpF64Ge
 
-	opI32Clz  byte = 0x67
-	opI32Add  byte = 0x6a
-	opI32Sub  byte = 0x6b
-	opI32Mul  byte = 0x6c
-	opI32RemU byte = 0x70
-	opI32And  byte = 0x71
-	opI32Or   byte = 0x72
-	opI32Xor  byte = 0x73
-	opI32Shl  byte = 0x74
-	opI32ShrS byte = 0x75
-	opI32ShrU byte = 0x76
+	opI32Clz  = wasmenc.OpI32Clz
+	opI32Add  = wasmenc.OpI32Add
+	opI32Sub  = wasmenc.OpI32Sub
+	opI32Mul  = wasmenc.OpI32Mul
+	opI32RemU = wasmenc.OpI32RemU
+	opI32And  = wasmenc.OpI32And
+	opI32Or   = wasmenc.OpI32Or
+	opI32Xor  = wasmenc.OpI32Xor
+	opI32Shl  = wasmenc.OpI32Shl
+	opI32ShrS = wasmenc.OpI32ShrS
+	opI32ShrU = wasmenc.OpI32ShrU
 
-	opI64Clz  byte = 0x79
-	opI64Add  byte = 0x7c
-	opI64Sub  byte = 0x7d
-	opI64And  byte = 0x83
-	opI64Or   byte = 0x84
-	opI64Shl  byte = 0x86
-	opI64ShrU byte = 0x88
+	opI64Clz  = wasmenc.OpI64Clz
+	opI64Add  = wasmenc.OpI64Add
+	opI64Sub  = wasmenc.OpI64Sub
+	opI64And  = wasmenc.OpI64And
+	opI64Or   = wasmenc.OpI64Or
+	opI64Shl  = wasmenc.OpI64Shl
+	opI64ShrU = wasmenc.OpI64ShrU
 
-	opF64Abs      byte = 0x99
-	opF64Neg      byte = 0x9a
-	opF64Ceil     byte = 0x9b
-	opF64Floor    byte = 0x9c
-	opF64Trunc    byte = 0x9d
-	opF64Nearest  byte = 0x9e
-	opF64Sqrt     byte = 0x9f
-	opF64Add      byte = 0xa0
-	opF64Sub      byte = 0xa1
-	opF64Mul      byte = 0xa2
-	opF64Div      byte = 0xa3
-	opF64Min      byte = 0xa4
-	opF64Max      byte = 0xa5
-	opF64Copysign byte = 0xa6
+	opF64Abs      = wasmenc.OpF64Abs
+	opF64Neg      = wasmenc.OpF64Neg
+	opF64Ceil     = wasmenc.OpF64Ceil
+	opF64Floor    = wasmenc.OpF64Floor
+	opF64Trunc    = wasmenc.OpF64Trunc
+	opF64Nearest  = wasmenc.OpF64Nearest
+	opF64Sqrt     = wasmenc.OpF64Sqrt
+	opF64Add      = wasmenc.OpF64Add
+	opF64Sub      = wasmenc.OpF64Sub
+	opF64Mul      = wasmenc.OpF64Mul
+	opF64Div      = wasmenc.OpF64Div
+	opF64Min      = wasmenc.OpF64Min
+	opF64Max      = wasmenc.OpF64Max
+	opF64Copysign = wasmenc.OpF64Copysign
 
-	opI32WrapI64        byte = 0xa7
-	opI64ExtendI32U     byte = 0xad
-	opF32DemoteF64      byte = 0xb6
-	opF64ConvertI32S    byte = 0xb7
-	opF64ConvertI32U    byte = 0xb8
-	opF64PromoteF32     byte = 0xbb
-	opI64ReinterpretF64 byte = 0xbd
-	opF64ReinterpretI64 byte = 0xbf
+	opI32WrapI64        = wasmenc.OpI32WrapI64
+	opI64ExtendI32U     = wasmenc.OpI64ExtendI32U
+	opF32DemoteF64      = wasmenc.OpF32DemoteF64
+	opF64ConvertI32S    = wasmenc.OpF64ConvertI32S
+	opF64ConvertI32U    = wasmenc.OpF64ConvertI32U
+	opF64PromoteF32     = wasmenc.OpF64PromoteF32
+	opI64ReinterpretF64 = wasmenc.OpI64ReinterpretF64
+	opF64ReinterpretI64 = wasmenc.OpF64ReinterpretI64
 
-	opPrefixFC byte = 0xfc
-	opPrefixFD byte = 0xfd
+	opPrefixFC = wasmenc.OpPrefixFC
+	opPrefixFD = wasmenc.OpPrefixFD
 )
 
 // 0xfc-prefixed sub-opcodes.
 const (
-	fcI32TruncSatF64S uint32 = 2
-	fcI32TruncSatF64U uint32 = 3
-	fcI64TruncSatF64S uint32 = 6
-	fcI64TruncSatF64U uint32 = 7
-	fcMemoryFill      uint32 = 11
+	fcI32TruncSatF64S = wasmenc.FCI32TruncSatF64S
+	fcI32TruncSatF64U = wasmenc.FCI32TruncSatF64U
+	fcI64TruncSatF64S = wasmenc.FCI64TruncSatF64S
+	fcI64TruncSatF64U = wasmenc.FCI64TruncSatF64U
+	fcMemoryFill      = wasmenc.FCMemoryFill
 )
 
 // 0xfd-prefixed WebAssembly SIMD128 sub-opcodes (ULEB128-encoded after 0xfd).
 const (
-	fdV128Load      uint32 = 0
-	fdV128Load16x4S uint32 = 3
-	fdV128Load16x4U uint32 = 4
-	fdV128Store     uint32 = 11
-	fdV128Const     uint32 = 12
+	fdV128Load      = wasmenc.FDV128Load
+	fdV128Load16x4S = wasmenc.FDV128Load16x4S
+	fdV128Load16x4U = wasmenc.FDV128Load16x4U
+	fdV128Store     = wasmenc.FDV128Store
+	fdV128Const     = wasmenc.FDV128Const
 
-	fdI8x16Splat uint32 = 15
-	fdI16x8Splat uint32 = 16
-	fdI32x4Splat uint32 = 17
-	fdF32x4Splat uint32 = 19
-	fdF64x2Splat uint32 = 20
+	fdI8x16Splat = wasmenc.FDI8x16Splat
+	fdI16x8Splat = wasmenc.FDI16x8Splat
+	fdI32x4Splat = wasmenc.FDI32x4Splat
+	fdF32x4Splat = wasmenc.FDF32x4Splat
+	fdF64x2Splat = wasmenc.FDF64x2Splat
 
-	fdI32x4ExtractLane uint32 = 27
-	fdI32x4ReplaceLane uint32 = 28
-	fdF64x2ReplaceLane uint32 = 34
+	fdI32x4ExtractLane = wasmenc.FDI32x4ExtractLane
+	fdI32x4ReplaceLane = wasmenc.FDI32x4ReplaceLane
+	fdF64x2ReplaceLane = wasmenc.FDF64x2ReplaceLane
 
-	fdV128Not uint32 = 77
-	fdV128And uint32 = 78
-	fdV128Or  uint32 = 80
-	fdV128Xor uint32 = 81
+	fdV128Not = wasmenc.FDV128Not
+	fdV128And = wasmenc.FDV128And
+	fdV128Or  = wasmenc.FDV128Or
+	fdV128Xor = wasmenc.FDV128Xor
 
-	fdV128Store64Lane      uint32 = 91
-	fdV128Load32Zero       uint32 = 92
-	fdV128Load64Zero       uint32 = 93
-	fdF32x4DemoteF64x2Zero uint32 = 94
-	fdF64x2PromoteLowF32x4 uint32 = 95
+	fdV128Store64Lane      = wasmenc.FDV128Store64Lane
+	fdV128Load32Zero       = wasmenc.FDV128Load32Zero
+	fdV128Load64Zero       = wasmenc.FDV128Load64Zero
+	fdF32x4DemoteF64x2Zero = wasmenc.FDF32x4DemoteF64x2Zero
+	fdF64x2PromoteLowF32x4 = wasmenc.FDF64x2PromoteLowF32x4
 
-	fdI8x16Neg     uint32 = 97
-	fdF32x4Ceil    uint32 = 103
-	fdF32x4Floor   uint32 = 104
-	fdF32x4Trunc   uint32 = 105
-	fdI8x16Shl     uint32 = 107
-	fdI8x16ShrS    uint32 = 108
-	fdI8x16ShrU    uint32 = 109
-	fdI8x16Add     uint32 = 110
-	fdI8x16AddSatU uint32 = 112
-	fdI8x16Sub     uint32 = 113
-	fdI8x16SubSatU uint32 = 115
+	fdI8x16Neg     = wasmenc.FDI8x16Neg
+	fdF32x4Ceil    = wasmenc.FDF32x4Ceil
+	fdF32x4Floor   = wasmenc.FDF32x4Floor
+	fdF32x4Trunc   = wasmenc.FDF32x4Trunc
+	fdI8x16Shl     = wasmenc.FDI8x16Shl
+	fdI8x16ShrS    = wasmenc.FDI8x16ShrS
+	fdI8x16ShrU    = wasmenc.FDI8x16ShrU
+	fdI8x16Add     = wasmenc.FDI8x16Add
+	fdI8x16AddSatU = wasmenc.FDI8x16AddSatU
+	fdI8x16Sub     = wasmenc.FDI8x16Sub
+	fdI8x16SubSatU = wasmenc.FDI8x16SubSatU
 
-	fdF64x2Ceil  uint32 = 116
-	fdF64x2Floor uint32 = 117
-	fdF64x2Trunc uint32 = 122
+	fdF64x2Ceil  = wasmenc.FDF64x2Ceil
+	fdF64x2Floor = wasmenc.FDF64x2Floor
+	fdF64x2Trunc = wasmenc.FDF64x2Trunc
 
-	fdI16x8Neg             uint32 = 129
-	fdI16x8ExtendLowI8x16S uint32 = 135
-	fdI16x8ExtendLowI8x16U uint32 = 137
-	fdI16x8Shl             uint32 = 139
-	fdI16x8ShrS            uint32 = 140
-	fdI16x8ShrU            uint32 = 141
-	fdI16x8Add             uint32 = 142
-	fdI16x8Sub             uint32 = 145
-	fdI16x8Mul             uint32 = 149
+	fdI16x8Neg             = wasmenc.FDI16x8Neg
+	fdI16x8ExtendLowI8x16S = wasmenc.FDI16x8ExtendLowI8x16S
+	fdI16x8ExtendLowI8x16U = wasmenc.FDI16x8ExtendLowI8x16U
+	fdI16x8Shl             = wasmenc.FDI16x8Shl
+	fdI16x8ShrS            = wasmenc.FDI16x8ShrS
+	fdI16x8ShrU            = wasmenc.FDI16x8ShrU
+	fdI16x8Add             = wasmenc.FDI16x8Add
+	fdI16x8Sub             = wasmenc.FDI16x8Sub
+	fdI16x8Mul             = wasmenc.FDI16x8Mul
 
-	fdI32x4Abs             uint32 = 160
-	fdI32x4Neg             uint32 = 161
-	fdI32x4ExtendLowI16x8S uint32 = 167
-	fdI32x4ExtendLowI16x8U uint32 = 169
-	fdI32x4Shl             uint32 = 171
-	fdI32x4ShrS            uint32 = 172
-	fdI32x4ShrU            uint32 = 173
-	fdI32x4Add             uint32 = 174
-	fdI32x4Sub             uint32 = 177
-	fdI32x4Mul             uint32 = 181
+	fdI32x4Abs             = wasmenc.FDI32x4Abs
+	fdI32x4Neg             = wasmenc.FDI32x4Neg
+	fdI32x4ExtendLowI16x8S = wasmenc.FDI32x4ExtendLowI16x8S
+	fdI32x4ExtendLowI16x8U = wasmenc.FDI32x4ExtendLowI16x8U
+	fdI32x4Shl             = wasmenc.FDI32x4Shl
+	fdI32x4ShrS            = wasmenc.FDI32x4ShrS
+	fdI32x4ShrU            = wasmenc.FDI32x4ShrU
+	fdI32x4Add             = wasmenc.FDI32x4Add
+	fdI32x4Sub             = wasmenc.FDI32x4Sub
+	fdI32x4Mul             = wasmenc.FDI32x4Mul
 
-	fdF32x4Abs  uint32 = 224
-	fdF32x4Neg  uint32 = 225
-	fdF32x4Sqrt uint32 = 227
-	fdF32x4Add  uint32 = 228
-	fdF32x4Sub  uint32 = 229
-	fdF32x4Mul  uint32 = 230
-	fdF32x4Div  uint32 = 231
-	fdF32x4Min  uint32 = 232
-	fdF32x4Max  uint32 = 233
+	fdF32x4Abs  = wasmenc.FDF32x4Abs
+	fdF32x4Neg  = wasmenc.FDF32x4Neg
+	fdF32x4Sqrt = wasmenc.FDF32x4Sqrt
+	fdF32x4Add  = wasmenc.FDF32x4Add
+	fdF32x4Sub  = wasmenc.FDF32x4Sub
+	fdF32x4Mul  = wasmenc.FDF32x4Mul
+	fdF32x4Div  = wasmenc.FDF32x4Div
+	fdF32x4Min  = wasmenc.FDF32x4Min
+	fdF32x4Max  = wasmenc.FDF32x4Max
 
-	fdF64x2Abs  uint32 = 236
-	fdF64x2Neg  uint32 = 237
-	fdF64x2Sqrt uint32 = 239
-	fdF64x2Add  uint32 = 240
-	fdF64x2Sub  uint32 = 241
-	fdF64x2Mul  uint32 = 242
-	fdF64x2Div  uint32 = 243
-	fdF64x2Min  uint32 = 244
-	fdF64x2Max  uint32 = 245
+	fdF64x2Abs  = wasmenc.FDF64x2Abs
+	fdF64x2Neg  = wasmenc.FDF64x2Neg
+	fdF64x2Sqrt = wasmenc.FDF64x2Sqrt
+	fdF64x2Add  = wasmenc.FDF64x2Add
+	fdF64x2Sub  = wasmenc.FDF64x2Sub
+	fdF64x2Mul  = wasmenc.FDF64x2Mul
+	fdF64x2Div  = wasmenc.FDF64x2Div
+	fdF64x2Min  = wasmenc.FDF64x2Min
+	fdF64x2Max  = wasmenc.FDF64x2Max
 
-	fdF64x2ConvertLowI32x4S uint32 = 254
-	fdF64x2ConvertLowI32x4U uint32 = 255
+	fdF64x2ConvertLowI32x4S = wasmenc.FDF64x2ConvertLowI32x4S
+	fdF64x2ConvertLowI32x4U = wasmenc.FDF64x2ConvertLowI32x4U
 )
 
 // Global indices: the module defines exactly these two globals.
@@ -295,7 +297,7 @@ type code struct {
 }
 
 func (c *code) op(o ...byte) { c.b = append(c.b, o...) }
-func (c *code) u32(v uint32) { c.b = appendULEB(c.b, uint64(v)) }
+func (c *code) u32(v uint32) { c.b = wasmenc.AppendULEB(c.b, uint64(v)) }
 
 func (c *code) fc(sub uint32) {
 	c.op(opPrefixFC)
@@ -365,12 +367,12 @@ func (c *code) v128ConstI8(lanes [16]int8) {
 
 func (c *code) i32Const(v int32) {
 	c.op(opI32Const)
-	c.b = appendSLEB(c.b, int64(v))
+	c.b = wasmenc.AppendSLEB(c.b, int64(v))
 }
 
 func (c *code) i64Const(v int64) {
 	c.op(opI64Const)
-	c.b = appendSLEB(c.b, v)
+	c.b = wasmenc.AppendSLEB(c.b, v)
 }
 
 func (c *code) u64Const(v uint64) { c.i64Const(int64(v)) }
@@ -427,7 +429,7 @@ func (c *code) resolve(index func(funcRef) uint32) []byte {
 
 	for _, fx := range c.fixups {
 		out = append(out, c.b[prev:fx.at]...)
-		out = appendULEB(out, uint64(index(fx.ref)))
+		out = wasmenc.AppendULEB(out, uint64(index(fx.ref)))
 		prev = fx.at
 	}
 
@@ -446,29 +448,6 @@ func sigType(t ValType) byte {
 	default:
 		return tF64
 	}
-}
-
-// localRun is one entry of a function's local declarations.
-type localRun struct {
-	count uint32
-	typ   byte
-}
-
-// runs compresses a list of local types into declaration runs.
-func runs(types []byte) []localRun {
-	var out []localRun
-
-	for _, t := range types {
-		if n := len(out); n > 0 && out[n-1].typ == t {
-			out[n-1].count++
-
-			continue
-		}
-
-		out = append(out, localRun{count: 1, typ: t})
-	}
-
-	return out
 }
 
 // moduleFunc is one defined function of the module.
@@ -513,80 +492,78 @@ func (w *moduleWriter) bytes(index func(funcRef) uint32, exportIndex func(FuncEx
 		funcTypes[i] = w.typeIndex(f.sig)
 	}
 
-	out := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-	out = appendSection(out, secType, w.typeSection())
+	out := wasmenc.AppendHeader(nil)
+	out = wasmenc.AppendSection(out, secType, w.typeSection())
 
 	if len(w.imports) > 0 {
-		out = appendSection(out, secImport, w.importSection(importTypes))
+		out = wasmenc.AppendSection(out, secImport, w.importSection(importTypes))
 	}
 
-	out = appendSection(out, secFunction, vector(funcTypes, func(dst []byte, t uint32) []byte {
-		return appendULEB(dst, uint64(t))
-	}))
+	out = wasmenc.AppendSection(out, secFunction, wasmenc.AppendFuncTypeIndices(nil, funcTypes))
 
 	// One memory {min 1, max MaxPages}.
-	mem := appendULEB(nil, 1)
+	mem := wasmenc.AppendULEB(nil, 1)
 	mem = append(mem, 0x01)
-	mem = appendULEB(mem, 1)
-	mem = appendULEB(mem, MaxPages)
-	out = appendSection(out, secMemory, mem)
+	mem = wasmenc.AppendULEB(mem, 1)
+	mem = wasmenc.AppendULEB(mem, MaxPages)
+	out = wasmenc.AppendSection(out, secMemory, mem)
 
 	// $heap (mut i32 = HeapBase) and $bail (mut i32 = 0).
-	glob := appendULEB(nil, 2)
+	glob := wasmenc.AppendULEB(nil, 2)
 	glob = append(glob, tI32, 0x01, opI32Const)
-	glob = appendSLEB(glob, HeapBase)
+	glob = wasmenc.AppendSLEB(glob, HeapBase)
 	glob = append(glob, opEnd, tI32, 0x01, opI32Const)
-	glob = appendSLEB(glob, 0)
+	glob = wasmenc.AppendSLEB(glob, 0)
 	glob = append(glob, opEnd)
-	out = appendSection(out, secGlobal, glob)
+	out = wasmenc.AppendSection(out, secGlobal, glob)
 
-	out = appendSection(out, secExport, w.exportSection(exportIndex, enter))
+	out = wasmenc.AppendSection(out, secExport, w.exportSection(exportIndex, enter))
 
-	return appendSection(out, secCode, w.codeSection(index))
+	return wasmenc.AppendSection(out, secCode, w.codeSection(index))
 }
 
 func (w *moduleWriter) typeSection() []byte { return encodeTypeSection(w.types) }
 
 func encodeTypeSection(types []FuncSig) []byte {
-	return vector(types, func(dst []byte, t FuncSig) []byte {
-		dst = append(dst, 0x60)
-		dst = vector2(dst, t.Params, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
+	return wasmenc.AppendVector(nil, types, func(dst []byte, t FuncSig) []byte {
+		dst = append(dst, wasmenc.TypeFunc)
+		dst = wasmenc.AppendVector(dst, t.Params, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
 
-		return vector2(dst, t.Results, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
+		return wasmenc.AppendVector(dst, t.Results, func(d []byte, v ValType) []byte { return append(d, sigType(v)) })
 	})
 }
 
 func (w *moduleWriter) importSection(types []uint32) []byte {
-	sec := appendULEB(nil, uint64(len(w.imports)))
+	sec := wasmenc.AppendULEB(nil, uint64(len(w.imports)))
 
 	for i, im := range w.imports {
-		sec = appendName(sec, ImportModule)
-		sec = appendName(sec, im.Name)
+		sec = wasmenc.AppendName(sec, ImportModule)
+		sec = wasmenc.AppendName(sec, im.Name)
 		sec = append(sec, externFunc)
-		sec = appendULEB(sec, uint64(types[i]))
+		sec = wasmenc.AppendULEB(sec, uint64(types[i]))
 	}
 
 	return sec
 }
 
 func (w *moduleWriter) exportSection(exportIndex func(FuncExport) uint32, enter uint32) []byte {
-	sec := appendULEB(nil, uint64(4+len(w.exports)))
-	sec = appendName(sec, ExportMemory)
+	sec := wasmenc.AppendULEB(nil, uint64(4+len(w.exports)))
+	sec = wasmenc.AppendName(sec, ExportMemory)
 	sec = append(sec, externMemory, 0)
-	sec = appendName(sec, ExportHeap)
+	sec = wasmenc.AppendName(sec, ExportHeap)
 	sec = append(sec, externGlobal)
-	sec = appendULEB(sec, uint64(globalHeap))
-	sec = appendName(sec, ExportBail)
+	sec = wasmenc.AppendULEB(sec, uint64(globalHeap))
+	sec = wasmenc.AppendName(sec, ExportBail)
 	sec = append(sec, externGlobal)
-	sec = appendULEB(sec, uint64(globalBail))
-	sec = appendName(sec, ExportEnter)
+	sec = wasmenc.AppendULEB(sec, uint64(globalBail))
+	sec = wasmenc.AppendName(sec, ExportEnter)
 	sec = append(sec, externFunc)
-	sec = appendULEB(sec, uint64(enter))
+	sec = wasmenc.AppendULEB(sec, uint64(enter))
 
 	for _, ex := range w.exports {
-		sec = appendName(sec, ex.Name)
+		sec = wasmenc.AppendName(sec, ex.Name)
 		sec = append(sec, externFunc)
-		sec = appendULEB(sec, uint64(exportIndex(ex)))
+		sec = wasmenc.AppendULEB(sec, uint64(exportIndex(ex)))
 	}
 
 	return sec
@@ -597,74 +574,11 @@ func (w *moduleWriter) codeSection(index func(funcRef) uint32) []byte {
 }
 
 func encodeCodeSection(funcs []moduleFunc, index func(funcRef) uint32) []byte {
-	sec := appendULEB(nil, uint64(len(funcs)))
+	sec := wasmenc.AppendULEB(nil, uint64(len(funcs)))
 
 	for _, f := range funcs {
-		decls := runs(f.locals)
-		body := appendULEB(nil, uint64(len(decls)))
-
-		for _, r := range decls {
-			body = appendULEB(body, uint64(r.count))
-			body = append(body, r.typ)
-		}
-
-		body = append(body, f.body.resolve(index)...)
-		body = append(body, opEnd)
-		sec = appendULEB(sec, uint64(len(body)))
-		sec = append(sec, body...)
+		sec = wasmenc.AppendFuncBody(sec, wasmenc.CompressLocals(f.locals), f.body.resolve(index))
 	}
 
 	return sec
-}
-
-func vector[T any](items []T, enc func([]byte, T) []byte) []byte {
-	return vector2(nil, items, enc)
-}
-
-func vector2[T any](dst []byte, items []T, enc func([]byte, T) []byte) []byte {
-	dst = appendULEB(dst, uint64(len(items)))
-	for _, it := range items {
-		dst = enc(dst, it)
-	}
-
-	return dst
-}
-
-func appendName(dst []byte, s string) []byte {
-	dst = appendULEB(dst, uint64(len(s)))
-
-	return append(dst, s...)
-}
-
-func appendSection(dst []byte, id byte, payload []byte) []byte {
-	dst = append(dst, id)
-	dst = appendULEB(dst, uint64(len(payload)))
-
-	return append(dst, payload...)
-}
-
-func appendULEB(dst []byte, v uint64) []byte {
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-
-		if v == 0 {
-			return append(dst, b)
-		}
-
-		dst = append(dst, b|0x80)
-	}
-}
-
-func appendSLEB(dst []byte, v int64) []byte {
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-
-		if (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0) {
-			return append(dst, b)
-		}
-
-		dst = append(dst, b|0x80)
-	}
 }

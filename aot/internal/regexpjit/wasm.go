@@ -1,110 +1,114 @@
 package regexpjit
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
+)
 
 // Core WebAssembly binary constants.
 const (
-	valI32  byte = 0x7f
-	valI64  byte = 0x7e
-	valV128 byte = 0x7b
+	valI32  = wasmenc.TypeI32
+	valI64  = wasmenc.TypeI64
+	valV128 = wasmenc.TypeV128
 
-	blockVoid byte = 0x40
-	blockI32  byte = 0x7f
+	blockVoid = wasmenc.TypeVoid
+	blockI32  = wasmenc.TypeI32
 
-	secType     byte = 1
-	secImport   byte = 2
-	secFunction byte = 3
-	secExport   byte = 7
-	secCode     byte = 10
+	secType     = wasmenc.SecType
+	secImport   = wasmenc.SecImport
+	secFunction = wasmenc.SecFunction
+	secExport   = wasmenc.SecExport
+	secCode     = wasmenc.SecCode
 
-	impFunc byte = 0x00
-	impMem  byte = 0x02
+	impFunc = wasmenc.ExternFunc
+	impMem  = wasmenc.ExternMemory
 
-	expFunc byte = 0x00
+	expFunc = wasmenc.ExternFunc
 )
 
 // Core Wasm opcodes used by the RegExp JIT compiler.
 const (
-	wUnreachable byte = 0x00
-	wBlock       byte = 0x02
-	wLoop        byte = 0x03
-	wIf          byte = 0x04
-	wElse        byte = 0x05
-	wEnd         byte = 0x0b
-	wBr          byte = 0x0c
-	wBrIf        byte = 0x0d
-	wBrTable     byte = 0x0e
-	wReturn      byte = 0x0f
-	wCall        byte = 0x10
-	wDrop        byte = 0x1a
-	wSelect      byte = 0x1b
+	wUnreachable = wasmenc.OpUnreachable
+	wBlock       = wasmenc.OpBlock
+	wLoop        = wasmenc.OpLoop
+	wIf          = wasmenc.OpIf
+	wElse        = wasmenc.OpElse
+	wEnd         = wasmenc.OpEnd
+	wBr          = wasmenc.OpBr
+	wBrIf        = wasmenc.OpBrIf
+	wBrTable     = wasmenc.OpBrTable
+	wReturn      = wasmenc.OpReturn
+	wCall        = wasmenc.OpCall
+	wDrop        = wasmenc.OpDrop
+	wSelect      = wasmenc.OpSelect
 
-	wLocalGet byte = 0x20
-	wLocalSet byte = 0x21
-	wLocalTee byte = 0x22
+	wLocalGet = wasmenc.OpLocalGet
+	wLocalSet = wasmenc.OpLocalSet
+	wLocalTee = wasmenc.OpLocalTee
 
-	wI32Load    byte = 0x28
-	wI32Load8U  byte = 0x2d
-	wI32Load16U byte = 0x2f
-	wI32Store   byte = 0x36
-	wI64Store   byte = 0x37
+	wI32Load    = wasmenc.OpI32Load
+	wI32Load8U  = wasmenc.OpI32Load8U
+	wI32Load16U = wasmenc.OpI32Load16U
+	wI32Store   = wasmenc.OpI32Store
+	wI64Store   = wasmenc.OpI64Store
 
-	wI32Const byte = 0x41
-	wI64Const byte = 0x42
+	wI32Const = wasmenc.OpI32Const
+	wI64Const = wasmenc.OpI64Const
 
-	wI32Eqz byte = 0x45
-	wI32Eq  byte = 0x46
-	wI32Ne  byte = 0x47
-	wI32LtS byte = 0x48
-	wI32LtU byte = 0x49
-	wI32GtS byte = 0x4a
-	wI32GtU byte = 0x4b
-	wI32LeS byte = 0x4c
-	wI32LeU byte = 0x4d
-	wI32GeS byte = 0x4e
-	wI32GeU byte = 0x4f
+	wI32Eqz = wasmenc.OpI32Eqz
+	wI32Eq  = wasmenc.OpI32Eq
+	wI32Ne  = wasmenc.OpI32Ne
+	wI32LtS = wasmenc.OpI32LtS
+	wI32LtU = wasmenc.OpI32LtU
+	wI32GtS = wasmenc.OpI32GtS
+	wI32GtU = wasmenc.OpI32GtU
+	wI32LeS = wasmenc.OpI32LeS
+	wI32LeU = wasmenc.OpI32LeU
+	wI32GeS = wasmenc.OpI32GeS
+	wI32GeU = wasmenc.OpI32GeU
 
-	wI32Ctz  byte = 0x68
-	wI32Add  byte = 0x6a
-	wI32Sub  byte = 0x6b
-	wI32Mul  byte = 0x6c
-	wI32And  byte = 0x71
-	wI32Or   byte = 0x72
-	wI32Xor  byte = 0x73
-	wI32Shl  byte = 0x74
-	wI32ShrU byte = 0x76
+	wI32Ctz  = wasmenc.OpI32Ctz
+	wI32Add  = wasmenc.OpI32Add
+	wI32Sub  = wasmenc.OpI32Sub
+	wI32Mul  = wasmenc.OpI32Mul
+	wI32And  = wasmenc.OpI32And
+	wI32Or   = wasmenc.OpI32Or
+	wI32Xor  = wasmenc.OpI32Xor
+	wI32Shl  = wasmenc.OpI32Shl
+	wI32ShrU = wasmenc.OpI32ShrU
 
-	wI64And  byte = 0x83
-	wI64ShrU byte = 0x88
+	wI64And  = wasmenc.OpI64And
+	wI64ShrU = wasmenc.OpI64ShrU
 
-	wI32WrapI64    byte = 0xa7
-	wI64ExtendI32U byte = 0xad
+	wI32WrapI64    = wasmenc.OpI32WrapI64
+	wI64ExtendI32U = wasmenc.OpI64ExtendI32U
 
-	wSIMDPrefix byte = 0xfd
+	wSIMDPrefix = wasmenc.OpPrefixFD
 )
 
 // SIMD128 sub-opcodes (ULEB128 after 0xfd prefix).
 const (
-	simdV128Load     uint32 = 0x00
-	simdV128Const    uint32 = 0x0c
-	simdI8x16Swizzle uint32 = 0x0e
-	simdI8x16Splat   uint32 = 0x0f
-	simdI16x8Splat   uint32 = 0x10
-	simdI8x16Eq      uint32 = 0x23
-	simdI8x16Ne      uint32 = 0x24
-	simdI8x16LeU     uint32 = 0x2a
-	simdI8x16GeU     uint32 = 0x2c
-	simdI16x8Eq      uint32 = 0x2d
-	simdI16x8Ne      uint32 = 0x2e
-	simdI16x8LeU     uint32 = 0x34
-	simdV128Not      uint32 = 0x4d
-	simdV128And      uint32 = 0x4e
-	simdV128Or       uint32 = 0x50
-	simdI8x16Bitmask uint32 = 0x64
-	simdI8x16ShrU    uint32 = 0x6d
-	simdI8x16Sub     uint32 = 0x71
-	simdI16x8Bitmask uint32 = 0x84
-	simdI16x8Sub     uint32 = 0x91
+	simdV128Load     = wasmenc.FDV128Load
+	simdV128Const    = wasmenc.FDV128Const
+	simdI8x16Swizzle = wasmenc.FDI8x16Swizzle
+	simdI8x16Splat   = wasmenc.FDI8x16Splat
+	simdI16x8Splat   = wasmenc.FDI16x8Splat
+	simdI8x16Eq      = wasmenc.FDI8x16Eq
+	simdI8x16Ne      = wasmenc.FDI8x16Ne
+	simdI8x16LeU     = wasmenc.FDI8x16LeU
+	simdI8x16GeU     = wasmenc.FDI8x16GeU
+	simdI16x8Eq      = wasmenc.FDI16x8Eq
+	simdI16x8Ne      = wasmenc.FDI16x8Ne
+	simdI16x8LeU     = wasmenc.FDI16x8LeU
+	simdV128Not      = wasmenc.FDV128Not
+	simdV128And      = wasmenc.FDV128And
+	simdV128Or       = wasmenc.FDV128Or
+	simdI8x16Bitmask = wasmenc.FDI8x16Bitmask
+	simdI8x16ShrU    = wasmenc.FDI8x16ShrU
+	simdI8x16Sub     = wasmenc.FDI8x16Sub
+	simdI16x8Bitmask = wasmenc.FDI16x8Bitmask
+	simdI16x8Sub     = wasmenc.FDI16x8Sub
 )
 
 type funcType struct {
@@ -172,163 +176,92 @@ func (m *wasmModule) addExport(name string, funcIdx uint32) {
 
 func (m *wasmModule) encode() []byte {
 	out := make([]byte, 0, 1024)
-	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+	out = wasmenc.AppendHeader(out)
 
 	// Type section.
 	if len(m.types) > 0 {
-		var sec []byte
-
-		sec = appendULEB(sec, uint32(len(m.types)))
+		sec := wasmenc.AppendULEB(nil, uint64(len(m.types)))
 		for _, t := range m.types {
-			sec = append(sec, 0x60)
-			sec = appendULEB(sec, uint32(len(t.params)))
-			sec = append(sec, t.params...)
-			sec = appendULEB(sec, uint32(len(t.results)))
-			sec = append(sec, t.results...)
+			sec = wasmenc.AppendFuncType(sec, t.params, t.results)
 		}
 
-		out = appendSection(out, secType, sec)
+		out = wasmenc.AppendSection(out, secType, sec)
 	}
 
 	// Import section (memory + functions).
 	{
-		var sec []byte
-
-		totalImps := uint32(len(m.imports))
+		totalImps := uint64(len(m.imports))
 		if m.memMod != "" {
 			totalImps++
 		}
 
-		sec = appendULEB(sec, totalImps)
+		sec := wasmenc.AppendULEB(nil, totalImps)
 		if m.memMod != "" {
-			sec = appendString(sec, m.memMod)
-			sec = appendString(sec, m.memName)
+			sec = wasmenc.AppendName(sec, m.memMod)
+			sec = wasmenc.AppendName(sec, m.memName)
 			sec = append(sec, impMem, 0x00, 0x00) // limits: min=0, no max
 		}
 
 		for _, imp := range m.imports {
-			sec = appendString(sec, imp.mod)
-			sec = appendString(sec, imp.name)
+			sec = wasmenc.AppendName(sec, imp.mod)
+			sec = wasmenc.AppendName(sec, imp.name)
 			sec = append(sec, impFunc)
-			sec = appendULEB(sec, imp.typeIdx)
+			sec = wasmenc.AppendULEB(sec, uint64(imp.typeIdx))
 		}
 
-		out = appendSection(out, secImport, sec)
+		out = wasmenc.AppendSection(out, secImport, sec)
 	}
 
 	// Function section.
 	if len(m.funcs) > 0 {
-		var sec []byte
-
-		sec = appendULEB(sec, uint32(len(m.funcs)))
+		sec := wasmenc.AppendULEB(nil, uint64(len(m.funcs)))
 		for _, fn := range m.funcs {
-			sec = appendULEB(sec, fn.typeIdx)
+			sec = wasmenc.AppendULEB(sec, uint64(fn.typeIdx))
 		}
 
-		out = appendSection(out, secFunction, sec)
+		out = wasmenc.AppendSection(out, secFunction, sec)
 	}
 
 	// Export section.
 	if len(m.exports) > 0 {
-		var sec []byte
-
-		sec = appendULEB(sec, uint32(len(m.exports)))
+		sec := wasmenc.AppendULEB(nil, uint64(len(m.exports)))
 		for _, exp := range m.exports {
-			sec = appendString(sec, exp.name)
+			sec = wasmenc.AppendName(sec, exp.name)
 			sec = append(sec, expFunc)
-			sec = appendULEB(sec, exp.funcIdx)
+			sec = wasmenc.AppendULEB(sec, uint64(exp.funcIdx))
 		}
 
-		out = appendSection(out, secExport, sec)
+		out = wasmenc.AppendSection(out, secExport, sec)
 	}
 
 	// Code section.
 	if len(m.funcs) > 0 {
-		var sec []byte
-
-		sec = appendULEB(sec, uint32(len(m.funcs)))
+		sec := wasmenc.AppendULEB(nil, uint64(len(m.funcs)))
 		for _, fn := range m.funcs {
-			var fb []byte
-
-			fb = appendULEB(fb, uint32(len(fn.locals)))
-			for _, ld := range fn.locals {
-				fb = appendULEB(fb, ld.count)
-				fb = append(fb, ld.typ)
+			runs := make([]wasmenc.LocalRun, len(fn.locals))
+			for i, ld := range fn.locals {
+				runs[i] = wasmenc.LocalRun{Count: ld.count, Type: ld.typ}
 			}
 
-			fb = append(fb, fn.body...)
-			fb = append(fb, wEnd)
-			sec = appendULEB(sec, uint32(len(fb)))
-			sec = append(sec, fb...)
+			sec = wasmenc.AppendFuncBody(sec, runs, fn.body)
 		}
 
-		out = appendSection(out, secCode, sec)
+		out = wasmenc.AppendSection(out, secCode, sec)
 	}
 
 	return out
 }
 
-func appendSection(dst []byte, id byte, payload []byte) []byte {
-	dst = append(dst, id)
-	dst = appendULEB(dst, uint32(len(payload)))
-
-	return append(dst, payload...)
-}
-
-func appendString(dst []byte, s string) []byte {
-	dst = appendULEB(dst, uint32(len(s)))
-
-	return append(dst, s...)
-}
-
 func appendULEB(dst []byte, v uint32) []byte {
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-
-		if v != 0 {
-			b |= 0x80
-		}
-
-		dst = append(dst, b)
-		if v == 0 {
-			return dst
-		}
-	}
+	return wasmenc.AppendULEB(dst, uint64(v))
 }
 
 func appendSLEB32(dst []byte, v int32) []byte {
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-		done := (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0)
-
-		if !done {
-			b |= 0x80
-		}
-
-		dst = append(dst, b)
-		if done {
-			return dst
-		}
-	}
+	return wasmenc.AppendSLEB(dst, int64(v))
 }
 
 func appendSLEB64(dst []byte, v int64) []byte {
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-		done := (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0)
-
-		if !done {
-			b |= 0x80
-		}
-
-		dst = append(dst, b)
-		if done {
-			return dst
-		}
-	}
+	return wasmenc.AppendSLEB(dst, v)
 }
 
 // wasmBuf builds a WebAssembly function body while tracking structured block
