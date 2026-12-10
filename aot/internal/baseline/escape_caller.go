@@ -694,37 +694,23 @@ func tryEliminateProducer(
 	return tryStackChainVirtualObj(cfg, b, prodCallIdx, prodSlot, prodPrep, byCall, skipLookup, nextID)
 }
 
+// canDirectCtorArgMaterialize reports whether a virtual object can be
+// materialized exactly as `new Ctor(field_0, ..., field_n-1)`: every field i
+// must be stored verbatim from formal argument i (`this.f_i = a_i`).
+//
+// Fields with a falsy default (CtorFieldArgOrConst: `a ? a : c`, `a || c`,
+// `if (!a) a = c`) are deliberately excluded: an inlined consumer may have
+// overwritten such a field with a falsy value other than c (NaN, -0, 0 when
+// c != 0, false, null, undefined, "", 0n), which re-running the constructor
+// would silently replace with c. Those objects are materialized by
+// emitMaterializeVirtualObjPatch instead.
 func canDirectCtorArgMaterialize(prod *virtualProducer) bool {
 	if prod == nil || prod.template == nil {
 		return false
 	}
 
-	tmpl := prod.template
-
-	if prod.kind == vprodCtorWithPuts {
-		// For `var r = new Ctor(...); r.f_i = ...;`, materialization via
-		// `new Ctor(fields...)` is exact only when each field i maps to arg i
-		// without falsy coercion.
-		for i, f := range tmpl.Fields {
-			if f.SrcKind != CtorFieldArg || f.ArgIdx != i {
-				return false
-			}
-		}
-
-		return true
-	}
-
-	for i, f := range tmpl.Fields {
-		switch f.SrcKind {
-		case CtorFieldArg:
-			if f.ArgIdx != i {
-				return false
-			}
-		case CtorFieldArgOrConst:
-			if f.ArgIdx != i {
-				return false
-			}
-		default:
+	for i, f := range prod.template.Fields {
+		if f.SrcKind != CtorFieldArg || f.ArgIdx != i {
 			return false
 		}
 	}
@@ -732,8 +718,13 @@ func canDirectCtorArgMaterialize(prod *virtualProducer) bool {
 	return true
 }
 
+// canPatchShapeMaterialize reports whether a virtual object can be
+// materialized by a zero-argument constructor call followed by storing every
+// current virtual field value into its own property (in place when the
+// instance has the expected resultShapeID, else via qjs_rt_put_field_ic by
+// live atom).
 func canPatchShapeMaterialize(prod *virtualProducer) bool {
-	if prod == nil || prod.kind != vprodCtorWithPuts || prod.resultShapeID == 0 || prod.template == nil {
+	if prod == nil || prod.template == nil {
 		return false
 	}
 

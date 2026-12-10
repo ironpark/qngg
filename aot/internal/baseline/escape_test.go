@@ -1581,3 +1581,53 @@ func TestDeadCtorElisionDeclined(t *testing.T) {
 		})
 	}
 }
+
+// TestVirtualMaterializeStrategy checks that only verbatim `this.f_i = a_i`
+// templates are materialized by re-running the constructor with the virtual
+// field values as arguments; falsy-default fields (`a ? a : c`) must use the
+// zero-arg constructor + direct field store path so NaN / -0 / false / ...
+// written by an inlined consumer survive materialization.
+func TestVirtualMaterializeStrategy(t *testing.T) {
+	t.Parallel()
+
+	argField := func(i int) CtorFieldSpec {
+		return CtorFieldSpec{Atom: testAtomX, SrcKind: CtorFieldArg, ArgIdx: i}
+	}
+	orConstField := func(i int) CtorFieldSpec {
+		return CtorFieldSpec{Atom: testAtomX, SrcKind: CtorFieldArgOrConst, ArgIdx: i}
+	}
+
+	tests := []struct {
+		name       string
+		kind       virtualProducerKind
+		fields     []CtorFieldSpec
+		liveAtoms  []uint32
+		wantDirect bool
+		wantPatch  bool
+	}{
+		{"direct ctor verbatim args", vprodDirectCtor, []CtorFieldSpec{argField(0), argField(1)}, nil, true, false},
+		{"direct ctor falsy default with live atoms", vprodDirectCtor,
+			[]CtorFieldSpec{orConstField(0), orConstField(1)}, []uint32{101, 102}, false, true},
+		{"direct ctor falsy default without live atoms", vprodDirectCtor,
+			[]CtorFieldSpec{argField(0), orConstField(1)}, nil, false, false},
+		{"direct ctor falsy default with zero live atom", vprodDirectCtor,
+			[]CtorFieldSpec{orConstField(0), orConstField(1)}, []uint32{101, 0}, false, false},
+		{"ctor with puts falsy default", vprodCtorWithPuts,
+			[]CtorFieldSpec{orConstField(0)}, []uint32{101}, false, true},
+		{"permuted args", vprodDirectCtor, []CtorFieldSpec{argField(1), argField(0)}, nil, false, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			prod := &virtualProducer{
+				kind:     tc.kind,
+				template: &CtorTemplate{Fields: tc.fields, LiveAtoms: tc.liveAtoms},
+			}
+			assert.Equal(t, tc.wantDirect, canDirectCtorArgMaterialize(prod))
+			assert.Equal(t, tc.wantPatch, !tc.wantDirect && canPatchShapeMaterialize(prod))
+			assert.Equal(t, tc.wantDirect || tc.wantPatch, canMaterializeViaCtorArgs(prod))
+		})
+	}
+}
