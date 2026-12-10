@@ -1,0 +1,8 @@
+# fixture: <index>:<name>
+# comment lines start with '#'
+
+0:_start
+1:JS_CallInternal.llvm.123
+2:qjs_rt_get_field
+3:dlmalloc
+4:JS_GetPropertyInternal.llvm.9

@@ -320,7 +320,7 @@ func (h aotHost) Engine() *wasmtime.Engine { return h.rt.engine }
 func (h aotHost) Store() wasmtime.Storelike { return h.rt.storelike() }
 
 // Interruptible reports whether the runtime uses Wasmtime epoch interruption.
-func (h aotHost) Interruptible() bool { return h.rt.config.strictInterruption() }
+func (h aotHost) Interruptible() bool { return h.rt.config.epochInterruption() }
 
 // Cache returns the runtime's configured Cache (if any) for automatic
 // inheritance by package aot.
@@ -454,7 +454,18 @@ func (h aotHost) CompileModule(wasm []byte) (*wasmtime.Module, error) {
 		return nil, fmt.Errorf("qngg: compile AOT module: %w", err)
 	}
 
+	r.profiles.compiled(mod, wasm)
+
 	return mod, nil
+}
+
+// ProfilingEnabled reports whether the runtime records its modules for
+// profiles and perf maps (WithProfiling, WithPerfMap).
+func (h aotHost) ProfilingEnabled() bool { return h.rt.profiles != nil }
+
+// DescribeModule records what mod holds for profiles.
+func (h aotHost) DescribeModule(mod *wasmtime.Module, info aotbridge.ModuleInfo) {
+	h.rt.profiles.describe(mod, info)
 }
 
 // Instantiate links mod against qjs.wasm ("qjs") in the runtime's Store.
@@ -472,6 +483,8 @@ func (h aotHost) Instantiate(mod *wasmtime.Module) (*wasmtime.Instance, error) {
 	if err != nil {
 		return nil, fmt.Errorf("qngg: instantiate AOT module: %w", err)
 	}
+
+	h.rt.profiles.add(mod, "aot")
 
 	return inst, nil
 }
@@ -1037,6 +1050,8 @@ func (l aotLoader) EnsureModule(moduleName string, mod *wasmtime.Module) error {
 		return fmt.Errorf("qngg: define companion module %q: %w", moduleName, err)
 	}
 
+	r.profiles.add(mod, moduleName)
+
 	if r.aot.definedMods == nil {
 		r.aot.definedMods = map[string]bool{}
 	}
@@ -1055,7 +1070,7 @@ func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
 // EngineProfile returns a deterministic string describing the runtime's
 // Wasmtime engine settings for baseline native-code cache keying.
 func (l aotLoader) EngineProfile() string {
-	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.strictInterruption()) +
+	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.epochInterruption()) +
 		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call"
 }
 

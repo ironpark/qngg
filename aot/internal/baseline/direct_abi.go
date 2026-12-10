@@ -216,14 +216,21 @@ func fastABILeafFrameSize(abi *ABI) uint32 {
 }
 
 func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
+	helper := func() wasmFunc {
+		wf := buildLazyFrameEnterHelper(fc.mod, fc.abi)
+		wf.debug = "$lazy_frame_enter"
+
+		return wf
+	}
+
 	cache := fc.lazyFrameHelper
 	if cache == nil {
 		// Defensive fallback if no shared cache was attached.
-		return fc.mod.addExtraHelper(buildLazyFrameEnterHelper(fc.mod, fc.abi))
+		return fc.mod.addExtraHelper(helper())
 	}
 
 	if !cache.created {
-		cache.extraIdx = fc.mod.addExtraHelper(buildLazyFrameEnterHelper(fc.mod, fc.abi))
+		cache.extraIdx = fc.mod.addExtraHelper(helper())
 		cache.created = true
 	}
 

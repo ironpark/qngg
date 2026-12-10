@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/ironpark/exits v0.2.0
-	github.com/ironpark/wasmtime-pure-go v0.51.2
+	github.com/ironpark/wasmtime-pure-go v0.51.3
 	github.com/stretchr/testify v1.12.1
 )
 

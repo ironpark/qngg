@@ -1,0 +1,13 @@
+{
+  "meta": {"interval": 1.0, "product": "qngg"},
+  "libs": [],
+  "threads": [{
+    "name": "qngg",
+    "stringArray": ["qjs", "aot#1", "<wasm function 1>", "<wasm function 0>", "<wasm function 2>", "<wasm function 3>", "<wasm function 7>", "<wasm function 4>"],
+    "resourceTable": {"length": 2, "lib": [0, 1], "name": [0, 1], "host": [null, null], "type": [1, 1]},
+    "funcTable": {"length": 6, "name": [2, 3, 4, 5, 6, 7], "resource": [0, 1, 0, 0, 0, 1], "isJS": [false, false, false, false, false, false], "relevantForJS": [false, false, false, false, false, false]},
+    "frameTable": {"length": 6, "func": [0, 1, 2, 3, 4, 5]},
+    "stackTable": {"length": 6, "prefix": [null, 0, 1, 2, 1, 0], "frame": [0, 1, 2, 3, 4, 5]},
+    "samples": {"length": 8, "stack": [1, 1, 2, 3, 3, 4, 5, null]}
+  }]
+}

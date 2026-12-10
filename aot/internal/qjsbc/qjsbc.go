@@ -132,6 +132,13 @@ type Func struct {
 
 	// Insts is the normalized instruction stream (see Inst).
 	Insts []Inst
+
+	// FileName, Line and Col locate the function's source (Line and Col
+	// count from 1) when the bytecode carries debug information; otherwise
+	// they are AtomNull and 0.
+	FileName AtomID
+	Line     int
+	Col      int
 }
 
 // VarKind is QuickJS's JSVarKindEnum.

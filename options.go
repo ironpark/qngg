@@ -63,6 +63,8 @@ type runtimeConfig struct {
 	cacheDir          string
 	disableBuildCache bool
 	leakCheck         bool
+	profiling         bool
+	perfMap           bool
 	snapshot          *Snapshot
 	maxAOTTableSlots  int
 	fieldNameMapper   FieldNameMapper
@@ -91,6 +93,30 @@ func (c *runtimeConfig) disableInterruption() bool {
 
 func (c *runtimeConfig) strictInterruption() bool {
 	return c.interruption == InterruptStrict
+}
+
+// epochInterruption reports whether the runtime runs on the engine with
+// Wasmtime epoch interruption, which strict interruption and profiling need.
+func (c *runtimeConfig) epochInterruption() bool {
+	return c.strictInterruption() || c.profiling
+}
+
+// recordsModules reports whether the runtime records the modules instantiated
+// in its store, which profiles and perf maps are resolved with.
+func (c *runtimeConfig) recordsModules() bool { return c.profiling || c.perfMap }
+
+// engineKind returns the kind of shared engine the runtime runs on.
+func (c *runtimeConfig) engineKind() engineKind {
+	var k engineKind
+	if c.epochInterruption() {
+		k |= engineEpoch
+	}
+
+	if c.perfMap {
+		k |= enginePerfMap
+	}
+
+	return k
 }
 
 // stackSizeArg returns maxStackSize as the size_t argument of New_QJS and
@@ -224,6 +250,32 @@ func WithDisableBuildCache() Option {
 // *LeakError. Setting the QNGG_LEAKCHECK environment variable also enables it.
 func WithLeakCheck() Option {
 	return func(c *runtimeConfig) { c.leakCheck = true }
+}
+
+// WithProfiling lets Runtime.StartProfile take sampling profiles of the
+// runtime's WebAssembly. It runs the runtime on the engine with Wasmtime epoch
+// interruption (as WithInterruption(InterruptStrict) does), which makes
+// compiled code somewhat slower, and records every module instantiated in the
+// runtime's store. It does not change how context cancellation interrupts
+// JavaScript.
+func WithProfiling() Option {
+	return func(c *runtimeConfig) { c.profiling = true }
+}
+
+// WithPerfMap runs the runtime on an engine that appends the address, size and
+// name of every function it compiles (QuickJS, AOT code and its companion
+// modules) to /tmp/perf-<pid>.map, the file native sampling profilers such as
+// Linux perf and samply read to name JIT code (Unix only). Compiled code is
+// unchanged, and runtimes without the option are unaffected: they run on
+// engines of their own, which keep their code out of the file.
+//
+// QuickJS and AOT modules have no name section, so Wasmtime names their
+// functions "wasm[0]::function[N]", N counting imported functions. To name
+// them, Runtime.ProfileModules lists the modules of the runtime's store with
+// the names of their functions to resolve the perf map with. qngg never
+// removes the file.
+func WithPerfMap() Option {
+	return func(c *runtimeConfig) { c.perfMap = true }
 }
 
 // WithSnapshot restores the new runtime from a previously captured Snapshot

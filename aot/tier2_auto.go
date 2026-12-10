@@ -533,10 +533,19 @@ func instantiateAndInstallTier2(
 			return nil, 0, nil, err
 		}
 
+		describeLibm(host, lm)
+
 		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
 			return nil, 0, nil, &InternalError{Stage: instantiateStage, Cause: err}
 		}
 	}
+
+	describeModule(host, t2.mod, aotbridge.ModuleInfo{
+		Kind: profileKindTier2,
+		Labels: exportLabels(len(t2.meta.Funcs), func(i int) (string, string) {
+			return t2.meta.Funcs[i].ExportName, t2.meta.Funcs[i].Name
+		}),
+	})
 
 	inst, err := host.Instantiate(t2.mod)
 	if err != nil {

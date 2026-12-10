@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -269,10 +270,12 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	}
 
 	return &specBatchResult{
-		owner:    owner,
-		mod:      mod,
-		items:    results,
-		declined: declined,
+		owner:     owner,
+		mod:       mod,
+		funcNames: batchOut.FuncNames,
+		itemSlots: batchItemSlots(items),
+		items:     results,
+		declined:  declined,
 	}
 }
 
@@ -523,6 +526,17 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 
 		return
 	}
+
+	exports := make(map[string]*specEntry, len(toInstall))
+	for _, it := range toInstall {
+		exports[it.exportName] = it.entry
+	}
+
+	describeModule(m.host, res.mod, aotbridge.ModuleInfo{
+		Kind:      profileKindSpec,
+		FuncNames: res.funcNames,
+		Labels:    m.specBatchLabels(res.funcNames, exports, res.itemSlots),
+	})
 
 	inst, err := m.host.Instantiate(res.mod)
 	if err != nil {

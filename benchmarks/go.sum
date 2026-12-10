@@ -14,8 +14,8 @@ github.com/google/pprof v0.0.0-20230207041349-798e818bf904 h1:4/hN5RUoecvl+RmJRE
 github.com/google/pprof v0.0.0-20230207041349-798e818bf904/go.mod h1:uglQLonpP8qtYCYyzA+8c/9qtqgA3qsXGYqCPKARAFg=
 github.com/ironpark/exits v0.2.0 h1:YxBnBKQdSbO6g+PfQehhNqiDyLi8OzXpo5h8ecuNrSk=
 github.com/ironpark/exits v0.2.0/go.mod h1:IMRqkeLEyvEwfihfeg3hZ/rNpTIscH1hp1nY1UxXPTA=
-github.com/ironpark/wasmtime-pure-go v0.51.2 h1:jYcEYa+5XSCr9O9xRtcGQOqMnNhxhx+YRimUYghB8Io=
-github.com/ironpark/wasmtime-pure-go v0.51.2/go.mod h1:e7i2S33rAfysIZhFyN6ZdtdV7hPYz7p/uHG90GK8j1c=
+github.com/ironpark/wasmtime-pure-go v0.51.3 h1:QkUhrrZ+BWf6gmr0ajFlisKzSa8UExjpNGgkX8/ME+k=
+github.com/ironpark/wasmtime-pure-go v0.51.3/go.mod h1:e7i2S33rAfysIZhFyN6ZdtdV7hPYz7p/uHG90GK8j1c=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/klauspost/cpuid/v2 v2.2.10 h1:tBs3QSyvjDyFTq3uoc/9xFpCuOsJQFNPiAhYdw2skhE=

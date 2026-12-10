@@ -303,10 +303,12 @@ type specBatchItemResult struct {
 }
 
 type specBatchResult struct {
-	owner    specOwner
-	mod      *wasmtime.Module
-	items    []specBatchItemResult
-	declined []*specEntry
+	owner     specOwner
+	mod       *wasmtime.Module
+	funcNames []string // names of mod's functions, for profiles
+	itemSlots []uint32 // Tier 1 slots of the batch items, for profiles
+	items     []specBatchItemResult
+	declined  []*specEntry
 }
 
 // specManager coordinates Tier 1 -> Tier 1.5 speculative recompilation for one
@@ -742,6 +744,13 @@ func (m *specManager) compileSync(
 	if err != nil {
 		return 0, nil
 	}
+
+	describeModule(m.host, mod, aotbridge.ModuleInfo{
+		Kind:      profileKindSpec,
+		FuncNames: batchOut.FuncNames,
+		Labels: m.specBatchLabels(batchOut.FuncNames, map[string]*specEntry{item.ExportName: entry},
+			batchItemSlots(syncItems)),
+	})
 
 	inst, err := m.host.Instantiate(mod)
 	if err != nil {

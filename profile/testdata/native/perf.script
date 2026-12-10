@@ -1,0 +1,26 @@
+fixture 1234/1234 [001] 100.000001:     250000 cpu-clock:u: 
+	           20035 [unknown] (/tmp/perf-1234.map)
+	           20005 wasm[0]::function[1]+0x5 (/tmp/perf-1234.map)
+	            1005 wasm[0]::function[2]+0x5 (/tmp/perf-1234.map)
+	            9000 runtime.main+0x10 (/tmp/fixture)
+
+fixture 1234/1234 [001] 100.000251:     250000 cpu-clock:u: 
+	            1100 wasmtime_builtin_memory_copy+0x0 (/tmp/perf-1234.map)
+	            1045 wasm[0]::function[3]+0x5 (/tmp/perf-1234.map)
+	           30005 wasm[0]::function[1]+0x5 (/tmp/perf-1234.map)
+	           20005 wasm[0]::function[1]+0x5 (/tmp/perf-1234.map)
+	            1005 wasm[0]::function[2]+0x5 (/tmp/perf-1234.map)
+	            9000 runtime.main+0x10 (/tmp/fixture)
+
+fixture 1240/1240 [003] 100.000300:     250000 cpu-clock:u: 
+	            8100 cranelift_codegen::machinst::compile::compile+0x4 (/usr/lib/libwasmtime.so)
+	            8000 start_thread+0x8 (/usr/lib/libc.so.6)
+
+fixture 1241/1241 [002] 100.000400:     250000 cpu-clock:u: 
+	            9200 runtime.scanobject+0x4 (/tmp/fixture)
+	            9100 runtime.gcBgMarkWorker+0xa (/tmp/fixture)
+
+fixture 1234/1234 [001] 100.000500:     250000 cpu-clock:u: 
+	    ffffffff8100 [unknown] ([kernel.kallsyms])
+	            1005 wasm[0]::function[2]+0x5 (/tmp/perf-1234.map)
+	            9000 runtime.main+0x10 (/tmp/fixture)

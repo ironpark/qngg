@@ -154,7 +154,7 @@ type Host interface {
 	// or the runtime's *wasmtime.Store otherwise).
 	Store() wasmtime.Storelike
 	// Interruptible reports whether the runtime's Engine has epoch
-	// interruption enabled (Config.StrictInterruption).
+	// interruption enabled (strict interruption or profiling).
 	Interruptible() bool
 
 	// ABIOffsets queries (and caches) QJS_GetABIOffsets from qjs.wasm.
@@ -183,6 +183,39 @@ type Host interface {
 // automatically when no explicit aot Cache or CacheDir is set.
 type CacheProvider interface {
 	Cache() any
+}
+
+// ModuleInfo describes a module instantiated in a Host's Store for sampling
+// profilers.
+type ModuleInfo struct {
+	// Kind names what the module holds: "aot" (Tier 1 baseline code), "spec"
+	// (Tier 1.5 speculative code), "tier2", "shared" or "regexp". Profiles
+	// name the module Kind#N.
+	Kind string
+	// FuncNames names the functions the module defines, by defined function
+	// index (imports excluded), as the compiler reported them. Without it,
+	// functions are named after their exports, read from the module's bytes:
+	// Wasm, or those given to Host.CompileModule.
+	FuncNames []string
+	// Wasm is the module's bytes when it was not compiled with
+	// Host.CompileModule. It may be nil.
+	Wasm []byte
+	// Labels returns readable names (for example "name file.js:12") for
+	// the function names of FuncNames or the export names. It is called
+	// lazily, on the Runtime's goroutine, only when a profile asks for
+	// symbols, and may be nil.
+	Labels func() map[string]string
+}
+
+// ModuleProfiler is optionally implemented by a Host whose Runtime records
+// the modules instantiated in its Store for sampling profiles.
+type ModuleProfiler interface {
+	// ProfilingEnabled reports whether the Runtime records modules; when it
+	// is false, DescribeModule does nothing.
+	ProfilingEnabled() bool
+	// DescribeModule tells profiles what mod holds. Call it before passing
+	// mod to Host.Instantiate.
+	DescribeModule(mod *wasmtime.Module, info ModuleInfo)
 }
 
 // BuiltinFuncsProvider is optionally implemented by a Host to expose the

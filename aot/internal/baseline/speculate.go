@@ -370,7 +370,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 	}
 
 	mod.funcs = append(mod.funcs, wf)
-	wasmBytes, imports := mod.encode()
+	wasmBytes, imports, names := mod.encode()
 
 	out := &SpecOutput{
 		InlinedSites:      metrics.inlinedSites,
@@ -388,6 +388,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 		Reducible:     cfg.reducible,
 	}}
 	out.Imports = imports
+	out.FuncNames = names
 	out.NeedMemory = mod.needMemory
 	out.NeedStackPointer = mod.needSP
 	out.NeedTable = mod.needTable

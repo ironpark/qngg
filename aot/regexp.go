@@ -337,6 +337,8 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 		return 0, 0
 	}
 
+	describeModule(m.host, mod, aotbridge.ModuleInfo{Kind: profileKindRegExp})
+
 	inst, err := m.host.Instantiate(mod)
 	if err != nil {
 		mod.Close()

@@ -99,7 +99,7 @@ func (r *reader) readFunction(parent *Func, scope funcScope) (*Func, error) {
 	}
 
 	if h.hasDebug {
-		if err := r.skipDebugInfo(); err != nil {
+		if err := r.readDebugInfo(f); err != nil {
 			return nil, err
 		}
 	}
@@ -398,20 +398,25 @@ func (r *reader) checkClosureVar(start int, cv *ClosureVar, parent *Func, scope 
 	return nil
 }
 
-// skipDebugInfo skips the optional debug section: filename, line, column,
-// pc2line table and source text.
-func (r *reader) skipDebugInfo() error {
-	if _, err := r.atom("filename"); err != nil {
+// readDebugInfo reads the source location of the optional debug section and
+// skips the rest: filename, line, column, pc2line table and source text.
+func (r *reader) readDebugInfo(f *Func) error {
+	file, err := r.atom("filename")
+	if err != nil {
 		return err
 	}
 
-	if _, err := r.uleb32("line_num"); err != nil {
+	line, err := r.uleb32("line_num")
+	if err != nil {
 		return err
 	}
 
-	if _, err := r.uleb32("col_num"); err != nil {
+	col, err := r.uleb32("col_num")
+	if err != nil {
 		return err
 	}
+
+	f.FileName, f.Line, f.Col = file, int(line), int(col)
 
 	for _, what := range []string{"pc2line", "source"} {
 		n, err := r.uleb32(what + " length")

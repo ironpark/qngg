@@ -377,6 +377,8 @@ func installSharedModule(
 			return nil, err
 		}
 
+		describeLibm(host, lm)
+
 		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
 			return nil, &InternalError{Stage: instantiateStage, Cause: err}
 		}
@@ -386,6 +388,13 @@ func installSharedModule(
 	if err != nil {
 		return nil, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
+
+	describeModule(host, sharedMod, aotbridge.ModuleInfo{
+		Kind: profileKindShared,
+		Labels: exportLabels(len(sharedExports), func(i int) (string, string) {
+			return sharedExports[i], sharedMetas[i].debugName
+		}),
+	})
 
 	sharedInst, err := host.Instantiate(sharedMod)
 	if err != nil {
