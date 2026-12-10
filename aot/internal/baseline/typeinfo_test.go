@@ -199,3 +199,80 @@ func TestTypeInferenceStoreMatchesLocalRep(t *testing.T) {
 	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "k"))
 	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "s"))
 }
+
+// TestTypeInferenceLocalRepFitsWrites checks that every value stored into an
+// unboxed local has a stack type that fits the local's representation, even
+// when the stored value is read from a local whose own representation lost
+// the flow-sensitive type pass 1 chose the representation from: a repNonRC
+// array index (recast's guessTabWidth) or a repF64 local holding an int32.
+// Codegen reads stackI32/stackF64 for such stores, which an ill-typed value
+// never wrote.
+func TestTypeInferenceLocalRepFitsWrites(t *testing.T) {
+	t.Parallel()
+
+	src := `
+		function guessTabWidth(diffs) {
+			var counts = [];
+			for (var i = 0; i < diffs.length; ++i) counts[diffs[i]] = ~~counts[diffs[i]] + 1;
+			var maxCount = -1, result = 2;
+			for (var w = 1; w < counts.length; w += 1) {
+				if (counts[w] > maxCount) { maxCount = counts[w]; result = w; }
+			}
+			return result;
+		}
+
+		function floatToInt(c) {
+			var x = 7;
+			var z = c | 0;
+			var y = x;
+			x = 0.5;
+			return [y, x, z];
+		}
+
+		function chained(a) {
+			var i = 0, j = 0, k = 0;
+			for (; i < a.length; i++) a[i];
+			j = i;
+			k = j;
+			return k + 1;
+		}
+	`
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	for _, name := range []string{"guessTabWidth", "floatToInt", "chained"} {
+		file, fn, info := analyzeNamedFunc(t, rt, src, name)
+		cfg, err := buildCFG(fn)
+		require.NoError(t, err)
+
+		for i, ci := range cfg.insts {
+			if ci.inst.Op != qjsbc.OpPutLoc && ci.inst.Op != qjsbc.OpSetLoc {
+				continue
+			}
+
+			idx := int(ci.inst.A)
+			in := info.instIn[i]
+			require.NotEmpty(t, in)
+			valT := in[len(in)-1]
+			local := file.AtomString(fn.VarDefs[fn.ArgCount+idx].Name)
+
+			switch info.varRep[idx] {
+			case repI32:
+				assert.Equal(t, vtInt32, valT, "%s: store into repI32 local %q at inst %d", name, local, i)
+			case repF64:
+				assert.True(t, valT.isNum(), "%s: store of type %d into repF64 local %q at inst %d", name, valT, local, i)
+			default:
+			}
+		}
+	}
+
+	file, fn, info := analyzeNamedFunc(t, rt, src, "guessTabWidth")
+	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "result"))
+
+	file, fn, info = analyzeNamedFunc(t, rt, src, "floatToInt")
+	assert.Equal(t, repF64, varRepByName(t, file, fn, info, "x"))
+	assert.Equal(t, repF64, varRepByName(t, file, fn, info, "y"))
+	assert.Equal(t, repI32, varRepByName(t, file, fn, info, "z"))
+}

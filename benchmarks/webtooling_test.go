@@ -19,10 +19,6 @@ import (
 //
 // TODO(aot): remove these once the baseline compiler bugs are fixed.
 var webToolingSkip = map[string]string{
-	// Wrong result: recast's Lines.guessTabWidth (a sparse-array argmax
-	// loop) returns 0 instead of the tab width, so the output is
-	// over-indented.
-	"lebab/qngg-aot": "aot: miscompiles recast's guessTabWidth (wrong output)",
 	// The process dies with SIGTRAP while running the module factory of a
 	// minified parser bundled in prettier (a 13,806-instruction function).
 	"prettier/qngg-aot": "aot: process crash (SIGTRAP) in a huge minified function",
