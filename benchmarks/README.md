@@ -72,50 +72,51 @@ All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_t
 
 ## Latest Results
 
-Medians of 8 runs (`-count 8`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, Go 1.27.4, Apple clang 21.0.0). For `QNGG (aot)`, each cell shows `interruptible (DisableInterruption)` for direct `Func.CallFloat64` calls:
+Medians (`-benchtime=500ms -count=3`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, Go 1.27.4, Apple clang 21.0.0). For `QNGG (aot)`, each cell shows `interruptible (DisableInterruption)` for direct `Func.CallFloat64` calls:
 
 | Workload | QNGG | QNGG (`aot`) | goja | v8go |
 | --- | --- | --- | --- | --- |
-| New runtime, run `1 + 1`, close | 0.20 ms | — | **0.002 ms** | 0.54 ms |
-| 10,000 calls from JavaScript into a Go function | **2.86 ms** typed, 2.95 ms `Function` | — | 2.88 ms | 13.2 ms |
-| Go struct → JavaScript function → Go map | 5.3 µs | — | **4.8 µs** | 5.2 µs (through JSON) |
-| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.3 ms | **1.41 ms** (**0.94 ms**) | 66.9 ms | 1.78 ms |
-| Compute: `Sieve100k` (`Uint8Array` prime sieve) | 6.23 ms | 0.42 ms (**0.30 ms**) | 17.4 ms | 0.32 ms |
-| Compute: `Fib30` (recursive Fibonacci) | 88.9 ms | **3.80 ms** (3.83 ms) | 167 ms | 4.72 ms |
-| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 7.56 ms | 0.23 ms (0.11 ms) | 27.1 ms | **0.07 ms** |
-| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`) | 11.3 ms | 4.18 ms (3.64 ms) | 42.5 ms | **1.58 ms** |
+| New runtime, run `1 + 1`, close | 44.2 µs | — | **1.7 µs** | 478 µs |
+| 10,000 calls from JavaScript into a Go function | 2.67 ms typed, 2.83 ms `Function` | — | **2.65 ms** | 12.5 ms |
+| Go struct → JavaScript function → Go map | **4.36 µs** | — | 4.58 µs | 4.77 µs (through JSON) |
+| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.2 ms | **1.36 ms** (**0.93 ms**) | 66.8 ms | 1.69 ms |
+| Compute: `Sieve100k` (`Uint8Array` prime sieve) | 6.15 ms | **0.24 ms** (**0.22 ms**) | 16.5 ms | 1.11 ms (0.29 ms min) |
+| Compute: `Fib30` (recursive Fibonacci) | 85.6 ms | **3.62 ms** (3.66 ms) | 158 ms | 3.94 ms |
+| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 7.75 ms | **0.071 ms** (**0.071 ms**) | 25.6 ms | **0.071 ms** |
+| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`, 0-ULP `libm`) | 11.2 ms | 4.05 ms (3.84 ms) | 42.0 ms | **1.55 ms** |
+| Compute: `Trig100k` (`aot.WithFastMath()`, ≤ 2–4 ULP) | — | **0.67 ms** (**0.66 ms**) | — | 1.55 ms |
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG (`qngg`), Tier 1/1.5 shared-memory Baseline AOT with loop versioning (LICM) + async batched speculation + 2–4-way polymorphic/constructor inlining + dedicated WebAssembly RegExp JIT (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG with inline-property slab allocator & C-level RegExp fast paths (`qngg`), Tier 1/1.5 shared-memory Baseline AOT with `specI32` loop versioning + BCE + escape analysis/scalar replacement + lightweight direct Wasm call ABI + SIMD128 RegExp JIT (`qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-benchtime=500ms -count=3` medians, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot` Baseline) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.66 ms | **599 µs** | 7.29 ms | **52.2 µs** | **4.44×** | **12.2×** |
-| `DeltaBlue` | 4.72 ms | **1.24 ms** | 11.6 ms | **29.8 µs** | **3.79×** | **9.3×** |
-| `Crypto` | 78.1 ms | **45.5 ms** | 398 ms | **1.03 ms** | **1.72×** | **8.8×** |
-| `RayTrace` | 31.6 ms | **8.85 ms** | 128 ms | **296 µs** | **3.57×** | **14.5×** |
-| `EarleyBoyer` | 86.7 ms | **44.0 ms** | 233 ms | **1.69 ms** | **1.97×** | **5.3×** |
-| `RegExp` | 137 ms | **65.7 ms** | 201 ms | **3.66 ms** | **2.09×** | **3.1×** |
-| `Splay` | 1.53 ms | **1.20 ms** | 3.59 ms | **115 µs** | **1.27×** | **3.0×** |
-| `NavierStokes` | 37.2 ms | **4.12 ms** | 281 ms | **1.89 ms** | **9.05×** | **68.3×** |
+| `Richards` | 2.51 ms | **532 µs** | 7.00 ms | **55.8 µs** | **4.72×** | **13.2×** |
+| `DeltaBlue` | 4.40 ms | **1.18 ms** | 10.4 ms | **30.2 µs** | **3.74×** | **8.9×** |
+| `Crypto` | 74.5 ms | **8.09 ms** | 364 ms | **1.04 ms** | **9.22×** | **45.0×** |
+| `RayTrace` | 28.5 ms | **7.19 ms** | 102 ms | **281 µs** | **3.96×** | **14.2×** |
+| `EarleyBoyer` | 78.7 ms | **39.8 ms** | 221 ms | **1.68 ms** | **1.97×** | **5.5×** |
+| `RegExp` | 88.1 ms | **15.1 ms** | 183 ms | **3.47 ms** | **5.83×** | **12.1×** |
+| `Splay` | 1.27 ms | **882 µs** | 3.15 ms | **107 µs** | **1.44×** | **3.6×** |
+| `NavierStokes` | 34.4 ms | **3.67 ms** | 257 ms | **1.81 ms** | **9.36×** | **70.0×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline + Tier 1.5 + RegExp JIT) is 2.89× faster than QuickJS-NG and 9.11× faster than `goja`** (interpreter-only QNGG is ~3.15× faster than `goja`).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG (`aot` Baseline + Tier 1.5 + RegExp JIT) is 4.22× faster than QuickJS-NG and 13.7× faster than `goja`** (interpreter-only QNGG is `3.25×` faster than `goja`; V8 is `~10.3×` faster than QNGG `aot`).
 
 ### Tier 2 Wasm SIMD128 Auto-Vectorization (`v128`)
 
 Tier 2 automatically vectorizes unit-stride TypedArray elementwise loops (`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`) and associative integer reductions while preserving **0-ULP bit-identical IEEE-754 parity** with QuickJS-NG (Apple M5 Ultra, `n = 16,384 × 64` reps, `-benchtime=500ms`):
 
-| Kernel (`go test -run '^$' -bench '^BenchmarkSIMD' ./aot`) | Tier 2 SIMD128 | Throughput | Speedup vs. Scalar Tier 2 |
+| Kernel (`go test -run '^$' -bench '^BenchmarkSIMDKernels' ./aot`) | Tier 2 SIMD128 | Throughput | Speedup vs. Scalar Tier 2 |
 | --- | --- | --- | --- |
-| `SharedMemory/F64_SAXPY` (`f64x2`) | **173.1 µs** | 48.5 GB/s | **5.2×** |
-| `SharedMemory/F64_Add` (`f64x2`) | **210.0 µs** | 39.9 GB/s | **4.8×** |
-| `SharedMemory/F64_Scale` (`f64x2`) | **148.3 µs** | 56.6 GB/s | **4.9×** |
-| `DirectAOT/f32_add` (`f32x4`) | **102.4 µs** | 41.0 GB/s | **9.3×** |
-| `DirectAOT/i32_add` (`i32x4`) | **105.3 µs** | 39.8 GB/s | **12.4×** |
-| `DirectAOT/i32_sum` (`i32x4` reduction) | **128.2 µs** | 32.7 GB/s | **29.5×** |
-| `DirectAOT/i32_imul_dot` (`i32x4` reduction) | **132.7 µs** | 31.6 GB/s | **31.4×** |
-| `DirectAOT/u8_xor` (`i8x16`) | **21.2 µs** | 49.4 GB/s | **78.9×** |
+| `SharedMemory/F64_SAXPY` (`f64x2`) | **164.0 µs** | 51.2 GB/s | **5.5×** |
+| `SharedMemory/F64_Add` (`f64x2`) | **204.2 µs** | 41.1 GB/s | **4.8×** |
+| `SharedMemory/F64_Scale` (`f64x2`) | **142.3 µs** | 58.9 GB/s | **5.1×** |
+| `DirectAOT/f32_add` (`f32x4`) | **106.4 µs** | 39.4 GB/s | **9.3×** |
+| `DirectAOT/i32_add` (`i32x4`) | **106.7 µs** | 39.3 GB/s | **12.2×** |
+| `DirectAOT/i32_sum` (`i32x4` reduction) | **130.9 µs** | 32.0 GB/s | **28.9×** |
+| `DirectAOT/i32_imul_dot` (`i32x4` reduction) | **133.0 µs** | 31.5 GB/s | **31.4×** |
+| `DirectAOT/u8_xor` (`i8x16`) | **20.6 µs** | 50.9 GB/s | **81.2×** |
 
 ### Tier 2 Shared-Memory Dispatch & Baseline Caching
 
