@@ -377,6 +377,8 @@ func installSharedModule(
 			return nil, err
 		}
 
+		describeLibm(host, lm)
+
 		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
 			return nil, &InternalError{Stage: instantiateStage, Cause: err}
 		}

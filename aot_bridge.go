@@ -460,7 +460,7 @@ func (h aotHost) CompileModule(wasm []byte) (*wasmtime.Module, error) {
 }
 
 // ProfilingEnabled reports whether the runtime records its modules for
-// profiles (WithProfiling).
+// profiles and perf maps (WithProfiling, WithPerfMap).
 func (h aotHost) ProfilingEnabled() bool { return h.rt.profiles != nil }
 
 // DescribeModule records what mod holds for profiles.

@@ -40,11 +40,28 @@ var maxWasmStack = min(hoststack.ThreadStackSize()/2, 2<<20)
 // they throw a RangeError instead of trapping.
 var defaultMaxStackSize = maxWasmStack / 64 * 3
 
+// engineKind identifies the configuration of a shared engine.
+type engineKind uint8
+
+const (
+	// engineEpoch enables Wasmtime epoch interruption, which adds checks to
+	// the generated code (strict interruption and profiling).
+	engineEpoch engineKind = 1 << iota
+	// enginePerfMap writes a perf map of the compiled code (WithPerfMap). It
+	// does not change the generated code.
+	enginePerfMap
+
+	numEngineKinds = 4
+)
+
+// interruptible reports whether engines of kind k use epoch interruption.
+func (k engineKind) interruptible() bool { return k&engineEpoch != 0 }
+
 // moduleKey identifies a compiled QuickJS module: the wasm bytes it was built
-// from and whether it was compiled for an engine with epoch interruption.
+// from and the kind of engine it was compiled for.
 type moduleKey struct {
-	hash          uint64
-	interruptible bool
+	hash   uint64
+	engine engineKind
 }
 
 type proxyFuncTypes struct {
@@ -97,9 +114,9 @@ type compiledModule struct {
 var (
 	compilationMutex sync.Mutex
 	compiledModules  = map[moduleKey]compiledModule{}
-	engines          [2]*wasmtime.Engine
-	proxyTypes       [2]*proxyFuncTypes
-	sharedLinkers    [2]atomic.Pointer[wasmtime.Linker]
+	engines          [numEngineKinds]*wasmtime.Engine
+	proxyTypes       [numEngineKinds]*proxyFuncTypes
+	sharedLinkers    [numEngineKinds]atomic.Pointer[wasmtime.Linker]
 	embeddedHash     = sync.OnceValue(func() uint64 { return hashBytes(wasmBytes) })
 	exportIndexByStr = sync.OnceValue(func() map[string]export {
 		m := make(map[string]export, numExports)
@@ -111,23 +128,21 @@ var (
 	})
 )
 
-func engineIndex(interruptible bool) int {
-	if interruptible {
-		return 1
-	}
-
-	return 0
-}
-
-// getEngine returns the shared engine, creating it on first use. Engines that
-// support interrupting wasm when a context is canceled are kept separate,
-// since epoch interruption adds checks to the generated code.
+// getEngine returns the shared engine of the given kind, creating it on first
+// use. Engines that support interrupting wasm when a context is canceled are
+// kept separate, since epoch interruption adds checks to the generated code,
+// and so are engines writing a perf map, so that the code of other runtimes
+// stays out of it and pays nothing for it.
 // Caller must hold compilationMutex.
-func getEngine(interruptible bool) *wasmtime.Engine {
-	idx := engineIndex(interruptible)
+func getEngine(kind engineKind) *wasmtime.Engine {
+	idx := kind
 	if engines[idx] == nil {
 		config := wasmtime.NewConfig()
-		config.SetEpochInterruption(interruptible)
+		config.SetEpochInterruption(kind.interruptible())
+
+		if kind&enginePerfMap != 0 {
+			config.SetProfiler(wasmtime.ProfilingStrategyPerfMap)
+		}
 		// Keep linear memory at a fixed address so Mem can cache its view.
 		config.SetMemoryMayMove(false)
 		config.SetMaxWasmStack(maxWasmStack)
@@ -145,17 +160,17 @@ func getEngine(interruptible bool) *wasmtime.Engine {
 // getProxyTypes returns the cached FuncTypes for the given engine.
 // Wasmtime binds FuncTypes to the engine they are first registered with,
 // so each engine keeps its own set.
-func getProxyTypes(interruptible bool) *proxyFuncTypes {
+func getProxyTypes(kind engineKind) *proxyFuncTypes {
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
-	return getProxyTypesLocked(interruptible)
+	return getProxyTypesLocked(kind)
 }
 
 // getProxyTypesLocked returns the cached FuncTypes for the given engine.
 // Caller must hold compilationMutex.
-func getProxyTypesLocked(interruptible bool) *proxyFuncTypes {
-	idx := engineIndex(interruptible)
+func getProxyTypesLocked(kind engineKind) *proxyFuncTypes {
+	idx := kind
 	if proxyTypes[idx] == nil {
 		i32 := wasmtime.NewValType(wasmtime.KindI32)
 		i64 := wasmtime.NewValType(wasmtime.KindI64)
@@ -182,8 +197,8 @@ func getProxyTypesLocked(interruptible bool) *proxyFuncTypes {
 // calling Runtime via the weak.Pointer[Runtime] stored in each Store's data,
 // allowing concurrent instantiation across independent stores without
 // rebuilding or closing a Linker on every New() call.
-func getSharedLinker(interruptible bool) (*wasmtime.Linker, error) {
-	idx := engineIndex(interruptible)
+func getSharedLinker(kind engineKind) (*wasmtime.Linker, error) {
+	idx := kind
 	if linker := sharedLinkers[idx].Load(); linker != nil {
 		return linker, nil
 	}
@@ -195,14 +210,14 @@ func getSharedLinker(interruptible bool) (*wasmtime.Linker, error) {
 		return linker, nil
 	}
 
-	linker := wasmtime.NewLinker(getEngine(interruptible))
+	linker := wasmtime.NewLinker(getEngine(kind))
 	if err := linker.DefineWasi(); err != nil {
 		linker.Close()
 
 		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
 	}
 
-	if err := defineProxyFuncs(linker, getProxyTypesLocked(interruptible)); err != nil {
+	if err := defineProxyFuncs(linker, getProxyTypesLocked(kind)); err != nil {
 		linker.Close()
 
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
@@ -278,7 +293,7 @@ func (m *moduleMeta) captureFreshMem(instance *wasmtime.Instance, store *wasmtim
 // metadata for the given wasm bytes, whose hash is `hash`, reusing an
 // in-memory or on-disk compilation when allowed.
 func getCompiledModule(
-	interruptible bool,
+	kind engineKind,
 	disableBuildCache bool,
 	cache Cache,
 	cacheDir string,
@@ -288,9 +303,9 @@ func getCompiledModule(
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
-	engine := getEngine(interruptible)
+	engine := getEngine(kind)
 
-	key := moduleKey{hash: hash, interruptible: interruptible}
+	key := moduleKey{hash: hash, engine: kind}
 	if entry, ok := compiledModules[key]; ok && !disableBuildCache {
 		return engine, entry.module, entry.meta, nil
 	}
@@ -301,7 +316,7 @@ func getCompiledModule(
 	)
 
 	if cache != nil {
-		cacheKey = qjsCacheKey(qjsBytes, interruptible)
+		cacheKey = qjsCacheKey(qjsBytes, kind.interruptible())
 	} else if cacheDir != "" {
 		var err error
 
@@ -318,7 +333,7 @@ func getCompiledModule(
 			return nil, nil, nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 		}
 
-		cacheKey = qjsCacheKey(qjsBytes, interruptible)
+		cacheKey = qjsCacheKey(qjsBytes, kind.interruptible())
 	}
 
 	module, err := loadOrCompileModule(engine, qjsBytes, cache, store, cacheKey)
@@ -416,7 +431,6 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 	switch {
 	case r.config.profiling:
 		// The engine epoch is also bumped by profiles; see onEpoch.
-		r.profiles = &profileState{}
 		r.store.SetEpochDeadline(1)
 		r.store.SetEpochDeadlineCallback(r.onEpoch)
 	case r.config.strictInterruption():
@@ -448,11 +462,11 @@ func (r *Runtime) instantiate(module *wasmtime.Module) error {
 			return fmt.Errorf("failed to setup filesystem: %w", err)
 		}
 
-		if err := defineProxyFuncs(linker, getProxyTypes(r.config.epochInterruption())); err != nil {
+		if err := defineProxyFuncs(linker, getProxyTypes(r.config.engineKind())); err != nil {
 			return fmt.Errorf("failed to setup host module: %w", err)
 		}
 	} else {
-		linker, err = getSharedLinker(r.config.epochInterruption())
+		linker, err = getSharedLinker(r.config.engineKind())
 		if err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/libm"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
@@ -35,6 +36,11 @@ func describeModule(host aotbridge.Host, mod *wasmtime.Module, info aotbridge.Mo
 	}
 
 	p.DescribeModule(mod, info)
+}
+
+// describeLibm tells a profiling runtime that lm is libm.wasm.
+func describeLibm(host aotbridge.Host, lm *wasmtime.Module) {
+	describeModule(host, lm, aotbridge.ModuleInfo{Kind: "libm", Wasm: libm.Wasm})
 }
 
 // exportLabels returns Labels naming each export by its label.

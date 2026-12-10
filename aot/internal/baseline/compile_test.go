@@ -88,9 +88,15 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 func checkFuncNames(t *testing.T, name string, file *qjsbc.File, out *Output) {
 	t.Helper()
 
-	exports, _, err := wasmnames.Funcs(out.Wasm)
+	parsed, err := wasmnames.Parse(out.Wasm)
 	if err != nil {
-		t.Fatalf("%s: wasmnames.Funcs: %v", name, err)
+		t.Fatalf("%s: wasmnames.Parse: %v", name, err)
+	}
+
+	exports := parsed.Names
+
+	if int(parsed.Defined) != len(out.FuncNames) {
+		t.Fatalf("%s: %d defined functions, %d FuncNames", name, parsed.Defined, len(out.FuncNames))
 	}
 
 	if len(exports) != len(out.Funcs) {

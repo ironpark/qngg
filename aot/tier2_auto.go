@@ -533,6 +533,8 @@ func instantiateAndInstallTier2(
 			return nil, 0, nil, err
 		}
 
+		describeLibm(host, lm)
+
 		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
 			return nil, 0, nil, &InternalError{Stage: instantiateStage, Cause: err}
 		}

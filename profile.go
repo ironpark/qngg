@@ -32,6 +32,12 @@ type ProfileModule struct {
 	// JavaScript function name and location. It is nil for qjs, whose names
 	// ship separately (see package profile).
 	Funcs map[uint32]string
+	// FuncImports is the number of functions the module imports, which
+	// precede its own in the function index space: Wasmtime's perf map
+	// (WithPerfMap) names defined function N "wasm[0]::function[N+FuncImports]".
+	FuncImports uint32
+	// NumFuncs is the number of functions the module defines, or 0 if unknown.
+	NumFuncs uint32
 }
 
 // Profile is a sampling profile of a Runtime's WebAssembly being taken; see
@@ -48,9 +54,11 @@ type Profile struct {
 	finished bool
 }
 
-// profileState records the modules instantiated in a profiling runtime's
-// store and the profile being taken, if any.
+// profileState records the modules instantiated in the store of a runtime
+// created with WithProfiling or WithPerfMap, and the profile being taken, if
+// any.
 type profileState struct {
+	qjsWasm []byte // the QuickJS module's bytes
 	mods    []*profiledModule
 	byMod   map[*wasmtime.Module]*profiledModule
 	pending map[*wasmtime.Module]*profiledModule // compiled or described, not instantiated
@@ -65,6 +73,9 @@ type profiledModule struct {
 	exports map[uint32]string // defined function index -> compiler, export or debug name
 	labels  func() map[string]string
 	funcs   map[uint32]string // resolved symbols, nil until symbols is called
+	imports uint32            // imported functions
+	defined uint32            // defined functions, 0 if unknown
+	counted bool              // imports and defined were read from the module's bytes
 }
 
 // StartProfile starts sampling the WebAssembly call stack of the runtime
@@ -87,7 +98,7 @@ func (r *Runtime) StartProfile(interval time.Duration) (*Profile, error) {
 	}
 
 	ps := r.profiles
-	if ps == nil {
+	if ps == nil || !r.config.profiling {
 		return nil, ErrProfilingDisabled
 	}
 
@@ -169,7 +180,25 @@ func (p *Profile) Samples() int { return p.samples }
 func (p *Profile) Modules() []ProfileModule {
 	out := make([]ProfileModule, len(p.mods))
 	for i, m := range p.mods {
-		out[i] = ProfileModule{Name: m.name, Kind: m.kind, Funcs: m.symbols()}
+		out[i] = m.describe()
+	}
+
+	return out
+}
+
+// ProfileModules describes every module instantiated in the runtime's store,
+// in instantiation order, or returns nil without WithProfiling and
+// WithPerfMap. Its Funcs and the FuncImports and NumFuncs of each module name
+// the functions of a perf map (see WithPerfMap). Call it on the runtime's
+// goroutine.
+func (r *Runtime) ProfileModules() []ProfileModule {
+	if r == nil || r.profiles == nil {
+		return nil
+	}
+
+	out := make([]ProfileModule, len(r.profiles.mods))
+	for i, m := range r.profiles.mods {
+		out[i] = m.describe()
 	}
 
 	return out
@@ -199,7 +228,7 @@ func (p *Profile) end() {
 }
 
 // ProfileModuleCount returns how many modules have been instantiated in the
-// runtime's store, or 0 without WithProfiling. A count that stops growing
+// runtime's store, or 0 without WithProfiling and WithPerfMap. A count that stops growing
 // while a workload repeats tells that its AOT code has settled.
 func (r *Runtime) ProfileModuleCount() int {
 	if r == nil || r.profiles == nil {
@@ -272,8 +301,8 @@ func (ps *profileState) compiled(mod *wasmtime.Module, wasm []byte) {
 		return
 	}
 
-	if names, _, err := wasmnames.Funcs(wasm); err == nil {
-		ps.pendingFor(mod).exports = names
+	if parsed, err := wasmnames.Parse(wasm); err == nil {
+		ps.pendingFor(mod).setLayout(parsed)
 	}
 }
 
@@ -287,16 +316,49 @@ func (ps *profileState) describe(mod *wasmtime.Module, info aotbridge.ModuleInfo
 	m.kind = info.Kind
 	m.labels = info.Labels
 
+	if info.Wasm != nil && !m.counted {
+		if parsed, err := wasmnames.Parse(info.Wasm); err == nil {
+			m.setLayout(parsed)
+		}
+	}
+
 	if info.FuncNames != nil {
 		m.exports = make(map[uint32]string, len(info.FuncNames))
 		for i, name := range info.FuncNames {
 			m.exports[uint32(i)] = name
 		}
-	} else if info.Wasm != nil && m.exports == nil {
-		if names, _, err := wasmnames.Funcs(info.Wasm); err == nil {
-			m.exports = names
+
+		if !m.counted {
+			m.defined = uint32(len(info.FuncNames))
 		}
 	}
+}
+
+// setLayout records the functions of a module read from its bytes.
+func (m *profiledModule) setLayout(parsed wasmnames.Module) {
+	m.exports = parsed.Names
+	m.imports, m.defined, m.counted = parsed.Imported, parsed.Defined, true
+}
+
+// describe returns the public description of m.
+func (m *profiledModule) describe() ProfileModule {
+	return ProfileModule{
+		Name: m.name, Kind: m.kind, Funcs: m.symbols(),
+		FuncImports: m.imports, NumFuncs: m.defined,
+	}
+}
+
+// countImports counts the functions mod imports.
+func countImports(mod *wasmtime.Module) uint32 {
+	var n uint32
+
+	for _, imp := range mod.Imports() {
+		if imp.Type().FuncType() != nil {
+			n++
+		}
+	}
+
+	return n
 }
 
 // add records that mod was instantiated in the store. kind is used when the
@@ -325,6 +387,11 @@ func (ps *profileState) add(mod *wasmtime.Module, kind string) {
 	switch {
 	case kind == "qjs":
 		m.name, m.kind = kind, kind
+
+		if parsed, err := wasmnames.Parse(ps.qjsWasm); err == nil {
+			// qjs names come from qjs.symbols (package profile).
+			m.imports, m.defined, m.counted = parsed.Imported, parsed.Defined, true
+		}
 	case kind != "aot":
 		m.name, m.kind = kind, "companion"
 	default:
@@ -334,6 +401,10 @@ func (ps *profileState) add(mod *wasmtime.Module, kind string) {
 
 		ps.counts[m.kind]++
 		m.name = m.kind + "#" + strconv.Itoa(ps.counts[m.kind])
+	}
+
+	if !m.counted {
+		m.imports = countImports(mod)
 	}
 
 	ps.byMod[mod] = m

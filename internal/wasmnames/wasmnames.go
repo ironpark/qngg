@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	sectionCustom = 0
-	sectionImport = 2
-	sectionExport = 7
+	sectionCustom   = 0
+	sectionImport   = 2
+	sectionFunction = 3
+	sectionExport   = 7
 
 	externFunc   = 0
 	externTable  = 1
@@ -28,13 +29,33 @@ const (
 
 var errTruncated = errors.New("wasmnames: truncated module")
 
-// Funcs returns the names of the functions wasm defines, indexed by defined
-// function index (imports excluded). A function named in the name section
-// keeps that name; otherwise it takes the name of its first export. Functions
-// with neither are absent. It also returns how many functions wasm imports.
-func Funcs(wasm []byte) (names map[uint32]string, imported uint32, err error) {
+// Module describes the functions of a WebAssembly module.
+type Module struct {
+	// Names names the functions the module defines, by defined function index
+	// (imports excluded). A function named in the name section keeps that
+	// name; otherwise it takes the name of its first export. Functions with
+	// neither are absent.
+	Names map[uint32]string
+	// Imported is the number of functions the module imports: the index of
+	// its first defined function in the function index space.
+	Imported uint32
+	// Defined is the number of functions the module defines.
+	Defined uint32
+}
+
+// Parse reads the functions of wasm.
+func Parse(wasm []byte) (Module, error) {
+	names, imported, defined, err := parse(wasm)
+	if err != nil {
+		return Module{}, err
+	}
+
+	return Module{Names: names, Imported: imported, Defined: defined}, nil
+}
+
+func parse(wasm []byte) (names map[uint32]string, imported, defined uint32, err error) {
 	if len(wasm) < 8 || string(wasm[:4]) != "\x00asm" {
-		return nil, 0, errors.New("wasmnames: not a WebAssembly module")
+		return nil, 0, 0, errors.New("wasmnames: not a WebAssembly module")
 	}
 
 	r := reader{buf: wasm, pos: 8}
@@ -44,17 +65,17 @@ func Funcs(wasm []byte) (names map[uint32]string, imported uint32, err error) {
 	for r.pos < len(r.buf) {
 		id, err := r.byte()
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 
 		size, err := r.u32()
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 
 		end := r.pos + int(size)
 		if end > len(r.buf) || end < r.pos {
-			return nil, 0, errTruncated
+			return nil, 0, 0, errTruncated
 		}
 
 		sec := reader{buf: r.buf[:end], pos: r.pos}
@@ -62,11 +83,15 @@ func Funcs(wasm []byte) (names map[uint32]string, imported uint32, err error) {
 		switch id {
 		case sectionImport:
 			if imported, err = countFuncImports(&sec); err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
+			}
+		case sectionFunction:
+			if defined, err = sec.u32(); err != nil {
+				return nil, 0, 0, err
 			}
 		case sectionExport:
 			if err := readExports(&sec, exports); err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
 			}
 		case sectionCustom:
 			// A malformed name section only loses names; the module is valid.
@@ -90,7 +115,7 @@ func Funcs(wasm []byte) (names map[uint32]string, imported uint32, err error) {
 		}
 	}
 
-	return names, imported, nil
+	return names, imported, defined, nil
 }
 
 func countFuncImports(r *reader) (uint32, error) {

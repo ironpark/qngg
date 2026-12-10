@@ -70,7 +70,7 @@ type Runtime struct {
 	moduleLoader     func(ctx context.Context, name, attrType string) (string, error)
 	extCleanups      []func() error
 	leaks            *leakTracker  // nil unless leak checking is on
-	profiles         *profileState // nil unless profiling is enabled
+	profiles         *profileState // nil without WithProfiling and WithPerfMap
 	draining         bool          // freeing the released queue
 	internalEval     bool          // bypasses user Transform for internal helpers
 	closed           bool
@@ -109,7 +109,7 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 	}
 
 	engine, module, meta, err := getCompiledModule(
-		config.epochInterruption(),
+		config.engineKind(),
 		config.disableBuildCache,
 		config.cache,
 		config.cacheDir,
@@ -136,6 +136,10 @@ func New(opts ...Option) (runtime *Runtime, err error) {
 		released:  &releaseQueue{},
 		async:     newAsyncQueue(),
 		leaks:     newLeakTracker(config),
+	}
+
+	if config.recordsModules() {
+		runtime.profiles = &profileState{qjsWasm: qjsBytes}
 	}
 
 	if err := runtime.instantiate(module); err != nil {
