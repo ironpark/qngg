@@ -2,6 +2,7 @@ package unit
 
 import (
 	"math"
+	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -94,6 +95,10 @@ type candidate struct {
 	binding BindingKind
 	skip    *Skip
 
+	// captures are the closure-variable indexes read as extra trailing
+	// number parameters (Options.CaptureReads), in ascending order.
+	captures []int
+
 	// Inference state (infer.go).
 	group []int   // union-find parent per parameter
 	pk    []pkind // kind per representative parameter
@@ -111,6 +116,10 @@ type resolver struct {
 	f          *qjsbc.File
 	root       *qjsbc.Func
 	dynamicAll bool // the file uses eval or with: nothing is static
+
+	// captureReads turns non-static closure-variable reads into trailing
+	// number parameters instead of skipping the function.
+	captureReads bool
 
 	globals map[qjsbc.AtomID]*binding // global names touched by this file
 	modVars []binding                 // one per root closure variable
@@ -570,7 +579,7 @@ func (r *resolver) classify(c *candidate, multiBound bool) {
 		skip(SkipNonSimpleParams, "destructuring, rest or default parameters")
 	case len(fn.VarDefs) != fn.ArgCount+fn.VarCount:
 		skip(SkipUnsupportedOpcode, "no variable definitions")
-	case r.capturesRootLocal(fn):
+	case !r.captureReads && r.capturesRootLocal(fn):
 		skip(SkipClosureCapture, "captures a variable of the enclosing scope")
 	case r.dynamicAll:
 		skip(SkipDynamicBinding, "the file uses eval or with")
@@ -578,6 +587,55 @@ func (r *resolver) classify(c *candidate, multiBound bool) {
 		skip(SkipDynamicBinding, "the binding is reassignable, redefined or conditionally initialized")
 	case !exposable:
 		skip(SkipDynamicBinding, "the binding name is not a well-formed string")
+	}
+
+	if c.skip == nil && r.captureReads {
+		c.captures = r.captureIndexes(fn)
+	}
+}
+
+// captureIndexes returns, in ascending order, the closure variables of fn
+// read by get_var_ref / get_var_ref_check that do not resolve to a static
+// module binding: under captureReads they become trailing parameters. A
+// write to any of them makes the build skip the function (assign handler).
+func (r *resolver) captureIndexes(fn *qjsbc.Func) []int {
+	var out []int
+
+	seen := make(map[int]bool)
+
+	for i := range fn.Insts {
+		in := &fn.Insts[i]
+		if in.Op != qjsbc.OpGetVarRef && in.Op != qjsbc.OpGetVarRefCheck {
+			continue
+		}
+
+		idx := int(in.A)
+		if seen[idx] || !r.isCaptureRead(fn, idx) {
+			continue
+		}
+
+		seen[idx] = true
+		out = append(out, idx)
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+// isCaptureRead reports whether a read of closure variable idx of fn is
+// lowered to a capture parameter: the variable exists and does not resolve
+// to a statically known module binding.
+func (r *resolver) isCaptureRead(fn *qjsbc.Func, idx int) bool {
+	if !r.captureReads || idx < 0 || idx >= len(fn.ClosureVars) {
+		return false
+	}
+
+	switch r.lookupVarRef(fn, idx).kind {
+	case refCapture, refDynamic:
+		return true
+	default:
+		return false
 	}
 }
 

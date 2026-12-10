@@ -58,6 +58,14 @@ func (b *builder) callFunc(callee *candidate, actuals []*ir.Value, tail bool) *i
 		return nil
 	}
 
+	if len(callee.captures) > 0 {
+		// The captured values live in the callee closure's var_refs, which
+		// a direct call cannot supply.
+		b.skip(SkipClosureCapture, "calls %s, which reads captured variables", callee.debug)
+
+		return nil
+	}
+
 	b.facts.calls[callee.id] = true
 
 	args := b.matchArgs(callee, actuals)

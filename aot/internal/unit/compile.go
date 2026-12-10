@@ -25,6 +25,7 @@ func compile(f *qjsbc.File, opts Options) (res *Result, err error) {
 	}()
 
 	r := newResolver(f)
+	r.captureReads = opts.CaptureReads
 	r.resolve()
 
 	s := &solver{r: r, opts: opts}
@@ -277,6 +278,10 @@ func (s *solver) meta(c *candidate) FuncMeta {
 
 	if c.binding == BindInternal {
 		m.Name = ""
+	}
+
+	if len(c.captures) > 0 {
+		m.Captures = slices.Clone(c.captures)
 	}
 
 	for i := range m.Params {

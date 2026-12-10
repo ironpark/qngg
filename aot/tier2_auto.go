@@ -17,7 +17,7 @@ import (
 
 const (
 	tier2SharedCacheKeyDomain = "qngg-aot-tier2-shared-cache-v1"
-	tier2CompilerVersion      = "tier2-shared-v1"
+	tier2CompilerVersion      = "tier2-shared-v2"
 	tier2SharedArtifactMagic  = "QT21"
 
 	tier2FlagNeedPollInt byte = 1 << 0
@@ -99,12 +99,12 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
-	res, err := unit.Compile(synth, unit.Options{})
+	res, err := unit.Compile(synth, unit.Options{CaptureReads: true})
 	if err != nil || res == nil || res.Module == nil || len(res.Funcs) == 0 {
 		return nil, false
 	}
 
-	specs, candByIdx := selectTier2Specs(res, byBindName, opt.fastMath)
+	specs, candByIdx := selectTier2Specs(res, byBindName, opt.fastMath, fileReferencesAtom(file, "Float64Array"))
 	if len(specs) == 0 {
 		return nil, false
 	}
@@ -205,8 +205,11 @@ func collectTier2Candidates(file *qjsbc.File, opt tier2AutoOptions) []tier2Candi
 }
 
 // isTier2FuncPreCandidate performs a fast bytecode pre-filter so functions
-// without loops (or FastMath transcendentals when enabled) or with closure
-// captures are rejected in nanoseconds without invoking unit.Compile.
+// without loops (or FastMath transcendentals when enabled), or that write a
+// captured closure variable, are rejected in nanoseconds without invoking
+// unit.Compile. Functions that only read captured variables stay eligible:
+// unit.Options.CaptureReads lowers each read to a trailing number parameter
+// that the shared guard reloads from the closure's var_refs on every entry.
 func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bool {
 	if fn == nil ||
 		fn.Kind != qjsbc.FuncNormal ||
@@ -214,23 +217,27 @@ func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bo
 		fn.NeedHomeObject ||
 		!fn.HasSimpleParams ||
 		len(fn.VarDefs) != fn.ArgCount+fn.VarCount ||
-		len(fn.ClosureVars) != 0 ||
 		len(fn.Insts) == 0 {
 		return false
 	}
 
+	hot := false
+
 	for i := range fn.Insts {
 		in := &fn.Insts[i]
-		if in.Target >= 0 && in.Target <= i {
-			return true
+
+		switch in.Op {
+		case qjsbc.OpPutVarRef, qjsbc.OpSetVarRef, qjsbc.OpPutVarRefCheck,
+			qjsbc.OpPutVarRefCheckInit, qjsbc.OpMakeVarRefRef:
+			return false
 		}
 
-		if fastMath && isFastMathBytecodeOp(file, in) {
-			return true
+		if (in.Target >= 0 && in.Target <= i) || (fastMath && isFastMathBytecodeOp(file, in)) {
+			hot = true
 		}
 	}
 
-	return false
+	return hot
 }
 
 func isFastMathBytecodeOp(file *qjsbc.File, in *qjsbc.Inst) bool {
@@ -351,10 +358,19 @@ func isTier2ReservedBuiltin(name string) bool {
 	}
 }
 
+// selectTier2Specs picks the compiled functions worth binding to Tier 2.
+//
+// typedArrayEvidence reports that the bytecode references the Float64Array
+// global. A closure that reads captured variables and takes array parameters
+// is only promoted with that evidence: a Tier 2 guard miss (for example a
+// plain Array argument, as in Octane NavierStokes' FluidField helpers)
+// declines straight to the QuickJS interpreter, because Tier 2 replaces the
+// function's Baseline code, so promoting such a closure on an Array-based
+// workload would be a large regression.
 func selectTier2Specs(
 	res *unit.Result,
 	byBindName map[string]tier2Candidate,
-	fastMath bool,
+	fastMath, typedArrayEvidence bool,
 ) ([]wasmgen.SharedFuncSpec, map[int]tier2Candidate) {
 	specs := make([]wasmgen.SharedFuncSpec, 0, len(res.Funcs))
 	candByIdx := make(map[int]tier2Candidate, len(res.Funcs))
@@ -372,7 +388,17 @@ func selectTier2Specs(
 			continue
 		}
 
-		mut := make([]bool, len(fm.Params))
+		if len(fm.Captures) > 0 && !typedArrayEvidence && hasArrayParam(fm) {
+			continue
+		}
+
+		// irf.Params = the JS parameters (fm.Params) followed by one number
+		// per captured closure variable (fm.Captures), never mutated.
+		if len(irf.Params) != len(fm.Params)+len(fm.Captures) {
+			continue
+		}
+
+		mut := make([]bool, len(irf.Params))
 		for j, p := range fm.Params {
 			mut[j] = p.Mutated
 		}
@@ -380,6 +406,7 @@ func selectTier2Specs(
 		specs = append(specs, wasmgen.SharedFuncSpec{
 			FuncIndex: fm.Index,
 			Mutated:   mut,
+			Captures:  fm.Captures,
 		})
 		candByIdx[fm.Index] = cand
 	}
@@ -402,6 +429,35 @@ func isTier2Worthy(fm *unit.FuncMeta, irf *ir.Func, fastMath bool) bool {
 	}
 
 	return hasIRLoop(irf) || (fastMath && hasFastMathIR(irf))
+}
+
+func hasArrayParam(fm *unit.FuncMeta) bool {
+	for _, p := range fm.Params {
+		if p.Kind == unit.ParamFloat64Array {
+			return true
+		}
+	}
+
+	return false
+}
+
+// fileReferencesAtom reports whether any function of file names the atom
+// called name (for example a get_var of a global constructor).
+func fileReferencesAtom(file *qjsbc.File, name string) bool {
+	id, ok := file.LookupAtom(name)
+	if !ok {
+		return false
+	}
+
+	for _, fn := range file.Funcs() {
+		for i := range fn.Insts {
+			if fn.Insts[i].Atom == id {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func hasIRLoop(f *ir.Func) bool {
@@ -470,21 +526,21 @@ func instantiateAndInstallTier2(
 	host aotbridge.Host,
 	t2 *tier2Compiled,
 	toBind []tier2CompiledFunc,
-) ([]uint32, uint64, error) {
+) ([]uint32, uint64, *wasmtime.Instance, error) {
 	if len(t2.meta.LibmImports) > 0 {
 		lm, err := libmForEngine(host.Engine())
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 
 		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
-			return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+			return nil, 0, nil, &InternalError{Stage: instantiateStage, Cause: err}
 		}
 	}
 
 	inst, err := host.Instantiate(t2.mod)
 	if err != nil {
-		return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+		return nil, 0, nil, &InternalError{Stage: instantiateStage, Cause: err}
 	}
 
 	st := host.Store()
@@ -492,7 +548,7 @@ func instantiateAndInstallTier2(
 	if t2.meta.NeedPollInt {
 		if setIntFn := inst.GetFunc(st, wasmgen.SharedExportSetIntFlag); setIntFn != nil {
 			if _, err := setIntFn.Call(st, int32(host.Loader().InterruptFlagAddr())); err != nil {
-				return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+				return nil, 0, nil, &InternalError{Stage: instantiateStage, Cause: err}
 			}
 		}
 	}
@@ -501,7 +557,7 @@ func instantiateAndInstallTier2(
 	for i, tf := range toBind {
 		fn := inst.GetFunc(st, tf.ExportName)
 		if fn == nil {
-			return nil, 0, &InternalError{
+			return nil, 0, nil, &InternalError{
 				Func:  tf.Name,
 				Stage: instantiateStage,
 				Cause: fmt.Errorf("missing exported tier2 guard %q", tf.ExportName),
@@ -513,10 +569,10 @@ func instantiateAndInstallTier2(
 
 	slots, gen, err := host.Table().InstallFuncs(wasmFuncs)
 	if err != nil {
-		return nil, 0, fmt.Errorf("aot: tier2 install table slots: %w", err)
+		return nil, 0, nil, fmt.Errorf("aot: tier2 install table slots: %w", err)
 	}
 
-	return slots, gen, nil
+	return slots, gen, inst, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────

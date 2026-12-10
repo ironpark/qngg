@@ -416,6 +416,206 @@ func TestTier2AutoGuardMissAndAliasingFallback(t *testing.T) {
 	})
 }
 
+// tier2ClosureReadSrc exercises Tier 2 promotion of closures that only read
+// numeric captured variables: values are reloaded from var_refs on every
+// entry (outer mutation between calls), non-number captures decline to the
+// interpreter, a captured-variable write keeps a closure off Tier 2, and an
+// uninitialized (TDZ) capture throws from the interpreter.
+const tier2ClosureReadSrc = `
+function makeKernels(scale, n) {
+	let bias = 0.5;
+	function axpb(x, y) {
+		for (let i = 0; i < n; i++) y[i] = scale * x[i] + bias;
+		return n;
+	}
+	function sumTo(k) {
+		let s = 0;
+		for (let i = 0; i < k; i++) s += i * scale + bias;
+		return s;
+	}
+	function accumulate(arr) {
+		for (let i = 0; i < arr.length; i++) bias += arr[i];
+		return bias;
+	}
+	return {
+		axpb, sumTo, accumulate,
+		setBias(b) { bias = b; },
+		setScale(s) { scale = s; },
+	};
+}
+
+function makeTDZ() {
+	function early(n) {
+		let s = 0;
+		for (let i = 0; i < n; i++) s += late;
+		return s;
+	}
+	let r;
+	try { r = early(3); } catch (e) { r = e.name; }
+	let late = 2;
+	return [r, early(3)];
+}
+
+const out = [];
+const k = makeKernels(2, 8);
+const x = new Float64Array(8), y = new Float64Array(8);
+for (let i = 0; i < 8; i++) x[i] = i + 1;
+for (let r = 0; r < 20; r++) {
+	k.axpb(x, y);
+	out.push(y[7], k.sumTo(10));
+}
+
+// The enclosing scope mutates captured variables between calls.
+k.setBias(1.25);
+k.axpb(x, y);
+out.push(Array.from(y), k.sumTo(10));
+
+// A closure writes a captured variable read by the promoted ones.
+out.push(k.accumulate(new Float64Array([1, 2])), k.sumTo(5));
+
+// Non-number captures decline to the interpreter.
+k.setScale("3");
+k.axpb(x, y);
+out.push(Array.from(y), k.sumTo(4));
+k.setBias("!");
+out.push(k.sumTo(3));
+k.setScale(undefined);
+out.push(k.sumTo(2));
+
+// Numbers again: back on Tier 2.
+k.setScale(4);
+k.setBias(-0.5);
+k.axpb(x, y);
+out.push(Array.from(y), k.sumTo(6));
+
+// A second closure instance sees its own captured values.
+const k2 = makeKernels(0.5, 4);
+k2.axpb(x, y);
+out.push(Array.from(y), k2.sumTo(7), k.sumTo(7));
+
+out.push(makeTDZ());
+JSON.stringify(out);
+`
+
+func TestTier2AutoClosureReads(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	rtRef, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	want, err := rtRef.EvalAs[string](ctx, tier2ClosureReadSrc, qngg.WithFilename("closure_ref.js"))
+	require.NoError(t, err)
+	require.NoError(t, rtRef.Close())
+	require.Contains(t, want, "ReferenceError")
+
+	t.Run("Candidates", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New()
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+
+		prog, err := rt.Compile(tier2ClosureReadSrc, qngg.WithFilename("closure_cands.js"))
+		require.NoError(t, err)
+
+		file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
+		require.NoError(t, err)
+
+		cands := collectTier2Candidates(file, tier2AutoOptions{})
+		names := make([]string, 0, len(cands))
+
+		for _, c := range cands {
+			names = append(names, c.debug)
+		}
+
+		assert.Subset(t, names, []string{"axpb", "sumTo", "early"})
+		assert.NotContains(t, names, "accumulate", "a closure writing a captured variable must be pre-filtered")
+
+		synth, byBindName := buildTier2SynthFile(file, cands)
+		res, err := unit.Compile(synth, unit.Options{CaptureReads: true})
+		require.NoError(t, err)
+
+		selected := func(evidence bool) map[string][]int {
+			specs, candByIdx := selectTier2Specs(res, byBindName, false, evidence)
+			got := make(map[string][]int, len(specs))
+
+			for _, s := range specs {
+				got[candByIdx[s.FuncIndex].debug] = s.Captures
+			}
+
+			return got
+		}
+
+		withTA := selected(true)
+		assert.Len(t, withTA["axpb"], 3, "axpb reads scale, n and bias")
+		assert.Len(t, withTA["sumTo"], 2, "sumTo reads scale and bias")
+		assert.Len(t, withTA["early"], 1, "early reads late")
+
+		// Without Float64Array evidence a closure with array parameters stays
+		// on Baseline (a guard miss would decline to the interpreter).
+		noTA := selected(false)
+		assert.NotContains(t, noTA, "axpb")
+		assert.Contains(t, noTA, "sumTo")
+		assert.Contains(t, noTA, "early")
+	})
+
+	t.Run("EvalBaseline", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		v, b, err := EvalBaseline(ctx, rt, tier2ClosureReadSrc, BaselineConfig{Filename: "closure_base.js"})
+		require.NoError(t, err)
+		got := v.String()
+		v.Free()
+
+		assert.Equal(t, want, got)
+		assert.Equal(t, 3, b.Stats().Tier2Functions, "expected axpb, sumTo and early on Tier 2")
+
+		// The guards really ran the Tier 2 bodies with the captured values
+		// (>= 20 axpb + 20 sumTo warm-up calls), and declined on the
+		// non-number and TDZ captures (axpb and sumTo with scale "3", sumTo
+		// with bias "!" and scale undefined, early before late is set).
+		native, declines, _ := b.tier2Counters()
+		assert.GreaterOrEqual(t, native, uint64(40))
+		assert.GreaterOrEqual(t, declines, uint64(5))
+		require.NoError(t, b.Close())
+	})
+
+	t.Run("EnableTierUp", func(t *testing.T) {
+		t.Parallel()
+
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		ctrl, err := EnableTierUp(rt, TieredConfig{Threshold: 4})
+		require.NoError(t, err)
+
+		got, err := rt.EvalAs[string](ctx, tier2ClosureReadSrc, qngg.WithFilename("closure_tiered.js"))
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.GreaterOrEqual(t, ctrl.Stats().Tier2Functions, 1, "expected the hot sumTo closure on Tier 2")
+		require.NoError(t, ctrl.Close())
+	})
+}
+
+// tier2Counters reads the shared Tier 2 module's guard counters.
+func (b *BaselineBinding) tier2Counters() (native, declines, deopts uint64) {
+	if b.tier2Inst == nil {
+		return 0, 0, 0
+	}
+
+	st := b.host.Store()
+
+	return readSharedCounter(st, b.tier2Inst, wasmgen.SharedExportNativeCalls),
+		readSharedCounter(st, b.tier2Inst, wasmgen.SharedExportGuardDeclines),
+		readSharedCounter(st, b.tier2Inst, wasmgen.SharedExportDeoptBailouts)
+}
+
 func TestTier2AutoCacheKeySeparationAndCorruption(t *testing.T) {
 	t.Parallel()
 
@@ -953,7 +1153,7 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	res, err := unit.Compile(synth, unit.Options{})
 	require.NoError(t, err)
 
-	specs, _ := selectTier2Specs(res, byBindName, opt.fastMath)
+	specs, _ := selectTier2Specs(res, byBindName, opt.fastMath, true)
 	require.NotEmpty(t, specs)
 
 	out, err := wasmgen.EmitShared(res.Module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
@@ -967,7 +1167,7 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	gotDigest := hex.EncodeToString(sum[:])
 
 	const (
-		wantVersion = "tier2-shared-v1"
+		wantVersion = "tier2-shared-v2"
 		wantDigest  = "c3581e6e64edeb9f58f1f5ce77702cf1de5c6c909b6d87a85c62d1e259a8d71b"
 	)
 

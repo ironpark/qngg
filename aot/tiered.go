@@ -504,7 +504,7 @@ func (c *TieredController) tryTierUpTier2(
 		toBind = toBind[:avail]
 	}
 
-	slots, gen, err := instantiateAndInstallTier2(c.host, t2, toBind)
+	slots, gen, _, err := instantiateAndInstallTier2(c.host, t2, toBind)
 	if err != nil {
 		t2.mod.Close()
 
