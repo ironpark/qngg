@@ -2,6 +2,8 @@ package aot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sync"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -586,4 +589,68 @@ func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
 	assert.True(t, mod6.CacheHit(), "Tier 2 Compile should inherit runtime's WithCache")
 	require.NoError(t, mod6.Close())
 	require.NoError(t, rt6.Close())
+}
+
+// TestCompilerVersionMatchesCodegenFingerprint guards persistent native-code
+// caches against silent staleness: if baseline Wasm emission changes across
+// representative kernels (loopver/specI32, arrays, IC, instanceof, literals,
+// typeof/string-eq, closures), this test fails until baseline.CompilerVersion
+// is bumped alongside the recorded digest.
+func TestCompilerVersionMatchesCodegenFingerprint(t *testing.T) {
+	t.Parallel()
+
+	const corpus = `
+function Pair(a, b) { this.a = a; this.b = b; }
+function kernelArithAndLoop(arr, w, n) {
+	let acc = 0;
+	for (let i = 0; i < n; i++) {
+		const xl = arr[i] & 0x3fff;
+		const wl = w[i] & 0x3fff;
+		acc = (acc + xl * wl) | 0;
+	}
+	return acc;
+}
+function kernelObjectsAndChecks(x, s) {
+	const lit = { left: x, right: s.length };
+	const isP = x instanceof Pair;
+	const isStr = typeof s === "string" && s === "ok";
+	return (isP ? lit.left.a : lit.right) + (isStr ? 1 : 0);
+}
+function kernelClosure(base) {
+	return function(v) { return base + v; };
+}
+`
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	prog, err := rt.Compile(corpus, qngg.WithFilename("fingerprint.js"))
+	require.NoError(t, err)
+
+	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
+	require.NoError(t, err)
+
+	out, err := baseline.Compile(file, baseline.DefaultABI(), baseline.Options{
+		EnableArrayFastPath: true,
+		EnableICFastPath:    true,
+		EnableSpeculate:     true,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, out.Wasm)
+
+	sum := sha256.Sum256(out.Wasm)
+	gotDigest := hex.EncodeToString(sum[:])
+
+	// Pair baseline.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
+	const (
+		wantVersion = "baseline-v2.7"
+		wantDigest  = "00d00784c1343ead6bbec78c0e89d5781da07a06168c353ca99c09116a37c40d"
+	)
+
+	assert.Equal(t, wantVersion, baseline.CompilerVersion,
+		"baseline.CompilerVersion changed; update wantVersion and wantDigest together")
+	assert.Equal(t, wantDigest, gotDigest,
+		"baseline Wasm codegen changed without bumping baseline.CompilerVersion (%s); bump CompilerVersion and update wantDigest to %s",
+		baseline.CompilerVersion, gotDigest)
 }

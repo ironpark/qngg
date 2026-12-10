@@ -2,11 +2,16 @@ package aot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/unit"
+	"github.com/ironpark/qngg/aot/internal/wasmgen"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -916,4 +921,59 @@ func BenchmarkTier2AutoFastMath(b *testing.B) {
 
 		return rt, func() { _ = rt.Close() }
 	})
+}
+
+// TestTier2CompilerVersionMatchesCodegenFingerprint ensures shared-memory
+// Tier 2 Wasm emission changes prompt a tier2CompilerVersion bump so disk
+// caches never serve stale native code.
+func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
+	t.Parallel()
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+
+	abiOffsets, err := host.ABIOffsets()
+	require.NoError(t, err)
+
+	prog, err := rt.Compile(tier2TypedArraySrc, qngg.WithFilename("t2_fingerprint.js"))
+	require.NoError(t, err)
+
+	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
+	require.NoError(t, err)
+
+	opt := tier2AutoOptions{fastMath: true}
+	cands := collectTier2Candidates(file, opt)
+	require.NotEmpty(t, cands)
+
+	synth, byBindName := buildTier2SynthFile(file, cands)
+	res, err := unit.Compile(synth, unit.Options{})
+	require.NoError(t, err)
+
+	specs, _ := selectTier2Specs(res, byBindName, opt.fastMath)
+	require.NotEmpty(t, specs)
+
+	out, err := wasmgen.EmitShared(res.Module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+		FastMath: true,
+		Funcs:    specs,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, out.Wasm)
+
+	sum := sha256.Sum256(out.Wasm)
+	gotDigest := hex.EncodeToString(sum[:])
+
+	const (
+		wantVersion = "tier2-shared-v1"
+		wantDigest  = "c3581e6e64edeb9f58f1f5ce77702cf1de5c6c909b6d87a85c62d1e259a8d71b"
+	)
+
+	assert.Equal(t, wantVersion, tier2CompilerVersion,
+		"tier2CompilerVersion changed; update wantVersion and wantDigest together")
+	assert.Equal(t, wantDigest, gotDigest,
+		"Tier 2 shared-memory Wasm codegen changed without bumping tier2CompilerVersion (%s); bump tier2CompilerVersion and update wantDigest to %s",
+		tier2CompilerVersion, gotDigest)
 }

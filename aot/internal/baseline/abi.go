@@ -21,8 +21,8 @@ import (
 
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
-// assumptions change.
-const CompilerVersion = "baseline-v2.6"
+// assumptions change (enforced by TestCompilerVersionMatchesCodegenFingerprint).
+const CompilerVersion = "baseline-v2.7"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.

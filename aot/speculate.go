@@ -15,22 +15,16 @@ import (
 )
 
 // EscapeStats reports cumulative Tier 1.5 escape-analysis and scalar-replacement
-// diagnostics across speculated functions.
-type EscapeStats struct {
-	// VirtualizedObjects is the total number of non-escaping constructor objects
-	// scalar-replaced into Wasm locals by Tier 1.5 escape analysis.
-	VirtualizedObjects int64
-	// ModulesWithoutCtorImport counts Tier 1.5 modules compiled with verified
-	// constructor templates whose emitted Wasm eliminated qjs_rt_call_ctor
-	// completely (zero heap-allocation import).
+// diagnostics across speculated functions (exposed only in tests via export_test.go).
+type escapeStats struct {
+	VirtualizedObjects       int64
 	ModulesWithoutCtorImport int64
 }
 
 var specNoCtorImportCount atomic.Int64
 
-// SpecEscapeStats returns cumulative Tier 1.5 escape-analysis diagnostics.
-func SpecEscapeStats() EscapeStats {
-	return EscapeStats{
+func specEscapeStats() escapeStats {
+	return escapeStats{
 		VirtualizedObjects:       baseline.VirtualizedObjectCount(),
 		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
 	}

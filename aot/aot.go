@@ -1,57 +1,63 @@
-// Package aot is a pure-Go ahead-of-time compiler that translates the
-// supported subset of JavaScript functions from QuickJS-NG bytecode (as
-// produced by qngg.Runtime.Compile) into Core WebAssembly and runs them as
-// native code on Wasmtime (Cranelift), with no external toolchain and no cgo.
+// Package aot is a pure-Go WebAssembly ahead-of-time and tiered compiler for
+// qngg that translates QuickJS-NG bytecode and RegExp patterns into Core
+// WebAssembly (with SIMD128) and runs them as native machine code on Wasmtime
+// (Cranelift), with no external toolchain and no cgo.
 //
-// Compile and CompileBytecode report every function they could not compile
-// in Module.Skipped, with a SkipCode; those keep running on QuickJS. A
-// compiled function is used in one of two ways:
+// # Recommended usage
 //
-//   - called directly from Go through an Instance and its Func handles:
-//     Func.Call takes Num and Float64s arguments and returns a Result, and
-//     Func.CallFloat64 and Func.CallBool can run without allocating;
-//   - installed in a qngg.Runtime by Load (recommended) or Module.Bind, so
-//     that JavaScript calls it transparently: a guard wrapper runs the
-//     compiled code for arguments of the compiled types and the original
-//     function for everything else.
+// Pass WithAOT when constructing a runtime so hot functions and RegExps are
+// compiled automatically while cold code stays on QuickJS's bytecode
+// interpreter:
 //
-// # Supported subset
+//	rt, err := qngg.New(
+//		qngg.WithCache(cache),
+//		aot.WithAOT(),
+//	)
 //
-// Script-level function declarations, global const-bound function
-// expressions and ES module functions whose parameters are numbers or
-// Float64Arrays and whose result is a number, a boolean or undefined:
-// arithmetic, loops, (mutual and tail) recursion, Math, Number.isNaN and
-// isFinite, numeric global constants and locally allocated typed arrays.
+// Hot functions progress transparently through shared-memory tiers inside the
+// runtime's Wasmtime store:
 //
-// # Semantics
+//   - Tier 1 (Baseline): general ES2023 bytecode lowering with inline property
+//     caches, dense/TypedArray fast paths, and loop versioning.
+//   - Tier 1.5 (Speculative): background feedback-guided recompilation adding
+//     guarded method inlining, escape analysis / scalar replacement, builtin
+//     intrinsics, and direct AOT-to-AOT calls.
+//   - Tier 2 (Numeric/SIMD): automatic shared-memory promotion for hot numeric
+//     and TypedArray loops with SIMD128 auto-vectorization, 4x unrolling, and
+//     optional pure-Wasm transcendentals (WithFastMath).
+//   - RegExp JIT: dedicated WebAssembly JIT with SIMD128 prefilters for hot
+//     regular expressions.
 //
-// Results are bit-identical to QuickJS, the transcendental Math functions
-// included: compiled code calls the very libm code QuickJS-NG runs, the
-// wasi-libc of qjs.wasm compiled to a small WebAssembly module of its own,
-// so Config.StrictTranscendentals, which leaves the functions that use them
-// to QuickJS, does not change any result. Where
-// QuickJS would throw, or where an out-of-bounds read would produce an
-// observable undefined, a direct call fails with a *TrapError and a bound
-// call is run again by QuickJS. Array arguments are written back only when
-// a call succeeds.
+// For lower-level control over shared-memory compilation, see EnableTierUp,
+// EvalBaseline (eager whole-script compilation), and EnableRegExpJIT.
 //
-// # Resources and concurrency
+// # Isolated-memory numeric API
 //
-// Every Instance has its own linear memory, limited by
-// InstanceConfig.MaxMemoryBytes. A running call is interrupted when its
-// context ends, unless the module was compiled with
-// Config.DisableInterruption; the context is then only checked before and
-// after the call. A Module is immutable and safe for concurrent use. An
-// Instance belongs to one goroutine at a time: a second concurrent call
-// fails with ErrConcurrentUse. A Binding follows the goroutine discipline
-// of its runtime.
+// Compile, CompileBytecode, Load, and Module.Bind provide a standalone Tier 2
+// pipeline for pure numeric and Float64Array functions:
 //
-// # Caching
+//   - Direct Go invocation via Instance and Func handles (Func.Call,
+//     Func.CallFloat64, Func.CallBool) with zero-allocation numeric calls.
+//   - Guarded JS binding via Load or Module.Bind, falling back to QuickJS when
+//     runtime arguments fall outside the compiled signature.
 //
-// Config.Cache reuses the native code Wasmtime generates across processes;
-// NewDirCache keeps it in a private directory, optionally authenticated
-// with WithHMACKey. Native code from a cache is executed without the code
-// itself being verified, so a Cache is a trust boundary: see Cache.
+// Results are bit-identical to QuickJS (including transcendental Math
+// functions via QuickJS-NG's own wasi-libc libm compiled to Wasm) unless
+// opt-in FastMath is enabled.
+//
+// # Resources, concurrency, and caching
+//
+// Shared-memory controllers (WithAOT, EnableTierUp, BaselineBinding,
+// RegExpController) follow the single-goroutine discipline of their owning
+// qngg.Runtime. An isolated-memory Module is immutable and safe for concurrent
+// use, while an Instance belongs to one goroutine at a time (concurrent use
+// returns ErrConcurrentUse).
+//
+// Native code generated by Wasmtime can be reused across runtimes and
+// processes through Cache (an alias of qngg.Cache). Passing qngg.WithCache on
+// the runtime automatically shares one cache across qjs.wasm and all AOT
+// tiers. NewDirCache stores artifacts in a private directory, optionally
+// authenticated with WithHMACKey; see Cache for trust-boundary details.
 package aot
 
 import (
