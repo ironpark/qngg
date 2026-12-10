@@ -31,7 +31,8 @@ jobs:
         with:
           args: --verbose
 
-  # The committed qjs.wasm must be exactly what its sources build to.
+  # The committed qjs.wasm (and its qjs.symbols) must be exactly what its
+  # sources build to.
   verify-wasm:
     runs-on: ubuntu-latest
     steps:
@@ -49,6 +50,7 @@ jobs:
           name: rebuilt-wasm
           path: |
             internal/qjswasm/qjs.wasm
+            internal/qjswasm/qjs.symbols
             aot/internal/libm/libm.wasm
 
   # The Wasmtime libraries embedded by wasmtime-pure-go must be those of the
