@@ -4,6 +4,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ironpark/qngg"
 	"github.com/stretchr/testify/require"
@@ -166,6 +167,15 @@ function run2() { return run() + String(reBack.exec("aabaa_flush")) + String(reB
 
 	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: cache2})
 	evalRegExpScript(t, rt2, src)
+
+	// Loads also happen off the JS goroutine; wait for them to settle.
+	deadline := time.Now().Add(30 * time.Second)
+	for st := ctrl2.Stats(); st.CompiledPatterns < patterns || st.PendingCompiles > 0; st = ctrl2.Stats() {
+		require.Equal(t, want, evalString(t, rt2, "run2()"))
+		require.True(t, time.Now().Before(deadline), "loads did not settle: %+v", st)
+		time.Sleep(time.Millisecond)
+	}
+
 	require.Equal(t, want, evalString(t, rt2, "run2()"))
 
 	st := ctrl2.Stats()

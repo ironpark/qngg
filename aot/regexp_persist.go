@@ -54,30 +54,38 @@ func regexpPersistKey(prefix []byte, modKey regexpModKey) CacheKey {
 	return key
 }
 
-// loadPersisted deserializes modKey's module from the runtime's Cache and adds
-// it to the process-wide module cache, returning the entry with a reference,
-// or nil on a miss or a rejected artifact. A stored decline marks modKey
-// declined process-wide.
-func (m *regexpManager) loadPersisted(modKey regexpModKey) *sharedRegExpModule {
-	if m.cache == nil {
-		return nil
+// load deserializes the job's module from the persistent cache of the runtime
+// that started it and adds it to the process-wide module cache. It reports
+// whether the cache settled the job: with a module (j.loaded) or a stored
+// decline (j.declined). Rejected artifacts are reported and recompiled.
+func (c *regexpModuleCache) load(j *regexpJob) bool {
+	if j.cache == nil {
+		return false
 	}
 
-	mod, size, err := loadRegExpArtifact(m.host.Engine(), m.cache, regexpPersistKey(m.persistPrefix, modKey))
+	mod, size, err := loadRegExpArtifact(j.k.eng, j.cache, regexpPersistKey(j.prefix, j.k.key))
 	if err != nil {
-		if errors.Is(err, errRegExpDeclined) {
-			sharedRegExpModules.markDeclined(modKey)
-		} else if !errors.Is(err, errCacheMiss) {
-			reportCacheError(m.cache, err)
+		switch {
+		case errors.Is(err, errRegExpDeclined):
+			c.markDeclined(j.k.key)
+
+			j.declined = true
+
+			return true
+		case !errors.Is(err, errCacheMiss):
+			reportCacheError(j.cache, err)
 		}
 
-		return nil
+		return false
 	}
 
-	e := sharedRegExpModules.add(m.host.Engine(), modKey, mod, size)
-	sharedRegExpModules.markPersisted(e, m.cache, size)
+	e := c.add(j.k.eng, j.k.key, mod, size)
+	c.markPersisted(e, j.cache, size)
+	c.release(e)
 
-	return e
+	j.loaded = true
+
+	return true
 }
 
 // persist stores e's native code in the runtime's Cache unless it was already

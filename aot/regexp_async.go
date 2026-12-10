@@ -42,6 +42,7 @@ type regexpJob struct {
 	done   chan struct{}
 
 	// Written before done is closed.
+	loaded   bool // the module came from the persistent cache
 	declined bool // regexpjit does not support the bytecode
 	failed   bool // Cranelift rejected the module
 
@@ -95,11 +96,16 @@ func (c *regexpModuleCache) startJob(
 	return j, true
 }
 
-// run compiles the job's module, adds it to the process-wide cache, stores it
-// in the starting runtime's persistent cache, and wakes the waiters. It never
-// touches a Store, so it may run on any goroutine.
+// run loads the job's module from the starting runtime's persistent cache or
+// compiles it (and stores it there), adds it to the process-wide cache, and
+// wakes the waiters. It never touches a Store, so it may run on any
+// goroutine.
 func (c *regexpModuleCache) run(j *regexpJob) {
 	defer c.finish(j)
+
+	if c.load(j) {
+		return
+	}
 
 	wasm, err := regexpjit.CompileWithOptions(j.bc, j.opts)
 	if err != nil {
@@ -256,9 +262,6 @@ func (m *regexpManager) compileMiss(
 	eng := m.host.Engine()
 
 	job, created := sharedRegExpModules.startJob(eng, modKey, bc, opts, m)
-	if created {
-		m.stats.NativeCompiles++
-	}
 
 	if m.sync || !m.ensureStubs() {
 		if created {
@@ -304,11 +307,21 @@ func (m *regexpManager) installFinished(key string, job *regexpJob) (uint32, uin
 		return 0, 0
 	}
 
-	if job.owner != m {
-		m.stats.SharedModuleHits++
-	}
+	m.countJob(job)
 
 	return m.install(key, shared)
+}
+
+// countJob accounts for a successful job whose module this runtime installs.
+func (m *regexpManager) countJob(job *regexpJob) {
+	switch {
+	case job.owner != m:
+		m.stats.SharedModuleHits++
+	case job.loaded:
+		m.stats.PersistentCacheHits++
+	default:
+		m.stats.NativeCompiles++
+	}
 }
 
 // installReady replaces the stand-ins of pending patterns whose compilation
@@ -355,8 +368,6 @@ func (m *regexpManager) completePending(e *regexpEntry) {
 		// Evicted before this runtime installed it: compile again.
 		next, created := sharedRegExpModules.startJob(eng, job.k.key, job.bc, job.opts, m)
 		if created {
-			m.stats.NativeCompiles++
-
 			sharedRegExpModules.runBackground(next)
 		}
 
@@ -378,8 +389,5 @@ func (m *regexpManager) completePending(e *regexpEntry) {
 
 	e.shared = shared
 	m.stats.CompiledPatterns++
-
-	if job.owner != m {
-		m.stats.SharedModuleHits++
-	}
+	m.countJob(job)
 }

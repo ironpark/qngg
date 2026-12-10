@@ -62,7 +62,6 @@ func TestRegExpJITBackgroundCompileInstalls(t *testing.T) {
 	}
 
 	st := ctrl.Stats()
-	require.Equal(t, patterns, st.NativeCompiles, "stats %+v", st)
 	require.Equal(t, patterns, st.PendingCompiles, "stats %+v", st)
 	require.Equal(t, patterns, st.ActiveSlots, "stats %+v", st)
 	require.Zero(t, st.CompiledPatterns, "stats %+v", st)

@@ -74,20 +74,22 @@ type RegExpStats struct {
 	// CacheHits is the number of host compilation requests satisfied directly
 	// from the per-runtime content-addressed RegExp slot cache.
 	CacheHits int
-	// NativeCompiles is the number of RegExp modules this runtime compiled to
-	// native code with Cranelift. Patterns found in the process-wide module
-	// cache are not compiled again.
+	// NativeCompiles is the number of installed RegExp modules this runtime
+	// compiled to native code with Cranelift. Patterns found in the
+	// process-wide module cache or the persistent Cache are not compiled
+	// again.
 	NativeCompiles int
 	// SharedModuleHits is the number of patterns installed from the
 	// process-wide cache of compiled RegExp modules, which runtimes on the same
-	// Wasmtime engine share, without compiling them.
+	// Wasmtime engine share, or from a compilation another runtime started.
 	SharedModuleHits int
 	// PersistentCacheHits is the number of patterns whose native code was
 	// loaded from the persistent Cache (RegExpConfig.Cache, the AOT config's
 	// Cache, or qngg.WithCache) instead of being compiled.
 	PersistentCacheHits int
 	// PendingCompiles is the number of patterns currently running on QuickJS's
-	// interpreter while their code compiles in the background.
+	// interpreter while their code is loaded from the persistent Cache or
+	// compiled in the background.
 	PendingCompiles int
 	// EvictedPatterns is the number of least-recently-used compiled RegExp
 	// slots evicted and recycled to stay within MaxSlots or MaxAOTTableSlots.
@@ -433,17 +435,7 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 
 		return 0, 0
 	default:
-		if shared = m.loadPersisted(modKey); shared == nil {
-			if sharedRegExpModules.isDeclined(modKey) {
-				m.decline(key)
-
-				return 0, 0
-			}
-
-			return m.compileMiss(key, bc, modKey, opts)
-		}
-
-		m.stats.PersistentCacheHits++
+		return m.compileMiss(key, bc, modKey, opts)
 	}
 
 	return m.install(key, shared)
