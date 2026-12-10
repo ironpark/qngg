@@ -70,6 +70,90 @@ All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_t
 | `BenchmarkOctane/*` | Official [Octane 2.0](https://github.com/chromium/octane) core 8 suites (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `NavierStokes`) | `qngg`, `qngg-aot` (Tier 1/1.5 + RegExp JIT), `goja`, `v8go` |
 | `BenchmarkSIMD/*` | 16,384-element × 64-rep TypedArray numeric kernels (`F64Saxpy16k`, `F32Add16k`, `I32Add16k`, `I32Sum16k`) | `qngg`, `qngg-aot` (Tier 2 SIMD128), `qngg-aot-nointerrupt`, `goja`, `v8go` |
 
+## Embedding Scenarios and Cold Start
+
+[scenario_test.go](scenario_test.go) and [coldstart_test.go](coldstart_test.go) measure what Go programs embed a JavaScript engine for, with real libraries, rather than micro-kernels. Inputs are generated deterministically ([scenario_data_test.go](scenario_data_test.go)); every benchmark computes its output on the QuickJS interpreter first and fails if any other engine or mode returns something different (full string or response comparison during warmup, then a length/status check per op).
+
+```bash
+CGO_CXXFLAGS=-nostdinc++ go test -run '^$' -bench '^(BenchmarkScenario|BenchmarkColdStart)$' -count 3 -benchmem
+```
+
+Vendored libraries ([scenarios/](scenarios)), unmodified from their npm packages, with their licenses next to them:
+
+| File | Package | License | Size |
+| --- | --- | --- | --- |
+| [scenarios/marked/marked.umd.js](scenarios/marked/marked.umd.js) | `marked@18.4.1` (`lib/marked.umd.js`) | MIT ([LICENSE](scenarios/marked/LICENSE)) | 59.7 KB |
+| [scenarios/handlebars/handlebars.js](scenarios/handlebars/handlebars.js) | `handlebars@4.7.10` (`dist/handlebars.js`) | MIT ([LICENSE](scenarios/handlebars/LICENSE)) | 215.9 KB |
+
+**`BenchmarkScenario/*`** — steady-state throughput: the code is loaded once, warmed up (≥ 300 ms or 2,000 calls, so V8's JIT and `aot` tier-up settle), and each op is one call from Go. QNGG variants: `qngg` (interpreter), `qngg-aot` (whole script through `aot.EvalBaseline`), `qngg-aot-tierup` (`aot.WithAOT()` hot-function tier-up, which also covers functions created at run time such as Handlebars' compiled templates). Arguments are converted the idiomatic way per engine: directly for QNGG (`Value.CallAs`) and goja (`vm.ToValue`/`ExportTo`), through JSON for v8go.
+
+| Scenario | What one op does |
+| --- | --- |
+| `JSONRoundTrip` | Go passes a 535 KB JSON string (600 users with nested addresses/orders/items); JS `JSON.parse`s it, filters, aggregates per city, maps and sorts users, and returns a 95 KB `JSON.stringify` report |
+| `Template` | Handlebars renders a 50 KB product page (layout, partial with hash args, `each`/`if`/`unless`/`with`, `@index`, `../`, custom helpers, escaping of `<>&"'`, triple-stash) from a Go `map[string]any`; the template is compiled once at load |
+| `Markdown` | marked renders a 39 KB GFM document (headings, inline markup, nested lists, fenced code, tables, block quotes) to 52 KB of HTML |
+| `RequestHandler` | Go calls `handle(req)` with a request struct; JS routes it with regexps, rate-limits via Go `checkRate`, looks up a user via Go `lookupUser` (struct → object), parses and validates a JSON body (regex SKU/email checks), logs via Go `log`, and returns a response struct to Go. Ops cycle through 8 requests (200/201/400/401/404/422 paths) |
+| `TypeScript/transpile` | `typescript.Transpile` of a 35 KB TypeScript script (enums, generics, abstract classes, parameter properties, `#private`, type guards, optional chaining). QNGG-only: the transpiler is the native-Go TypeScript 7 port and does not run inside any JS engine, so its cost would be identical in front of goja or v8go, and those have no built-in TypeScript support (running `typescript.js` in them is impractical). The output is checked to run with the same result on QuickJS and V8 |
+
+**`BenchmarkColdStart/*`** — first-result latency of a short-lived embedding. Every op creates a runtime, loads the script, calls `run(input)` from Go, converts the result and closes everything (RSS stays flat over thousands of ops). `Marked` = the marked library + one render of 2.7 KB of Markdown; `Small` = a 4-line function. QNGG's QuickJS module is compiled once per process and reused, except in the `*-process` variants.
+
+| Variant | Cold path per op |
+| --- | --- |
+| `qngg` | `qngg.New` → `Eval` → call → `Close` |
+| `qngg-program` | as `qngg` but runs a `qngg.Compile`d `*Program` (no parsing) |
+| `qngg-snapshot` | `Snapshot.New` from a snapshot taken after loading the script → call → `Close` |
+| `qngg-pool-reset` | `Pool` of 1 with `WithSnapshotReset`: reuses the runtime but restores its heap per `Do` (isolation without a new runtime) |
+| `qngg-aot` | `aot.EvalBaseline` with no cache: native compilation in every op |
+| `qngg-aot-memcache` | `aot.EvalBaseline` with a warm shared `qngg.NewMemoryCache()` (asserted cache hit) |
+| `qngg-aot-memcache-norejit` | same with `BaselineConfig.DisableRegExpJIT` |
+| `qngg-process`, `qngg-aot-process` | a new process each op: `WithDisableBuildCache` + a freshly opened warm `qngg.NewDirCache` for QuickJS (and the script's `aot` code) |
+| `goja`, `goja-program` | `goja.New` + `RunString`, or `RunProgram` of a `goja.Compile`d program |
+| `v8go`, `v8go-codecache` | new isolate + context + `RunScript`, or `CompileUnboundScript` with a V8 code cache |
+
+### Results
+
+Medians of `-count 3 -benchmem` on an **Apple M5 Ultra** (`darwin/arm64`, Go 1.27.4). The machine was shared with other benchmark jobs (load average 14 → 23 during the run), so absolute numbers are noisier than the tables above; run-to-run spread was mostly within ±5%.
+
+Steady-state scenarios (time per op; ratios < 1 mean faster than `qngg`):
+
+| Scenario | `qngg` | `qngg-aot` | `qngg-aot-tierup` | goja | v8go | aot / qngg | goja / qngg | qngg / v8go |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `JSONRoundTrip` | 7.06 ms | 7.10 ms | 7.19 ms | 9.32 ms | **1.24 ms** | 1.01 | 1.32 | 5.7× slower |
+| `Template` | 3.76 ms | 3.40 ms | 3.48 ms | 7.33 ms | **0.37 ms** | 0.90 | 1.95 | 10.3× slower |
+| `Markdown` | 165 ms | 60.8 ms | 65.3 ms | 82.6 ms | **1.15 ms** | 0.37 | 0.50 | 144× slower |
+| `RequestHandler` (per request) | 13.6 µs | 12.8 µs | 13.0 µs | 43.0 µs | **10.2 µs** | 0.94 | 3.16 | 1.33× slower |
+| `TypeScript/transpile` (35 KB) | 5.22 ms | — | — | — | — | — | — | — |
+
+Go heap per op (`-benchmem`; excludes Wasm linear memory and V8's heap): QNGG stays at 3–14 allocs (the result string plus conversions) where goja allocates 108k–392k objects and 7.8–205 MB per op.
+
+Cold start (time to first result, everything created and closed per op):
+
+| Variant | `Marked` | `Small` |
+| --- | --- | --- |
+| `qngg` | 9.28 ms | 62.6 µs |
+| `qngg-program` | 5.53 ms | 58.3 µs |
+| `qngg-snapshot` | 2.66 ms | 64.0 µs |
+| `qngg-pool-reset` (reuse) | **2.52 ms** | **10.2 µs** |
+| `qngg-aot` (no cache) | 2.17 s | 10.7 ms |
+| `qngg-aot-memcache` | 215 ms | 238 µs |
+| `qngg-aot-memcache-norejit` | 13.9 ms | 206 µs |
+| `qngg-process` | 11.6 ms | 1.65 ms |
+| `qngg-aot-process` | 217 ms | 2.09 ms |
+| `goja` | 14.6 ms | 15.6 µs |
+| `goja-program` | 9.60 ms | 10.1 µs |
+| `v8go` | 14.6 ms | 562 µs |
+| `v8go-codecache` | 13.7 ms | 595 µs |
+
+Takeaways:
+
+- **Host-call/conversion-heavy work** (`RequestHandler`) is where QNGG is closest to V8 (1.3×) and 3.2× faster than goja; `aot` barely matters because the time is in Go↔JS crossings and conversions, not JS code.
+- **Builtin-heavy work** (`JSONRoundTrip`) runs in QuickJS's C `JSON` code, so `aot` cannot help; QNGG beats goja by 1.3×, V8 is 5.7× faster.
+- **Template rendering**: QNGG is 2× faster than goja. `aot` gains only ~10%: Handlebars' compiled templates are created with `new Function` after `EvalBaseline` ran, and tier-up compiles them without a large win.
+- **Markdown** is regex-bound: interpreted QNGG is 2× slower than goja (see the anchored-regex note below), while `aot`'s RegExp JIT makes it 2.7× faster than the interpreter and 1.36× faster than goja.
+- **Cold start of a mid-size library**: interpreted QNGG gets the first result 1.6× sooner than goja and V8; a `Snapshot` (2.7 ms) or `Pool` with `WithSnapshotReset` (2.5 ms) makes it 3.5× faster still. For tiny scripts goja's 16 µs beats QNGG's 63 µs (V8: 562 µs), and `Pool` reuse brings QNGG to 10 µs.
+- **`aot` is a poor fit for short-lived runtimes today**: compiling marked takes 2.2 s; a warm cache cuts that to 215 ms, which is still 23× the interpreter because the RegExp JIT recompiles the library's hot patterns (threshold 2 executions, synchronously) in every new runtime and its code is not stored in `qngg.Cache`. With `DisableRegExpJIT` a warm-cache cold start is 13.9 ms (1.5× the interpreter). Use `aot` for long-lived runtimes or pools, and prefer snapshots for cold starts.
+- **Anchored regexps are O(length) on failure in QuickJS**: `re.exec(s)` with `/^ {0,3}(?:#|>)/` on a 76 KB string scans the whole string when it does not match at 0, so marked's lexer (which re-tests `^`-anchored rules against the remaining source) is quadratic in document size on the interpreter (6 KB: 7 ms, 39 KB: 165 ms, 77 KB: 600 ms; goja: 8 / 74 / 197 ms). Repro: `let s = "x".repeat(76000), n = 0; const re = /^ {0,3}(?:#|>)/; while (s.length) { re.exec(s); s = s.substring(20); n++ }` takes ~690 ms in QNGG vs ~1 ms when the pattern matches.
+
 ## Latest Results
 
 Medians (`-benchtime=500ms -count=3`; `DeltaBlue`/`RayTrace` `-benchtime=1s`) on an **Apple M5 Ultra** (macOS, `darwin/arm64`, Go 1.27.4, Apple clang 21.0.0). For `QNGG (aot)`, each cell shows `interruptible (DisableInterruption)` for direct `Func.CallFloat64` calls:
