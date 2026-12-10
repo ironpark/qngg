@@ -250,6 +250,35 @@ func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *ABI) (map[in
 	return byCall, skipLookup
 }
 
+func prepareMonoInlineSite(
+	cfg *funcCFG,
+	lookupIdx, callIdx int,
+	callCI *cfgInst,
+	t *SpecInlineTarget,
+	depth, maxDepth int,
+	usedBCs map[uint32]bool,
+	abi *ABI,
+) *preparedInline {
+	if !isInlineableCallSiteOp(callCI.inst.Op, t.Kind) {
+		return nil
+	}
+
+	prep, ok := validateInlineTargetWithABI(t, depth, maxDepth, abi)
+	if !ok {
+		return nil
+	}
+
+	if usedBCs != nil && !tryAdmitInlineBCs(usedBCs, prep) {
+		return nil
+	}
+
+	if t.Kind != InlineDirectFunc && sameBlockPureBetween(cfg, lookupIdx, callIdx) {
+		prep.deferLookup = true
+	}
+
+	return prep
+}
+
 func prepareInlineSite(
 	cfg *funcCFG,
 	callIdx int,
@@ -265,25 +294,7 @@ func prepareInlineSite(
 	}
 
 	if len(targets) == 1 {
-		t := targets[0]
-		if !isInlineableCallSiteOp(callCI.inst.Op, t.Kind) {
-			return nil
-		}
-
-		prep, ok := validateInlineTargetWithABI(&t, depth, maxDepth, abi)
-		if !ok {
-			return nil
-		}
-
-		if usedBCs != nil && !tryAdmitInlineBCs(usedBCs, prep) {
-			return nil
-		}
-
-		if sameBlockPureBetween(cfg, lookupIdx, callIdx) {
-			prep.deferLookup = true
-		}
-
-		return prep
+		return prepareMonoInlineSite(cfg, lookupIdx, callIdx, callCI, &targets[0], depth, maxDepth, usedBCs, abi)
 	}
 
 	// Polymorphic method dispatch (2..4 distinct shape_id arms).
@@ -393,7 +404,7 @@ func isInlineableCallSiteOp(op qjsbc.Op, kind SpecInlineKind) bool {
 	switch kind {
 	case InlineProtoMethod, InlineOwnMethod:
 		return op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
-	case InlineGlobalFunc:
+	case InlineGlobalFunc, InlineDirectFunc:
 		return op == qjsbc.OpCall || op == qjsbc.OpTailCall
 	default:
 		return false
@@ -447,7 +458,7 @@ func IsInlineEligible(fn *qjsbc.Func) bool {
 		return false
 	}
 
-	if fn.VarRefCount != 0 || len(fn.ClosureVars) != 0 {
+	if fn.VarRefCount != 0 {
 		return false
 	}
 
@@ -470,6 +481,16 @@ func validateInlineTargetWithABI(target *SpecInlineTarget, depth, maxDepth int, 
 	fn := target.Callee
 	if !IsInlineEligible(fn) || target.ExpectedFunc == 0 {
 		return nil, false
+	}
+
+	if len(fn.ClosureVars) > 0 {
+		if target.ExpectedFunc < ObjectTagThreshold {
+			return nil, false
+		}
+
+		if abi != nil && (abi.OffObjFuncVarRefs == 0 || abi.OffVarRefPValue == 0) {
+			return nil, false
+		}
 	}
 
 	cfg, err := buildCFG(fn)
@@ -797,6 +818,16 @@ func checkInlineInst(
 		}
 
 		return checkInlinePutField(prep, b, instIdx, ci, fb, target, mutated), true
+
+	case qjsbc.OpGetVarRef:
+		idx := int(in.A)
+
+		return target.ExpectedFunc >= ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
+
+	case qjsbc.OpGetVarRefCheck:
+		idx := int(in.A)
+
+		return !mutated && target.ExpectedFunc >= ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
 
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpInstanceof:
 		if mutated || fb == nil || ci.icIndex < 0 {
@@ -1608,6 +1639,23 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		case info != nil && info.hasFunc:
 			fc.c.localGet(info.funcReg)
 		default:
+			fc.c.localGet(funcSlot)
+		}
+
+		fc.c.u64Const(target.ExpectedFunc)
+		fc.c.op(opI64Ne)
+		fc.c.brIf(0)
+
+	case InlineDirectFunc:
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(target.ProtoEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(0)
+
+		if info != nil && info.hasFunc {
+			fc.c.localGet(info.funcReg)
+		} else {
 			fc.c.localGet(funcSlot)
 		}
 

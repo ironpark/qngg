@@ -103,6 +103,8 @@ const (
 	maxSpecBatchSize       = 48
 	specJobQueueCap        = 96
 	specReadyQueueCap      = 32
+	maxDirectPromoteDepth  = 2
+	maxDirectPromoteCount  = 16
 	initialRePollBudget    = uint32(16)
 	maxRePollBudget        = uint32(256)
 )
@@ -262,6 +264,20 @@ type liveTargetCheck struct {
 	expectedApply   uint64
 }
 
+// specDirectCompanion carries an immutable snapshot of a direct-call callee
+// co-compiled as a CompanionOnly fast-ABI helper inside the caller's batch so
+// 1..4-way direct calls fire even before every callee arm independently hits
+// SpeculateThreshold.
+type specDirectCompanion struct {
+	bcPtr     uint32
+	tier1Slot uint32
+	fn        *qjsbc.Func
+	opt       baseline.Options
+	fb        *baseline.SpecFeedback
+	checks    []liveTargetCheck
+	hasIntr   bool
+}
+
 // specJob is an immutable compilation request sent from the JS goroutine to
 // the background Cranelift worker. The worker never reads linear memory, never
 // touches wasmtime.Store/Table, and never mutates entry or owner.
@@ -274,6 +290,7 @@ type specJob struct {
 	opt        baseline.Options
 	fb         *baseline.SpecFeedback
 	checks     []liveTargetCheck
+	companions []specDirectCompanion
 	protoEpoch uint32
 }
 
@@ -675,6 +692,13 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		}
 	}
 
+	regularBCs := make(map[uint32]bool, len(group))
+	for _, job := range group {
+		if job.bcPtr != 0 {
+			regularBCs[job.bcPtr] = true
+		}
+	}
+
 	compiled := make(map[int]bool, len(batchOut.Items))
 	results := make([]specBatchItemResult, 0, len(batchOut.Items))
 
@@ -692,7 +716,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			specUnboxedFields: outItem.SpecUnboxedFields,
 			directBatchCalls:  outItem.DirectBatchCalls,
 			inlinedCalleeBCs:  outItem.InlinedCalleeBCs,
-			checks:            filterLiveChecks(job.checks, outItem.InlinedCalleeBCs, keepIntr),
+			checks:            collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
 			protoEpoch:        job.protoEpoch,
 		})
 	}
@@ -712,18 +736,81 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 }
 
 func buildBatchItems(group []specJob) []baseline.SpecBatchItem {
-	items := make([]baseline.SpecBatchItem, len(group))
-	for i, job := range group {
-		items[i] = baseline.SpecBatchItem{
+	items := make([]baseline.SpecBatchItem, 0, len(group))
+	seenBC := make(map[uint32]bool, len(group))
+
+	for _, job := range group {
+		items = append(items, baseline.SpecBatchItem{
 			BC:        job.bcPtr,
 			Tier1Slot: job.tier1Slot,
 			Func:      job.fn,
 			Opt:       job.opt,
 			Feedback:  job.fb,
+		})
+
+		if job.bcPtr != 0 {
+			seenBC[job.bcPtr] = true
+		}
+	}
+
+	for _, job := range group {
+		for _, comp := range job.companions {
+			if comp.bcPtr == 0 || seenBC[comp.bcPtr] {
+				continue
+			}
+
+			seenBC[comp.bcPtr] = true
+			items = append(items, baseline.SpecBatchItem{
+				BC:            comp.bcPtr,
+				Tier1Slot:     comp.tier1Slot,
+				Func:          comp.fn,
+				Opt:           comp.opt,
+				Feedback:      comp.fb,
+				CompanionOnly: true,
+			})
 		}
 	}
 
 	return items
+}
+
+func collectJobLiveChecks(
+	job specJob,
+	regularBCs map[uint32]bool,
+	usedBCs []uint32,
+	keepIntr bool,
+) []liveTargetCheck {
+	allChecks := job.checks
+
+	if len(job.companions) > 0 && len(usedBCs) > 0 {
+		used := make(map[uint32]bool, len(usedBCs))
+		for _, bc := range usedBCs {
+			used[bc] = true
+		}
+
+		copied := false
+
+		for _, comp := range job.companions {
+			if !used[comp.bcPtr] || regularBCs[comp.bcPtr] {
+				continue
+			}
+
+			if comp.hasIntr {
+				keepIntr = true
+			}
+
+			if len(comp.checks) > 0 {
+				if !copied {
+					allChecks = append([]liveTargetCheck(nil), job.checks...)
+					copied = true
+				}
+
+				allChecks = append(allChecks, comp.checks...)
+			}
+		}
+	}
+
+	return filterLiveChecks(allChecks, usedBCs, keepIntr)
 }
 
 func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutput) ([]specJob, []*specEntry) {
@@ -754,11 +841,8 @@ func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutp
 				continue
 			}
 
-			for _, dt := range job.fb.DirectCalls {
-				if targetIdx, ok := bcToIdx[dt.CalleeBC]; ok && !keepIdx[targetIdx] {
-					keepIdx[targetIdx] = true
-					changed = true
-				}
+			if markDirectCallTargetsKept(job.fb, bcToIdx, keepIdx) {
+				changed = true
 			}
 		}
 	}
@@ -776,6 +860,28 @@ func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutp
 	}
 
 	return kept, declined
+}
+
+func markDirectCallTargetsKept(fb *baseline.SpecFeedback, bcToIdx map[uint32]int, keepIdx []bool) bool {
+	changed := false
+
+	for _, dt := range fb.DirectCalls {
+		if targetIdx, ok := bcToIdx[dt.CalleeBC]; ok && !keepIdx[targetIdx] {
+			keepIdx[targetIdx] = true
+			changed = true
+		}
+	}
+
+	for _, arms := range fb.PolyDirectCalls {
+		for _, dt := range arms {
+			if targetIdx, ok := bcToIdx[dt.CalleeBC]; ok && !keepIdx[targetIdx] {
+				keepIdx[targetIdx] = true
+				changed = true
+			}
+		}
+	}
+
+	return changed
 }
 
 func declineAllJobs(owner specOwner, group []specJob) *specBatchResult {
@@ -1013,6 +1119,9 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	}
 
 	rctx.rootScript = entry.script
+	rctx.rootBC = bcPtr
+	rctx.collectCompanions = true
+	rctx.syncMode = entry.syncMode
 
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
 	if fb == nil {
@@ -1022,7 +1131,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	}
 
 	if entry.syncMode {
-		return m.compileSync(bcPtr, entry, fn, fb)
+		return m.compileSync(bcPtr, entry, fn, fb, rctx.companions)
 	}
 
 	if !isAsyncCandidate(fb) {
@@ -1031,6 +1140,33 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 		return 0, nil
 	}
 
+	if !m.enqueueSpecJob(bcPtr, entry, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+		return 0, nil
+	}
+
+	// Proactively promote specIdle direct-call targets (1..4-way polymorphic
+	// and monomorphic callees) into the same coalesced batch so callers and
+	// callees co-compile as full first-class Tier 1.5 batch members sharing
+	// intra-module fast-ABI direct calls.
+	m.promoteDirectCallees(ctxPtr, entry.owner, rctx.directCallees)
+
+	return 0, nil
+}
+
+type directCalleeRef struct {
+	bcPtr uint32
+	entry *specEntry
+}
+
+func (m *specManager) enqueueSpecJob(
+	bcPtr uint32,
+	entry *specEntry,
+	fn *qjsbc.Func,
+	fb *baseline.SpecFeedback,
+	checks []liveTargetCheck,
+	companions []specDirectCompanion,
+	protoEpoch uint32,
+) bool {
 	job := specJob{
 		owner:      entry.owner,
 		entry:      entry,
@@ -1040,7 +1176,8 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 		opt:        entry.opt,
 		fb:         fb,
 		checks:     checks,
-		protoEpoch: rctx.curEpoch,
+		companions: companions,
+		protoEpoch: protoEpoch,
 	}
 
 	select {
@@ -1049,12 +1186,83 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 		entry.rePollBudget = initialRePollBudget
 		_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, entry.rePollBudget)
 		m.ensureWorker()
+
+		return true
 	default:
 		// Queue temporarily saturated: re-poll after a short budget.
 		_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, initialRePollBudget)
+
+		return false
+	}
+}
+
+func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initial []directCalleeRef) {
+	if len(initial) == 0 {
+		return
 	}
 
-	return 0, nil
+	type queueItem struct {
+		ref   directCalleeRef
+		depth int
+	}
+
+	queue := make([]queueItem, 0, len(initial))
+	seen := make(map[uint32]bool, len(initial))
+
+	for _, ref := range initial {
+		if ref.bcPtr != 0 && !seen[ref.bcPtr] {
+			seen[ref.bcPtr] = true
+			queue = append(queue, queueItem{ref: ref, depth: 1})
+		}
+	}
+
+	promoted := 0
+
+	for len(queue) > 0 && promoted < maxDirectPromoteCount {
+		cur := queue[0]
+		queue = queue[1:]
+
+		e := cur.ref.entry
+		if e == nil || e.state != specIdle || e.syncMode || e.owner != owner || e.owner.isClosed() {
+			continue
+		}
+
+		// Verify live bytecode is still bound to e.tier1Slot before inspecting ICs.
+		liveSlot, ok := m.readU32(cur.ref.bcPtr + m.abi.OffFuncBCAOTSlot)
+		if !ok || liveSlot != e.tier1Slot {
+			continue
+		}
+
+		fn := e.fn()
+		if fn == nil || len(fn.Insts) > maxSpecCallerInsts || e.icCount > maxSpecCallerICs {
+			continue
+		}
+
+		rctx, ok := m.newReadCtx(ctxPtr, owner)
+		if !ok {
+			continue
+		}
+
+		rctx.rootScript = e.script
+		rctx.rootBC = cur.ref.bcPtr
+		rctx.collectCompanions = true
+
+		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
+		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+			return
+		}
+
+		promoted++
+
+		if cur.depth < maxDirectPromoteDepth {
+			for _, next := range rctx.directCallees {
+				if next.bcPtr != 0 && !seen[next.bcPtr] {
+					seen[next.bcPtr] = true
+					queue = append(queue, queueItem{ref: next, depth: cur.depth + 1})
+				}
+			}
+		}
+	}
 }
 
 func (m *specManager) compileSync(
@@ -1062,20 +1270,37 @@ func (m *specManager) compileSync(
 	entry *specEntry,
 	fn *qjsbc.Func,
 	fb *baseline.SpecFeedback,
+	companions []specDirectCompanion,
 ) (uint32, []uint32) {
 	entry.state = specDone
 
-	if !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) {
+	if !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
 		return 0, nil
 	}
 
-	syncItems := []baseline.SpecBatchItem{{
+	syncItems := make([]baseline.SpecBatchItem, 0, 1+len(companions))
+	syncItems = append(syncItems, baseline.SpecBatchItem{
 		BC:        bcPtr,
 		Tier1Slot: entry.tier1Slot,
 		Func:      fn,
 		Opt:       entry.opt,
 		Feedback:  fb,
-	}}
+	})
+
+	for _, comp := range companions {
+		if comp.bcPtr == 0 || comp.bcPtr == bcPtr {
+			continue
+		}
+
+		syncItems = append(syncItems, baseline.SpecBatchItem{
+			BC:            comp.bcPtr,
+			Tier1Slot:     comp.tier1Slot,
+			Func:          comp.fn,
+			Opt:           comp.opt,
+			Feedback:      comp.fb,
+			CompanionOnly: true,
+		})
+	}
 
 	batchOut, err := baseline.CompileSpeculativeBatch(syncItems, m.abi)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
@@ -1413,13 +1638,22 @@ func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
 }
 
 func isAsyncCandidate(fb *baseline.SpecFeedback) bool {
-	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.Intrinsics) > 0 || hasAtLeastTwoNumericFields(fb)
+	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.PolyDirectCalls) > 0 ||
+		len(fb.Intrinsics) > 0 || hasAtLeastTwoNumericFields(fb)
 }
 
 func hasSelfDirectCall(bcPtr uint32, fb *baseline.SpecFeedback) bool {
 	for _, dt := range fb.DirectCalls {
 		if dt.CalleeBC == bcPtr {
 			return true
+		}
+	}
+
+	for _, arms := range fb.PolyDirectCalls {
+		for _, dt := range arms {
+			if dt.CalleeBC == bcPtr {
+				return true
+			}
 		}
 	}
 
@@ -1444,13 +1678,88 @@ func hasAtLeastTwoNumericFields(fb *baseline.SpecFeedback) bool {
 }
 
 type specReadCtx struct {
-	m               *specManager
-	ctxPtr          uint32
-	callerOwner     specOwner
-	rootScript      *specScript
-	curEpoch        uint32
-	globalObjPtr    uint32
-	globalVarObjPtr uint32
+	m                 *specManager
+	ctxPtr            uint32
+	callerOwner       specOwner
+	rootScript        *specScript
+	rootBC            uint32
+	curEpoch          uint32
+	globalObjPtr      uint32
+	globalVarObjPtr   uint32
+	collectCompanions bool
+	syncMode          bool
+	companions        []specDirectCompanion
+	directCallees     []directCalleeRef
+	seenCompanionBC   map[uint32]bool
+}
+
+func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
+	if !rc.collectCompanions || res.calleeBC == 0 || res.calleeBC == rc.rootBC {
+		return
+	}
+
+	if rc.seenCompanionBC[res.calleeBC] {
+		return
+	}
+
+	if rc.seenCompanionBC == nil {
+		rc.seenCompanionBC = make(map[uint32]bool)
+	}
+
+	rc.seenCompanionBC[res.calleeBC] = true
+	rc.directCallees = append(rc.directCallees, directCalleeRef{
+		bcPtr: res.calleeBC,
+		entry: res.calleeEntry,
+	})
+
+	subCtx := *rc
+	subCtx.collectCompanions = false
+	subCtx.companions = nil
+	subCtx.directCallees = nil
+	subCtx.seenCompanionBC = nil
+
+	compFB, compChecks := subCtx.extractFeedbackForShape(
+		res.calleeBC, res.calleeEntry, 0, make(map[uint32]bool), 0,
+	)
+
+	hasExternalDirect := false
+
+	if compFB != nil {
+		for callIdx, dt := range compFB.DirectCalls {
+			if dt.CalleeBC != res.calleeBC {
+				hasExternalDirect = true
+
+				delete(compFB.DirectCalls, callIdx)
+			}
+		}
+
+		if len(compFB.PolyDirectCalls) > 0 {
+			hasExternalDirect = true
+
+			clear(compFB.PolyDirectCalls)
+		}
+	}
+
+	// In async mode, do not attach a stripped CompanionOnly fallback for a
+	// callee that has its own external direct calls (e.g. Richards task.run
+	// calling scheduler.release/queue): either proactive promotion brings it
+	// into the batch as a full first-class member, or it already has its own
+	// Tier 1.5 slot with full intra-batch direct calls.
+	if !rc.syncMode && hasExternalDirect {
+		return
+	}
+
+	hasIntr := compFB != nil && (len(compFB.Intrinsics) > 0 || len(compFB.Inlines) > 0)
+
+	rc.companions = append(rc.companions, specDirectCompanion{
+		bcPtr:     res.calleeBC,
+		tier1Slot: res.calleeEntry.tier1Slot,
+		fn:        res.calleeFn,
+		opt:       res.calleeEntry.opt,
+		fb:        compFB,
+		checks:    compChecks,
+		hasIntr:   hasIntr,
+	})
 }
 
 type rawICEntry struct {
@@ -1483,6 +1792,7 @@ func readMonoICEntry(icBytes []byte, icIdx int) (rawICEntry, bool) {
 
 func (rc *specReadCtx) recordSiteFeedback(
 	fb *baseline.SpecFeedback,
+	icBytes []byte,
 	site baseline.FuncSite,
 	e0 rawICEntry,
 	depth int,
@@ -1502,6 +1812,17 @@ func (rc *specReadCtx) recordSiteFeedback(
 				SlotOffset: e0.slotOffset,
 				ProtoEpoch: e0.protoEpoch,
 				HolderPtr:  e0.holderPtr,
+			}
+		}
+
+		if site.CallInstIdx >= 0 && len(site.ChainICs) >= 2 && depth < 2 {
+			if fnVal, chain, ok := rc.walkGlobalChain(icBytes, site.ChainICs); ok {
+				if res, ok := rc.resolveCalleeFunc(fnVal, liveTargetCheck{
+					kind:  checkGlobalChain,
+					chain: chain,
+				}); ok {
+					return rc.attachResolvedCall(fb, baseline.InlineDirectFunc, site, e0, res, depth, visiting)
+				}
 			}
 		}
 
@@ -1716,6 +2037,7 @@ func (rc *specReadCtx) attachResolvedCall(
 			Tier1Slot:    res.calleeEntry.tier1Slot,
 			ProtoEpoch:   rc.curEpoch,
 		}
+		rc.recordDirectCompanion(res)
 
 		if !addedCheck {
 			checks = append(checks, res.check)

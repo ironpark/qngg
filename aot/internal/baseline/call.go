@@ -513,9 +513,9 @@ func (fc *funcCompiler) emitCallDirect(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-	if targetSpec, dc, isSelf, ok := fc.fastDirectCallTarget(); ok {
+	if arms, ok := fc.fastDirectCallTargets(); ok {
 		fc.emitCallFastDirect(
-			targetSpec, dc, isSelf,
+			arms,
 			funcSlot, thisSlot, hasThis,
 			argc, argStackBase, argSlots,
 			unwindDepth, catches,
@@ -537,8 +537,8 @@ func (fc *funcCompiler) emitCallDirect(
 		fc.c.callHelper(hid)
 	}
 
-	if dc, ok := fc.batchDirectCalls[fc.curInstIdx]; ok {
-		extraIdx := fc.getOrCreateBatchDirectCallHelper(dc, argc, hid)
+	if arms, ok := fc.batchDirectCalls[fc.curInstIdx]; ok && len(arms) == 1 && !arms[0].isCompanion {
+		extraIdx := fc.getOrCreateBatchDirectCallHelper(arms[0], argc, hid)
 		invokeCall = func() {
 			fc.c.callExtraHelper(extraIdx)
 		}

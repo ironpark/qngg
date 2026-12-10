@@ -134,7 +134,7 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 		return nil
 	}
 
-	return rc.recordSiteFeedback(fb, site, e0, depth, visiting)
+	return rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
 }
 
 func (rc *specReadCtx) recordGetField2Poly(
@@ -167,17 +167,13 @@ func (rc *specReadCtx) recordGetField2Poly(
 	var (
 		targets        []baseline.SpecInlineTarget
 		checks         []liveTargetCheck
-		commonDirect   resolvedCallee
-		hasCommon      bool
-		allSameDirect  = true
-		directHasCheck bool
+		directArms     []baseline.SpecDirectCallTarget
+		seenDirectFunc map[uint64]bool
 	)
 
 	for _, e := range entries {
 		kind, res, ok := rc.resolvePolyArmCallee(icBytes, site, e, len(entries))
 		if !ok {
-			allSameDirect = false
-
 			continue
 		}
 
@@ -190,10 +186,26 @@ func (rc *specReadCtx) recordGetField2Poly(
 			armCheckAdded = true
 		}
 
-		if depth == 0 && allSameDirect {
-			hasCommon, allSameDirect, directHasCheck, commonDirect = trackCommonDirect(
-				hasCommon, directHasCheck, commonDirect, res, armCheckAdded,
-			)
+		if depth == 0 && rc.canDirectCall(res) && len(directArms) < maxPolyInlineWays {
+			if seenDirectFunc == nil {
+				seenDirectFunc = make(map[uint64]bool, len(entries))
+			}
+
+			if !seenDirectFunc[res.fnVal] {
+				seenDirectFunc[res.fnVal] = true
+				directArms = append(directArms, baseline.SpecDirectCallTarget{
+					CallInstIdx:  site.CallInstIdx,
+					ExpectedFunc: res.fnVal,
+					CalleeBC:     res.calleeBC,
+					Tier1Slot:    res.calleeEntry.tier1Slot,
+					ProtoEpoch:   rc.curEpoch,
+				})
+				rc.recordDirectCompanion(res)
+
+				if !armCheckAdded {
+					checks = append(checks, res.check)
+				}
+			}
 		}
 	}
 
@@ -202,18 +214,10 @@ func (rc *specReadCtx) recordGetField2Poly(
 		fb.Inlines[site.CallInstIdx] = targets
 	}
 
-	if depth == 0 && hasCommon && allSameDirect && rc.canDirectCall(commonDirect) {
-		fb.DirectCalls[site.CallInstIdx] = baseline.SpecDirectCallTarget{
-			CallInstIdx:  site.CallInstIdx,
-			ExpectedFunc: commonDirect.fnVal,
-			CalleeBC:     commonDirect.calleeBC,
-			Tier1Slot:    commonDirect.calleeEntry.tier1Slot,
-			ProtoEpoch:   rc.curEpoch,
-		}
-
-		if !directHasCheck {
-			checks = append(checks, commonDirect.check)
-		}
+	if len(directArms) == 1 {
+		fb.DirectCalls[site.CallInstIdx] = directArms[0]
+	} else if len(directArms) >= 2 {
+		fb.PolyDirectCalls[site.CallInstIdx] = directArms
 	}
 
 	return checks
@@ -276,22 +280,6 @@ func (rc *specReadCtx) buildInlineArm(
 	armChecks = append(armChecks, nestedChecks...)
 
 	return target, armChecks
-}
-
-func trackCommonDirect(
-	hasCommon, directHasCheck bool,
-	commonDirect, res resolvedCallee,
-	armCheckAdded bool,
-) (bool, bool, bool, resolvedCallee) {
-	if !hasCommon {
-		return true, true, armCheckAdded, res
-	}
-
-	if commonDirect.fnVal != res.fnVal || commonDirect.calleeBC != res.calleeBC {
-		return true, false, directHasCheck, commonDirect
-	}
-
-	return true, true, directHasCheck || armCheckAdded, commonDirect
 }
 
 func prioritizeReceiverArm(targets []baseline.SpecInlineTarget, receiverShapeID uint32) {
@@ -548,11 +536,12 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	}
 
 	fb := &baseline.SpecFeedback{
-		Fields:      make(map[int]baseline.SpecFieldFeedback),
-		Inlines:     make(map[int][]baseline.SpecInlineTarget),
-		Intrinsics:  make(map[int]baseline.SpecIntrinsicTarget),
-		DirectCalls: make(map[int]baseline.SpecDirectCallTarget),
-		ProtoEpoch:  rc.curEpoch,
+		Fields:          make(map[int]baseline.SpecFieldFeedback),
+		Inlines:         make(map[int][]baseline.SpecInlineTarget),
+		Intrinsics:      make(map[int]baseline.SpecIntrinsicTarget),
+		DirectCalls:     make(map[int]baseline.SpecDirectCallTarget),
+		PolyDirectCalls: make(map[int][]baseline.SpecDirectCallTarget),
+		ProtoEpoch:      rc.curEpoch,
 	}
 
 	var checks []liveTargetCheck
@@ -566,7 +555,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	checks = append(checks, ctorChecks...)
 
 	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.Intrinsics) == 0 &&
-		len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 {
+		len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 && len(fb.PolyDirectCalls) == 0 {
 		return nil, nil
 	}
 

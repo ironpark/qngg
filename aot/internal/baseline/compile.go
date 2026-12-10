@@ -265,7 +265,7 @@ type funcCompiler struct {
 	skipInlineLookup map[int]bool
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
-	batchDirectCalls map[int]resolvedBatchDirectCall
+	batchDirectCalls map[int][]resolvedBatchDirectCall
 
 	// Loop versioning & loop-wide speculative unboxing state.
 	versionedLoops   map[int]*versionedLoop
@@ -275,9 +275,11 @@ type funcCompiler struct {
 	versionedExit    []bool
 
 	// Control and epilogue locals.
-	retVal   uint32
-	errDepth uint32
-	dispPC   uint32
+	retVal           uint32
+	errDepth         uint32
+	dispPC           uint32
+	needIntCountdown bool
+	intCountdown     uint32
 
 	// Scratch locals.
 	tmpA    uint32
@@ -317,7 +319,7 @@ func compileFuncTier1(
 		if spec.eligible {
 			spec.extraIdx = mod.addExtraHelper(wasmFunc{})
 
-			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache)
+			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache, false)
 			if err == nil {
 				mod.extraHelpers[spec.extraIdx] = wfFast
 				tier1Self = &spec
@@ -480,6 +482,10 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.scanInstPrologueNeeds(ci)
 	}
 
+	if !fc.opt.DisableInterrupts && cfgHasBackedge(fc.cfg) {
+		fc.needIntCountdown = true
+	}
+
 	fc.analyzeVersionedLoops()
 	fc.analyzeDirectABIPrologueNeeds()
 }
@@ -530,7 +536,7 @@ func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
 		fc.needBytecode = true
 	}
 
-	if len(fc.specInlines) > 0 || len(fc.specIntrinsics) > 0 {
+	if len(fc.specInlines) > 0 || len(fc.specIntrinsics) > 0 || len(fc.batchDirectCalls) > 0 {
 		fc.needRT = true
 	}
 }
@@ -683,6 +689,10 @@ func (fc *funcCompiler) assignLocals() {
 		fc.lazyBaseSP = fc.allocLocal(tI32)
 	}
 
+	if fc.needIntCountdown {
+		fc.intCountdown = fc.allocLocal(tI32)
+	}
+
 	fc.retVal = fc.allocLocal(tI64)
 	fc.errDepth = fc.allocLocal(tI32)
 
@@ -805,6 +815,11 @@ func (fc *funcCompiler) emitPrologue() {
 
 	fc.emitPrologueCachedPtrs()
 	fc.emitSpecBudgetCheck()
+
+	if fc.needIntCountdown {
+		fc.c.i32Const(interruptCoarsenStride)
+		fc.c.localSet(fc.intCountdown)
+	}
 
 	// Initialize owned non-captured vars and args to JS_UNDEFINED first so that any
 	// early OOM while allocating captured JSVarRefs can safely free them.
@@ -1673,8 +1688,15 @@ func (fc *funcCompiler) emitBranchOnI32(b *cfgBlock, ci *cfgInst, structured boo
 	fc.emitTransfer(b, fall, ci.afterDepth, ci.catches, structured)
 }
 
-// emitInterruptCheck emits the inline *ctx->interrupt_counter decrement and
-// slow qjs_rt_poll_interrupt call on loop backedges.
+// interruptCoarsenStride is the number of loop backedges executed per
+// linear-memory ctx->interrupt_counter decrement. Keeping the countdown in a
+// Wasm i32 local eliminates the per-iteration load/store-forwarding dependency
+// on ctx->interrupt_counter while keeping cancellation latency well under 1 µs.
+const interruptCoarsenStride int32 = 64
+
+// emitInterruptCheck emits a coarsened register-local countdown on loop
+// backedges, charging ctx->interrupt_counter every interruptCoarsenStride
+// iterations and calling qjs_rt_poll_interrupt when it reaches <= 0.
 func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	if fc.opt.DisableInterrupts {
 		return
@@ -1683,10 +1705,23 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	fc.mod.needMemory = true
 	fc.mod.useRT(rtPollInterrupt)
 
+	// Fast path: decrement function-local i32 countdown (zero memory traffic).
+	fc.c.localGet(fc.intCountdown)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.intCountdown)
+	fc.c.i32Const(0)
+	fc.c.op(opI32LeS)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+
+	fc.c.i32Const(interruptCoarsenStride)
+	fc.c.localSet(fc.intCountdown)
+
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramCtx)
 	fc.c.mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
-	fc.c.i32Const(1)
+	fc.c.i32Const(interruptCoarsenStride)
 	fc.c.op(opI32Sub)
 	fc.c.localTee(fc.tmpI0)
 	fc.c.mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
@@ -1718,6 +1753,8 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitOnException(depth, catches)
+	fc.popFrame()
+	fc.c.end()
 	fc.popFrame()
 	fc.c.end()
 	fc.popFrame()

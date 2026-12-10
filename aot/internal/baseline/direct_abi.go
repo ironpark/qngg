@@ -607,6 +607,11 @@ func (fc *funcCompiler) emitFastABIPrologue() {
 
 	fc.emitFastABIProloguePtrs()
 
+	if fc.needIntCountdown {
+		fc.c.i32Const(interruptCoarsenStride)
+		fc.c.localSet(fc.intCountdown)
+	}
+
 	if fc.eagerFastFrame {
 		fc.emitEagerFastFrameInit()
 	}
@@ -921,37 +926,62 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 	}
 }
 
-// fastDirectCallTarget resolves whether the current call site can bypass
-// JSStackFrame + arg_buf via an inline guarded direct Wasm `call` to a
-// fast-ABI internal entrypoint in the same module.
-func (fc *funcCompiler) fastDirectCallTarget() (fastABISpec, resolvedBatchDirectCall, bool, bool) {
-	// 1. Tier 1.5 intra-batch direct call target (including self-recursion).
-	if dc, ok := fc.batchDirectCalls[fc.curInstIdx]; ok && fc.batchCtx != nil {
-		if spec, ok := fc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
-			isSelf := fc.curBC != 0 && dc.target.CalleeBC == fc.curBC
+type resolvedFastArm struct {
+	spec   fastABISpec
+	dc     resolvedBatchDirectCall
+	isSelf bool
+}
 
-			return spec, dc, isSelf, true
+// fastDirectCallTargets resolves whether the current call site can bypass
+// JSStackFrame + arg_buf via an inline 1..4-way guarded direct Wasm `call`
+// to fast-ABI internal entrypoints in the same module.
+func (fc *funcCompiler) fastDirectCallTargets() ([]resolvedFastArm, bool) {
+	// 1. Tier 1.5 intra-batch direct call target(s) (1..4 arms, including self-recursion).
+	if arms, ok := fc.batchDirectCalls[fc.curInstIdx]; ok && fc.batchCtx != nil {
+		out := make([]resolvedFastArm, 0, len(arms))
+		for _, dc := range arms {
+			if spec, ok := fc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
+				isSelf := fc.curBC != 0 && dc.target.CalleeBC == fc.curBC
+				out = append(out, resolvedFastArm{spec: spec, dc: dc, isSelf: isSelf})
+			}
+		}
+
+		if len(out) > 0 {
+			return out, true
 		}
 	}
 
 	// 2. Tier 1 self-recursion fast-ABI target (only when speculation is off or
 	//    icCount == 0 so Tier 1.5 warmup is never bypassed).
 	if fc.tier1SelfFast != nil && fc.tier1SelfFast.eligible {
-		return *fc.tier1SelfFast, resolvedBatchDirectCall{}, true, true
+		return []resolvedFastArm{{spec: *fc.tier1SelfFast, isSelf: true}}, true
 	}
 
-	return fastABISpec{}, resolvedBatchDirectCall{}, false, false
+	return nil, false
 }
 
-// emitCallFastDirect emits an inline guarded direct Wasm `call` straight to
-// targetSpec.extraIdx with borrowed Wasm parameters (zero arg_buf traffic,
-// zero caller JSStackFrame setup, zero intermediate wrapper hop), falling back
-// to the generic direct-call helper ($callK) on guard miss and qjs_rt_call* on
-// JS_UNINITIALIZED.
+func polyDirectSharedEpoch(arms []resolvedFastArm) (uint32, bool) {
+	if len(arms) < 2 {
+		return 0, false
+	}
+
+	ep := arms[0].dc.target.ProtoEpoch
+	for _, arm := range arms {
+		if arm.isSelf || arm.dc.target.ProtoEpoch != ep {
+			return 0, false
+		}
+	}
+
+	return ep, true
+}
+
+// emitCallFastDirect emits an inline 1..4-way guarded direct Wasm `call`
+// straight to each arm's fast-ABI entrypoint with borrowed Wasm parameters
+// (zero arg_buf traffic, zero caller JSStackFrame setup, zero intermediate
+// wrapper hop), falling back to the generic direct-call helper ($callK) on
+// guard miss and qjs_rt_call* on JS_UNINITIALIZED.
 func (fc *funcCompiler) emitCallFastDirect(
-	targetSpec fastABISpec,
-	dc resolvedBatchDirectCall,
-	isSelf bool,
+	arms []resolvedFastArm,
 	funcSlot, thisSlot uint32,
 	hasThis bool,
 	argc, argStackBase int,
@@ -970,10 +1000,19 @@ func (fc *funcCompiler) emitCallFastDirect(
 
 	fc.mod.needMemory = true
 
-	// Materialize/update caller's cur_pc before calling if the callee can throw
+	// Materialize/update caller's cur_pc before calling if any arm can throw
 	// or call JS; for provably no-throw leaf callees, defer cur_pc updates to
 	// the cold guard-miss and slow-fallback paths.
-	updatedPCOnFast := targetSpec.canThrow
+	updatedPCOnFast := false
+
+	for _, arm := range arms {
+		if arm.spec.canThrow {
+			updatedPCOnFast = true
+
+			break
+		}
+	}
+
 	if updatedPCOnFast {
 		fc.emitUpdateCurPC()
 	}
@@ -992,12 +1031,15 @@ func (fc *funcCompiler) emitCallFastDirect(
 	fc.c.block(tVoid) // $guard_miss (label 0)
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.emitFastDirectCallGuards(targetSpec, dc, isSelf, pushFunc)
-
-	// Fast path hit: invoke targetSpec.extraIdx directly with Wasm parameters.
-	fc.emitPushFastABIInvokeArgs(targetSpec, dc, isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
-	fc.c.callExtraHelper(targetSpec.extraIdx)
-	fc.c.br(1) // -> $fast_done
+	if len(arms) == 1 {
+		arm := arms[0]
+		fc.emitFastDirectCallGuards(arm.spec, arm.dc, arm.isSelf, pushFunc)
+		fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
+		fc.c.callExtraHelper(arm.spec.extraIdx)
+		fc.c.br(1) // -> $fast_done
+	} else {
+		fc.emitPolyFastDirectDispatch(arms, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
+	}
 
 	fc.popFrame()
 	fc.c.end() // $guard_miss
@@ -1036,6 +1078,102 @@ func (fc *funcCompiler) emitCallFastDirect(
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
 }
 
+func (fc *funcCompiler) emitPolyFastDirectDispatch(
+	arms []resolvedFastArm,
+	pushFunc func(),
+	thisSlot uint32,
+	hasThis bool,
+	argc int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	sharedEpoch, hasSharedEpoch := polyDirectSharedEpoch(arms)
+	if hasSharedEpoch {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(sharedEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(0) // -> $guard_miss
+	}
+
+	for _, arm := range arms {
+		pushFunc()
+
+		if arm.isSelf {
+			fc.c.localGet(paramFuncObj)
+		} else {
+			fc.c.u64Const(arm.dc.target.ExpectedFunc)
+		}
+
+		fc.c.op(opI64Eq)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		// Inside `if`: depth 1 = $guard_miss, depth 2 = $fast_done (result i64).
+		fc.emitFastDirectArmBodyGuards(arm, hasSharedEpoch, 1)
+		fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, info)
+		fc.c.callExtraHelper(arm.spec.extraIdx)
+		fc.c.br(2) // -> $fast_done
+
+		fc.popFrame()
+		fc.c.end()
+	}
+}
+
+func (fc *funcCompiler) emitFastDirectArmBodyGuards(
+	arm resolvedFastArm,
+	epochAlreadyChecked bool,
+	missDepth uint32,
+) {
+	if arm.isSelf {
+		if arm.spec.bcPtr != 0 && arm.dc.tier1Slot != 0 {
+			fc.emitFastDirectSlotGuard(arm.spec.bcPtr, arm.dc.tier1Slot, false, missDepth)
+		}
+
+		return
+	}
+
+	if !epochAlreadyChecked {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(arm.dc.target.ProtoEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(missDepth)
+	}
+
+	fc.emitFastDirectSlotGuard(arm.dc.target.CalleeBC, arm.dc.tier1Slot, arm.dc.isCompanion, missDepth)
+
+	// CalleeBC->realm == ctx
+	fc.c.i32Const(int32(arm.dc.target.CalleeBC))
+	fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCRealm)
+	fc.c.localGet(paramCtx)
+	fc.c.op(opI32Ne)
+	fc.c.brIf(missDepth)
+}
+
+func (fc *funcCompiler) emitFastDirectSlotGuard(calleeBC, tier1Slot uint32, isCompanion bool, missDepth uint32) {
+	fc.c.i32Const(int32(calleeBC))
+	fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCAOTSlot)
+
+	if isCompanion {
+		// Companion helpers never trigger rtDeopt and all their nested CalleeBCs
+		// are verified and marked aot_inlined=1 by the caller, so any active
+		// non-zero AOT binding (Tier 1 or Tier 1.5) is valid.
+		fc.c.op(opI32Eqz)
+		fc.c.brIf(missDepth)
+
+		return
+	}
+
+	fc.c.localTee(fc.tmpI0)
+	fc.c.op(opI32Eqz)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(int32(tier1Slot))
+	fc.c.op(opI32Eq)
+	fc.c.op(opI32Or)
+	fc.c.brIf(missDepth)
+}
+
 func (fc *funcCompiler) emitFastDirectCallGuards(
 	targetSpec fastABISpec,
 	dc resolvedBatchDirectCall,
@@ -1053,15 +1191,7 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 		// 2. For Tier 1.5 self-calls, verify our Tier 1.5 slot is still active
 		//    (handles deopt back to Tier 1 or unbind cleanly).
 		if targetSpec.bcPtr != 0 && dc.tier1Slot != 0 {
-			fc.c.i32Const(int32(targetSpec.bcPtr))
-			fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCAOTSlot)
-			fc.c.localTee(fc.tmpI0)
-			fc.c.op(opI32Eqz)
-			fc.c.localGet(fc.tmpI0)
-			fc.c.i32Const(int32(dc.tier1Slot))
-			fc.c.op(opI32Eq)
-			fc.c.op(opI32Or)
-			fc.c.brIf(0)
+			fc.emitFastDirectSlotGuard(targetSpec.bcPtr, dc.tier1Slot, false, 0)
 		}
 
 		return
@@ -1081,16 +1211,8 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 	fc.c.op(opI32Ne)
 	fc.c.brIf(0)
 
-	// 3. CalleeBC->aot_slot != 0 && != Tier1Slot
-	fc.c.i32Const(int32(dc.target.CalleeBC))
-	fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCAOTSlot)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.op(opI32Eqz)
-	fc.c.localGet(fc.tmpI0)
-	fc.c.i32Const(int32(dc.tier1Slot))
-	fc.c.op(opI32Eq)
-	fc.c.op(opI32Or)
-	fc.c.brIf(0)
+	// 3. CalleeBC->aot_slot active check
+	fc.emitFastDirectSlotGuard(dc.target.CalleeBC, dc.tier1Slot, dc.isCompanion, 0)
 
 	// 4. CalleeBC->realm == ctx
 	fc.c.i32Const(int32(dc.target.CalleeBC))
@@ -1164,6 +1286,7 @@ func compileFuncFastABI(
 	batchCtx *batchCompileCtx,
 	fastSpec fastABISpec,
 	lazyCache *lazyFrameHelperCache,
+	disableSpecDeopt bool,
 ) (wasmFunc, error) {
 	fc := &funcCompiler{
 		mod:             mod,
@@ -1188,10 +1311,13 @@ func compileFuncFastABI(
 	}
 
 	if spec != nil {
-		pureBefore := analyzePurePrefix(cfg)
-		specFields, unboxed := computeSpecFieldTypes(cfg, pureBefore, spec)
-		fc.specFieldType = specFields
-		fc.hasSpecDeopt = unboxed > 0
+		if !disableSpecDeopt {
+			pureBefore := analyzePurePrefix(cfg)
+			specFields, unboxed := computeSpecFieldTypes(cfg, pureBefore, spec)
+			fc.specFieldType = specFields
+			fc.hasSpecDeopt = unboxed > 0
+		}
+
 		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(cfg, spec, abi)
 		fc.specIntrinsics = prepareSpecIntrinsics(cfg, spec, abi, fc.specInlines, &fc.skipInlineLookup)
 		inlinedBCs := collectInlinedBCs(fc.specInlines)

@@ -14,7 +14,7 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 		qjsbc.OpDrop, qjsbc.OpNip, qjsbc.OpDup, qjsbc.OpDup1, qjsbc.OpSwap, qjsbc.OpInsert2:
 		em.emitStackAndLocalOp(ci)
 	case qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField, qjsbc.OpGetLength, qjsbc.OpGetArrayEl,
-		qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
+		qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck:
 		em.emitMemOp(ci)
 	case qjsbc.OpAdd, qjsbc.OpSub, qjsbc.OpMul, qjsbc.OpDiv, qjsbc.OpMod:
 		em.emitBinaryArithOp(ci)
@@ -442,6 +442,8 @@ func (em *inlineEmitter) emitMemOp(ci *cfgInst) {
 		em.emitInlineGetArrayEl(ci)
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
 		em.emitInlineGetVar(ci)
+	case qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck:
+		em.emitInlineGetVarRef(ci)
 	}
 }
 
@@ -842,6 +844,37 @@ func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {
 	fc.c.localSet(fc.tmpRes)
 
 	if fb.HolderPtr != 0 {
+		fc.c.localGet(fc.tmpRes)
+		fc.c.u64Const(JSUninitialized)
+		fc.c.op(opI64Eq)
+		fc.c.brIf(abort)
+	}
+
+	fc.emitDupIfRC(fc.tmpRes)
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(em.stack[ci.depth])
+}
+
+func (em *inlineEmitter) emitInlineGetVarRef(ci *cfgInst) {
+	fc := em.fc
+	idx := int(ci.inst.A)
+	fnObjPtr := uint32(em.prep.target.ExpectedFunc)
+
+	fc.mod.needMemory = true
+
+	// The inline guard already verified callee == ExpectedFunc (the exact live
+	// closure JSObject*) and rt->proto_epoch == ProtoEpoch (with aot_inlined=1
+	// on CalleeBC), so var_refs[idx]->pvalue points to the live captured slot.
+	fc.c.i32Const(int32(fnObjPtr))
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
+	fc.c.mem(opI32Load, 2, uint32(idx)*4)
+	fc.c.mem(opI32Load, 2, fc.abi.OffVarRefPValue)
+	fc.c.mem(opI64Load, 3, 0)
+	fc.c.localSet(fc.tmpRes)
+
+	if ci.inst.Op == qjsbc.OpGetVarRefCheck {
+		abort := em.frameDepth(ctrlInlineAbort, -1)
+
 		fc.c.localGet(fc.tmpRes)
 		fc.c.u64Const(JSUninitialized)
 		fc.c.op(opI64Eq)

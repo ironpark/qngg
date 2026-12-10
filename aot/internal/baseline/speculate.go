@@ -38,6 +38,9 @@ const (
 	// InlineGlobalFunc guards global_var_obj/global_obj shape_id(s),
 	// *(target->prop + SlotOffset) == ExpectedFunc, and rt->proto_epoch == ProtoEpoch.
 	InlineGlobalFunc
+	// InlineDirectFunc guards rt->proto_epoch == ProtoEpoch and
+	// funcSlot == ExpectedFunc directly without deferring the lookup instruction.
+	InlineDirectFunc
 )
 
 // SpecInlineTarget describes a monomorphic small callee observed at an
@@ -94,13 +97,14 @@ type SpecIntrinsicTarget struct {
 // SpecFeedback supplies live runtime IC observations for speculative Tier 1.5
 // compilation of one hot function.
 type SpecFeedback struct {
-	Fields      map[int]SpecFieldFeedback    // icIndex -> monomorphic field/global/instanceof feedback
-	Inlines     map[int][]SpecInlineTarget   // CallInstIdx -> 1..4 guarded inline target arms
-	Intrinsics  map[int]SpecIntrinsicTarget  // CallInstIdx -> verified C builtin intrinsic target
-	Ctors       map[int]SpecCtorTarget       // OpCallConstructor instIdx -> guarded constructor target
-	DirectCalls map[int]SpecDirectCallTarget // CallInstIdx -> monomorphic AOT callee for intra-batch direct call
-	ProtoEpoch  uint32                       // live rt->proto_epoch when feedback was sampled
-	MaxDepth    int                          // max nested inline depth (<=0 selects defaultMaxInlineDepth)
+	Fields          map[int]SpecFieldFeedback      // icIndex -> monomorphic field/global/instanceof feedback
+	Inlines         map[int][]SpecInlineTarget     // CallInstIdx -> 1..4 guarded inline target arms
+	Intrinsics      map[int]SpecIntrinsicTarget    // CallInstIdx -> verified C builtin intrinsic target
+	Ctors           map[int]SpecCtorTarget         // OpCallConstructor instIdx -> guarded constructor target
+	DirectCalls     map[int]SpecDirectCallTarget   // CallInstIdx -> mono AOT callee for intra-batch direct call
+	PolyDirectCalls map[int][]SpecDirectCallTarget // CallInstIdx -> 2..4 AOT callees for poly direct call
+	ProtoEpoch      uint32                         // live rt->proto_epoch when feedback was sampled
+	MaxDepth        int                            // max nested inline depth (<=0 selects defaultMaxInlineDepth)
 }
 
 // SiteKind classifies one IC-bearing bytecode instruction for runtime feedback
@@ -149,42 +153,56 @@ func InspectFuncSites(fn *qjsbc.Func) (*FuncSiteMap, error) {
 
 	for _, b := range cfg.blocks {
 		for i := b.start; i < b.end; i++ {
-			ci := &cfg.insts[i]
-			if ci.icIndex < 0 {
-				continue
+			if site, ok := buildFuncSite(cfg, b, i); ok {
+				m.Sites = append(m.Sites, site)
 			}
-
-			kind, ok := siteKindForOp(ci.inst.Op)
-			if !ok {
-				continue
-			}
-
-			site := FuncSite{
-				ICIndex:     ci.icIndex,
-				InstIdx:     i,
-				Kind:        kind,
-				CallInstIdx: -1,
-			}
-
-			switch kind {
-			case SiteGetField2:
-				if callIdx, argc, ok := findPairedMethodCall(cfg, b, i); ok {
-					site.CallInstIdx = callIdx
-					site.CallArgc = argc
-					site.ChainICs = traceGlobalReceiverChain(cfg, b, i)
-				}
-			case SiteGetVar:
-				if callIdx, argc, ok := findPairedGlobalCall(cfg, b, i); ok {
-					site.CallInstIdx = callIdx
-					site.CallArgc = argc
-				}
-			}
-
-			m.Sites = append(m.Sites, site)
 		}
 	}
 
 	return m, nil
+}
+
+func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
+	ci := &cfg.insts[i]
+	if ci.icIndex < 0 {
+		return FuncSite{}, false
+	}
+
+	kind, ok := siteKindForOp(ci.inst.Op)
+	if !ok {
+		return FuncSite{}, false
+	}
+
+	site := FuncSite{
+		ICIndex:     ci.icIndex,
+		InstIdx:     i,
+		Kind:        kind,
+		CallInstIdx: -1,
+	}
+
+	switch kind {
+	case SiteGetField:
+		if callIdx, argc, ok := findPairedFieldCall(cfg, b, i); ok {
+			if chain := traceGlobalChainBackward(cfg, b, i-1, ci.depth-1, ci.icIndex); len(chain) >= 2 {
+				site.CallInstIdx = callIdx
+				site.CallArgc = argc
+				site.ChainICs = chain
+			}
+		}
+	case SiteGetField2:
+		if callIdx, argc, ok := findPairedMethodCall(cfg, b, i); ok {
+			site.CallInstIdx = callIdx
+			site.CallArgc = argc
+			site.ChainICs = traceGlobalReceiverChain(cfg, b, i)
+		}
+	case SiteGetVar:
+		if callIdx, argc, ok := findPairedGlobalCall(cfg, b, i); ok {
+			site.CallInstIdx = callIdx
+			site.CallArgc = argc
+		}
+	}
+
+	return site, true
 }
 
 func siteKindForOp(op qjsbc.Op) (SiteKind, bool) {
@@ -233,10 +251,19 @@ func findPairedMethodCall(cfg *funcCFG, b *cfgBlock, gf2Idx int) (int, int, bool
 }
 
 func findPairedGlobalCall(cfg *funcCFG, b *cfgBlock, gvIdx int) (int, int, bool) {
-	gv := &cfg.insts[gvIdx]
-	fnSlot := gv.depth
+	return findPairedCallForSlot(cfg, b, gvIdx, cfg.insts[gvIdx].depth)
+}
 
-	for k := gvIdx + 1; k < b.end; k++ {
+func findPairedFieldCall(cfg *funcCFG, b *cfgBlock, gfIdx int) (int, int, bool) {
+	return findPairedCallForSlot(cfg, b, gfIdx, cfg.insts[gfIdx].depth-1)
+}
+
+func findPairedCallForSlot(cfg *funcCFG, b *cfgBlock, lookupIdx, fnSlot int) (int, int, bool) {
+	if fnSlot < 0 {
+		return -1, 0, false
+	}
+
+	for k := lookupIdx + 1; k < b.end; k++ {
 		ck := &cfg.insts[k]
 		if ck.inst.Op == qjsbc.OpCall || ck.inst.Op == qjsbc.OpTailCall {
 			argc := int(ck.inst.A)
