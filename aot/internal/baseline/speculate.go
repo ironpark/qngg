@@ -77,7 +77,28 @@ const (
 	IntrinsicArrayPop
 	IntrinsicFuncCall
 	IntrinsicStringCharCodeAt
+	// IntrinsicCFuncFF is any C function of cproto JS_CFUNC_f_f (Math.sin,
+	// Math.exp, Math.log, Math.round, ...), called directly through
+	// __indirect_function_table with an already numeric argument.
+	IntrinsicCFuncFF
+	// IntrinsicCFuncFFF is any C function of cproto JS_CFUNC_f_f_f
+	// (Math.pow, Math.atan2), called directly like IntrinsicCFuncFF.
+	IntrinsicCFuncFFF
 )
+
+// C function prototypes (JSCFunctionEnum in quickjs.h) whose calls lower to
+// IntrinsicCFuncFF / IntrinsicCFuncFFF.
+const (
+	CProtoFF  uint8 = 6 // JS_CFUNC_f_f
+	CProtoFFF uint8 = 7 // JS_CFUNC_f_f_f
+)
+
+// CFuncSigProto returns the cproto byte of an 8-byte
+// u.cfunc.{c_function, length, cproto, magic} signature.
+func CFuncSigProto(sig uint64) uint8 { return uint8(sig >> 40) }
+
+// CFuncSigFunc returns the c_function table index of a u.cfunc signature.
+func CFuncSigFunc(sig uint64) uint32 { return uint32(sig) }
 
 // SpecIntrinsicTarget describes a verified canonical C builtin observed at an
 // OpGetField2+OpCallMethod / OpTailCallMethod or OpGetVar+OpCall site.

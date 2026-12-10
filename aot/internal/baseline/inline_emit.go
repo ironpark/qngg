@@ -1100,6 +1100,12 @@ func (em *inlineEmitter) matchInlineBorrowAt(
 
 			return true
 		}
+	case qjsbc.OpPutArrayEl:
+		if vbind == nil && ck.depth-3 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
 	case qjsbc.OpInstanceof:
 		if vbind == nil && ck.depth-2 == slotD {
 			plan.record(start, src, k)
