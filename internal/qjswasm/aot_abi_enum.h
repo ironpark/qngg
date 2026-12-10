@@ -137,5 +137,12 @@ enum {
     QJS_ABI_ATOM_SYMBOL            = 113,
     QJS_ABI_ATOM_BIGINT            = 114,
 
-    QJS_ABI_NUM_FIELDS             = 115
+    /* JSString character buffer layout for String.prototype.charCodeAt intrinsic */
+    QJS_ABI_STR_IS_WIDE_OFF        = 115,
+    QJS_ABI_STR_IS_WIDE_MASK       = 116,
+    QJS_ABI_STR_KIND_OFF           = 117,
+    QJS_ABI_STR_KIND_MASK          = 118,
+    QJS_ABI_STR_OFF_BUF8           = 119,
+
+    QJS_ABI_NUM_FIELDS             = 120
 };

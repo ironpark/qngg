@@ -289,12 +289,16 @@ func prepareInlineSite(
 	abi *ABI,
 ) *preparedInline {
 	lookupIdx := targets[0].LookupInstIdx
-	if lookupIdx < 0 || lookupIdx >= callIdx {
+	if targets[0].Kind != InlineDirectFunc && (lookupIdx < 0 || lookupIdx >= callIdx) {
 		return nil
 	}
 
 	if len(targets) == 1 {
 		return prepareMonoInlineSite(cfg, lookupIdx, callIdx, callCI, &targets[0], depth, maxDepth, usedBCs, abi)
+	}
+
+	if targets[0].Kind == InlineDirectFunc {
+		return preparePolyDirectInlineSite(callCI, targets, depth, maxDepth, usedBCs, abi)
 	}
 
 	// Polymorphic method dispatch (2..4 distinct shape_id arms).
@@ -350,6 +354,66 @@ func prepareInlineSite(
 	return &preparedInline{
 		target:      arms[0].target,
 		deferLookup: deferLookup,
+		hasMutation: hasMut,
+		polyArms:    arms,
+	}
+}
+
+func preparePolyDirectInlineSite(
+	callCI *cfgInst,
+	targets []SpecInlineTarget,
+	depth, maxDepth int,
+	usedBCs map[uint32]bool,
+	abi *ABI,
+) *preparedInline {
+	seenFunc := make(map[uint64]bool, len(targets))
+	arms := make([]*preparedInline, 0, min(len(targets), maxPolyInlineArms))
+
+	for i := range targets {
+		if len(arms) >= maxPolyInlineArms {
+			break
+		}
+
+		t := targets[i]
+		if t.Kind != InlineDirectFunc ||
+			!isInlineableCallSiteOp(callCI.inst.Op, t.Kind) ||
+			t.ExpectedFunc < ObjectTagThreshold ||
+			seenFunc[t.ExpectedFunc] {
+			continue
+		}
+
+		arm, ok := validateInlineTargetWithABI(&t, depth, maxDepth, abi)
+		if !ok {
+			continue
+		}
+
+		if usedBCs != nil && !tryAdmitInlineBCs(usedBCs, arm) {
+			continue
+		}
+
+		seenFunc[t.ExpectedFunc] = true
+
+		arms = append(arms, arm)
+	}
+
+	if len(arms) == 0 {
+		return nil
+	}
+
+	if len(arms) == 1 {
+		return arms[0]
+	}
+
+	hasMut := false
+
+	for _, a := range arms {
+		if a.hasMutation {
+			hasMut = true
+		}
+	}
+
+	return &preparedInline{
+		target:      arms[0].target,
 		hasMutation: hasMut,
 		polyArms:    arms,
 	}
@@ -545,7 +609,7 @@ func validateInlineTargetWithABI(target *SpecInlineTarget, depth, maxDepth int, 
 	// addScalar) whose own-field mutations do not taint external heap state.
 	prep.freshObj = detectInlineFreshObj(prep, target.CalleeFeedback, depth)
 
-	if !checkInlineBodySafety(prep, target, depth) {
+	if !checkInlineBodySafety(prep, target, depth, abi) {
 		if slots, ok := analyzePostMutSafeNumeric(prep, target); ok {
 			prep.preGuardThisNumSlots = slots
 			prep.hasMutation = true
@@ -686,12 +750,12 @@ func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []SpecInli
 
 // checkInlineBodySafety verifies that every instruction in prep.cfg is
 // supported by inlineEmitter and enforces the No-Throw-After-Mutation rule.
-func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int) bool {
+func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int, abi *ABI) bool {
 	cfg := prep.cfg
 	mutatedEntry := make([]bool, len(cfg.blocks))
 
 	for bIdx, b := range cfg.blocks {
-		mutated, ok := checkInlineBlockSafety(prep, b, target, depth, mutatedEntry[bIdx])
+		mutated, ok := checkInlineBlockSafety(prep, b, target, depth, mutatedEntry[bIdx], abi)
 		if !ok {
 			return false
 		}
@@ -712,6 +776,7 @@ func checkInlineBlockSafety(
 	target *SpecInlineTarget,
 	depth int,
 	mutated bool,
+	abi *ABI,
 ) (bool, bool) {
 	cfg := prep.cfg
 	fb := target.CalleeFeedback
@@ -757,7 +822,7 @@ func checkInlineBlockSafety(
 			continue
 		}
 
-		ok, nowMutated := checkInlineInst(prep, b, i, ci, fb, target, depth, mutated)
+		ok, nowMutated := checkInlineInst(prep, b, i, ci, fb, target, depth, mutated, abi)
 		if !ok {
 			return false, false
 		}
@@ -780,6 +845,7 @@ func checkInlineInst(
 	target *SpecInlineTarget,
 	depth int,
 	mutated bool,
+	abi *ABI,
 ) (ok, setsMutated bool) {
 	in := ci.inst
 	switch in.Op {
@@ -791,11 +857,8 @@ func checkInlineInst(
 		qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull:
 		return true, false
 
-	case qjsbc.OpPushConst:
-		k := prep.cfg.fn.CPool[in.A].Kind
-
-		return k == qjsbc.ConstInt32 || k == qjsbc.ConstFloat64 ||
-			k == qjsbc.ConstBool || k == qjsbc.ConstNull || k == qjsbc.ConstUndefined, false
+	case qjsbc.OpPushConst, qjsbc.OpPushEmptyString, qjsbc.OpPushAtomValue, qjsbc.OpTypeof:
+		return checkInlineConstOrTypeof(prep, in, mutated, abi), false
 
 	case qjsbc.OpIfTrue, qjsbc.OpIfFalse, qjsbc.OpLnot,
 		qjsbc.OpAdd, qjsbc.OpSub, qjsbc.OpMul, qjsbc.OpDiv, qjsbc.OpMod,
@@ -853,6 +916,30 @@ func checkInlineInst(
 
 	default:
 		return false, false
+	}
+}
+
+func checkInlineConstOrTypeof(prep *preparedInline, in qjsbc.Inst, mutated bool, abi *ABI) bool {
+	switch in.Op {
+	case qjsbc.OpPushConst:
+		k := prep.cfg.fn.CPool[in.A].Kind
+
+		return k == qjsbc.ConstInt32 || k == qjsbc.ConstFloat64 ||
+			k == qjsbc.ConstBool || k == qjsbc.ConstNull || k == qjsbc.ConstUndefined
+	case qjsbc.OpPushEmptyString:
+		return abi == nil || abi.OffRTAtomArray != 0
+	case qjsbc.OpPushAtomValue:
+		atom := in.Atom
+
+		return atom > 0 && atom < qjsbc.FirstLocalAtom && (abi == nil || abi.OffRTAtomArray != 0)
+	case qjsbc.OpTypeof:
+		if mutated {
+			return false
+		}
+
+		return abi == nil || (abi.OffRTAtomArray != 0 && abi.AtomUndefined != 0 && abi.OffObjClassID != 0)
+	default:
+		return false
 	}
 }
 

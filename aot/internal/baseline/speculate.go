@@ -76,6 +76,7 @@ const (
 	IntrinsicArrayPush
 	IntrinsicArrayPop
 	IntrinsicFuncCall
+	IntrinsicStringCharCodeAt
 )
 
 // SpecIntrinsicTarget describes a verified canonical C builtin observed at an
@@ -118,6 +119,7 @@ const (
 	SiteGetVar
 	SitePutVar
 	SiteInstanceof
+	SiteCall
 )
 
 // FuncSite describes one IC site inside a decoded function.
@@ -200,6 +202,9 @@ func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
 			site.CallInstIdx = callIdx
 			site.CallArgc = argc
 		}
+	case SiteCall:
+		site.CallInstIdx = i
+		site.CallArgc = int(ci.inst.A)
 	}
 
 	return site, true
@@ -219,6 +224,8 @@ func siteKindForOp(op qjsbc.Op) (SiteKind, bool) {
 		return SitePutVar, true
 	case qjsbc.OpInstanceof:
 		return SiteInstanceof, true
+	case qjsbc.OpCall, qjsbc.OpTailCall:
+		return SiteCall, true
 	default:
 		return 0, false
 	}

@@ -189,6 +189,16 @@ var abiFields = []abiField{
 	{c: "QJS_ABI_ATOM_FUNCTION", br: "AtomFunction", bl: "AtomFunction", grp: 6},
 	{c: "QJS_ABI_ATOM_SYMBOL", br: "AtomSymbol", bl: "AtomSymbol", grp: 6},
 	{c: "QJS_ABI_ATOM_BIGINT", br: "AtomBigInt", bl: "AtomBigInt", grp: 6},
+
+	// Group 7: JSString character buffer layout for charCodeAt intrinsic (indices 115..119).
+	{
+		c: "QJS_ABI_STR_IS_WIDE_OFF", br: "StrIsWideOff", bl: "OffStrIsWideByte", grp: 7,
+		sec: "JSString character buffer layout for String.prototype.charCodeAt intrinsic",
+	},
+	{c: "QJS_ABI_STR_IS_WIDE_MASK", br: "StrIsWideMask", bl: "MaskStrIsWide", grp: 7},
+	{c: "QJS_ABI_STR_KIND_OFF", br: "StrKindOff", bl: "OffStrKindByte", grp: 7},
+	{c: "QJS_ABI_STR_KIND_MASK", br: "StrKindMask", bl: "MaskStrKind", grp: 7},
+	{c: "QJS_ABI_STR_OFF_BUF8", br: "StrBuf8", bl: "OffStrBuf8", grp: 7},
 }
 
 func main() {

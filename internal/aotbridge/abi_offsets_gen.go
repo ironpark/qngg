@@ -139,6 +139,13 @@ type ABIOffsets struct {
 	AtomFunction      uint32
 	AtomSymbol        uint32
 	AtomBigInt        uint32
+
+	// JSString character buffer layout for String.prototype.charCodeAt intrinsic.
+	StrIsWideOff  uint32
+	StrIsWideMask uint32
+	StrKindOff    uint32
+	StrKindMask   uint32
+	StrBuf8       uint32
 }
 
 const (
@@ -255,6 +262,11 @@ const (
 	abiAtomFunction            = 112
 	abiAtomSymbol              = 113
 	abiAtomBigInt              = 114
+	abiStrIsWideOff            = 115
+	abiStrIsWideMask           = 116
+	abiStrKindOff              = 117
+	abiStrKindMask             = 118
+	abiStrBuf8                 = 119
 )
 
 func populateABIOffsets(out *ABIOffsets, raw []uint32) {
@@ -386,5 +398,13 @@ func populateABIOffsets(out *ABIOffsets, raw []uint32) {
 		out.AtomFunction = raw[abiAtomFunction]
 		out.AtomSymbol = raw[abiAtomSymbol]
 		out.AtomBigInt = raw[abiAtomBigInt]
+	}
+
+	if len(raw) > 119 {
+		out.StrIsWideOff = raw[abiStrIsWideOff]
+		out.StrIsWideMask = raw[abiStrIsWideMask]
+		out.StrKindOff = raw[abiStrKindOff]
+		out.StrKindMask = raw[abiStrKindMask]
+		out.StrBuf8 = raw[abiStrBuf8]
 	}
 }

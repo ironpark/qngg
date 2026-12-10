@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"math"
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -35,7 +36,7 @@ func (k SpecIntrinsicKind) isArrayMut() bool {
 
 func (k SpecIntrinsicKind) validArity(argc int) bool {
 	switch {
-	case k.isMathUnary(), k == IntrinsicArrayPush:
+	case k.isMathUnary(), k == IntrinsicArrayPush, k == IntrinsicStringCharCodeAt:
 		return argc == 1
 	case k.isMathBinary():
 		return argc == 2
@@ -68,6 +69,14 @@ func (a *ABI) hasFastArrayIntrinsic() bool {
 		a.OffObjArrayCount != 0
 }
 
+func (a *ABI) hasStringCharCodeAtIntrinsic() bool {
+	return a.hasIntrinsicGuards() &&
+		a.StrLenMask != 0 &&
+		a.MaskStrIsWide != 0 &&
+		a.MaskStrKind != 0 &&
+		a.OffStrBuf8 != 0
+}
+
 type preparedIntrinsic struct {
 	target      SpecIntrinsicTarget
 	deferLookup bool
@@ -81,6 +90,8 @@ func (p *preparedIntrinsic) isSupportedByABI(abi *ABI) bool {
 		return abi.hasFastArrayIntrinsic()
 	case p.target.Kind == IntrinsicFuncCall:
 		return abi.hasIntrinsicGuards() && abi.hasDirectCall()
+	case p.target.Kind == IntrinsicStringCharCodeAt:
+		return abi.hasStringCharCodeAtIntrinsic()
 	default:
 		return false
 	}
@@ -197,6 +208,8 @@ func (fc *funcCompiler) emitGuardedIntrinsicCall(
 		fc.emitOuterFuncCallIntrinsic(
 			prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, &info, unwindDepth, catches,
 		)
+	case prep.target.Kind == IntrinsicStringCharCodeAt:
+		fc.emitOuterStringCharCodeAtIntrinsic(prep, funcSlot, thisSlot, hasThis, argStackBase, argSlots, &info)
 	}
 
 	fc.popFrame()
@@ -265,17 +278,27 @@ func (fc *funcCompiler) emitIntrinsicCalleeGuard(
 	case InlineProtoMethod:
 		fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 		fc.c.localTee(fc.tmpB)
-		fc.c.u64Const(ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(bailDepth)
 
-		fc.c.localGet(fc.tmpB)
-		fc.c.op(opI32WrapI64)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(t.ShapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(bailDepth)
+		if t.ShapeID == StringICShapeID {
+			fc.c.i64Const(32)
+			fc.c.op(opI64ShrU)
+			fc.c.op(opI32WrapI64)
+			fc.c.i32Const(TagString)
+			fc.c.op(opI32Ne)
+			fc.c.brIf(bailDepth)
+		} else {
+			fc.c.u64Const(ObjectTagThreshold)
+			fc.c.op(opI64LtU)
+			fc.c.brIf(bailDepth)
+
+			fc.c.localGet(fc.tmpB)
+			fc.c.op(opI32WrapI64)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+			fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+			fc.c.i32Const(int32(t.ShapeID))
+			fc.c.op(opI32Ne)
+			fc.c.brIf(bailDepth)
+		}
 
 		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
@@ -1032,6 +1055,8 @@ func (em *inlineEmitter) emitInlineIntrinsic(ci *cfgInst, pIntr *preparedIntrins
 		em.emitInlineArrayPushIntrinsic(ci, base, argBase, d, abort)
 	case t.Kind == IntrinsicArrayPop:
 		em.emitInlineArrayPopIntrinsic(ci, base, d, abort)
+	case t.Kind == IntrinsicStringCharCodeAt:
+		em.emitInlineStringCharCodeAtIntrinsic(ci, base, argBase, d, abort)
 	}
 }
 
@@ -1058,7 +1083,17 @@ func (em *inlineEmitter) emitInlineIntrinsicGuard(
 
 	switch t.LookupKind {
 	case InlineProtoMethod:
-		em.emitNestedObjShapeGuard(s[base], fc.tmpPtr, t.ShapeID, abort)
+		if t.ShapeID == StringICShapeID {
+			fc.c.localGet(s[base])
+			fc.c.i64Const(32)
+			fc.c.op(opI64ShrU)
+			fc.c.op(opI32WrapI64)
+			fc.c.i32Const(TagString)
+			fc.c.op(opI32Ne)
+			fc.c.brIf(abort)
+		} else {
+			em.emitNestedObjShapeGuard(s[base], fc.tmpPtr, t.ShapeID, abort)
+		}
 
 		fc.c.localGet(fc.fnRT)
 		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
@@ -1238,5 +1273,134 @@ func (em *inlineEmitter) emitInlineArrayPopIntrinsic(
 	fc.c.op(opI64Eq)
 	fc.c.brIf(abort)
 
+	em.emitFinishInlineIntrinsicCall(ci, base, d)
+}
+
+// emitStringCharCodeAtCore lowers String.prototype.charCodeAt(idx) inline for
+// flat JS_STRING_KIND_NORMAL strings (both 8-bit Latin-1 and 16-bit UTF-16) and
+// int32 indices. Non-string receivers, ropes, slices, indirects, and non-int32
+// indices branch cleanly to bailDepth; out-of-bounds int32 indices return NaN.
+// Leaves the boxed result in fc.tmpRes.
+func (fc *funcCompiler) emitStringCharCodeAtCore(thisReg, argReg, bailDepth uint32) {
+	// Verify flat JS_TAG_STRING (ropes bail cleanly to js_string_charCodeAt).
+	fc.c.localGet(thisReg)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Ne)
+	fc.c.brIf(bailDepth)
+
+	// Verify arg0 is int32 (preserves ToIntegerOrInfinity / valueOf on non-int32).
+	fc.c.localGet(argReg)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64GeU)
+	fc.c.brIf(bailDepth)
+
+	// Verify JS_STRING_KIND_NORMAL (kind == 0; slices/indirects bail to C).
+	fc.c.localGet(thisReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffStrKindByte)
+	fc.c.i32Const(int32(fc.abi.MaskStrKind))
+	fc.c.op(opI32And)
+	fc.c.brIf(bailDepth)
+
+	// Load string length into tmpI1.
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffStrLen)
+
+	if fc.abi.StrLenShift != 0 {
+		fc.c.i32Const(int32(fc.abi.StrLenShift))
+		fc.c.op(opI32ShrU)
+	}
+
+	if fc.abi.StrLenMask != 0xffffffff {
+		fc.c.i32Const(int32(fc.abi.StrLenMask))
+		fc.c.op(opI32And)
+	}
+
+	fc.c.localSet(fc.tmpI1)
+
+	// Bounds check: unsigned(idx) >= len catches both idx < 0 and idx >= len.
+	fc.c.localGet(argReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.op(opI32GeU)
+	fc.c.ifOpen(tI64)
+
+	// Out-of-bounds -> NaN (NaN-boxed float64).
+	fc.c.f64Const(math.NaN())
+	fc.c.localSet(fc.tmpF0)
+	fc.emitBoxF64ToJSValue(fc.tmpF0)
+
+	fc.c.elseOp()
+
+	// Check is_wide_char bit: 0 -> 8-bit load8_u, != 0 -> 16-bit load16_u.
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffStrIsWideByte)
+	fc.c.i32Const(int32(fc.abi.MaskStrIsWide))
+	fc.c.op(opI32And)
+	fc.c.ifOpen(tI32)
+
+	// 16-bit UTF-16 code unit at tmpPtr + OffStrBuf8 + (idx << 1).
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Shl)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffStrBuf8)
+
+	fc.c.elseOp()
+
+	// 8-bit Latin-1 byte at tmpPtr + OffStrBuf8 + idx.
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffStrBuf8)
+
+	fc.c.end()
+
+	fc.c.op(opI64ExtendI32U)
+
+	fc.c.end()
+	fc.c.localSet(fc.tmpRes)
+}
+
+func (fc *funcCompiler) emitOuterStringCharCodeAtIntrinsic(
+	prep *preparedIntrinsic,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	if !hasThis {
+		fc.c.br(0) // -> $intr_bailout
+
+		return
+	}
+
+	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
+	fc.c.localSet(fc.tmpB)
+
+	argReg := fc.callArgReg(0, argSlots, info)
+	fc.emitStringCharCodeAtCore(fc.tmpB, argReg, 0)
+
+	fc.emitOuterIntrinsicFuncAndThisCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argStackBase, info)
+	fc.c.br(1) // -> $intr_done
+}
+
+func (em *inlineEmitter) emitInlineStringCharCodeAtIntrinsic(
+	ci *cfgInst,
+	base, argBase, d int,
+	abort uint32,
+) {
+	fc := em.fc
+	s := em.stack
+
+	em.ensureSlotBoxed(argBase)
+	fc.emitStringCharCodeAtCore(s[base], s[argBase], abort)
 	em.emitFinishInlineIntrinsicCall(ci, base, d)
 }

@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change (enforced by TestCompilerVersionMatchesCodegenFingerprint).
-const CompilerVersion = "baseline-v2.7"
+const CompilerVersion = "baseline-v2.8"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -230,6 +230,11 @@ func DefaultABI() ABI {
 		AtomFunction:              27,
 		AtomSymbol:                78,
 		AtomBigInt:                149,
+		OffStrIsWideByte:          3,
+		MaskStrIsWide:             0x80,
+		OffStrKindByte:            7,
+		MaskStrKind:               0x30,
+		OffStrBuf8:                16,
 	}
 }
 
@@ -408,6 +413,7 @@ const (
 	rtCall1
 	rtCall2
 	rtCall3
+	rtRecordCallIC
 	rtCallCtor
 	rtApply
 
@@ -438,6 +444,7 @@ var (
 	sigVoidII    = FuncSig{Params: []ValType{I32, I32}}
 	sigVoidL     = FuncSig{Params: []ValType{I64}}
 	sigVoidIL    = FuncSig{Params: []ValType{I32, I64}}
+	sigVoidILI   = FuncSig{Params: []ValType{I32, I64, I32}}
 	sigVoidILL   = FuncSig{Params: []ValType{I32, I64, I64}}
 	sigIntI      = FuncSig{Params: []ValType{I32}, Results: []ValType{I32}}
 	sigIntIL     = FuncSig{Params: []ValType{I32, I64}, Results: []ValType{I32}}
@@ -550,6 +557,7 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtCall1:                {name: "qjs_rt_call1", sig: sigValILLL},
 	rtCall2:                {name: "qjs_rt_call2", sig: sigValILLLL},
 	rtCall3:                {name: "qjs_rt_call3", sig: sigValILLLLL},
+	rtRecordCallIC:         {name: "qjs_rt_record_call_ic", sig: sigVoidILI},
 	rtCallCtor:             {name: "qjs_rt_call_ctor", sig: sigValILLII},
 	rtApply:                {name: "qjs_rt_apply", sig: sigValILLLI},
 	rtForInStart:           {name: "qjs_rt_for_in_start", sig: sigValIL},

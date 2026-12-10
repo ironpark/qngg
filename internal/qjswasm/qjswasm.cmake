@@ -275,6 +275,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=qjs_rt_call1"
     "LINKER:--export=qjs_rt_call2"
     "LINKER:--export=qjs_rt_call3"
+    "LINKER:--export=qjs_rt_record_call_ic"
     "LINKER:--export=qjs_rt_call_ctor"
     "LINKER:--export=qjs_rt_new_shape_obj"
     "LINKER:--export=qjs_rt_new_lit_obj"

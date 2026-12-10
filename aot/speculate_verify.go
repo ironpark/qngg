@@ -61,6 +61,8 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 		fnVal, ok = rc.walkSavedChain(chk.chain)
 	case checkDelegatedInit:
 		fnVal, ok = rc.verifyDelegatedInitTarget(chk)
+	case checkDirectCall:
+		fnVal, ok = chk.expectedFunc, true
 	default:
 		return false
 	}

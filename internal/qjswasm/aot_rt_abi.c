@@ -49,8 +49,9 @@ typedef struct QJSAOTPropIC {
     QJSAOTPropICEntry e[QJS_AOT_IC_WAYS];
 } QJSAOTPropIC;
 
-#define QJS_AOT_IC_MEGAMORPHIC 0xFFFFFFFFu
-#define QJS_AOT_PROP_IC_SIZE   ((uint32_t)sizeof(QJSAOTPropIC))
+#define QJS_AOT_IC_MEGAMORPHIC  0xFFFFFFFFu
+#define QJS_AOT_IC_STRING_SHAPE 0xFFFFFFFEu
+#define QJS_AOT_PROP_IC_SIZE    ((uint32_t)sizeof(QJSAOTPropIC))
 
 static void qjs_clear_ctor_cache(void);
 
@@ -276,7 +277,8 @@ static inline bool qjs_ic_obj_allows_atom(const JSObject *p, JSAtom atom)
 {
     if (likely(!p->is_exotic))
         return true;
-    return p->class_id == JS_CLASS_ARRAY && !__JS_AtomIsTaggedInt(atom);
+    return (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_STRING) &&
+           !__JS_AtomIsTaggedInt(atom);
 }
 
 /* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect. */
@@ -393,6 +395,8 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     uint32_t bc_is_strict_off = 0, bc_is_strict_mask = 0;
     uint32_t str_len_off = 0, str_len_shift = 0, str_len_mask = 0;
     uint32_t str_atom_type_off = 0, str_atom_type_mask = 0, str_atom_type_string = 0;
+    uint32_t str_is_wide_off = 0, str_is_wide_mask = 0;
+    uint32_t str_kind_off = 0, str_kind_mask = 0;
 
     if (!out || cap == 0)
         return QJS_ABI_NUM_FIELDS;
@@ -454,6 +458,14 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
         const uint8_t *bytes = (const uint8_t *)&str_probe;
         str_atom_type_string = (uint32_t)bytes[str_atom_type_off];
     }
+
+    memset(&str_probe, 0, sizeof(str_probe));
+    str_probe.is_wide_char = 1u;
+    qjs_find_set_bit(&str_probe, sizeof(str_probe), &str_is_wide_off, &str_is_wide_mask);
+
+    memset(&str_probe, 0, sizeof(str_probe));
+    str_probe.kind = 3u;
+    qjs_find_set_bit(&str_probe, sizeof(str_probe), &str_kind_off, &str_kind_mask);
 
     f[QJS_ABI_VERSION]                = QJS_ABI_CURRENT_VERSION;
     f[QJS_ABI_FIELD_COUNT]            = QJS_ABI_NUM_FIELDS;
@@ -582,6 +594,11 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_ATOM_FUNCTION]          = (uint32_t)JS_ATOM_function;
     f[QJS_ABI_ATOM_SYMBOL]            = (uint32_t)JS_ATOM_symbol;
     f[QJS_ABI_ATOM_BIGINT]            = (uint32_t)JS_ATOM_bigint;
+    f[QJS_ABI_STR_IS_WIDE_OFF]        = str_is_wide_off;
+    f[QJS_ABI_STR_IS_WIDE_MASK]       = str_is_wide_mask;
+    f[QJS_ABI_STR_KIND_OFF]           = str_kind_off;
+    f[QJS_ABI_STR_KIND_MASK]          = str_kind_mask;
+    f[QJS_ABI_STR_OFF_BUF8]           = (uint32_t)sizeof(JSString);
 
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;

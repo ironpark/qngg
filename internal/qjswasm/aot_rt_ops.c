@@ -463,8 +463,96 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
             if (!p)
                 return JS_UNDEFINED;
         }
+    } else if (ic &&
+               (JS_VALUE_GET_TAG(obj) == JS_TAG_STRING ||
+                JS_VALUE_GET_TAG(obj) == JS_TAG_STRING_ROPE) &&
+               atom != JS_ATOM_length && !__JS_AtomIsTaggedInt(atom)) {
+        JSValueConst proto_val = ctx->class_proto[JS_CLASS_STRING];
+        if (likely(JS_VALUE_GET_TAG(proto_val) == JS_TAG_OBJECT)) {
+            JSObject *p = JS_VALUE_GET_OBJ(proto_val);
+            for (;;) {
+                JSProperty *pr;
+                JSShapeProperty *prs = find_own_property(&pr, p, atom);
+                if (prs) {
+                    if (unlikely(prs->flags & JS_PROP_TMASK))
+                        break;
+                    if (likely(qjs_ic_obj_allows_atom(p, atom))) {
+                        /* Ensure every prototype on the lookup chain is marked
+                         * is_prototype so shape/proto mutations bump proto_epoch
+                         * even if no boxed `new String()` instance exists yet. */
+                        for (JSObject *c = JS_VALUE_GET_OBJ(proto_val); c != NULL; c = c->shape->proto) {
+                            c->is_prototype = 1;
+                            if (c == p)
+                                break;
+                        }
+                        uint32_t epoch = ctx->rt->proto_epoch;
+                        if (unlikely(epoch == 0)) {
+                            ctx->rt->proto_epoch = 1;
+                            epoch = 1;
+                        }
+                        uint32_t slot_off = (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop);
+                        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic,
+                                        QJS_AOT_IC_STRING_SHAPE, slot_off,
+                                        epoch, (uint32_t)(uintptr_t)p);
+                    }
+                    return js_dup(pr->u.value);
+                }
+                if (unlikely(!qjs_ic_obj_allows_atom(p, atom)))
+                    break;
+                p = p->shape->proto;
+                if (!p)
+                    return JS_UNDEFINED;
+            }
+        }
     }
     return JS_GetPropertyInternal(ctx, obj, atom, orig_obj, false);
+}
+
+/* Borrows fn. Records up to 4 live bytecode function targets into ic for
+ * Tier 1.5 standalone OpCall/OpTailCall specialization, marking b->aot_inlined
+ * immediately so freeing fn or b bumps rt->proto_epoch (strict ABA safety). */
+QJS_AOT_EXPORT void qjs_rt_record_call_ic(JSContext *ctx, JSValueConst fn,
+                                          uint32_t ic_addr)
+{
+    if (!ic_addr || JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT)
+        return;
+    JSObject *p = JS_VALUE_GET_OBJ(fn);
+    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return;
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    if (!b)
+        return;
+    QJSAOTPropIC *ic = (QJSAOTPropIC *)(uintptr_t)ic_addr;
+    if (ic->e[0].shape_id == QJS_AOT_IC_MEGAMORPHIC)
+        return;
+    uint32_t fn_ptr = (uint32_t)(uintptr_t)p;
+    uint32_t bc_ptr = (uint32_t)(uintptr_t)b;
+    uint32_t epoch = ctx->rt->proto_epoch;
+    if (unlikely(epoch == 0)) {
+        ctx->rt->proto_epoch = 1;
+        epoch = 1;
+    }
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++) {
+        if (ic->e[i].shape_id == fn_ptr) {
+            ic->e[i].slot_offset = bc_ptr;
+            ic->e[i].proto_epoch = epoch;
+            ic->e[i].holder_ptr = 0;
+            b->aot_inlined = 1;
+            return;
+        }
+    }
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++) {
+        if (ic->e[i].shape_id == 0 || ic->e[i].proto_epoch != epoch) {
+            ic->e[i].shape_id = fn_ptr;
+            ic->e[i].slot_offset = bc_ptr;
+            ic->e[i].proto_epoch = epoch;
+            ic->e[i].holder_ptr = 0;
+            b->aot_inlined = 1;
+            return;
+        }
+    }
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++)
+        ic->e[i].shape_id = QJS_AOT_IC_MEGAMORPHIC;
 }
 
 static inline bool qjs_proto_chain_allows_create(JSObject *proto, JSAtom atom)

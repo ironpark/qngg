@@ -231,6 +231,7 @@ const (
 	checkGlobalFunc
 	checkGlobalChain
 	checkDelegatedInit
+	checkDirectCall
 )
 
 type liveTargetCheck struct {
@@ -833,6 +834,7 @@ func (m *specManager) loadBuiltins() {
 		{aotbridge.BuiltinArrayPush, baseline.IntrinsicArrayPush},
 		{aotbridge.BuiltinArrayPop, baseline.IntrinsicArrayPop},
 		{aotbridge.BuiltinFuncCall, baseline.IntrinsicFuncCall},
+		{aotbridge.BuiltinStringCharCodeAt, baseline.IntrinsicStringCharCodeAt},
 	}
 
 	bm := make(map[uint64]baseline.SpecIntrinsicKind, len(kinds))

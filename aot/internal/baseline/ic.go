@@ -23,6 +23,11 @@ package baseline
 // PropICSize is the per-site QJSAOTPropIC size in bytes (4-way × 16 bytes).
 const PropICSize uint32 = 64
 
+// StringICShapeID is the sentinel QJSAOTPropICEntry.shape_id cached by
+// qjs_rt_get_field_ic for primitive string/rope method lookups on
+// String.prototype (aligned with QJS_AOT_IC_STRING_SHAPE in aot_rt_abi.c).
+const StringICShapeID uint32 = 0xFFFFFFFE
+
 const (
 	propICSize      uint32 = PropICSize
 	propICEntrySize uint32 = 16
@@ -185,7 +190,7 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.emitGuardICObjAndShape(objReadSlot, ci)
+	fc.emitGuardICGetReceiverAndShape(objReadSlot, ci)
 	fc.emitIC4WayMatch()
 
 	// Shared property load for entry 0..3.
@@ -399,6 +404,102 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 
 	fc.popFrame()
 	fc.c.end() // $done
+}
+
+// emitGuardICGetReceiverAndShape validates paramICData != 0 and extracts either
+// JSObject->shape->shape_id (for JS_TAG_OBJECT) or StringICShapeID (for
+// primitive JS_TAG_STRING / JS_TAG_STRING_ROPE), branching to $slow at label 0
+// otherwise. Populates tmpPtr, tmpI0 = shape_id, tmpI1 = &icData[ci.icIndex].
+func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *cfgInst) {
+	fc.c.localGet(paramICData)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0) // -> $slow
+
+	fc.c.localGet(objReadSlot)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid) // inside if/else: label 1 = $slow
+
+	fc.c.localGet(objReadSlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(1) // -> $slow
+
+	fc.c.elseOp()
+
+	// Primitive JS_TAG_STRING (-7) or JS_TAG_STRING_ROPE (-6) -> StringICShapeID.
+	fc.c.localGet(objReadSlot)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Sub)
+	fc.c.i32Const(1)
+	fc.c.op(opI32GtU)
+	fc.c.brIf(1) // -> $slow
+
+	fc.c.localGet(objReadSlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpPtr)
+	fc.c.i32Const(-2) // StringICShapeID (0xFFFFFFFE)
+	fc.c.localSet(fc.tmpI0)
+
+	fc.c.end()
+
+	fc.c.localGet(paramICData)
+
+	if off := uint32(ci.icIndex) * fc.abi.SizeofPropIC; off != 0 {
+		fc.c.i32Const(int32(off))
+		fc.c.op(opI32Add)
+	}
+
+	fc.c.localSet(fc.tmpI1)
+}
+
+// emitRecordCallIC records observed live bytecode callees on standalone Tier 1
+// OpCall/OpTailCall sites into icData[ci.icIndex] for Tier 1.5 specialization.
+// Monomorphic hits take a single load+compare with zero C calls.
+func (fc *funcCompiler) emitRecordCallIC(ci *cfgInst, fnReg uint32) {
+	fc.mod.needMemory = true
+	fc.c.localGet(paramICData)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(fnReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid)
+
+	fc.c.localGet(paramICData)
+
+	if off := uint32(ci.icIndex) * fc.abi.SizeofPropIC; off != 0 {
+		fc.c.i32Const(int32(off))
+		fc.c.op(opI32Add)
+	}
+
+	fc.c.localTee(fc.tmpI1)
+	fc.c.mem(opI32Load, 2, offICShapeID)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.localGet(fnReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.op(opI32Ne)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(-1)
+	fc.c.op(opI32Ne)
+	fc.c.op(opI32And)
+	fc.c.ifOpen(tVoid)
+
+	fc.mod.useRT(rtRecordCallIC)
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(fnReg)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.callRT(rtRecordCallIC)
+
+	fc.c.end()
+	fc.c.end()
+	fc.c.end()
 }
 
 // emitGuardICObjAndShape verifies paramICData != 0, objReadSlot is JS_TAG_OBJECT,

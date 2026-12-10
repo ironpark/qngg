@@ -7,7 +7,8 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 	switch in.Op {
 	case qjsbc.OpNop:
 		return
-	case qjsbc.OpPushI32, qjsbc.OpPushConst, qjsbc.OpUndefined, qjsbc.OpNull,
+	case qjsbc.OpPushI32, qjsbc.OpPushConst, qjsbc.OpPushEmptyString, qjsbc.OpPushAtomValue,
+		qjsbc.OpUndefined, qjsbc.OpNull,
 		qjsbc.OpPushFalse, qjsbc.OpPushTrue, qjsbc.OpPushThis,
 		qjsbc.OpGetArg, qjsbc.OpPutArg, qjsbc.OpSetArg,
 		qjsbc.OpGetLoc, qjsbc.OpPutLoc, qjsbc.OpSetLoc,
@@ -20,7 +21,7 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 		em.emitBinaryArithOp(ci)
 	case qjsbc.OpShl, qjsbc.OpSar, qjsbc.OpShr, qjsbc.OpAnd, qjsbc.OpXor, qjsbc.OpOr:
 		em.emitBinaryBitOp(ci)
-	case qjsbc.OpNeg, qjsbc.OpPlus, qjsbc.OpNot, qjsbc.OpLnot,
+	case qjsbc.OpNeg, qjsbc.OpPlus, qjsbc.OpNot, qjsbc.OpLnot, qjsbc.OpTypeof,
 		qjsbc.OpInc, qjsbc.OpDec, qjsbc.OpPostInc, qjsbc.OpPostDec,
 		qjsbc.OpIncLoc, qjsbc.OpDecLoc, qjsbc.OpAddLoc,
 		qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull:
@@ -54,6 +55,14 @@ func (em *inlineEmitter) emitStackAndLocalOp(ci *cfgInst) {
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushConst:
 		em.emitPushConstOp(ci)
+	case qjsbc.OpPushEmptyString:
+		fc.mod.needMemory = true
+		fc.emitLoadPredefAtomStringConst(AtomEmptyString)
+		fc.c.localSet(s[d])
+	case qjsbc.OpPushAtomValue:
+		fc.mod.needMemory = true
+		fc.emitLoadPredefAtomStringConst(uint32(in.Atom))
+		fc.c.localSet(s[d])
 	case qjsbc.OpUndefined:
 		fc.c.u64Const(JSUndefined)
 		fc.c.localSet(s[d])
@@ -1247,6 +1256,8 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 		fc.c.localSet(em.stackF64[d-1])
 		em.clearSlot(s[d-1])
 		em.slotIsF64[d-1] = true
+	case qjsbc.OpTypeof:
+		em.emitInlineTypeof(ci)
 	case qjsbc.OpInc, qjsbc.OpDec:
 		em.ensureSlotBoxed(d - 1)
 		em.emitInlineIncDec(s[d-1], s[d-1], ci.inst.Op == qjsbc.OpInc)
@@ -1263,6 +1274,44 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 		em.emitInlineAddLoc(em.vars[idx], s[d-1])
 		em.clearSlot(s[d-1])
 	}
+}
+
+func (em *inlineEmitter) emitInlineTypeof(ci *cfgInst) {
+	fc := em.fc
+	d := ci.depth
+	top := em.stack[d-1]
+	fc.mod.needMemory = true
+
+	if em.slotIsF64[d-1] {
+		em.slotIsF64[d-1] = false
+
+		fc.emitLoadPredefAtomStringConst(fc.abi.AtomNumber)
+		fc.c.localSet(top)
+
+		return
+	}
+
+	fc.c.block(tVoid) // $done
+	em.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow_abort (label 1 from inside $have_atom)
+	em.pushFrame(ctrlBlock, -1)
+	fc.c.block(tI32) // $have_atom (label 0)
+
+	fc.emitTypeofInlineDispatch(top)
+
+	fc.c.br(1) // -> $slow_abort
+	fc.c.end() // $have_atom: leaves predefined JSAtom i32 on stack
+
+	fc.emitLoadPredefAtomStringDynamic()
+	fc.c.localSet(top)
+	fc.c.br(1) // -> $done
+
+	em.popFrame()
+	fc.c.end() // $slow_abort
+	fc.c.br(em.frameDepth(ctrlInlineAbort, -1))
+
+	em.popFrame()
+	fc.c.end() // $done
 }
 
 func (em *inlineEmitter) emitInlineIncDec(srcLocal, dstLocal uint32, isInc bool) {

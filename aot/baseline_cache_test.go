@@ -644,8 +644,8 @@ function kernelClosure(base) {
 
 	// Pair baseline.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
 	const (
-		wantVersion = "baseline-v2.7"
-		wantDigest  = "00d00784c1343ead6bbec78c0e89d5781da07a06168c353ca99c09116a37c40d"
+		wantVersion = "baseline-v2.8"
+		wantDigest  = "de8f63bc5afcc310c329bf975c6d40900591e000e0afe4b4eeee9cadcc87cea6"
 	)
 
 	assert.Equal(t, wantVersion, baseline.CompilerVersion,

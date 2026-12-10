@@ -131,18 +131,20 @@ func (rc *specReadCtx) recordSiteFeedback(
 ) []liveTargetCheck {
 	switch site.Kind {
 	case baseline.SiteGetField:
-		if e0.holderPtr == 0 {
-			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
-				ShapeID:    e0.shapeID,
-				SlotOffset: e0.slotOffset,
-				ValHint:    uint8(e0.protoEpoch),
-			}
-		} else if e0.protoEpoch == rc.curEpoch {
-			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
-				ShapeID:    e0.shapeID,
-				SlotOffset: e0.slotOffset,
-				ProtoEpoch: e0.protoEpoch,
-				HolderPtr:  e0.holderPtr,
+		if e0.shapeID != baseline.StringICShapeID {
+			if e0.holderPtr == 0 {
+				fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
+					ShapeID:    e0.shapeID,
+					SlotOffset: e0.slotOffset,
+					ValHint:    uint8(e0.protoEpoch),
+				}
+			} else if e0.protoEpoch == rc.curEpoch {
+				fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
+					ShapeID:    e0.shapeID,
+					SlotOffset: e0.slotOffset,
+					ProtoEpoch: e0.protoEpoch,
+					HolderPtr:  e0.holderPtr,
+				}
 			}
 		}
 
@@ -577,8 +579,11 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 	visiting map[uint32]bool,
 	receiverShapeID uint32,
 ) []liveTargetCheck {
-	if site.Kind == baseline.SiteGetField2 {
+	switch site.Kind {
+	case baseline.SiteGetField2:
 		return rc.recordGetField2Poly(fb, icBytes, site, depth, visiting, receiverShapeID)
+	case baseline.SiteCall:
+		return rc.recordStandaloneCallSitePoly(fb, icBytes, site, depth, visiting)
 	}
 
 	e0, ok := readFieldICEntry(icBytes, site.ICIndex, receiverShapeID)
@@ -624,6 +629,10 @@ func (rc *specReadCtx) recordGetField2Poly(
 	)
 
 	for _, e := range entries {
+		if e.shapeID == baseline.StringICShapeID {
+			continue
+		}
+
 		kind, res, ok := rc.resolvePolyArmCallee(icBytes, site, e, len(entries))
 		if !ok {
 			continue
@@ -638,26 +647,8 @@ func (rc *specReadCtx) recordGetField2Poly(
 			armCheckAdded = true
 		}
 
-		if depth == 0 && rc.canDirectCall(res) && len(directArms) < maxPolyInlineWays {
-			if seenDirectFunc == nil {
-				seenDirectFunc = make(map[uint64]bool, len(entries))
-			}
-
-			if !seenDirectFunc[res.fnVal] {
-				seenDirectFunc[res.fnVal] = true
-				directArms = append(directArms, baseline.SpecDirectCallTarget{
-					CallInstIdx:  site.CallInstIdx,
-					ExpectedFunc: res.fnVal,
-					CalleeBC:     res.calleeBC,
-					Tier1Slot:    res.calleeEntry.tier1Slot,
-					ProtoEpoch:   rc.curEpoch,
-				})
-				rc.recordDirectCompanion(res)
-
-				if !armCheckAdded {
-					checks = append(checks, res.check)
-				}
-			}
+		if depth == 0 {
+			rc.recordPolyDirectArm(site.CallInstIdx, len(entries), res, armCheckAdded, &directArms, &seenDirectFunc, &checks)
 		}
 	}
 
@@ -666,13 +657,124 @@ func (rc *specReadCtx) recordGetField2Poly(
 		fb.Inlines[site.CallInstIdx] = targets
 	}
 
-	if len(directArms) == 1 {
-		fb.DirectCalls[site.CallInstIdx] = directArms[0]
-	} else if len(directArms) >= 2 {
-		fb.PolyDirectCalls[site.CallInstIdx] = directArms
-	}
+	assignDirectCallTargets(fb, site.CallInstIdx, directArms)
 
 	return checks
+}
+
+func (rc *specReadCtx) recordStandaloneCallSitePoly(
+	fb *baseline.SpecFeedback,
+	icBytes []byte,
+	site baseline.FuncSite,
+	depth int,
+	visiting map[uint32]bool,
+) []liveTargetCheck {
+	if site.CallInstIdx < 0 || depth >= 2 {
+		return nil
+	}
+
+	entries, ok := readPolyICEntries(icBytes, site.ICIndex)
+	if !ok {
+		return nil
+	}
+
+	var (
+		targets        []baseline.SpecInlineTarget
+		checks         []liveTargetCheck
+		directArms     []baseline.SpecDirectCallTarget
+		seenDirectFunc map[uint64]bool
+	)
+
+	for _, e := range entries {
+		if e.protoEpoch != rc.curEpoch || e.slotOffset == 0 {
+			continue
+		}
+
+		fnVal := baseline.ObjectTagThreshold | uint64(e.shapeID)
+
+		res, ok := rc.resolveCalleeFunc(fnVal, liveTargetCheck{kind: checkDirectCall})
+		if !ok || res.calleeBC != e.slotOffset {
+			continue
+		}
+
+		armCheckAdded := false
+
+		if !visiting[res.calleeBC] && baseline.IsInlineEligible(res.calleeFn) {
+			calleeFB, nestedChecks := rc.extractFeedbackForShape(res.calleeBC, res.calleeEntry, depth+1, visiting, 0)
+			targets = append(targets, baseline.SpecInlineTarget{
+				Kind:           baseline.InlineDirectFunc,
+				CallInstIdx:    site.CallInstIdx,
+				LookupInstIdx:  -1,
+				ProtoEpoch:     rc.curEpoch,
+				ExpectedFunc:   res.fnVal,
+				CalleeBC:       res.calleeBC,
+				Callee:         res.calleeFn,
+				CalleeFeedback: calleeFB,
+			})
+			checks = append(checks, res.check)
+			checks = append(checks, nestedChecks...)
+			armCheckAdded = true
+		}
+
+		if depth == 0 {
+			rc.recordPolyDirectArm(site.CallInstIdx, len(entries), res, armCheckAdded, &directArms, &seenDirectFunc, &checks)
+		}
+	}
+
+	if len(targets) > 0 {
+		fb.Inlines[site.CallInstIdx] = targets
+	}
+
+	assignDirectCallTargets(fb, site.CallInstIdx, directArms)
+
+	return checks
+}
+
+func (rc *specReadCtx) recordPolyDirectArm(
+	callInstIdx, capHint int,
+	res resolvedCallee,
+	armCheckAdded bool,
+	directArms *[]baseline.SpecDirectCallTarget,
+	seenDirectFunc *map[uint64]bool,
+	checks *[]liveTargetCheck,
+) {
+	if !rc.canDirectCall(res) || len(*directArms) >= maxPolyInlineWays {
+		return
+	}
+
+	if *seenDirectFunc == nil {
+		*seenDirectFunc = make(map[uint64]bool, capHint)
+	}
+
+	if (*seenDirectFunc)[res.fnVal] {
+		return
+	}
+
+	(*seenDirectFunc)[res.fnVal] = true
+	*directArms = append(*directArms, baseline.SpecDirectCallTarget{
+		CallInstIdx:  callInstIdx,
+		ExpectedFunc: res.fnVal,
+		CalleeBC:     res.calleeBC,
+		Tier1Slot:    res.calleeEntry.tier1Slot,
+		ProtoEpoch:   rc.curEpoch,
+	})
+	rc.recordDirectCompanion(res)
+
+	if !armCheckAdded {
+		*checks = append(*checks, res.check)
+	}
+}
+
+func assignDirectCallTargets(
+	fb *baseline.SpecFeedback,
+	callInstIdx int,
+	directArms []baseline.SpecDirectCallTarget,
+) {
+	if len(directArms) == 1 {
+		fb.DirectCalls[callInstIdx] = directArms[0]
+	} else if len(directArms) >= 2 {
+		fb.PolyDirectCalls[callInstIdx] = directArms
+	}
 }
 
 func (rc *specReadCtx) recordGetField2Field(
@@ -682,7 +784,7 @@ func (rc *specReadCtx) recordGetField2Field(
 	receiverShapeID uint32,
 ) {
 	eField, match := selectFieldEntry(entries, receiverShapeID)
-	if !match {
+	if !match || eField.shapeID == baseline.StringICShapeID {
 		return
 	}
 

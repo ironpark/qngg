@@ -163,6 +163,7 @@ func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
 
 	cfg.splitAndOrderBlocks()
 	cfg.analyzeObjLiterals()
+	cfg.analyzeStandaloneCallSites()
 	cfg.analyzeStructure()
 
 	return cfg, nil
@@ -1266,4 +1267,84 @@ func (c *funcCFG) matchFusedObjLiteral(b *cfgBlock, start int) []int {
 	}
 
 	return fields
+}
+
+// analyzeStandaloneCallSites allocates one QJSAOTPropIC slot on each reachable
+// OpCall / OpTailCall instruction that is not already paired with a global
+// OpGetVar / OpGetVarUndef or global-chain OpGetField lookup in the same basic
+// block, enabling Tier 1 -> Tier 1.5 specialization for dynamic callbacks,
+// closures, and local/argument function calls.
+func (c *funcCFG) analyzeStandaloneCallSites() {
+	for _, b := range c.blocks {
+		paired := c.collectPairedBlockCalls(b)
+
+		for i := b.start; i < b.end; i++ {
+			ci := &c.insts[i]
+			if ci.icIndex >= 0 || paired[i] {
+				continue
+			}
+
+			if ci.inst.Op == qjsbc.OpCall || ci.inst.Op == qjsbc.OpTailCall {
+				ci.icIndex = c.icCount
+				c.icCount++
+			}
+		}
+	}
+}
+
+func (c *funcCFG) collectPairedBlockCalls(b *cfgBlock) map[int]bool {
+	var paired map[int]bool
+
+	for i := b.start; i < b.end; i++ {
+		callIdx, ok := c.pairedCallForLookup(b, i)
+		if !ok {
+			continue
+		}
+
+		if paired == nil {
+			paired = make(map[int]bool)
+		}
+
+		paired[callIdx] = true
+	}
+
+	return paired
+}
+
+func (c *funcCFG) pairedCallForLookup(b *cfgBlock, i int) (int, bool) {
+	ci := &c.insts[i]
+
+	switch ci.inst.Op {
+	case qjsbc.OpSpecialObject:
+		if ci.inst.A != SpecialObjectThisFunc {
+			return -1, false
+		}
+
+		callIdx, _, ok := findPairedGlobalCall(c, b, i)
+
+		return callIdx, ok
+	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
+		if ci.icIndex < 0 {
+			return -1, false
+		}
+
+		callIdx, _, ok := findPairedGlobalCall(c, b, i)
+
+		return callIdx, ok
+	case qjsbc.OpGetField:
+		if ci.icIndex < 0 {
+			return -1, false
+		}
+
+		idx, _, matched := findPairedFieldCall(c, b, i)
+		if !matched {
+			return -1, false
+		}
+
+		if chain := traceGlobalChainBackward(c, b, i-1, ci.depth-1, ci.icIndex); len(chain) >= 2 {
+			return idx, true
+		}
+	}
+
+	return -1, false
 }

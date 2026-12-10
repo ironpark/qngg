@@ -140,6 +140,13 @@ type ABI struct {
 	AtomFunction         uint32
 	AtomSymbol           uint32
 	AtomBigInt           uint32
+
+	// JSString character buffer layout for String.prototype.charCodeAt intrinsic.
+	OffStrIsWideByte uint32
+	MaskStrIsWide    uint32
+	OffStrKindByte   uint32
+	MaskStrKind      uint32
+	OffStrBuf8       uint32
 }
 
 func populateABI(abi *ABI, raw []uint32) {
@@ -271,5 +278,13 @@ func populateABI(abi *ABI, raw []uint32) {
 		abi.AtomFunction = raw[112]
 		abi.AtomSymbol = raw[113]
 		abi.AtomBigInt = raw[114]
+	}
+
+	if len(raw) > 119 {
+		abi.OffStrIsWideByte = raw[115]
+		abi.MaskStrIsWide = raw[116]
+		abi.OffStrKindByte = raw[117]
+		abi.MaskStrKind = raw[118]
+		abi.OffStrBuf8 = raw[119]
 	}
 }

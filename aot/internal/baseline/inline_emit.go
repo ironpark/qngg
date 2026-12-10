@@ -308,6 +308,14 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
+	if prep.polyArms[0].target.Kind == InlineDirectFunc {
+		fc.emitPolyDirectInlineArms(
+			prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, info, unwindDepth, catches,
+		)
+
+		return
+	}
+
 	thisReg := fc.inlinePool.thisReg[0]
 	thisPtr := fc.inlinePool.thisP[0]
 	thisProp := fc.inlinePool.thisProp[0]
@@ -369,6 +377,82 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 		em.emit(2) // abort jumps past $inline_exit(0) and if(1) -> $inline_bailout(2)
 
 		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
+
+		if arm.hasCtorCall {
+			fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+		}
+
+		fc.c.br(2) // -> $inline_done
+
+		fc.popFrame()
+		fc.c.end()
+	}
+}
+
+func (fc *funcCompiler) emitPolyDirectInlineArms(
+	prep *preparedInline,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argc, argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	thisReg := fc.inlinePool.thisReg[0]
+	thisPtr := fc.inlinePool.thisP[0]
+	thisProp := fc.inlinePool.thisProp[0]
+	argRegs := fc.inlinePool.args[0]
+
+	fnReg := funcSlot
+	if info != nil && info.hasFunc {
+		fnReg = info.funcReg
+	}
+
+	sharedEpoch, hasSharedEpoch := polySharedProtoEpoch(prep.polyArms)
+	if hasSharedEpoch {
+		fc.c.localGet(fc.fnRT)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+		fc.c.i32Const(int32(sharedEpoch))
+		fc.c.op(opI32Ne)
+		fc.c.brIf(0) // -> $inline_bailout
+	}
+
+	for _, arm := range prep.polyArms {
+		fc.c.localGet(fnReg)
+		fc.c.u64Const(arm.target.ExpectedFunc)
+		fc.c.op(opI64Eq)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		// Inside `if`: depth 1 = $inline_bailout, depth 2 = $inline_done.
+		if !hasSharedEpoch {
+			fc.c.localGet(fc.fnRT)
+			fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+			fc.c.i32Const(int32(arm.target.ProtoEpoch))
+			fc.c.op(opI32Ne)
+			fc.c.brIf(1)
+		}
+
+		fc.emitInlinePreGuardArgs(arm, argRegs, fc.inlinePool.argProp[0], 1)
+
+		em := &inlineEmitter{
+			fc:        fc,
+			prep:      arm,
+			depth:     0,
+			thisReg:   thisReg,
+			thisPtr:   thisPtr,
+			thisProp:  thisProp,
+			argRegs:   argRegs,
+			argProp:   fc.inlinePool.argProp[0],
+			freshProp: fc.inlinePool.freshProp[0],
+			stack:     fc.inlinePool.stack[0],
+			stackF64:  fc.inlinePool.stackF64[0],
+			vars:      fc.inlinePool.vars[0],
+		}
+		em.emit(2) // abort jumps past $inline_exit(0) and if(1) -> $inline_bailout(2)
+
+		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, false, argc, argStackBase, argSlots, info)
 
 		if arm.hasCtorCall {
 			fc.emitCheckException(fc.tmpRes, unwindDepth, catches)

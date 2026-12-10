@@ -1185,6 +1185,49 @@ func (fc *funcCompiler) emitCheckCtorReturn(ci *cfgInst) {
 	fc.c.end()
 }
 
+func (fc *funcCompiler) emitPlainCallOp(ci *cfgInst) {
+	in := ci.inst
+	d := ci.depth
+	s := fc.stackSlot
+	argc := int(in.A)
+	base := d - argc - 1
+
+	if !fc.activeCallBorrow.hasFunc {
+		fc.emitEnsureStackBoxed(base, fc.inType(base))
+	}
+
+	for i := range argc {
+		if i >= maxBorrowedCallArgs || !fc.activeCallBorrow.argValid[i] {
+			fc.emitEnsureStackBoxed(base+1+i, fc.inType(base+1+i))
+		}
+	}
+
+	if fc.opt.EnableSpeculate && fc.spec == nil && ci.icIndex >= 0 && fc.abi.hasPropIC() {
+		fnReg := s[base]
+		if fc.activeCallBorrow.hasFunc {
+			fnReg = fc.activeCallBorrow.funcReg
+		}
+
+		fc.emitRecordCallIC(ci, fnReg)
+	}
+
+	fc.emitCallOrInline(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
+
+	if in.Op == qjsbc.OpTailCall {
+		fc.c.localGet(fc.tmpRes)
+		fc.c.localSet(fc.retVal)
+		fc.emitClearUnboxedStackSlots(base, fc.curInTypes)
+		fc.c.i32Const(int32(base))
+		fc.c.localSet(fc.errDepth)
+		fc.c.br(fc.frameDepth(ctrlReturn, -1))
+
+		return
+	}
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(s[base])
+}
+
 func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 	in := ci.inst
 	d := ci.depth
@@ -1192,34 +1235,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpCall, qjsbc.OpTailCall:
-		argc := int(in.A)
-		base := d - argc - 1
-
-		if !fc.activeCallBorrow.hasFunc {
-			fc.emitEnsureStackBoxed(base, fc.inType(base))
-		}
-
-		for i := range argc {
-			if i >= maxBorrowedCallArgs || !fc.activeCallBorrow.argValid[i] {
-				fc.emitEnsureStackBoxed(base+1+i, fc.inType(base+1+i))
-			}
-		}
-
-		fc.emitCallOrInline(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
-
-		if in.Op == qjsbc.OpTailCall {
-			fc.c.localGet(fc.tmpRes)
-			fc.c.localSet(fc.retVal)
-			fc.emitClearUnboxedStackSlots(base, fc.curInTypes)
-			fc.c.i32Const(int32(base))
-			fc.c.localSet(fc.errDepth)
-			fc.c.br(fc.frameDepth(ctrlReturn, -1))
-
-			return
-		}
-
-		fc.c.localGet(fc.tmpRes)
-		fc.c.localSet(s[base])
+		fc.emitPlainCallOp(ci)
 	case qjsbc.OpCallMethod, qjsbc.OpTailCallMethod:
 		argc := int(in.A)
 		base := d - argc - 2

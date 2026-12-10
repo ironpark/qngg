@@ -2408,6 +2408,30 @@ func (fc *funcCompiler) emitTypeofInline(ci *cfgInst, topIdx int, topT valType) 
 	fc.c.end() // $have_atom: leaves predefined JSAtom i32 on stack
 
 	// Load rt->atom_array[atom], bump refcount, and box as JS_TAG_STRING.
+	fc.emitLoadPredefAtomStringDynamic()
+	fc.c.localSet(top)
+	fc.c.br(1) // -> $done
+
+	fc.popFrame()
+	fc.c.end() // $slow
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtTypeof)
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(top)
+	fc.c.callRT(rtTypeof)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localSet(top)
+	fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
+
+	fc.popFrame()
+	fc.c.end() // $done
+}
+
+// emitLoadPredefAtomStringDynamic consumes a predefined JSAtom i32 from the
+// Wasm stack, loads rt->atom_array[atom], increments its refcount, and pushes
+// the boxed JS_TAG_STRING i64 result.
+func (fc *funcCompiler) emitLoadPredefAtomStringDynamic() {
 	fc.c.i32Const(2)
 	fc.c.op(opI32Shl)
 	fc.c.localGet(paramCtx)
@@ -2428,23 +2452,6 @@ func (fc *funcCompiler) emitTypeofInline(ci *cfgInst, topIdx int, topT valType) 
 	fc.c.op(opI64ExtendI32U)
 	fc.c.u64Const(tagStringHigh)
 	fc.c.op(opI64Or)
-	fc.c.localSet(top)
-	fc.c.br(1) // -> $done
-
-	fc.popFrame()
-	fc.c.end() // $slow
-
-	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtTypeof)
-	fc.c.localGet(paramCtx)
-	fc.c.localGet(top)
-	fc.c.callRT(rtTypeof)
-	fc.c.localTee(fc.tmpRes)
-	fc.c.localSet(top)
-	fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
-
-	fc.popFrame()
-	fc.c.end() // $done
 }
 
 // emitTypeofInlineDispatch classifies top inside emitTypeofInline's $have_atom
