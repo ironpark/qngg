@@ -29,6 +29,10 @@ make verify-wasm WASI_SDK=/tmp/toolchain/wasi-sdk WASM_OPT=/tmp/toolchain/binary
 > [!NOTE]
 > macOS packages of `wasi-sdk` ship differently built libraries, so native macOS builds differ in bytes; use `make build-linux` (Docker) before committing C changes so the build matches Linux CI byte for byte.
 
+### Function Names for Profiling
+
+`qjs.wasm` has no name section, so profilers show its functions by index. The build also writes `internal/qjswasm/qjs.symbols`, one `<index>:<name>` line per function, with the C name of each function of the committed `qjs.wasm` (from `wasm-opt --symbolmap`, which does not change the module); `make verify-wasm` checks it too. `<index>` counts only the functions the module defines, as Wasmtime's guest profiler does in `<wasm function N>`. Wasmtime trap backtraces count the imported functions as well, so their `N` is `<index>` plus the number of imported functions, which the file's header gives. Functions `wasm-opt` merged as identical go by one of their names.
+
 ### Official Wasmtime Libraries
 
 The embedded libraries come from `wasmtime-pure-go` (pinned by `go.sum` and the Go checksum database). Run `scripts/verify-wasmtime.sh` (requires `gh` and `zstd`) to download the official Wasmtime release archives for the version in `go.mod`, verify their GitHub-published SHA-256 digests, and compare the libraries byte for byte against the embedded ones.

@@ -14,12 +14,28 @@ CMAKE_FLAGS := \
 		-DCMAKE_TOOLCHAIN_FILE=$(WASI_SDK)/share/cmake/wasi-sdk-p1.cmake \
 		-DCMAKE_PROJECT_INCLUDE=$(CURDIR)/$(QJSWASM)/qjswasm.cmake
 
+# qjs.wasm has no name section, so profilers show its functions by index.
+# --symbolmap writes the index and name (from wasm-ld's name section) of each
+# function of the optimized module, without changing the module: the
+# qjs.wasm it writes is the same with or without it. Its indices count the
+# imported functions too; qjs.symbols leaves those out, and numbers the
+# functions defined in the module like Wasmtime's guest profiler does in
+# "<wasm function N>".
 define build_wasm
 	@echo "Configuring and building qjs..."
 	rm -rf $(BUILD_DIR)
 	cmake -S $(QJSWASM)/quickjs -B $(BUILD_DIR) $(CMAKE_FLAGS) $(1)
 	cmake --build $(BUILD_DIR) --target qjswasm --parallel
-	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers $(BUILD_DIR)/qjswasm -o $(QJSWASM)/qjs.wasm
+	$(WASM_OPT) -O3 --enable-simd --strip-dwarf --strip-producers \
+		--symbolmap=$(BUILD_DIR)/qjswasm.symbolmap $(BUILD_DIR)/qjswasm -o $(QJSWASM)/qjs.wasm
+	imports=$$($(WASM_OPT) $(QJSWASM)/qjs.wasm --print | grep -c '^ (import .*(func') && { \
+		echo "# qjs.wasm function names, written by make build: <index>:<name>, where <index> is the"; \
+		echo "# index among the functions qjs.wasm defines, N in Wasmtime's guest profiler \"<wasm function N>\"."; \
+		echo "# Wasmtime trap backtraces count the $$imports imported functions too: their N is <index>+$$imports."; \
+		echo "# A function wasm-opt merged with identical ones has the name of one of them."; \
+		awk -F: -v imports=$$imports 'NR > imports { print $$1 - imports ":" substr($$0, length($$1) + 2) }' \
+			$(BUILD_DIR)/qjswasm.symbolmap; \
+	} > $(QJSWASM)/qjs.symbols
 endef
 
 build: libm
@@ -37,14 +53,14 @@ libm:
 build-debug:
 	$(call build_wasm,-DQJS_DEBUG_RUNTIME_ADDRESS=ON)
 
-# Rebuilds qjs.wasm and libm.wasm from source and fails if either differs
-# from the committed file: the build is reproducible, so each must be
+# Rebuilds qjs.wasm, qjs.symbols and libm.wasm from source and fails if any
+# differs from the committed file: the build is reproducible, so each must be
 # exactly what the sources and toolchain produce. The committed modules are
 # built with the Linux toolchain packages, which give the same bytes on amd64
 # and arm64; the macOS packages of wasi-sdk ship differently built
 # libraries, so on macOS use build-linux.
 verify-wasm: build
-	git diff --exit-code --stat -- $(QJSWASM)/qjs.wasm $(LIBM)/libm.wasm
+	git diff --exit-code --stat -- $(QJSWASM)/qjs.wasm $(QJSWASM)/qjs.symbols $(LIBM)/libm.wasm
 
 # Builds qjs.wasm in a Linux container, with the toolchain installed by
 # scripts/install-wasm-toolchain.sh, like CI does. Run it on macOS before
