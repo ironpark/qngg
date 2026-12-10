@@ -21,7 +21,7 @@ On first use, the library is extracted atomically to `<os.UserCacheDir()>/wasmti
 Use an external Wasmtime shared library when you want to:
 
 - **Reduce binary size** by ~6–7 MB (e.g., shipping multiple Go tools that share one `libwasmtime`).
-- **Run on musl Linux (such as Alpine)** or another [purego](https://github.com/ebitengine/purego)-supported platform without an embedded glibc library.
+- **Run on musl Linux (such as Alpine)**, where the embedded glibc library does not load. `wasmtime-pure-go` (v0.51.2+) builds only for darwin, linux and windows on amd64 and arm64, with or without the embedded library.
 - **Use a system-installed or self-audited/self-built Wasmtime library.**
 
 When the `WASMTIME_PURE_GO_LIB` environment variable is set, the embedded library is bypassed completely.

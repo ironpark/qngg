@@ -4,13 +4,12 @@ go 1.27
 
 require (
 	github.com/ironpark/exits v0.2.0
-	github.com/ironpark/wasmtime-pure-go v0.51.1
+	github.com/ironpark/wasmtime-pure-go v0.51.2
 	github.com/stretchr/testify v1.12.1
 )
 
 require (
 	github.com/Microsoft/go-winio v0.6.4 // indirect
-	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/zeebo/xxh3 v1.1.0 // indirect

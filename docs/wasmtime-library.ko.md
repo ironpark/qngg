@@ -21,7 +21,7 @@ QNGG는 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)를 통�
 다음과 같은 경우 외부 Wasmtime 공유 라이브러리를 사용할 수 있습니다:
 
 - **바이너리 크기 축소** (~6~7 MB 절감, 여러 Go 바이너리가 하나의 `libwasmtime`을 공유할 때)
-- **musl Linux(Alpine 등)** 또는 내장 glibc 라이브러리가 제공되지 않는 [purego](https://github.com/ebitengine/purego) 지원 플랫폼에서 실행할 때
+- 내장 glibc 라이브러리가 로드되지 않는 **musl Linux(Alpine 등)**에서 실행할 때. `wasmtime-pure-go`(v0.51.2+)는 내장 라이브러리 사용 여부와 관계없이 darwin·linux·windows의 amd64·arm64에서만 빌드됩니다.
 - **시스템 설치 또는 직접 빌드·감사한 Wasmtime 라이브러리**를 사용해야 할 때
 
 `WASMTIME_PURE_GO_LIB` 환경 변수가 설정되어 있으면 내장 라이브러리는 사용되지 않습니다.
