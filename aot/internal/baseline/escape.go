@@ -9,7 +9,7 @@ import (
 
 const (
 	maxVirtualFields = 8
-	maxVirtualObjs   = 8
+	maxVirtualObjs   = 16
 )
 
 var escapeVirtualizedCount atomic.Int64

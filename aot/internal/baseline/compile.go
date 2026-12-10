@@ -262,6 +262,7 @@ type specState struct {
 	specInlines      map[int]*preparedInline
 	specIntrinsics   map[int]*preparedIntrinsic
 	skipInlineLookup map[int]bool
+	deadCtors        map[int]SpecCtorTarget // OpCallConstructor instIdx -> elided dead allocation
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
 	batchDirectCalls map[int][]resolvedBatchDirectCall
@@ -431,6 +432,7 @@ func compileFuncSpecWithBatch(
 		metrics.inlinedSites = len(fc.specInlines)
 		metrics.intrinsicSites = len(fc.specIntrinsics)
 		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
+		fc.deadCtors, metrics.inlinedBCs = prepareDeadCtorElision(cfg, spec, metrics.inlinedBCs)
 		metrics.specMonoSites = len(spec.Fields)
 		metrics.inlinedBCs, metrics.directBatchCalls = fc.prepareBatchDirectCalls(metrics.inlinedBCs)
 	}

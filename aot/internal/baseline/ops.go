@@ -1271,7 +1271,13 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		argc := int(in.A)
 		base := d - argc - 2
 		fc.emitEnsureRangeBoxed(base, d)
-		fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:d], base, ci.catches)
+
+		if ct, dead := fc.deadCtors[fc.curInstIdx]; dead {
+			fc.emitElidedDeadCtor(ct, s, base, argc, ci.catches)
+		} else {
+			fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:d], base, ci.catches)
+		}
+
 		fc.c.localGet(fc.tmpRes)
 		fc.c.localSet(s[base])
 	case qjsbc.OpArrayFrom:

@@ -1330,7 +1330,13 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 		knownProp := uint32(0)
 		lkIdx := nPrep.target.LookupInstIdx
 
-		if hasThis && lkIdx > 0 && (nPrep.target.Kind == InlineProtoMethod || nPrep.target.Kind == InlineOwnMethod) {
+		if hasThis && nPrep.vobjCons != nil && nPrep.vobjCons.thisBind != nil {
+			// Virtual receiver: escape analysis proved its shape equals the
+			// nested target's ShapeID and every `this` access maps to a
+			// virtual field local, so thisP/thisProp are never dereferenced.
+			skipNestedShape = true
+			knownProp = em.thisProp
+		} else if hasThis && lkIdx > 0 && (nPrep.target.Kind == InlineProtoMethod || nPrep.target.Kind == InlineOwnMethod) {
 			prevIn := em.prep.cfg.insts[lkIdx-1].inst
 			if (em.prep.target.Kind == InlineProtoMethod || em.prep.target.Kind == InlineOwnMethod) &&
 				isInlineThisPush(em.prep, prevIn) && nPrep.target.ShapeID == em.prep.target.ShapeID &&
@@ -1478,6 +1484,7 @@ func (em *inlineEmitter) emitNestedSubBody(
 		stack:     fc.inlinePool.stack[nd],
 		stackF64:  fc.inlinePool.stackF64[nd],
 		vars:      fc.inlinePool.vars[nd],
+		vobjCons:  arm.vobjCons,
 	}
 	sub.emit(outerAbortDepth)
 }
