@@ -14,8 +14,9 @@ import "github.com/ironpark/qngg/aot/internal/qjsbc"
 // variables x joins. Minified module factories capture thousands of
 // variables (3,224 in one of prettier's, which then took 6.4 GB to
 // compile). The extra load per use costs little next to the JSVarRef value
-// access it precedes, but functions with few captured variables, which
-// include all the hot ones in Octane, keep their locals.
+// access it precedes (a loop updating two captured variables of its own
+// function ran about 3% slower with it), so functions with few captured
+// variables, which include all the hot ones in Octane, keep their locals.
 const maxVarRefLocals = 16
 
 // spillVarRefs reports whether fn keeps its JSVarRef pointers in a

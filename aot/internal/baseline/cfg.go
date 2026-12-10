@@ -31,12 +31,17 @@ const (
 	// after many joins, it adds a block parameter at each one (removed again
 	// when redundant, but still allocated), so the IR grows with
 	// locals x joins before optimization even starts. A minified module
-	// factory in prettier with 3,224 captured variables (one Wasm local each)
-	// and 32,032 control constructs made 40 million SSA values and took
+	// factory in prettier with 3,224 captured variables, then one Wasm local
+	// each, and 32,032 control constructs made 40 million SSA values and took
 	// 6.4 GB to compile; one allocation of over 2 GiB in Cranelift's e-graph
 	// pass aborted the process where the allocator refuses such sizes. The
 	// prettier functions above this limit took 12 s or more and 6 to 37 GB
-	// each; those below it at most 2 s and 2 GB.
+	// each; those below it at most 2 s and 2 GB. Captured variables of a
+	// function with many no longer have locals (see maxVarRefLocals): that
+	// factory now costs 339 x 26,350 (8.9 million) and compiles in about 3 s
+	// and 1.8 GB, like a babel function of the same cost with 1,233 plain
+	// locals, so the limit stays. The one Web Tooling function still above
+	// it is in prettier: 2,663 locals, mostly plain variables, x 27,042.
 	maxBaselineSSACost = 1 << 24
 )
 
