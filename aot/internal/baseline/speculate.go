@@ -57,11 +57,46 @@ type SpecInlineTarget struct {
 	CalleeFeedback *SpecFeedback // callee's own monomorphic IC feedback (optional)
 }
 
+// SpecIntrinsicKind identifies a verified realm-standard C builtin function.
+type SpecIntrinsicKind uint8
+
+const (
+	IntrinsicNone SpecIntrinsicKind = iota
+	IntrinsicMathSqrt
+	IntrinsicMathAbs
+	IntrinsicMathFloor
+	IntrinsicMathCeil
+	IntrinsicMathTrunc
+	IntrinsicMathMin
+	IntrinsicMathMax
+	IntrinsicMathImul
+	IntrinsicArrayPush
+	IntrinsicArrayPop
+	IntrinsicFuncCall
+)
+
+// SpecIntrinsicTarget describes a verified canonical C builtin observed at an
+// OpGetField2+OpCallMethod / OpTailCallMethod or OpGetVar+OpCall site.
+type SpecIntrinsicTarget struct {
+	Kind           SpecIntrinsicKind
+	CallInstIdx    int            // CFG inst index of OpCall* / OpTailCall*
+	LookupInstIdx  int            // CFG inst index of OpGetField2 / OpGetVar, or -1 if non-deferrable
+	LookupKind     SpecInlineKind // InlineProtoMethod, InlineOwnMethod, or InlineGlobalFunc
+	ShapeID        uint32         // expected receiver shape_id (or global_var_obj shape_id)
+	SlotOffset     uint32         // byte offset into holder/obj/global->prop
+	ProtoEpoch     uint32         // expected rt->proto_epoch
+	HolderPtr      uint32         // prototype JSObject* (InlineProtoMethod) or 0/1 (InlineGlobalFunc)
+	GlobalObjShape uint32         // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
+	ExpectedFunc   uint64         // expected NaN-boxed JSValue of canonical C builtin
+	ExpectedCFunc  uint64         // 8-byte u.cfunc.{c_function, length, cproto, magic} signature
+}
+
 // SpecFeedback supplies live runtime IC observations for speculative Tier 1.5
 // compilation of one hot function.
 type SpecFeedback struct {
-	Fields      map[int]SpecFieldFeedback    // icIndex -> monomorphic field/global feedback
+	Fields      map[int]SpecFieldFeedback    // icIndex -> monomorphic field/global/instanceof feedback
 	Inlines     map[int][]SpecInlineTarget   // CallInstIdx -> 1..4 guarded inline target arms
+	Intrinsics  map[int]SpecIntrinsicTarget  // CallInstIdx -> verified C builtin intrinsic target
 	Ctors       map[int]SpecCtorTarget       // OpCallConstructor instIdx -> guarded constructor target
 	DirectCalls map[int]SpecDirectCallTarget // CallInstIdx -> monomorphic AOT callee for intra-batch direct call
 	ProtoEpoch  uint32                       // live rt->proto_epoch when feedback was sampled
@@ -78,6 +113,7 @@ const (
 	SitePutField
 	SiteGetVar
 	SitePutVar
+	SiteInstanceof
 )
 
 // FuncSite describes one IC site inside a decoded function.
@@ -163,6 +199,8 @@ func siteKindForOp(op qjsbc.Op) (SiteKind, bool) {
 		return SiteGetVar, true
 	case qjsbc.OpPutVar:
 		return SitePutVar, true
+	case qjsbc.OpInstanceof:
+		return SiteInstanceof, true
 	default:
 		return 0, false
 	}
@@ -234,6 +272,7 @@ type SpecOutput struct {
 	Output
 
 	InlinedSites      int
+	IntrinsicSites    int
 	SpecUnboxedFields int
 	SpecMonoSites     int
 	InlinedCalleeBCs  []uint32
@@ -280,6 +319,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 
 	out := &SpecOutput{
 		InlinedSites:      metrics.inlinedSites,
+		IntrinsicSites:    metrics.intrinsicSites,
 		SpecUnboxedFields: metrics.specUnboxedFields,
 		SpecMonoSites:     metrics.specMonoSites,
 		InlinedCalleeBCs:  metrics.inlinedBCs,
@@ -302,6 +342,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 
 type specCompileMetrics struct {
 	inlinedSites      int
+	intrinsicSites    int
 	specUnboxedFields int
 	specMonoSites     int
 	directBatchCalls  int

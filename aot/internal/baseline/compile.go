@@ -261,6 +261,7 @@ type funcCompiler struct {
 	specFieldType    []valType
 	hasSpecDeopt     bool
 	specInlines      map[int]*preparedInline
+	specIntrinsics   map[int]*preparedIntrinsic
 	skipInlineLookup map[int]bool
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
@@ -393,8 +394,10 @@ func compileFuncSpecWithBatch(
 		pureBefore := analyzePurePrefix(cfg)
 		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
 		fc.hasSpecDeopt = metrics.specUnboxedFields > 0
-		fc.specInlines, fc.skipInlineLookup = prepareSpecInlines(cfg, spec)
+		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(cfg, spec, abi)
+		fc.specIntrinsics = prepareSpecIntrinsics(cfg, spec, abi, fc.specInlines, &fc.skipInlineLookup)
 		metrics.inlinedSites = len(fc.specInlines)
+		metrics.intrinsicSites = len(fc.specIntrinsics)
 		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
 		metrics.specMonoSites = len(spec.Fields)
 		metrics.inlinedBCs, metrics.directBatchCalls = fc.prepareBatchDirectCalls(metrics.inlinedBCs)
@@ -527,7 +530,7 @@ func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
 		fc.needBytecode = true
 	}
 
-	if len(fc.specInlines) > 0 {
+	if len(fc.specInlines) > 0 || len(fc.specIntrinsics) > 0 {
 		fc.needRT = true
 	}
 }

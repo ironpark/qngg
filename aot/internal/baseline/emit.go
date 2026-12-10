@@ -135,6 +135,8 @@ const (
 	opF64Sub   byte = 0xa1
 	opF64Mul   byte = 0xa2
 	opF64Div   byte = 0xa3
+	opF64Min   byte = 0xa4
+	opF64Max   byte = 0xa5
 
 	opI32WrapI64        byte = 0xa7
 	opI64ExtendI32S     byte = 0xac
@@ -170,6 +172,8 @@ const (
 	helperCall2
 	helperCall3
 	helperCallN
+	helperIntrArrPush
+	helperIntrArrPop
 	helperCount
 )
 

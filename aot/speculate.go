@@ -249,6 +249,8 @@ type liveTargetCheck struct {
 	calleeBC       uint32
 	calleeEntry    *specEntry
 	isCtor         bool
+	isIntrinsic    bool
+	expectedCFunc  uint64
 
 	// Optional constructor prototype / delegated initializer verification.
 	ctorShapeID     uint32
@@ -279,6 +281,7 @@ type specBatchItemResult struct {
 	entry             *specEntry
 	exportName        string
 	inlinedSites      int
+	intrinsicSites    int
 	specUnboxedFields int
 	directBatchCalls  int
 	inlinedCalleeBCs  []uint32
@@ -298,13 +301,15 @@ type specBatchResult struct {
 // on the Runtime's JS goroutine; Cranelift compilation of coalesced batches
 // runs on a lazy background worker goroutine using only the thread-safe Engine.
 type specManager struct {
-	host      aotbridge.Host
-	engine    *wasmtime.Engine
-	abi       baseline.ABI
-	gen       uint64
-	threshold uint32
-	bySlot    map[uint32]*specEntry
-	owners    map[specOwner]bool
+	host           aotbridge.Host
+	engine         *wasmtime.Engine
+	abi            baseline.ABI
+	gen            uint64
+	threshold      uint32
+	bySlot         map[uint32]*specEntry
+	owners         map[specOwner]bool
+	builtinsLoaded bool
+	builtins       map[uint64]baseline.SpecIntrinsicKind
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -677,14 +682,17 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		job := group[outItem.ItemIndex]
 		compiled[outItem.ItemIndex] = true
 
+		keepIntr := outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0
+
 		results = append(results, specBatchItemResult{
 			entry:             job.entry,
 			exportName:        outItem.ExportName,
 			inlinedSites:      outItem.InlinedSites,
+			intrinsicSites:    outItem.IntrinsicSites,
 			specUnboxedFields: outItem.SpecUnboxedFields,
 			directBatchCalls:  outItem.DirectBatchCalls,
 			inlinedCalleeBCs:  outItem.InlinedCalleeBCs,
-			checks:            filterLiveChecks(job.checks, outItem.InlinedCalleeBCs),
+			checks:            filterLiveChecks(job.checks, outItem.InlinedCalleeBCs, keepIntr),
 			protoEpoch:        job.protoEpoch,
 		})
 	}
@@ -729,7 +737,8 @@ func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutp
 	}
 
 	for _, outItem := range batchOut.Items {
-		if outItem.InlinedSites > 0 || outItem.SpecUnboxedFields >= 2 || outItem.DirectBatchCalls > 0 {
+		if outItem.InlinedSites > 0 || outItem.IntrinsicSites > 0 ||
+			outItem.SpecUnboxedFields >= 2 || outItem.DirectBatchCalls > 0 {
 			keepIdx[outItem.ItemIndex] = true
 		}
 	}
@@ -785,8 +794,8 @@ func jobEntries(group []specJob) []*specEntry {
 	return out
 }
 
-func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32) []liveTargetCheck {
-	if len(usedBCs) == 0 || len(checks) == 0 {
+func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32, keepIntrinsics bool) []liveTargetCheck {
+	if len(checks) == 0 || (len(usedBCs) == 0 && !keepIntrinsics) {
 		return nil
 	}
 
@@ -798,7 +807,7 @@ func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32) []liveTargetCh
 	filtered := make([]liveTargetCheck, 0, len(usedBCs))
 
 	for _, chk := range checks {
-		if used[chk.calleeBC] {
+		if (chk.isIntrinsic && keepIntrinsics) || (!chk.isIntrinsic && used[chk.calleeBC]) {
 			filtered = append(filtered, chk)
 		}
 	}
@@ -962,7 +971,8 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 	entry.readyChecks = nil
 	entry.readyInlinedBCs = nil
 
-	if len(inlinedBCs) > 0 && !m.verifyLiveTargets(ctxPtr, entry.readyProtoEpoch, checks, inlinedBCs) {
+	if (len(inlinedBCs) > 0 || len(checks) > 0) &&
+		!m.verifyLiveTargets(ctxPtr, entry.readyProtoEpoch, checks, inlinedBCs) {
 		return 0, nil
 	}
 
@@ -1073,7 +1083,7 @@ func (m *specManager) compileSync(
 	}
 
 	item := batchOut.Items[0]
-	if item.InlinedSites == 0 && item.SpecUnboxedFields < 2 && item.DirectBatchCalls == 0 {
+	if item.InlinedSites == 0 && item.IntrinsicSites == 0 && item.SpecUnboxedFields < 2 && item.DirectBatchCalls == 0 {
 		return 0, nil
 	}
 
@@ -1135,6 +1145,10 @@ func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, b
 		return specReadCtx{}, false
 	}
 
+	if !m.builtinsLoaded {
+		m.loadBuiltins()
+	}
+
 	return specReadCtx{
 		m:               m,
 		ctxPtr:          ctxPtr,
@@ -1143,6 +1157,48 @@ func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, b
 		globalObjPtr:    uint32(globalObjVal),
 		globalVarObjPtr: uint32(globalVarObjVal),
 	}, true
+}
+
+func (m *specManager) loadBuiltins() {
+	m.builtinsLoaded = true
+
+	bp, ok := m.host.(aotbridge.BuiltinFuncsProvider)
+	if !ok {
+		return
+	}
+
+	funcs, ok := bp.BuiltinFuncs()
+	if !ok || len(funcs) == 0 {
+		return
+	}
+
+	kinds := [...]struct {
+		idx  int
+		kind baseline.SpecIntrinsicKind
+	}{
+		{aotbridge.BuiltinMathSqrt, baseline.IntrinsicMathSqrt},
+		{aotbridge.BuiltinMathAbs, baseline.IntrinsicMathAbs},
+		{aotbridge.BuiltinMathFloor, baseline.IntrinsicMathFloor},
+		{aotbridge.BuiltinMathCeil, baseline.IntrinsicMathCeil},
+		{aotbridge.BuiltinMathTrunc, baseline.IntrinsicMathTrunc},
+		{aotbridge.BuiltinMathMin, baseline.IntrinsicMathMin},
+		{aotbridge.BuiltinMathMax, baseline.IntrinsicMathMax},
+		{aotbridge.BuiltinMathImul, baseline.IntrinsicMathImul},
+		{aotbridge.BuiltinArrayPush, baseline.IntrinsicArrayPush},
+		{aotbridge.BuiltinArrayPop, baseline.IntrinsicArrayPop},
+		{aotbridge.BuiltinFuncCall, baseline.IntrinsicFuncCall},
+	}
+
+	bm := make(map[uint64]baseline.SpecIntrinsicKind, len(kinds))
+	for _, entry := range kinds {
+		if entry.idx < len(funcs) && funcs[entry.idx] >= baseline.ObjectTagThreshold {
+			bm[funcs[entry.idx]] = entry.kind
+		}
+	}
+
+	if len(bm) > 0 {
+		m.builtins = bm
+	}
 }
 
 func (m *specManager) verifyLiveTargets(
@@ -1163,7 +1219,9 @@ func (m *specManager) verifyLiveTargets(
 			return false
 		}
 
-		verifiedBCs[chk.calleeBC] = true
+		if !chk.isIntrinsic {
+			verifiedBCs[chk.calleeBC] = true
+		}
 	}
 
 	for _, bc := range inlinedBCs {
@@ -1176,7 +1234,7 @@ func (m *specManager) verifyLiveTargets(
 }
 
 func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
-	if !chk.isCtor && chk.calleeEntry == nil {
+	if !chk.isCtor && !chk.isIntrinsic && chk.calleeEntry == nil {
 		return false
 	}
 
@@ -1207,6 +1265,12 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 	}
 
 	fnObj := uint32(fnVal)
+
+	if chk.isIntrinsic {
+		sig, ok := rc.readCFuncSig(fnObj)
+
+		return ok && sig == chk.expectedCFunc
+	}
 
 	classID, ok := rc.m.readU16(fnObj + rc.m.abi.OffObjClassID)
 	if !ok || uint32(classID) != rc.m.abi.ClassBytecodeFunction {
@@ -1341,7 +1405,7 @@ func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
 }
 
 func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
-	if len(fb.Inlines) > 0 {
+	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 {
 		return true
 	}
 
@@ -1349,7 +1413,7 @@ func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
 }
 
 func isAsyncCandidate(fb *baseline.SpecFeedback) bool {
-	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || hasAtLeastTwoNumericFields(fb)
+	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.Intrinsics) > 0 || hasAtLeastTwoNumericFields(fb)
 }
 
 func hasSelfDirectCall(bcPtr uint32, fb *baseline.SpecFeedback) bool {
@@ -1457,8 +1521,17 @@ func (rc *specReadCtx) recordSiteFeedback(
 			HolderPtr:  e0.holderPtr,
 		}
 
-		if site.CallInstIdx >= 0 && depth < 2 {
+		if site.CallInstIdx >= 0 && depth <= 2 {
 			return rc.recordGlobalCallSite(fb, site, e0, depth, visiting)
+		}
+
+	case baseline.SiteInstanceof:
+		if e0.holderPtr == 0 && e0.protoEpoch == rc.curEpoch {
+			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
+				ShapeID:    e0.shapeID,
+				SlotOffset: e0.slotOffset,
+				ProtoEpoch: e0.protoEpoch,
+			}
 		}
 	}
 
@@ -1501,6 +1574,37 @@ func (rc *specReadCtx) recordGlobalCallSite(
 
 	fnVal, ok := rc.readObjPropValue(targetObj, e0.slotOffset)
 	if !ok {
+		return nil
+	}
+
+	if intrKind, cfuncSig, ok := rc.matchBuiltinIntrinsic(fnVal, depth); ok && intrKind.IsMath() {
+		fb.Intrinsics[site.CallInstIdx] = baseline.SpecIntrinsicTarget{
+			Kind:           intrKind,
+			CallInstIdx:    site.CallInstIdx,
+			LookupInstIdx:  site.InstIdx,
+			LookupKind:     baseline.InlineGlobalFunc,
+			ShapeID:        e0.shapeID,
+			SlotOffset:     e0.slotOffset,
+			ProtoEpoch:     rc.curEpoch,
+			HolderPtr:      e0.holderPtr,
+			GlobalObjShape: globalObjShape,
+			ExpectedFunc:   fnVal,
+			ExpectedCFunc:  cfuncSig,
+		}
+
+		return []liveTargetCheck{{
+			kind:           checkGlobalFunc,
+			holderPtr:      e0.holderPtr,
+			slotOffset:     e0.slotOffset,
+			shapeID:        e0.shapeID,
+			globalObjShape: globalObjShape,
+			expectedFunc:   fnVal,
+			expectedCFunc:  cfuncSig,
+			isIntrinsic:    true,
+		}}
+	}
+
+	if depth >= 2 {
 		return nil
 	}
 

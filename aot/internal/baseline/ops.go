@@ -1323,6 +1323,12 @@ func (fc *funcCompiler) emitCallOrInline(
 		return
 	}
 
+	if intr, ok := fc.specIntrinsics[fc.curInstIdx]; ok {
+		fc.emitGuardedIntrinsicCall(intr, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
+
+		return
+	}
+
 	fc.emitCallHelper(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
 }
 

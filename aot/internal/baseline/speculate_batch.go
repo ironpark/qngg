@@ -45,6 +45,7 @@ type SpecBatchFuncOutput struct {
 	ExportName        string   // Wasm export name ("f0", "f1", ...)
 	ICCount           uint32   // number of IC slots
 	InlinedSites      int      // guarded small-method inline sites
+	IntrinsicSites    int      // verified C builtin intrinsic sites
 	SpecUnboxedFields int      // pure-prefix speculatively unboxed numeric loads
 	SpecMonoSites     int      // monomorphic IC sites observed
 	DirectBatchCalls  int      // call sites lowered to intra-batch direct Wasm `call`
@@ -155,7 +156,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi ABI) (*SpecBatchOutput, 
 	return &SpecBatchOutput{}, nil
 }
 
-func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem) map[uint32]bool {
+func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *ABI) map[uint32]bool {
 	targetedBCs := make(map[uint32]bool, len(prepared))
 
 	for _, p := range prepared {
@@ -165,7 +166,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem) map[uint32]boo
 
 		var inlinedSites map[int]*preparedInline
 		if len(p.item.Feedback.Inlines) > 0 {
-			inlinedSites, _ = prepareSpecInlines(p.cfg, p.item.Feedback)
+			inlinedSites, _ = prepareSpecInlinesWithABI(p.cfg, p.item.Feedback, abi)
 		}
 
 		for callIdx, dt := range p.item.Feedback.DirectCalls {
@@ -193,7 +194,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 		helperCache:   make(map[batchDirectCallKey]uint32),
 	}
 
-	targetedBCs := collectNonInlinedDirectCallBCs(prepared)
+	targetedBCs := collectNonInlinedDirectCallBCs(prepared, abi)
 
 	mod := &wasmModule{}
 	fastTargets := make([]preparedFastTarget, 0, len(prepared))
@@ -248,6 +249,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			ExportName:        exportName,
 			ICCount:           uint32(p.cfg.icCount),
 			InlinedSites:      metrics.inlinedSites,
+			IntrinsicSites:    metrics.intrinsicSites,
 			SpecUnboxedFields: metrics.specUnboxedFields,
 			SpecMonoSites:     metrics.specMonoSites,
 			DirectBatchCalls:  metrics.directBatchCalls,

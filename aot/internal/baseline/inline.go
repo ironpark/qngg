@@ -175,8 +175,10 @@ type preparedInline struct {
 	coldThrowBlocks      map[int]bool   // blockID -> unconditional throw leaf block (emits br $inline_abort)
 	mutatedArgs          []bool         // [argIdx] true if OpPutArg/OpSetArg mutates this formal arg
 	nestedInlines        map[int]*preparedInline
+	intrinsics           map[int]*preparedIntrinsic
 	nestedSkipLkup       map[int]bool
 	hasMutation          bool
+	hasArrayMutIntr      bool
 	mutatesOnlyThis      bool // true if callee's only external mutations are PutFields on `this`
 	hasCtorCall          bool
 	ctorBCs              []uint32
@@ -192,6 +194,10 @@ type preparedInline struct {
 // caller's CFG, returning only sites that satisfy strict acyclic, refcount,
 // evaluation-order, GC/ABA BC cap, and no-throw-after-mutation soundness rules.
 func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline, map[int]bool) {
+	return prepareSpecInlinesWithABI(cfg, fb, nil)
+}
+
+func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *ABI) (map[int]*preparedInline, map[int]bool) {
 	if fb == nil || len(fb.Inlines) == 0 {
 		return nil, nil
 	}
@@ -223,7 +229,7 @@ func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline
 			continue
 		}
 
-		prep := prepareInlineSite(cfg, callIdx, callCI, targets, 0, maxDepth, usedBCs)
+		prep := prepareInlineSite(cfg, callIdx, callCI, targets, 0, maxDepth, usedBCs, abi)
 		if prep == nil {
 			continue
 		}
@@ -251,6 +257,7 @@ func prepareInlineSite(
 	targets []SpecInlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
+	abi *ABI,
 ) *preparedInline {
 	lookupIdx := targets[0].LookupInstIdx
 	if lookupIdx < 0 || lookupIdx >= callIdx {
@@ -263,7 +270,7 @@ func prepareInlineSite(
 			return nil
 		}
 
-		prep, ok := validateInlineTarget(&t, depth, maxDepth)
+		prep, ok := validateInlineTargetWithABI(&t, depth, maxDepth, abi)
 		if !ok {
 			return nil
 		}
@@ -296,7 +303,7 @@ func prepareInlineSite(
 			continue
 		}
 
-		arm, ok := validateInlineTarget(&t, depth, maxDepth)
+		arm, ok := validateInlineTargetWithABI(&t, depth, maxDepth, abi)
 		if !ok {
 			continue
 		}
@@ -456,6 +463,10 @@ func IsInlineEligible(fn *qjsbc.Func) bool {
 }
 
 func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*preparedInline, bool) {
+	return validateInlineTargetWithABI(target, depth, maxDepth, nil)
+}
+
+func validateInlineTargetWithABI(target *SpecInlineTarget, depth, maxDepth int, abi *ABI) (*preparedInline, bool) {
 	fn := target.Callee
 	if !IsInlineEligible(fn) || target.ExpectedFunc == 0 {
 		return nil, false
@@ -495,12 +506,18 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 		coldThrowBlocks: make(map[int]bool),
 		mutatedArgs:     mutatedArgs,
 		nestedInlines:   make(map[int]*preparedInline),
+		intrinsics:      make(map[int]*preparedIntrinsic),
 		nestedSkipLkup:  make(map[int]bool),
 	}
 
 	// Pre-validate nested inline calls if depth allows.
 	if depth+1 < maxDepth && target.CalleeFeedback != nil {
-		prepareNestedInlines(prep, target.CalleeFeedback, depth, maxDepth)
+		prepareNestedInlines(prep, target.CalleeFeedback, depth, maxDepth, abi)
+	}
+
+	// Pre-validate verified C builtin intrinsic calls (Math.*, Array.{push,pop}).
+	if target.CalleeFeedback != nil {
+		prepareInlineIntrinsics(prep, target.CalleeFeedback, abi)
 	}
 
 	// Detect private ctor-allocated local objects (e.g. Color.add / multiply /
@@ -526,7 +543,7 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 }
 
 func computeMutatesOnlyThis(prep *preparedInline, target *SpecInlineTarget) bool {
-	if prep.hasCtorCall || (target.Kind != InlineProtoMethod && target.Kind != InlineOwnMethod) {
+	if prep.hasCtorCall || prep.hasArrayMutIntr || (target.Kind != InlineProtoMethod && target.Kind != InlineOwnMethod) {
 		return false
 	}
 
@@ -588,7 +605,7 @@ func detectMutatedInlineArgs(cfg *funcCFG) []bool {
 	return mut
 }
 
-func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int) {
+func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int, abi *ABI) {
 	cfg := prep.cfg
 
 	callIdxs := make([]int, 0, len(fb.Inlines))
@@ -621,7 +638,7 @@ func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDept
 			}
 		}
 
-		nPrep := prepareInlineSite(cfg, nCallIdx, &cfg.insts[nCallIdx], filtered, depth+1, maxDepth, nil)
+		nPrep := prepareInlineSite(cfg, nCallIdx, &cfg.insts[nCallIdx], filtered, depth+1, maxDepth, nil, abi)
 		if nPrep != nil && nPrep.deferLookup {
 			prep.nestedInlines[nCallIdx] = nPrep
 			prep.nestedSkipLkup[nLookupIdx] = true
@@ -706,6 +723,19 @@ func checkInlineBlockSafety(
 			continue
 		}
 
+		if pIntr, isIntr := prep.intrinsics[i]; isIntr {
+			if mutated {
+				return false, false
+			}
+
+			if pIntr.target.Kind.isArrayMut() {
+				mutated = true
+				prep.hasMutation = true
+			}
+
+			continue
+		}
+
 		ok, nowMutated := checkInlineInst(prep, b, i, ci, fb, target, depth, mutated)
 		if !ok {
 			return false, false
@@ -768,14 +798,17 @@ func checkInlineInst(
 
 		return checkInlinePutField(prep, b, instIdx, ci, fb, target, mutated), true
 
-	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
+	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpInstanceof:
 		if mutated || fb == nil || ci.icIndex < 0 {
 			return false, false
 		}
 
 		f, found := fb.Fields[ci.icIndex]
+		if found && f.ShapeID == 0xFFFFFFFF {
+			return false, false
+		}
 
-		return found && f.ShapeID != 0 && f.ShapeID != 0xFFFFFFFF, false
+		return true, false
 
 	case qjsbc.OpCallConstructor:
 		ok := checkInlineCallCtor(prep, instIdx, ci, fb, depth, mutated)
@@ -806,8 +839,14 @@ func checkInlineGetField(
 	}
 
 	f, found := fb.Fields[ci.icIndex]
-	if !found || f.ShapeID == 0 || f.ShapeID == 0xFFFFFFFF {
+	if found && f.ShapeID == 0xFFFFFFFF {
 		return false
+	}
+
+	// Cold-IC uncommon trap: an unexecuted branch's GetField (ShapeID == 0) is
+	// allowed before any mutation and lowers to `br $inline_abort`.
+	if !found || f.ShapeID == 0 {
+		return !mutated
 	}
 
 	if !mutated {
@@ -1613,83 +1652,12 @@ func (fc *funcCompiler) emitDeferredInlineLookup(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-	lkCI := &fc.cfg.insts[prep.target.LookupInstIdx]
-	savedPC := fc.curPC
-	savedUnwind := fc.curUnwindTypes
-	fc.curPC = lkCI.inst.PC
-	fc.curUnwindTypes = fc.curInTypes
-
-	// Note: caller's argSlots [argStackBase..d) are already evaluated on the
-	// stack, so unwindDepth on lookup exception must free all live slots!
-	d := fc.cfg.insts[prep.target.CallInstIdx].depth
-
-	switch prep.target.Kind {
-	case InlineProtoMethod, InlineOwnMethod:
-		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetFieldIC)
-
-		if info.hasThis {
-			if !info.thisSrc.isThis || fc.fn.Strict {
-				fc.c.localGet(paramCtx)
-				fc.c.localGet(info.thisSrc.localReg)
-			} else {
-				fc.mod.useRT(rtPushThis)
-				fc.c.localGet(paramThisVal)
-				fc.c.u64Const(ObjectTagThreshold)
-				fc.c.op(opI64LtU)
-				fc.c.ifOpen(tVoid)
-				fc.pushFrame(ctrlIf, -1)
-				fc.c.localGet(paramCtx)
-				fc.c.localGet(paramThisVal)
-				fc.c.callRT(rtPushThis)
-				fc.c.localTee(fc.tmpRes)
-				fc.c.localSet(thisSlot)
-				fc.emitCheckException(fc.tmpRes, d, catches)
-				fc.popFrame()
-				fc.c.end()
-
-				fc.c.localGet(paramCtx)
-				fc.c.localGet(paramThisVal)
-				fc.c.localGet(thisSlot)
-				fc.c.localGet(paramThisVal)
-				fc.c.u64Const(ObjectTagThreshold)
-				fc.c.op(opI64GeU)
-				fc.c.op(opSelect)
-			}
-		} else {
-			fc.c.localGet(paramCtx)
-			fc.c.localGet(thisSlot)
-		}
-
-		fc.emitLoadAtom(lkCI)
-		fc.emitICPtr(lkCI)
-		fc.c.callRT(rtGetFieldIC)
-		fc.c.localTee(fc.tmpRes)
-		fc.c.localSet(funcSlot)
-		fc.emitCheckException(fc.tmpRes, d, catches)
-
-	case InlineGlobalFunc:
-		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetVarIC)
-		fc.c.localGet(paramCtx)
-		fc.emitLoadAtom(lkCI)
-
-		if lkCI.inst.Op == qjsbc.OpGetVarUndef {
-			fc.c.i32Const(1)
-		} else {
-			fc.c.i32Const(0)
-		}
-
-		fc.emitICPtr(lkCI)
-		fc.c.callRT(rtGetVarIC)
-		fc.c.localTee(fc.tmpRes)
-		fc.c.localSet(funcSlot)
-		fc.emitCheckException(fc.tmpRes, d, catches)
-	}
-
 	_ = unwindDepth
-	fc.curPC = savedPC
-	fc.curUnwindTypes = savedUnwind
+
+	fc.emitDeferredLookupByTarget(
+		prep.target.Kind, prep.target.LookupInstIdx, prep.target.CallInstIdx,
+		thisSlot, funcSlot, info, catches,
+	)
 }
 
 type inlineBorrowKind uint8
@@ -1958,6 +1926,13 @@ func (em *inlineEmitter) emitBlock(b *cfgBlock) {
 			continue
 		}
 
+		if pIntr, ok := em.prep.intrinsics[i]; ok {
+			em.curInstIdx = i
+			em.emitInlineIntrinsic(ci, pIntr)
+
+			continue
+		}
+
 		if i == b.end-1 {
 			switch ci.inst.Op {
 			case qjsbc.OpGoto:
@@ -1998,7 +1973,7 @@ func (em *inlineEmitter) analyzeInlineBorrows(b *cfgBlock, start int) inlineBorr
 	thisIsGuardedObj := target.Kind == InlineProtoMethod || target.Kind == InlineOwnMethod
 
 	for i := start; i < b.end-1; i++ {
-		if em.prep.nestedSkipLkup[i] || em.prep.nestedInlines[i] != nil {
+		if em.prep.nestedSkipLkup[i] || em.prep.nestedInlines[i] != nil || em.prep.intrinsics[i] != nil {
 			continue
 		}
 
@@ -2058,7 +2033,7 @@ func (em *inlineEmitter) matchInlineBorrow(
 	}
 
 	for k := start + 1; k < b.end; k++ {
-		if em.prep.nestedSkipLkup[k] || em.prep.nestedInlines[k] != nil {
+		if em.prep.nestedSkipLkup[k] || em.prep.nestedInlines[k] != nil || em.prep.intrinsics[k] != nil {
 			return
 		}
 
@@ -2095,6 +2070,12 @@ func (em *inlineEmitter) matchInlineBorrowAt(
 
 			return true
 		}
+	case qjsbc.OpInstanceof:
+		if vbind == nil && ck.depth-2 == slotD {
+			plan.record(start, src, k)
+
+			return true
+		}
 	case qjsbc.OpGetField2:
 		if ck.depth-1 == slotD {
 			if putIdx := em.findPairedInlinePutField(b, k, slotD); putIdx >= 0 {
@@ -2124,7 +2105,7 @@ func (em *inlineEmitter) findPairedInlinePutField(b *cfgBlock, gf2Idx, slotD int
 	cfg := em.prep.cfg
 
 	for m := gf2Idx + 1; m < b.end; m++ {
-		if em.prep.nestedSkipLkup[m] || em.prep.nestedInlines[m] != nil {
+		if em.prep.nestedSkipLkup[m] || em.prep.nestedInlines[m] != nil || em.prep.intrinsics[m] != nil {
 			return -1
 		}
 

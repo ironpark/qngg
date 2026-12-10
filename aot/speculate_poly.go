@@ -152,7 +152,15 @@ func (rc *specReadCtx) recordGetField2Poly(
 
 	rc.recordGetField2Field(fb, site.ICIndex, entries, receiverShapeID)
 
-	if site.CallInstIdx < 0 || depth >= 2 {
+	if site.CallInstIdx < 0 {
+		return nil
+	}
+
+	if intrChecks, matched := rc.tryRecordGetField2Intrinsic(fb, icBytes, site, entries, depth); matched {
+		return intrChecks
+	}
+
+	if depth >= 2 {
 		return nil
 	}
 
@@ -316,6 +324,158 @@ func selectFieldEntry(entries []rawICEntry, receiverShapeID uint32) (rawICEntry,
 	return rawICEntry{}, false
 }
 
+func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (baseline.SpecIntrinsicKind, uint64, bool) {
+	if len(rc.m.builtins) == 0 || fnVal < baseline.ObjectTagThreshold {
+		return baseline.IntrinsicNone, 0, false
+	}
+
+	kind, ok := rc.m.builtins[fnVal]
+	if !ok || kind == baseline.IntrinsicNone {
+		return baseline.IntrinsicNone, 0, false
+	}
+
+	if kind == baseline.IntrinsicFuncCall && depth > 0 {
+		return baseline.IntrinsicNone, 0, false
+	}
+
+	sig, ok := rc.readCFuncSig(uint32(fnVal))
+	if !ok {
+		return baseline.IntrinsicNone, 0, false
+	}
+
+	return kind, sig, true
+}
+
+func (rc *specReadCtx) readCFuncSig(objPtr uint32) (uint64, bool) {
+	abi := rc.m.abi
+	if abi.ClassBytecodeFunction == 0 || abi.OffObjFuncBytecode == 0 {
+		return 0, false
+	}
+
+	classID, ok := rc.m.readU16(objPtr + abi.OffObjClassID)
+	if !ok || uint32(classID) != abi.ClassBytecodeFunction-1 {
+		return 0, false
+	}
+
+	// Read 8 bytes at u.cfunc.c_function (4B) + {length, cproto, magic} (4B).
+	sig, ok := rc.m.readU64(objPtr + abi.OffObjFuncBytecode + 4)
+	if !ok || uint32(sig) == 0 {
+		return 0, false
+	}
+
+	return sig, true
+}
+
+func (rc *specReadCtx) tryRecordGetField2Intrinsic(
+	fb *baseline.SpecFeedback,
+	icBytes []byte,
+	site baseline.FuncSite,
+	entries []rawICEntry,
+	depth int,
+) ([]liveTargetCheck, bool) {
+	if len(rc.m.builtins) == 0 || len(entries) == 0 {
+		return nil, false
+	}
+
+	// Case 1: Prototype method (e.g. Array.prototype.{push,pop}, Function.prototype.call).
+	if entries[0].holderPtr != 0 {
+		var (
+			commonFnVal uint64
+			commonKind  baseline.SpecIntrinsicKind
+			commonSig   uint64
+		)
+
+		for i, e := range entries {
+			if e.holderPtr == 0 || e.protoEpoch != rc.curEpoch {
+				return nil, false
+			}
+
+			fnVal, ok := rc.readObjPropValue(e.holderPtr, e.slotOffset)
+			if !ok {
+				return nil, false
+			}
+
+			kind, sig, ok := rc.matchBuiltinIntrinsic(fnVal, depth)
+			if !ok {
+				return nil, false
+			}
+
+			if i == 0 {
+				commonFnVal = fnVal
+				commonKind = kind
+				commonSig = sig
+			} else if fnVal != commonFnVal || kind != commonKind || sig != commonSig {
+				return nil, false
+			}
+		}
+
+		e0 := entries[0]
+		lookupIdx := -1
+
+		if len(entries) == 1 {
+			lookupIdx = site.InstIdx
+		}
+
+		fb.Intrinsics[site.CallInstIdx] = baseline.SpecIntrinsicTarget{
+			Kind:          commonKind,
+			CallInstIdx:   site.CallInstIdx,
+			LookupInstIdx: lookupIdx,
+			LookupKind:    baseline.InlineProtoMethod,
+			ShapeID:       e0.shapeID,
+			SlotOffset:    e0.slotOffset,
+			ProtoEpoch:    rc.curEpoch,
+			HolderPtr:     e0.holderPtr,
+			ExpectedFunc:  commonFnVal,
+			ExpectedCFunc: commonSig,
+		}
+
+		return []liveTargetCheck{{
+			kind:          checkProtoMethod,
+			holderPtr:     e0.holderPtr,
+			slotOffset:    e0.slotOffset,
+			expectedFunc:  commonFnVal,
+			expectedCFunc: commonSig,
+			isIntrinsic:   true,
+		}}, true
+	}
+
+	// Case 2: Own method on global chain (e.g. Math.{sqrt,abs,floor,ceil,trunc,min,max,imul}).
+	if len(entries) != 1 || len(site.ChainICs) < 2 {
+		return nil, false
+	}
+
+	fnVal, chain, ok := rc.walkGlobalChain(icBytes, site.ChainICs)
+	if !ok {
+		return nil, false
+	}
+
+	kind, sig, ok := rc.matchBuiltinIntrinsic(fnVal, depth)
+	if !ok {
+		return nil, false
+	}
+
+	e0 := entries[0]
+	fb.Intrinsics[site.CallInstIdx] = baseline.SpecIntrinsicTarget{
+		Kind:          kind,
+		CallInstIdx:   site.CallInstIdx,
+		LookupInstIdx: site.InstIdx,
+		LookupKind:    baseline.InlineOwnMethod,
+		ShapeID:       e0.shapeID,
+		SlotOffset:    e0.slotOffset,
+		ProtoEpoch:    rc.curEpoch,
+		ExpectedFunc:  fnVal,
+		ExpectedCFunc: sig,
+	}
+
+	return []liveTargetCheck{{
+		kind:          checkGlobalChain,
+		chain:         chain,
+		expectedFunc:  fnVal,
+		expectedCFunc: sig,
+		isIntrinsic:   true,
+	}}, true
+}
+
 func (rc *specReadCtx) resolvePolyArmCallee(
 	icBytes []byte,
 	site baseline.FuncSite,
@@ -390,6 +550,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	fb := &baseline.SpecFeedback{
 		Fields:      make(map[int]baseline.SpecFieldFeedback),
 		Inlines:     make(map[int][]baseline.SpecInlineTarget),
+		Intrinsics:  make(map[int]baseline.SpecIntrinsicTarget),
 		DirectCalls: make(map[int]baseline.SpecDirectCallTarget),
 		ProtoEpoch:  rc.curEpoch,
 	}
@@ -404,7 +565,8 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	ctorChecks := rc.recordCtorFeedback(fb, icBytes, entry)
 	checks = append(checks, ctorChecks...)
 
-	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 {
+	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.Intrinsics) == 0 &&
+		len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 {
 		return nil, nil
 	}
 

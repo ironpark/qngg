@@ -310,6 +310,10 @@ func (fc *funcCompiler) block0HasNonInlinedCall() bool {
 			continue
 		}
 
+		if intr, ok := fc.specIntrinsics[i]; ok && intr.target.Kind != IntrinsicFuncCall {
+			continue
+		}
+
 		return true
 	}
 
@@ -1188,7 +1192,8 @@ func compileFuncFastABI(
 		specFields, unboxed := computeSpecFieldTypes(cfg, pureBefore, spec)
 		fc.specFieldType = specFields
 		fc.hasSpecDeopt = unboxed > 0
-		fc.specInlines, fc.skipInlineLookup = prepareSpecInlines(cfg, spec)
+		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(cfg, spec, abi)
+		fc.specIntrinsics = prepareSpecIntrinsics(cfg, spec, abi, fc.specInlines, &fc.skipInlineLookup)
 		inlinedBCs := collectInlinedBCs(fc.specInlines)
 		fc.prepareBatchDirectCalls(inlinedBCs)
 	}

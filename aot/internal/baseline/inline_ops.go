@@ -28,6 +28,8 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 	case qjsbc.OpLt, qjsbc.OpLte, qjsbc.OpGt, qjsbc.OpGte,
 		qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq:
 		em.emitCmpOp(ci)
+	case qjsbc.OpInstanceof:
+		em.emitInlineInstanceof(ci)
 	case qjsbc.OpCallConstructor:
 		em.emitInlineCallCtor(ci)
 	case qjsbc.OpReturn, qjsbc.OpReturnUndef:
@@ -254,6 +256,14 @@ func (em *inlineEmitter) inlineSlotFeedsFloatOp(slotD int) bool {
 
 		ck := &cfg.insts[k]
 
+		if pIntr := em.prep.intrinsics[k]; pIntr != nil {
+			if pIntr.target.Kind.isMathUnary() && ck.depth-1 == slotD {
+				return true
+			}
+
+			return false
+		}
+
 		switch ck.inst.Op {
 		case qjsbc.OpAdd, qjsbc.OpSub, qjsbc.OpMul, qjsbc.OpDiv,
 			qjsbc.OpLt, qjsbc.OpLte, qjsbc.OpGt, qjsbc.OpGte:
@@ -283,7 +293,7 @@ func (em *inlineEmitter) inlineSlotFeedsStrictNumericOp(slotD int) bool {
 
 	cfg := em.prep.cfg
 	for k := em.curInstIdx + 1; k < b.end; k++ {
-		if em.prep.nestedSkipLkup[k] || em.prep.nestedInlines[k] != nil {
+		if em.prep.nestedSkipLkup[k] || em.prep.nestedInlines[k] != nil || em.prep.intrinsics[k] != nil {
 			return false
 		}
 
@@ -456,6 +466,13 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 		return
 	}
 
+	// Cold-IC uncommon trap: unexecuted GetField site aborts cleanly to Tier 1.
+	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		fc.c.br(abort)
+
+		return
+	}
+
 	objSlot := s[d-1]
 	readReg := em.borrowReadReg(objSlot)
 
@@ -543,7 +560,7 @@ func (em *inlineEmitter) tryEmitPreGuardedGetField(
 	fb SpecFieldFeedback,
 	keepObj bool,
 ) bool {
-	if fb.HolderPtr != 0 {
+	if fb.HolderPtr != 0 || fb.ShapeID == 0 {
 		return false
 	}
 
@@ -787,7 +804,17 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {
 	fc := em.fc
 	abort := em.frameDepth(ctrlInlineAbort, -1)
-	fb := em.prep.target.CalleeFeedback.Fields[ci.icIndex]
+
+	var fb SpecFieldFeedback
+	if em.prep.target.CalleeFeedback != nil && ci.icIndex >= 0 {
+		fb = em.prep.target.CalleeFeedback.Fields[ci.icIndex]
+	}
+
+	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		fc.c.br(abort)
+
+		return
+	}
 
 	fc.c.localGet(paramCtx)
 	fc.c.mem(opI32Load, 2, fc.abi.OffCtxGlobalVarObj)
@@ -1382,6 +1409,159 @@ func (em *inlineEmitter) emitInlineAddLoc(locLocal, rhsLocal uint32) {
 	fc.c.localSet(fc.tmpF0)
 	fc.emitBoxNumberF64(fc.tmpF0)
 	fc.c.localSet(locLocal)
+
+	em.popFrame()
+	fc.c.end()
+}
+
+func (em *inlineEmitter) emitInlineInstanceof(ci *cfgInst) {
+	fc := em.fc
+	d := ci.depth
+	s := em.stack
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+	borrowed := em.curBorrow.kind != inlineBorrowNone
+
+	if !borrowed {
+		em.ensureSlotBoxed(d - 2)
+	}
+
+	em.ensureSlotBoxed(d - 1)
+
+	var fb SpecFieldFeedback
+	if em.prep.target.CalleeFeedback != nil && ci.icIndex >= 0 {
+		fb = em.prep.target.CalleeFeedback.Fields[ci.icIndex]
+	}
+
+	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		fc.c.br(abort)
+
+		return
+	}
+
+	lhsSlot := s[d-2]
+	rhsSlot := s[d-1]
+	aReg := em.borrowReadReg(lhsSlot)
+
+	// ES2023 RHS guard FIRST (preserves TypeError on non-callable RHS or non-object .prototype).
+	fc.c.localGet(rhsSlot)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(abort)
+
+	fc.c.localGet(rhsSlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(abort)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.i32Const(int32(fb.ShapeID))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(abort)
+
+	fc.c.localGet(fc.fnRT)
+	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+	fc.c.i32Const(int32(fb.ProtoEpoch))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(abort)
+
+	// Dynamically load rhs.prototype (writable property!).
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(abort)
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpI1) // protoPtr
+
+	// Primitive LHS fast path -> JSFalse.
+	fc.c.localGet(aReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+	em.pushFrame(ctrlIf, -1)
+
+	if !borrowed {
+		fc.emitFreeIfRC(lhsSlot)
+	}
+
+	fc.emitFreeKnownRC(rhsSlot, 0, false)
+	fc.c.u64Const(JSFalse)
+	fc.c.localSet(lhsSlot)
+	em.clearSlot(rhsSlot)
+
+	fc.c.elseOp()
+
+	// Object LHS: walk prototype chain inline up to instanceofMaxInlineHops.
+	fc.c.localGet(aReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpI0)
+	fc.c.i32Const(instanceofMaxInlineHops)
+	fc.c.localSet(fc.rcCnt)
+
+	fc.c.block(tI64) // $walk_done
+	em.pushFrame(ctrlBlock, -1)
+	fc.c.loop(tVoid) // $walk_loop
+	em.pushFrame(ctrlLoop, -1)
+
+	walkAbort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeProto)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.op(opI32Eqz)
+	fc.c.ifOpen(tVoid)
+	// JS_CLASS_PROXY has shape->proto == NULL and is_exotic != 0; abort to Tier 1.
+	fc.c.localGet(fc.tmpI0)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjIsExoticByte)
+	fc.c.i32Const(int32(fc.abi.MaskObjIsExotic))
+	fc.c.op(opI32And)
+	fc.c.brIf(walkAbort + 1)
+	fc.c.u64Const(JSFalse)
+	fc.c.br(2) // -> $walk_done
+	fc.c.end()
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.u64Const(JSTrue)
+	fc.c.br(2) // -> $walk_done
+	fc.c.end()
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localSet(fc.tmpI0)
+	fc.c.localGet(fc.rcCnt)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcCnt)
+	fc.c.brIf(0) // -> $walk_loop
+	fc.c.br(walkAbort)
+
+	em.popFrame()
+	fc.c.end() // $walk_loop
+	fc.c.op(opUnreachable)
+	em.popFrame()
+	fc.c.end() // $walk_done
+	fc.c.localSet(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownRC(lhsSlot, 0, false)
+	}
+
+	fc.emitFreeKnownRC(rhsSlot, 0, false)
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(lhsSlot)
+	em.clearSlot(rhsSlot)
 
 	em.popFrame()
 	fc.c.end()
