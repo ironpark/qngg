@@ -1150,6 +1150,16 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 	}
 
 	types := fc.curTypes()
+	if b.id != 0 && types.blockEntry[b.id] == nil {
+		// The type dataflow never reached b: it is a catch handler whose try
+		// body cannot throw (such as the inner handler of
+		// `try {} finally { try {} finally {} }`), so it has no stack types
+		// and can never run.
+		fc.c.op(opUnreachable)
+
+		return
+	}
+
 	plan := fc.analyzeBorrowedObjs(b)
 
 	for i := b.start; i < b.end; i++ {
