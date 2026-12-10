@@ -80,6 +80,9 @@ type regexpModuleCache struct {
 	// declined holds the keys of bytecodes regexpjit refused to compile so
 	// later runtimes skip the code generator for them.
 	declined map[regexpModKey]struct{}
+
+	// jobs holds the compilations in progress.
+	jobs map[sharedRegExpKey]*regexpJob
 }
 
 func newRegExpModuleCache(maxEntries, maxBytes int) *regexpModuleCache {
@@ -89,6 +92,7 @@ func newRegExpModuleCache(maxEntries, maxBytes int) *regexpModuleCache {
 		maxEntries: maxEntries,
 		maxBytes:   maxBytes,
 		declined:   make(map[regexpModKey]struct{}),
+		jobs:       make(map[sharedRegExpKey]*regexpJob),
 	}
 }
 

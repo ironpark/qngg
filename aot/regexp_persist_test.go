@@ -2,6 +2,7 @@ package aot
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ironpark/qngg"
@@ -15,10 +16,17 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 	want := regexpInterpreterResult(t, src)
 	dir := t.TempDir()
 
-	var cacheErrs []error
+	var (
+		mu        sync.Mutex
+		cacheErrs []error
+	)
 
 	openCache := func(dir string) Cache {
-		c, err := NewDirCache(dir, WithCacheErrorHandler(func(err error) { cacheErrs = append(cacheErrs, err) }))
+		c, err := NewDirCache(dir, WithCacheErrorHandler(func(err error) {
+			mu.Lock()
+			cacheErrs = append(cacheErrs, err)
+			mu.Unlock()
+		}))
 		require.NoError(t, err)
 
 		return c
@@ -27,7 +35,7 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 	// "Process" 1 compiles and stores the modules.
 	sharedRegExpModules.reset()
 
-	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: openCache(dir)})
+	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true, Cache: openCache(dir)})
 	evalRegExpScript(t, rt1, src)
 	require.Equal(t, want, evalString(t, rt1, "run()"))
 
@@ -40,7 +48,7 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 	// same directory, inherited from qngg.WithCache.
 	sharedRegExpModules.reset()
 
-	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1}, qngg.WithCache(openCache(dir)))
+	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true}, qngg.WithCache(openCache(dir)))
 	evalRegExpScript(t, rt2, src)
 	require.Equal(t, want, evalString(t, rt2, "run()"))
 
@@ -52,7 +60,7 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 	// A process-wide hit stores the module in a cache that lacks it.
 	dir2 := t.TempDir()
 
-	rt3, ctrl3 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: openCache(dir2)})
+	rt3, ctrl3 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true, Cache: openCache(dir2)})
 	evalRegExpScript(t, rt3, src)
 	require.Equal(t, want, evalString(t, rt3, "run()"))
 	require.Equal(t, patterns, ctrl3.Stats().SharedModuleHits)
@@ -60,13 +68,15 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 
 	sharedRegExpModules.reset()
 
-	rt4, ctrl4 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: openCache(dir2)})
+	rt4, ctrl4 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true, Cache: openCache(dir2)})
 	evalRegExpScript(t, rt4, src)
 	require.Equal(t, want, evalString(t, rt4, "run()"))
 	require.Equal(t, patterns, ctrl4.Stats().PersistentCacheHits)
 	closeRegExpTestRuntime(t, rt4, ctrl4)
 
+	mu.Lock()
 	require.Empty(t, cacheErrs)
+	mu.Unlock()
 }
 
 func TestRegExpJITPersistentCacheRejectsBadArtifacts(t *testing.T) {
@@ -78,7 +88,7 @@ func TestRegExpJITPersistentCacheRejectsBadArtifacts(t *testing.T) {
 
 	sharedRegExpModules.reset()
 
-	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: cache})
+	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true, Cache: cache})
 	evalRegExpScript(t, rt1, src)
 	require.Equal(t, want, evalString(t, rt1, "run()"))
 	closeRegExpTestRuntime(t, rt1, ctrl1)
@@ -89,7 +99,7 @@ func TestRegExpJITPersistentCacheRejectsBadArtifacts(t *testing.T) {
 
 	sharedRegExpModules.reset()
 
-	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: corrupt})
+	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true, Cache: corrupt})
 	evalRegExpScript(t, rt2, src)
 	require.Equal(t, want, evalString(t, rt2, "run()"))
 
@@ -119,4 +129,49 @@ func (c *corruptingCache) Get(key CacheKey) ([]byte, bool) {
 	b = b[:len(b)-7]
 
 	return b, true
+}
+
+func TestRegExpJITFlushPersistsBackgroundCompiles(t *testing.T) {
+	const patterns = 4
+
+	src := regexpSharedScript("flush_"+t.Name(), patterns) + `
+var reBack = /(a+)b\1_flush/;
+function run2() { return run() + String(reBack.exec("aabaa_flush")) + String(reBack.exec("ab_flush")); }
+`
+
+	ref, err := qngg.New()
+	require.NoError(t, err)
+	evalRegExpScript(t, ref, src)
+	want := evalString(t, ref, "run2()")
+	require.NoError(t, ref.Close())
+
+	sharedRegExpModules.reset()
+
+	dir := t.TempDir()
+	cache1, err := NewDirCache(dir)
+	require.NoError(t, err)
+
+	// "Process" 1 compiles in the background and flushes before exiting.
+	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: cache1})
+	evalRegExpScript(t, rt1, src)
+	require.Equal(t, want, evalString(t, rt1, "run2()"))
+	closeRegExpTestRuntime(t, rt1, ctrl1)
+	require.NoError(t, FlushRegExpJIT(t.Context()))
+
+	// "Process" 2 loads every module and the decline without compiling.
+	sharedRegExpModules.reset()
+
+	cache2, err := NewDirCache(dir)
+	require.NoError(t, err)
+
+	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: cache2})
+	evalRegExpScript(t, rt2, src)
+	require.Equal(t, want, evalString(t, rt2, "run2()"))
+
+	st := ctrl2.Stats()
+	require.Equal(t, patterns, st.PersistentCacheHits, "stats %+v", st)
+	require.Equal(t, patterns, st.CompiledPatterns, "stats %+v", st)
+	require.Equal(t, 1, st.DeclinedPatterns, "stats %+v", st)
+	require.Zero(t, st.NativeCompiles+st.PendingCompiles, "stats %+v", st)
+	closeRegExpTestRuntime(t, rt2, ctrl2)
 }

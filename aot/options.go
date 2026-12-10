@@ -79,6 +79,12 @@ func WithRegExpThreshold(calls uint16) Option {
 	return func(c *TieredConfig) { c.RegExpThreshold = calls }
 }
 
+// WithSyncRegExpJIT compiles cold RegExp patterns on the Runtime goroutine
+// instead of in the background.
+func WithSyncRegExpJIT() Option {
+	return func(c *TieredConfig) { c.SyncRegExpJIT = true }
+}
+
 // WithDisableRegExpJIT disables dedicated WebAssembly JIT compilation for hot
 // RegExp patterns.
 func WithDisableRegExpJIT() Option {

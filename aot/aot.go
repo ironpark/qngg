@@ -58,6 +58,13 @@
 // the runtime automatically shares one cache across qjs.wasm and all AOT
 // tiers. NewDirCache stores artifacts in a private directory, optionally
 // authenticated with WithHMACKey; see Cache for trust-boundary details.
+//
+// Compiled RegExp JIT code is additionally shared by all runtimes of the
+// process, and patterns found in no cache compile on background goroutines
+// while QuickJS keeps interpreting them, so a new runtime never waits for
+// Cranelift on a hot RegExp (WithSyncRegExpJIT restores synchronous
+// compilation). Short-lived processes can call FlushRegExpJIT before exiting
+// to store their background compilations in the Cache.
 package aot
 
 import (

@@ -39,6 +39,7 @@ type aotState struct {
 	tierUpHandler aotbridge.TierUpHandler
 	specHandler   aotbridge.SpeculateHandler
 	regexpHandler aotbridge.RegExpCompileHandler
+	regexpPoll    aotbridge.RegExpPollHandler
 	definedMods   map[string]bool
 	baseSlot      uint32 // initial qjs.wasm table size; never overwritten
 	grownEnd      uint32 // current table size (>= baseSlot)
@@ -61,6 +62,7 @@ func (s *aotState) clearOnRelease() {
 	s.tierUpHandler = nil
 	s.specHandler = nil
 	s.regexpHandler = nil
+	s.regexpPoll = nil
 	s.definedMods = nil
 	s.baseSlot = 0
 	s.grownEnd = 0
@@ -104,6 +106,7 @@ func (r *Runtime) resetAOTSlots() {
 	s.tierUpHandler = nil
 	s.specHandler = nil
 	s.regexpHandler = nil
+	s.regexpPoll = nil
 	s.nextSlot = s.baseSlot
 	s.freeSlots = s.freeSlots[:0]
 	clear(s.live)
@@ -244,6 +247,22 @@ func (r *Runtime) handleCompileRegExp(
 	return slot
 }
 
+// handleRegExpPoll services the qngg.regexp_poll import that pending RegExp
+// JIT stand-ins call while their code compiles in the background.
+func (r *Runtime) handleRegExpPoll(caller *wasmtime.Caller) {
+	handler := r.aot.regexpPoll
+	if handler == nil {
+		return
+	}
+
+	prev := r.aot.activeCaller
+	r.aot.activeCaller = caller
+
+	defer func() { r.aot.activeCaller = prev }()
+
+	handler()
+}
+
 func (r *Runtime) ensureAOTTable() (*wasmtime.Table, error) {
 	if err := r.interruptErr(); err != nil {
 		return nil, err
@@ -293,6 +312,19 @@ func (r *Runtime) ensureAOTLinker() (*wasmtime.Linker, error) {
 		linker.Close()
 
 		return nil, fmt.Errorf("qngg: define %q instance for AOT linking: %w", aotbridge.QJSImportModule, err)
+	}
+
+	pollType := wasmtime.NewFuncType(nil, nil)
+	if err := linker.FuncNewUnchecked(aotbridge.RegExpPollModule, aotbridge.RegExpPollFunc, pollType,
+		func(caller *wasmtime.Caller, _ []wasmtime.ValRaw) *wasmtime.Trap {
+			r.handleRegExpPoll(caller)
+
+			return nil
+		}); err != nil {
+		linker.Close()
+
+		return nil, fmt.Errorf("qngg: define %s.%s for AOT linking: %w",
+			aotbridge.RegExpPollModule, aotbridge.RegExpPollFunc, err)
 	}
 
 	r.aotLinker = linker
@@ -639,6 +671,34 @@ func (t aotTable) FreeSlots(slots []uint32, gen uint64) {
 		s.freeSlots = append(s.freeSlots, slot)
 		s.allocated--
 	}
+}
+
+// SetFunc replaces the function in a live slot installed in generation gen.
+func (t aotTable) SetFunc(slot uint32, fn *wasmtime.Func, gen uint64) error {
+	r := t.rt
+	s := &r.aot
+
+	if fn == nil {
+		return errors.New("qngg: nil wasm function")
+	}
+
+	if err := r.interruptErr(); err != nil {
+		return err
+	}
+
+	if r.closed || gen != s.gen || s.table == nil {
+		return aotbridge.ErrStaleGeneration
+	}
+
+	if slot < s.baseSlot || slot >= s.nextSlot || !s.live[slot-s.baseSlot] {
+		return fmt.Errorf("qngg: AOT table slot %d is not live", slot)
+	}
+
+	if err := s.table.Set(r.storelike(), uint64(slot), wasmtime.ValFuncref(fn)); err != nil {
+		return fmt.Errorf("qngg: set indirect table slot %d: %w", slot, err)
+	}
+
+	return nil
 }
 
 // aotBinder implements aotbridge.Binder for a *Runtime.
@@ -1006,6 +1066,11 @@ func (l aotLoader) SetRegExpJIT(threshold uint16, handler aotbridge.RegExpCompil
 			l.rt.aot.regexpHandler = nil
 		}
 	})
+}
+
+// SetRegExpPoll registers handler for the qngg.regexp_poll AOT import.
+func (l aotLoader) SetRegExpPoll(handler aotbridge.RegExpPollHandler) {
+	l.rt.aot.regexpPoll = handler
 }
 
 // EnsureModule instantiates mod once per runtime and registers its exports

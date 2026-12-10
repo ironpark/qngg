@@ -86,7 +86,7 @@ func TestRegExpJITSharesModulesAcrossRuntimes(t *testing.T) {
 	src := regexpSharedScript("share_"+t.Name(), patterns)
 	want := regexpInterpreterResult(t, src)
 
-	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1})
+	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true})
 	evalRegExpScript(t, rt1, src)
 	require.Equal(t, want, evalString(t, rt1, "run()"))
 
@@ -95,7 +95,7 @@ func TestRegExpJITSharesModulesAcrossRuntimes(t *testing.T) {
 	require.Equal(t, patterns, st1.CompiledPatterns, "first runtime stats %+v", st1)
 	require.Zero(t, st1.SharedModuleHits, "first runtime stats %+v", st1)
 
-	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1})
+	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true})
 	evalRegExpScript(t, rt2, src)
 	require.Equal(t, want, evalString(t, rt2, "run()"))
 
@@ -111,7 +111,7 @@ func TestRegExpJITSharesModulesAcrossRuntimes(t *testing.T) {
 	closeRegExpTestRuntime(t, rt2, ctrl2)
 
 	// A third runtime still finds them in the process-wide cache.
-	rt3, ctrl3 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1})
+	rt3, ctrl3 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true})
 	evalRegExpScript(t, rt3, src)
 	require.Equal(t, want, evalString(t, rt3, "run()"))
 	assert.Zero(t, ctrl3.Stats().NativeCompiles)
@@ -146,7 +146,7 @@ func TestRegExpJITSharedModulesConcurrentRuntimes(t *testing.T) {
 					return
 				}
 
-				ctrl, err := EnableRegExpJIT(rt, RegExpConfig{Threshold: 1})
+				ctrl, err := EnableRegExpJIT(rt, RegExpConfig{Threshold: 1, SyncCompile: true})
 				if err == nil {
 					var v *qngg.Value
 					if v, err = rt.Eval(t.Context(), src, qngg.WithFilename("conc.js")); err == nil {
@@ -194,7 +194,7 @@ func TestRegExpJITSharedModuleEviction(t *testing.T) {
 	src := regexpSharedScript("evict_"+t.Name(), patterns)
 	want := regexpInterpreterResult(t, src)
 
-	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1})
+	rt1, ctrl1 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true})
 	evalRegExpScript(t, rt1, src)
 	require.Equal(t, want, evalString(t, rt1, "run()"))
 	require.Equal(t, patterns, ctrl1.Stats().NativeCompiles)
@@ -206,7 +206,7 @@ func TestRegExpJITSharedModuleEviction(t *testing.T) {
 	require.Equal(t, want, evalString(t, rt1, "run()"))
 
 	// A second runtime reuses what is still cached and recompiles the rest.
-	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1})
+	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, SyncCompile: true})
 	evalRegExpScript(t, rt2, src)
 	require.Equal(t, want, evalString(t, rt2, "run()"))
 
@@ -234,7 +234,7 @@ func TestRegExpJITPerRuntimeEvictionReleasesSharedModules(t *testing.T) {
 	src := regexpSharedScript("slots_"+t.Name(), patterns)
 	want := regexpInterpreterResult(t, src)
 
-	rt, ctrl := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, MaxSlots: 3})
+	rt, ctrl := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, MaxSlots: 3, SyncCompile: true})
 	evalRegExpScript(t, rt, src)
 	require.Equal(t, want, evalString(t, rt, "run()"))
 	require.Equal(t, want, evalString(t, rt, "run()"))

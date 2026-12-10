@@ -18,6 +18,7 @@ import (
 const (
 	regexpCacheKeyDomain   = "qngg-aot-regexp-cache-v1"
 	regexpArtifactMagic    = "QRX1"
+	regexpDeclinedArtifact = "QRX0" // regexpjit declined the bytecode
 	regexpExecExport       = "exec"
 	regexpExecParamCount   = 8
 	maxRegExpPersistCaches = 4
@@ -55,7 +56,8 @@ func regexpPersistKey(prefix []byte, modKey regexpModKey) CacheKey {
 
 // loadPersisted deserializes modKey's module from the runtime's Cache and adds
 // it to the process-wide module cache, returning the entry with a reference,
-// or nil on a miss or a rejected artifact.
+// or nil on a miss or a rejected artifact. A stored decline marks modKey
+// declined process-wide.
 func (m *regexpManager) loadPersisted(modKey regexpModKey) *sharedRegExpModule {
 	if m.cache == nil {
 		return nil
@@ -63,7 +65,9 @@ func (m *regexpManager) loadPersisted(modKey regexpModKey) *sharedRegExpModule {
 
 	mod, size, err := loadRegExpArtifact(m.host.Engine(), m.cache, regexpPersistKey(m.persistPrefix, modKey))
 	if err != nil {
-		if !errors.Is(err, errCacheMiss) {
+		if errors.Is(err, errRegExpDeclined) {
+			sharedRegExpModules.markDeclined(modKey)
+		} else if !errors.Is(err, errCacheMiss) {
 			reportCacheError(m.cache, err)
 		}
 
@@ -79,19 +83,36 @@ func (m *regexpManager) loadPersisted(modKey regexpModKey) *sharedRegExpModule {
 // persist stores e's native code in the runtime's Cache unless it was already
 // stored there or loaded from it.
 func (m *regexpManager) persist(e *sharedRegExpModule) {
-	if m.cache == nil || !sharedRegExpModules.needsPersist(e, m.cache) {
+	persistRegExpModule(m.cache, m.persistPrefix, e)
+}
+
+// persistRegExpModule stores e's native code in cache (if non-nil) unless it
+// was already stored there or loaded from it. It may run on any goroutine.
+func persistRegExpModule(cache Cache, prefix []byte, e *sharedRegExpModule) {
+	if cache == nil || !sharedRegExpModules.needsPersist(e, cache) {
 		return
 	}
 
 	native, err := e.mod.Serialize()
 	if err != nil {
-		reportCacheError(m.cache, fmt.Errorf("aot: regexp cache: serialize: %w", err))
+		reportCacheError(cache, fmt.Errorf("aot: regexp cache: serialize: %w", err))
 
 		return
 	}
 
-	m.cache.Put(regexpPersistKey(m.persistPrefix, e.k.key), encodeRegExpArtifact(native))
-	sharedRegExpModules.markPersisted(e, m.cache, len(native))
+	cache.Put(regexpPersistKey(prefix, e.k.key), encodeRegExpArtifact(native))
+	sharedRegExpModules.markPersisted(e, cache, len(native))
+}
+
+// errRegExpDeclined reports a cached decline of the bytecode by regexpjit.
+var errRegExpDeclined = errors.New("aot: regexp declined")
+
+// persistRegExpDecline records in cache (if non-nil) that regexpjit declines
+// the bytecode of modKey, so later processes skip it without compiling.
+func persistRegExpDecline(cache Cache, prefix []byte, modKey regexpModKey) {
+	if cache != nil {
+		cache.Put(regexpPersistKey(prefix, modKey), []byte(regexpDeclinedArtifact))
+	}
 }
 
 func encodeRegExpArtifact(native []byte) []byte {
@@ -105,6 +126,10 @@ func loadRegExpArtifact(eng *wasmtime.Engine, cache Cache, key CacheKey) (*wasmt
 	payload, ok := cache.Get(key)
 	if !ok {
 		return nil, 0, errCacheMiss
+	}
+
+	if string(payload) == regexpDeclinedArtifact {
+		return nil, 0, errRegExpDeclined
 	}
 
 	if len(payload) <= len(regexpArtifactMagic) || string(payload[:len(regexpArtifactMagic)]) != regexpArtifactMagic {

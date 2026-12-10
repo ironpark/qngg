@@ -26,9 +26,17 @@ const (
 
 // RegExpConfig configures dedicated WebAssembly RegExp JIT compilation.
 type RegExpConfig struct {
-	// Threshold is the per-pattern execution count before QuickJS triggers
-	// synchronous RegExp JIT compilation. Zero selects DefaultRegExpThreshold.
+	// Threshold is the per-pattern execution count before QuickJS asks for
+	// RegExp JIT compilation. Zero selects DefaultRegExpThreshold.
 	Threshold uint16
+
+	// SyncCompile compiles patterns found in neither the process-wide module
+	// cache nor the persistent Cache on the runtime goroutine, so they run as
+	// JIT code from the request on (deterministic, for tests). By default
+	// they compile on background goroutines while QuickJS keeps running them
+	// on its interpreter, and the compiled code is installed on the runtime
+	// goroutine once ready.
+	SyncCompile bool
 
 	// MaxSlots bounds the number of __indirect_function_table slots held by
 	// compiled RegExp functions in this runtime. Zero selects
@@ -70,6 +78,9 @@ type RegExpStats struct {
 	// loaded from the persistent Cache (RegExpConfig.Cache, the AOT config's
 	// Cache, or qngg.WithCache) instead of being compiled.
 	PersistentCacheHits int
+	// PendingCompiles is the number of patterns currently running on QuickJS's
+	// interpreter while their code compiles in the background.
+	PendingCompiles int
 	// EvictedPatterns is the number of least-recently-used compiled RegExp
 	// slots evicted and recycled to stay within MaxSlots or MaxAOTTableSlots.
 	EvictedPatterns int
@@ -129,6 +140,7 @@ func EnableRegExpJIT(rt *qngg.Runtime, cfg ...RegExpConfig) (*RegExpController, 
 		threshold: c.Threshold,
 		maxSlots:  c.MaxSlots,
 		cache:     cache,
+		sync:      c.SyncCompile,
 	})
 	if err != nil {
 		return nil, err
@@ -168,7 +180,8 @@ func (c *RegExpController) Close() error {
 type regexpEntry struct {
 	key    string
 	slot   uint32
-	shared *sharedRegExpModule
+	shared *sharedRegExpModule // nil while pending or after a failed background compile
+	job    *regexpJob          // non-nil while the slot holds the pending stand-in
 	elem   *list.Element
 }
 
@@ -180,6 +193,11 @@ type regexpManager struct {
 	offCtxInterruptCounter uint32
 	cache                  Cache
 	persistPrefix          []byte // engine and ABI fingerprint of persistent cache keys
+	sync                   bool   // compile cold patterns on the JS goroutine
+	waker                  *regexpWaker
+	pending                map[*regexpEntry]struct{}
+	stubPending            *wasmtime.Func
+	stubFallback           *wasmtime.Func
 	byBytecode             map[string]*regexpEntry
 	lru                    *list.List
 	declined               map[string]bool
@@ -198,6 +216,7 @@ type regexpManagerConfig struct {
 	threshold uint16
 	maxSlots  int
 	cache     Cache
+	sync      bool
 }
 
 func getOrCreateRegExpManager(host aotbridge.Host, cfg regexpManagerConfig) (*regexpManager, error) {
@@ -247,6 +266,9 @@ func getOrCreateRegExpManager(host aotbridge.Host, cfg regexpManagerConfig) (*re
 			maxSlots:               maxSlots,
 			offCtxInterruptCounter: offCtxInt,
 			cache:                  cfg.cache,
+			sync:                   cfg.sync,
+			waker:                  &regexpWaker{},
+			pending:                make(map[*regexpEntry]struct{}),
 			persistPrefix:          regexpPersistPrefix(host.Loader().EngineProfile(), abiOffsets),
 			byBytecode:             make(map[string]*regexpEntry),
 			lru:                    list.New(),
@@ -267,6 +289,8 @@ func getOrCreateRegExpManager(host aotbridge.Host, cfg regexpManagerConfig) (*re
 		if mgr.cache == nil {
 			mgr.cache = cfg.cache
 		}
+
+		mgr.sync = mgr.sync || cfg.sync
 	}
 
 	regexpManagersMu.Unlock()
@@ -282,6 +306,8 @@ func getOrCreateRegExpManager(host aotbridge.Host, cfg regexpManagerConfig) (*re
 
 		return nil, fmt.Errorf("aot: enable regexp jit: %w", err)
 	}
+
+	reLoader.SetRegExpPoll(mgr.installReady)
 
 	return mgr, nil
 }
@@ -308,6 +334,7 @@ func (m *regexpManager) unregisterOwner(owner any) {
 	if m.host != nil && m.host.Table().Generation() == m.gen {
 		if reLoader, ok := m.host.Loader().(aotbridge.RegExpLoader); ok {
 			_ = reLoader.SetRegExpJIT(0, nil)
+			reLoader.SetRegExpPoll(nil)
 		}
 
 		if len(m.byBytecode) > 0 {
@@ -337,9 +364,11 @@ func (m *regexpManager) closeModulesOnly() {
 	}
 
 	clear(m.byBytecode)
+	clear(m.pending)
 	m.lru.Init()
 	clear(m.declined)
 	m.stats.ActiveSlots = 0
+	m.stats.PendingCompiles = 0
 }
 
 func (m *regexpManager) evictLRU() *regexpEntry {
@@ -353,6 +382,12 @@ func (m *regexpManager) evictLRU() *regexpEntry {
 	delete(m.byBytecode, victim.key)
 	m.stats.ActiveSlots = len(m.byBytecode)
 
+	if victim.job != nil {
+		delete(m.pending, victim)
+		victim.job = nil
+		m.stats.PendingCompiles = len(m.pending)
+	}
+
 	return victim
 }
 
@@ -360,6 +395,8 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 	if m == nil || len(bc) == 0 || m.host.Table().Generation() != m.gen {
 		return 0, 0
 	}
+
+	m.installReady()
 
 	key := string(bc)
 
@@ -388,36 +425,20 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 
 		return 0, 0
 	default:
-		if shared = m.loadPersisted(modKey); shared != nil {
-			m.stats.PersistentCacheHits++
+		if shared = m.loadPersisted(modKey); shared == nil {
+			if sharedRegExpModules.isDeclined(modKey) {
+				m.decline(key)
 
-			break
+				return 0, 0
+			}
+
+			return m.compileMiss(key, bc, modKey, opts)
 		}
 
-		wasmBytes, err := regexpjit.CompileWithOptions(bc, opts)
-		if err != nil {
-			sharedRegExpModules.markDeclined(modKey)
-			m.decline(key)
-
-			return 0, 0
-		}
-
-		mod, err := m.host.CompileModule(wasmBytes)
-		if err != nil {
-			return 0, 0
-		}
-
-		m.stats.NativeCompiles++
-		shared = sharedRegExpModules.add(m.host.Engine(), modKey, mod, estimateRegExpModuleSize(wasmBytes))
-		m.persist(shared)
+		m.stats.PersistentCacheHits++
 	}
 
-	slot, evictedSlot, ok := m.install(key, shared)
-	if !ok {
-		sharedRegExpModules.release(shared)
-	}
-
-	return slot, evictedSlot
+	return m.install(key, shared)
 }
 
 func (m *regexpManager) decline(key string) {
@@ -428,21 +449,46 @@ func (m *regexpManager) decline(key string) {
 	m.stats.DeclinedPatterns++
 }
 
-// install instantiates shared in the runtime's store and installs its exec
-// function in a table slot, evicting the least-recently-used pattern when the
-// runtime is at MaxSlots or out of table slots. On success the new entry owns
-// the caller's reference to shared.
-func (m *regexpManager) install(key string, shared *sharedRegExpModule) (slot, evictedSlot uint32, ok bool) {
+// execFunc instantiates shared in the runtime's store and returns its exec
+// function.
+func (m *regexpManager) execFunc(shared *sharedRegExpModule) *wasmtime.Func {
 	inst, err := m.host.Instantiate(shared.mod)
 	if err != nil {
-		return 0, 0, false
+		return nil
 	}
 
-	fn := inst.GetFunc(m.host.Store(), "exec")
+	return inst.GetFunc(m.host.Store(), regexpExecExport)
+}
+
+// install instantiates shared and installs its exec function in a new table
+// slot. The new entry owns the caller's reference to shared, which install
+// releases on failure.
+func (m *regexpManager) install(key string, shared *sharedRegExpModule) (slot, evictedSlot uint32) {
+	fn := m.execFunc(shared)
 	if fn == nil {
-		return 0, 0, false
+		sharedRegExpModules.release(shared)
+
+		return 0, 0
 	}
 
+	slot, evictedSlot, entry := m.installFunc(key, fn, shared)
+	if entry == nil {
+		sharedRegExpModules.release(shared)
+
+		return slot, evictedSlot
+	}
+
+	m.stats.CompiledPatterns++
+
+	return slot, evictedSlot
+}
+
+// installFunc installs fn in a new table slot for key, evicting the
+// least-recently-used pattern when the runtime is at MaxSlots or out of table
+// slots. It returns nil if no slot could be installed.
+func (m *regexpManager) installFunc(
+	key string, fn *wasmtime.Func, shared *sharedRegExpModule,
+) (slot, evictedSlot uint32, entry *regexpEntry) {
 	if len(m.byBytecode) >= m.maxSlots || m.host.Table().Available() == 0 {
 		if victim := m.evictLRU(); victim != nil {
 			evictedSlot = victim.slot
@@ -452,16 +498,16 @@ func (m *regexpManager) install(key string, shared *sharedRegExpModule) (slot, e
 
 			m.stats.EvictedPatterns++
 		} else if m.host.Table().Available() == 0 {
-			return 0, 0, false
+			return 0, 0, nil
 		}
 	}
 
 	slots, gen, err := m.host.Table().InstallFuncs([]*wasmtime.Func{fn})
 	if err != nil {
-		return 0, evictedSlot, false
+		return 0, evictedSlot, nil
 	}
 
-	entry := &regexpEntry{
+	entry = &regexpEntry{
 		key:    key,
 		slot:   slots[0],
 		shared: shared,
@@ -469,10 +515,9 @@ func (m *regexpManager) install(key string, shared *sharedRegExpModule) (slot, e
 	entry.elem = m.lru.PushFront(entry)
 	m.byBytecode[key] = entry
 	m.gen = gen
-	m.stats.CompiledPatterns++
 	m.stats.ActiveSlots = len(m.byBytecode)
 
-	return entry.slot, evictedSlot, true
+	return entry.slot, evictedSlot, entry
 }
 
 // estimateRegExpModuleSize approximates the native code and metadata size of a

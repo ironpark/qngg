@@ -80,6 +80,10 @@ type BaselineConfig struct {
 	// DisableRegExpJIT is true.
 	RegExpThreshold uint16
 
+	// SyncRegExpJIT compiles cold RegExp patterns on the Runtime goroutine
+	// instead of in the background (see RegExpConfig.SyncCompile).
+	SyncRegExpJIT bool
+
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
 	// compiled baseline modules and hot RegExp patterns. Takes precedence over
 	// CacheDir.
@@ -880,7 +884,11 @@ func initBaselineRegExp(host aotbridge.Host, cfg BaselineConfig, cache Cache) *r
 		return nil
 	}
 
-	mgr, err := getOrCreateRegExpManager(host, regexpManagerConfig{threshold: cfg.RegExpThreshold, cache: cache})
+	mgr, err := getOrCreateRegExpManager(host, regexpManagerConfig{
+		threshold: cfg.RegExpThreshold,
+		cache:     cache,
+		sync:      cfg.SyncRegExpJIT,
+	})
 	if err != nil {
 		return nil
 	}

@@ -252,6 +252,7 @@ func TestRegExpFastPathsAndES2023Fallbacks(t *testing.T) {
 				opts = append(opts, aot.WithAOT(
 					aot.WithThreshold(1),
 					aot.WithRegExpThreshold(1),
+					aot.WithSyncRegExpJIT(),
 				))
 			}
 
