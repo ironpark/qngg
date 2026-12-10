@@ -15,6 +15,14 @@ import (
 const (
 	// DefaultRegExpThreshold is the default number of executions of a RegExp
 	// bytecode before it is JIT-compiled to Core WebAssembly.
+	//
+	// The count is per RegExp bytecode object, and libraries such as marked
+	// build many patterns per call, so a higher threshold leaves them on the
+	// interpreter: in steady-state marked rendering, thresholds of 4 to 32 are
+	// 3-4% slower than 2. A low threshold costs little because compiled
+	// modules are shared process-wide and persisted, a new runtime only
+	// instantiates them (a few microseconds each), and cold patterns compile
+	// in the background.
 	DefaultRegExpThreshold uint16 = 2
 
 	// DefaultMaxRegExpSlots is the default per-runtime bound on indirect table
