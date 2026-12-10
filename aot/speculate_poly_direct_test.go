@@ -483,18 +483,18 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 		{
 			name:   "tight_default",
 			mode:   qngg.InterruptDefault,
-			script: `function spin() { for (;;) {} } spin();`,
+			script: `function run() { for (;;) {} }`,
 		},
 		{
 			name:   "tight_strict",
 			mode:   qngg.InterruptStrict,
-			script: `function spin() { for (;;) {} } spin();`,
+			script: `function run() { for (;;) {} }`,
 		},
 		{
 			name: "nested_default",
 			mode: qngg.InterruptDefault,
 			script: `
-				function nested() {
+				function run() {
 					let x = 0;
 					for (let i = 0; i < 1e9; i++) {
 						for (let j = 0; j < 100; j++) {
@@ -503,7 +503,6 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 					}
 					return x;
 				}
-				nested();
 			`,
 		},
 	} {
@@ -512,17 +511,28 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 			require.NoError(t, err)
 			defer rt.Close()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			// Compile and bind the AOT loop with an uncanceled context first so
+			// slow CI compilation never expires the timeout before entering JS.
+			v, binding, err := aot.EvalBaseline(context.Background(), rt, tc.script, aot.BaselineConfig{
+				Filename: tc.name + ".js",
+			})
+			require.NoError(t, err)
+			v.Free()
+			defer func() { require.NoError(t, binding.Close()) }()
+
+			runFn, err := rt.Get("run")
+			require.NoError(t, err)
+			defer runFn.Free()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 			defer cancel()
 
 			start := time.Now()
-			_, binding, err := aot.EvalBaseline(ctx, rt, tc.script, aot.BaselineConfig{
-				Filename: tc.name + ".js",
-			})
+			res, err := runFn.Call(ctx, nil)
 			elapsed := time.Since(start)
 
-			if binding != nil {
-				require.NoError(t, binding.Close())
+			if res != nil {
+				res.Free()
 			}
 
 			require.ErrorIs(t, err, qngg.ErrInterrupted)

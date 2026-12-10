@@ -935,18 +935,19 @@ func TestSpeculateEscapeAsyncRayTraceParity(t *testing.T) {
 	require.NoError(t, err)
 
 	// Drive calls until the background Cranelift worker finishes and installs
-	// the verified Tier 1.5 slot on the JS thread, then execute post-install.
-	for range 100 {
+	// the verified Tier 1.5 caller slot with virtualized Vector/Color objects.
+	for range 200 {
 		r, err := runFn.Call(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, want, r.String())
 		r.Free()
 
-		if binding.Stats().SpeculatedFunctions > 0 {
+		if binding.Stats().SpeculatedFunctions > 0 &&
+			aot.SpecEscapeStats().VirtualizedObjects > before.VirtualizedObjects {
 			break
 		}
 
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Execute one more verified run on the installed Tier 1.5 functions.
