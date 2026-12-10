@@ -35,6 +35,15 @@ type RegExpConfig struct {
 	// DefaultMaxRegExpSlots. The runtime's MaxAOTTableSlots cap is always
 	// respected.
 	MaxSlots int
+
+	// Cache, if non-nil, stores and reuses the serialized native code of
+	// compiled RegExp modules across processes. Takes precedence over
+	// CacheDir; when both are unset, the runtime's qngg.WithCache is used.
+	Cache Cache
+
+	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
+	// DirCache at CacheDir (see BaselineConfig.CacheDir).
+	CacheDir string
 }
 
 // RegExpStats reports compilation and cache activity for the RegExp JIT.
@@ -57,6 +66,10 @@ type RegExpStats struct {
 	// process-wide cache of compiled RegExp modules, which runtimes on the same
 	// Wasmtime engine share, without compiling them.
 	SharedModuleHits int
+	// PersistentCacheHits is the number of patterns whose native code was
+	// loaded from the persistent Cache (RegExpConfig.Cache, the AOT config's
+	// Cache, or qngg.WithCache) instead of being compiled.
+	PersistentCacheHits int
 	// EvictedPatterns is the number of least-recently-used compiled RegExp
 	// slots evicted and recycled to stay within MaxSlots or MaxAOTTableSlots.
 	EvictedPatterns int
@@ -107,7 +120,16 @@ func EnableRegExpJIT(rt *qngg.Runtime, cfg ...RegExpConfig) (*RegExpController, 
 		return nil, fmt.Errorf("aot: regexp jit host: %w", err)
 	}
 
-	mgr, err := getOrCreateRegExpManager(host, c.Threshold, c.MaxSlots)
+	cache, err := resolveBaselineCache(c.Cache, c.CacheDir, host)
+	if err != nil {
+		return nil, err
+	}
+
+	mgr, err := getOrCreateRegExpManager(host, regexpManagerConfig{
+		threshold: c.Threshold,
+		maxSlots:  c.MaxSlots,
+		cache:     cache,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +178,8 @@ type regexpManager struct {
 	threshold              uint16
 	maxSlots               int
 	offCtxInterruptCounter uint32
+	cache                  Cache
+	persistPrefix          []byte // engine and ABI fingerprint of persistent cache keys
 	byBytecode             map[string]*regexpEntry
 	lru                    *list.List
 	declined               map[string]bool
@@ -168,11 +192,16 @@ var (
 	regexpManagers   = map[aotbridge.Table]*regexpManager{}
 )
 
-func getOrCreateRegExpManager(
-	host aotbridge.Host,
-	threshold uint16,
-	maxSlots int,
-) (*regexpManager, error) {
+// regexpManagerConfig is what one owner (RegExpController, BaselineBinding,
+// TieredController) asks of the runtime's shared regexpManager.
+type regexpManagerConfig struct {
+	threshold uint16
+	maxSlots  int
+	cache     Cache
+}
+
+func getOrCreateRegExpManager(host aotbridge.Host, cfg regexpManagerConfig) (*regexpManager, error) {
+	threshold, maxSlots := cfg.threshold, cfg.maxSlots
 	if threshold == 0 {
 		threshold = DefaultRegExpThreshold
 	}
@@ -201,9 +230,14 @@ func getOrCreateRegExpManager(
 	}
 
 	if mgr == nil {
-		var offCtxInt uint32
-		if abiOffsets, err := host.ABIOffsets(); err == nil {
-			offCtxInt = abiOffsets.CtxInterruptCounter
+		var (
+			offCtxInt  uint32
+			abiOffsets aotbridge.ABIOffsets
+		)
+
+		if abi, err := host.ABIOffsets(); err == nil {
+			abiOffsets = abi
+			offCtxInt = abi.CtxInterruptCounter
 		}
 
 		mgr = &regexpManager{
@@ -212,6 +246,8 @@ func getOrCreateRegExpManager(
 			threshold:              threshold,
 			maxSlots:               maxSlots,
 			offCtxInterruptCounter: offCtxInt,
+			cache:                  cfg.cache,
+			persistPrefix:          regexpPersistPrefix(host.Loader().EngineProfile(), abiOffsets),
 			byBytecode:             make(map[string]*regexpEntry),
 			lru:                    list.New(),
 			declined:               make(map[string]bool),
@@ -226,6 +262,10 @@ func getOrCreateRegExpManager(
 
 		if maxSlots < mgr.maxSlots {
 			mgr.maxSlots = maxSlots
+		}
+
+		if mgr.cache == nil {
+			mgr.cache = cfg.cache
 		}
 	}
 
@@ -338,13 +378,20 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 	modKey := newRegExpModKey(bc, opts)
 
 	shared := sharedRegExpModules.acquire(m.host.Engine(), modKey)
-	if shared != nil {
-		m.stats.SharedModuleHits++
-	} else {
-		if sharedRegExpModules.isDeclined(modKey) {
-			m.decline(key)
 
-			return 0, 0
+	switch {
+	case shared != nil:
+		m.stats.SharedModuleHits++
+		m.persist(shared)
+	case sharedRegExpModules.isDeclined(modKey):
+		m.decline(key)
+
+		return 0, 0
+	default:
+		if shared = m.loadPersisted(modKey); shared != nil {
+			m.stats.PersistentCacheHits++
+
+			break
 		}
 
 		wasmBytes, err := regexpjit.CompileWithOptions(bc, opts)
@@ -362,6 +409,7 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 
 		m.stats.NativeCompiles++
 		shared = sharedRegExpModules.add(m.host.Engine(), modKey, mod, estimateRegExpModuleSize(wasmBytes))
+		m.persist(shared)
 	}
 
 	slot, evictedSlot, ok := m.install(key, shared)

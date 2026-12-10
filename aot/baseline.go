@@ -81,7 +81,8 @@ type BaselineConfig struct {
 	RegExpThreshold uint16
 
 	// Cache, if non-nil, stores and reuses serialized Wasmtime native code for
-	// compiled baseline modules. Takes precedence over CacheDir.
+	// compiled baseline modules and hot RegExp patterns. Takes precedence over
+	// CacheDir.
 	Cache Cache
 
 	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
@@ -465,7 +466,7 @@ func compileAndBindBaseline(
 	t2, t2Bind, t2Hit := prepareBaselineTier2(host, cache, abiOffsets, engineProfile, bcBytes, cfg, &opt)
 
 	parsedABI, specMgr := initBaselineSpeculate(host, abiOffsets, cfg, &opt)
-	regexpMgr := initBaselineRegExp(host, cfg)
+	regexpMgr := initBaselineRegExp(host, cfg, cache)
 
 	mod, meta, hit, err := loadOrCompileBaseline(
 		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false,
@@ -874,12 +875,12 @@ func initBaselineSpeculate(
 	return &abi, mgr
 }
 
-func initBaselineRegExp(host aotbridge.Host, cfg BaselineConfig) *regexpManager {
+func initBaselineRegExp(host aotbridge.Host, cfg BaselineConfig, cache Cache) *regexpManager {
 	if cfg.DisableRegExpJIT {
 		return nil
 	}
 
-	mgr, err := getOrCreateRegExpManager(host, cfg.RegExpThreshold, 0)
+	mgr, err := getOrCreateRegExpManager(host, regexpManagerConfig{threshold: cfg.RegExpThreshold, cache: cache})
 	if err != nil {
 		return nil
 	}

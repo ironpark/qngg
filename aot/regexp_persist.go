@@ -1,0 +1,213 @@
+package aot
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"reflect"
+	"runtime"
+	"slices"
+
+	"github.com/ironpark/qngg/internal/aotbridge"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
+)
+
+// Persistent (cross-process) caching of compiled RegExp JIT modules in a
+// Cache, next to the baseline and Tier 2 artifacts of the same runtime.
+
+const (
+	regexpCacheKeyDomain   = "qngg-aot-regexp-cache-v1"
+	regexpArtifactMagic    = "QRX1"
+	regexpExecExport       = "exec"
+	regexpExecParamCount   = 8
+	maxRegExpPersistCaches = 4
+)
+
+// regexpPersistPrefix fingerprints everything besides the pattern that a
+// serialized RegExp module depends on: the Wasmtime build and target, the
+// engine settings, and the QuickJS AOT ABI it links against.
+func regexpPersistPrefix(engineProfile string, abi aotbridge.ABIOffsets) []byte {
+	h := sha256.New()
+	h.Write([]byte(regexpCacheKeyDomain))
+	hashField(h, []byte(wasmtime.Version))
+	hashField(h, []byte(runtime.GOOS))
+	hashField(h, []byte(runtime.GOARCH))
+	hashField(h, []byte(engineProfile))
+	hashUint(h, uint64(abi.Version))
+	hashUint(h, uint64(abi.FieldCount))
+	hashUint(h, abi.Hash)
+
+	return h.Sum(nil)
+}
+
+// regexpPersistKey is the Cache key of the module for modKey (which covers
+// regexpjit.CompilerVersion, the compile options, and the bytecode).
+func regexpPersistKey(prefix []byte, modKey regexpModKey) CacheKey {
+	h := sha256.New()
+	hashField(h, prefix)
+	hashField(h, modKey[:])
+
+	var key CacheKey
+	h.Sum(key[:0])
+
+	return key
+}
+
+// loadPersisted deserializes modKey's module from the runtime's Cache and adds
+// it to the process-wide module cache, returning the entry with a reference,
+// or nil on a miss or a rejected artifact.
+func (m *regexpManager) loadPersisted(modKey regexpModKey) *sharedRegExpModule {
+	if m.cache == nil {
+		return nil
+	}
+
+	mod, size, err := loadRegExpArtifact(m.host.Engine(), m.cache, regexpPersistKey(m.persistPrefix, modKey))
+	if err != nil {
+		if !errors.Is(err, errCacheMiss) {
+			reportCacheError(m.cache, err)
+		}
+
+		return nil
+	}
+
+	e := sharedRegExpModules.add(m.host.Engine(), modKey, mod, size)
+	sharedRegExpModules.markPersisted(e, m.cache, size)
+
+	return e
+}
+
+// persist stores e's native code in the runtime's Cache unless it was already
+// stored there or loaded from it.
+func (m *regexpManager) persist(e *sharedRegExpModule) {
+	if m.cache == nil || !sharedRegExpModules.needsPersist(e, m.cache) {
+		return
+	}
+
+	native, err := e.mod.Serialize()
+	if err != nil {
+		reportCacheError(m.cache, fmt.Errorf("aot: regexp cache: serialize: %w", err))
+
+		return
+	}
+
+	m.cache.Put(regexpPersistKey(m.persistPrefix, e.k.key), encodeRegExpArtifact(native))
+	sharedRegExpModules.markPersisted(e, m.cache, len(native))
+}
+
+func encodeRegExpArtifact(native []byte) []byte {
+	buf := make([]byte, 0, len(regexpArtifactMagic)+len(native))
+	buf = append(buf, regexpArtifactMagic...)
+
+	return append(buf, native...)
+}
+
+func loadRegExpArtifact(eng *wasmtime.Engine, cache Cache, key CacheKey) (*wasmtime.Module, int, error) {
+	payload, ok := cache.Get(key)
+	if !ok {
+		return nil, 0, errCacheMiss
+	}
+
+	if len(payload) <= len(regexpArtifactMagic) || string(payload[:len(regexpArtifactMagic)]) != regexpArtifactMagic {
+		return nil, 0, fmt.Errorf("%w: bad regexp artifact magic", errCacheArtifact)
+	}
+
+	native := payload[len(regexpArtifactMagic):]
+
+	mod, err := wasmtime.NewModuleDeserialize(eng, native)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: deserialize regexp: %w", errCacheArtifact, err)
+	}
+
+	if err := checkRegExpModuleABI(mod); err != nil {
+		mod.Close()
+
+		return nil, 0, fmt.Errorf("%w: %w", errCacheArtifact, err)
+	}
+
+	return mod, len(native), nil
+}
+
+// checkRegExpModuleABI verifies that a deserialized RegExp module imports
+// only qjs.wasm's memory and the libregexp helpers regexpjit may call, and
+// exports exactly the exec function C calls through the indirect table.
+func checkRegExpModuleABI(mod *wasmtime.Module) error {
+	allowed := map[string]abiExportKind{
+		"memory":                        abiExportMemory,
+		"qjs_rt_lre_check_timeout":      abiExportFunc,
+		"qjs_rt_lre_canonicalize":       abiExportFunc,
+		"qjs_rt_lre_is_space_non_ascii": abiExportFunc,
+	}
+
+	for _, imp := range mod.Imports() {
+		namePtr := imp.Name()
+		if imp.Module() != aotbridge.QJSImportModule || namePtr == nil {
+			return fmt.Errorf("%w: unexpected regexp import module %q", errABIMismatch, imp.Module())
+		}
+
+		kind, ok := allowed[*namePtr]
+		if !ok {
+			return fmt.Errorf("%w: unexpected regexp import %q", errABIMismatch, *namePtr)
+		}
+
+		delete(allowed, *namePtr)
+
+		if err := checkBaselineImportKind(imp, *namePtr, kind); err != nil {
+			return err
+		}
+	}
+
+	exports := mod.Exports()
+	if len(exports) != 1 || exports[0].Name() != regexpExecExport {
+		return fmt.Errorf("%w: regexp module must export only %q", errABIMismatch, regexpExecExport)
+	}
+
+	ft := exports[0].Type().FuncType()
+	if ft == nil || len(ft.Params()) != regexpExecParamCount || len(ft.Results()) != 1 {
+		return fmt.Errorf("%w: regexp export %q has unexpected signature", errABIMismatch, regexpExecExport)
+	}
+
+	for _, p := range append(ft.Params(), ft.Results()...) {
+		if p.Kind() != wasmtime.KindI32 {
+			return fmt.Errorf("%w: regexp export %q has unexpected signature", errABIMismatch, regexpExecExport)
+		}
+	}
+
+	return nil
+}
+
+// needsPersist reports whether e's native code has not been stored in, or
+// loaded from, cache yet. Caches whose dynamic type is not comparable cannot
+// be tracked and are only written when a pattern is compiled.
+func (c *regexpModuleCache) needsPersist(e *sharedRegExpModule, cache Cache) bool {
+	if !reflect.TypeOf(cache).Comparable() {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return !slices.Contains(e.persisted, cache) && len(e.persisted) < maxRegExpPersistCaches
+}
+
+// markPersisted records that cache holds e's native code and, the first time
+// its serialized size is known, replaces e's size estimate with it.
+func (c *regexpModuleCache) markPersisted(e *sharedRegExpModule, cache Cache, nativeSize int) {
+	trackable := reflect.TypeOf(cache).Comparable()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if trackable && len(e.persisted) < maxRegExpPersistCaches {
+		e.persisted = append(e.persisted, cache)
+	}
+
+	if !e.sizeExact {
+		newSize := nativeSize + regexpModuleOverhead
+		if e.cached {
+			c.bytes += newSize - e.size
+		}
+
+		e.size = newSize
+		e.sizeExact = true
+	}
+}

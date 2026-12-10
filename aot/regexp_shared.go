@@ -60,9 +60,11 @@ type sharedRegExpModule struct {
 	size int
 
 	// Guarded by regexpModuleCache.mu.
-	refs   int
-	cached bool
-	elem   *list.Element
+	refs      int
+	cached    bool
+	elem      *list.Element
+	sizeExact bool    // size is the serialized native size, not an estimate
+	persisted []Cache // persistent caches known to hold this module
 }
 
 // regexpModuleCache is the process-wide, engine-keyed LRU of compiled RegExp
