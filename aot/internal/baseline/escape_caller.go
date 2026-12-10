@@ -16,7 +16,25 @@ type virtualArgBinding struct {
 	isNullInsts map[int]bool // callee instIdx (IsNull/IsUndefined/IsUndefinedOrNull)
 	mutatesObj  bool         // true if callee executes PutField on this virtual obj
 	isLastUse   bool
+
+	// nested lists depth-1+ inlined calls inside the consumer that receive this
+	// same virtual object as their `this` or a formal argument (for example
+	// `normalize()` calling `this.magnitude()`). Each binding is attached to
+	// the nested preparedInline only once the enclosing binding is committed.
+	nested []nestedVirtualBind
 }
+
+// nestedVirtualBind binds a virtual object onto parameter pSlot (`-1` for
+// `this`) of the nested inlined call at consumer instruction callIdx.
+type nestedVirtualBind struct {
+	callIdx int
+	pSlot   int
+	bind    *virtualArgBinding
+}
+
+// maxNestedVirtualDepth bounds how many nested inline levels below a caller
+// consumer may keep receiving the same virtual object.
+const maxNestedVirtualDepth = 3
 
 type virtualConsumerPlan struct {
 	thisBind *virtualArgBinding
@@ -139,15 +157,28 @@ func checkCalleeParamVirtualSafe(
 	pSlot int,
 	prod *virtualProducer,
 ) (*virtualArgBinding, bool) {
+	return checkCalleeParamVirtualSafeAt(callerCfg, consumer, pSlot, prod, 0)
+}
+
+// checkCalleeParamVirtualSafeAt is checkCalleeParamVirtualSafe for a consumer
+// nested depth levels below the caller. Nested inlined calls that receive the
+// virtual object are verified recursively (up to maxNestedVirtualDepth) and
+// recorded in the returned binding's nested list.
+func checkCalleeParamVirtualSafeAt(
+	callerCfg *funcCFG,
+	consumer *preparedInline,
+	pSlot int,
+	prod *virtualProducer,
+	depth int,
+) (*virtualArgBinding, bool) {
 	if consumer == nil || len(consumer.polyArms) > 0 || consumer.cfg == nil || prod == nil || prod.template == nil {
 		return nil, false
 	}
 
-	tmpl := prod.template
-	resultShapeID := prod.resultShapeID
-
 	if pSlot == -1 {
-		if !verifyVirtualThisConsumer(callerCfg, consumer, prod) {
+		// preGuardThisNumSlots re-reads `this` own slots through thisProp,
+		// which a virtual receiver never initializes.
+		if len(consumer.preGuardThisNumSlots) > 0 || !verifyVirtualThisConsumer(callerCfg, consumer, prod) {
 			return nil, false
 		}
 	} else {
@@ -181,7 +212,7 @@ func checkCalleeParamVirtualSafe(
 			continue
 		}
 
-		if !scanBlockCalleeParamUses(consumer, b, pSlot, tmpl, resultShapeID, fb, bind) {
+		if !scanBlockCalleeParamUses(consumer, b, pSlot, prod, depth, fb, bind) {
 			return nil, false
 		}
 	}
@@ -233,8 +264,8 @@ func scanBlockCalleeParamUses(
 	consumer *preparedInline,
 	b *cfgBlock,
 	pSlot int,
-	tmpl *CtorTemplate,
-	resultShapeID uint32,
+	prod *virtualProducer,
+	depth int,
 	fb *SpecFeedback,
 	bind *virtualArgBinding,
 ) bool {
@@ -263,7 +294,7 @@ func scanBlockCalleeParamUses(
 			continue
 		}
 
-		if !classifyCalleeParamUse(consumer, b, i, ci.depth, tmpl, resultShapeID, fb, bind) {
+		if !classifyCalleeParamUse(consumer, b, i, ci.depth, prod, depth, fb, bind) {
 			return false
 		}
 	}
@@ -293,23 +324,35 @@ func classifyCalleeParamUse(
 	consumer *preparedInline,
 	b *cfgBlock,
 	pushIdx, slotD int,
-	tmpl *CtorTemplate,
-	resultShapeID uint32,
+	prod *virtualProducer,
+	depth int,
 	fb *SpecFeedback,
 	bind *virtualArgBinding,
 ) bool {
 	cfg := consumer.cfg
 
 	for k := pushIdx + 1; k < b.end; k++ {
-		if consumer.nestedSkipLkup[k] || consumer.nestedInlines[k] != nil {
-			return false
-		}
-
 		ck := &cfg.insts[k]
 
-		done, ok := classifyCalleeParamUseAt(ck, k, slotD, tmpl, resultShapeID, fb, bind)
-		if done {
-			return ok
+		switch {
+		case consumer.nestedSkipLkup[k]:
+			// Deferred method lookup on the virtual object itself: the paired
+			// nested inline call must take it as `this`.
+			if ck.inst.Op == qjsbc.OpGetField2 && ck.depth-1 == slotD {
+				return classifyNestedVirtualReceiver(consumer, b, k, slotD, prod, depth, bind)
+			}
+		case consumer.nestedInlines[k] != nil:
+			if done, ok := classifyNestedVirtualArg(consumer, k, slotD, prod, depth, bind); done {
+				return ok
+			}
+		case consumer.intrinsics[k] != nil:
+			// Intrinsics never consume a virtual object; the depth check below
+			// rejects any intrinsic call whose operands include slotD.
+		default:
+			done, ok := classifyCalleeParamUseAt(ck, k, slotD, prod.template, prod.resultShapeID, fb, bind)
+			if done {
+				return ok
+			}
 		}
 
 		pop, _, err := opStackDelta(ck.inst, ck.depth, ck.catches)
@@ -319,6 +362,106 @@ func classifyCalleeParamUse(
 	}
 
 	return false
+}
+
+// classifyNestedVirtualReceiver handles `this.m(...)` inside a consumer whose
+// value at slotD is virtual: the nested inlined call paired with the deferred
+// lookup at lkIdx must itself only read/write known fields of its `this`,
+// verified recursively.
+func classifyNestedVirtualReceiver(
+	consumer *preparedInline,
+	b *cfgBlock,
+	lkIdx, slotD int,
+	prod *virtualProducer,
+	depth int,
+	bind *virtualArgBinding,
+) bool {
+	if depth+1 > maxNestedVirtualDepth {
+		return false
+	}
+
+	cfg := consumer.cfg
+	callIdx := -1
+
+	for c, nPrep := range consumer.nestedInlines {
+		if nPrep != nil && nPrep.target.LookupInstIdx == lkIdx {
+			callIdx = c
+
+			break
+		}
+	}
+
+	if callIdx <= lkIdx || callIdx >= b.end {
+		return false
+	}
+
+	cc := &cfg.insts[callIdx]
+	if cc.inst.Op != qjsbc.OpCallMethod && cc.inst.Op != qjsbc.OpTailCallMethod {
+		return false
+	}
+
+	if cc.depth-int(cc.inst.A)-2 != slotD {
+		return false
+	}
+
+	// Arguments evaluated between the lookup and the call must leave both the
+	// receiver (slotD) and the looked-up method (slotD+1) untouched.
+	for m := lkIdx + 1; m < callIdx; m++ {
+		if consumer.nestedSkipLkup[m] || consumer.nestedInlines[m] != nil || consumer.intrinsics[m] != nil {
+			return false
+		}
+
+		cm := &cfg.insts[m]
+
+		pop, _, err := opStackDelta(cm.inst, cm.depth, cm.catches)
+		if err != nil || cm.depth-pop <= slotD+1 {
+			return false
+		}
+	}
+
+	nb, ok := checkCalleeParamVirtualSafeAt(cfg, consumer.nestedInlines[callIdx], -1, prod, depth+1)
+	if !ok {
+		return false
+	}
+
+	bind.nested = append(bind.nested, nestedVirtualBind{callIdx: callIdx, pSlot: -1, bind: nb})
+	bind.mutatesObj = bind.mutatesObj || nb.mutatesObj
+
+	return true
+}
+
+// classifyNestedVirtualArg handles a virtual object at slotD passed as a formal
+// argument to the nested inlined call at callIdx. It reports done=false when
+// slotD is not one of that call's arguments.
+func classifyNestedVirtualArg(
+	consumer *preparedInline,
+	callIdx, slotD int,
+	prod *virtualProducer,
+	depth int,
+	bind *virtualArgBinding,
+) (done, ok bool) {
+	cc := &consumer.cfg.insts[callIdx]
+	argBase := cc.depth - int(cc.inst.A)
+
+	if slotD < argBase || slotD >= cc.depth {
+		return false, false
+	}
+
+	if depth+1 > maxNestedVirtualDepth {
+		return true, false
+	}
+
+	pSlot := slotD - argBase
+
+	nb, safe := checkCalleeParamVirtualSafeAt(consumer.cfg, consumer.nestedInlines[callIdx], pSlot, prod, depth+1)
+	if !safe {
+		return true, false
+	}
+
+	bind.nested = append(bind.nested, nestedVirtualBind{callIdx: callIdx, pSlot: pSlot, bind: nb})
+	bind.mutatesObj = bind.mutatesObj || nb.mutatesObj
+
+	return true, true
 }
 
 func classifyCalleeParamUseAt(
@@ -1062,6 +1205,20 @@ func attachConsumerBinding(consPrep *preparedInline, pSlot int, bind *virtualArg
 
 	if !slices.Contains(consPrep.vobjCons.allVObjs, bind.vobj) {
 		consPrep.vobjCons.allVObjs = append(consPrep.vobjCons.allVObjs, bind.vobj)
+	}
+
+	// Commit nested consumer bindings. They are never the final use: the
+	// outermost consumer releases the virtual fields after its whole body.
+	for _, nb := range bind.nested {
+		nPrep := consPrep.nestedInlines[nb.callIdx]
+		if nPrep == nil {
+			continue
+		}
+
+		nb.bind.vobjID = bind.vobjID
+		nb.bind.vobj = bind.vobj
+		nb.bind.isLastUse = false
+		attachConsumerBinding(nPrep, nb.pSlot, nb.bind)
 	}
 }
 

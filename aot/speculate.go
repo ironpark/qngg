@@ -17,6 +17,7 @@ import (
 // diagnostics across speculated functions (exposed only in tests via export_test.go).
 type escapeStats struct {
 	VirtualizedObjects       int64
+	DeadCtorsElided          int64
 	ModulesWithoutCtorImport int64
 }
 
@@ -25,6 +26,7 @@ var specNoCtorImportCount atomic.Int64
 func specEscapeStats() escapeStats {
 	return escapeStats{
 		VirtualizedObjects:       baseline.VirtualizedObjectCount(),
+		DeadCtorsElided:          baseline.DeadCtorElidedCount(),
 		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
 	}
 }

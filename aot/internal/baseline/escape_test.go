@@ -1136,3 +1136,448 @@ func TestEscapeRefcountedFieldsAndDelegatedGuardsWasmValid(t *testing.T) {
 		"non-escaping refcounted Pair in fused return tail must emit ZERO qjs_rt_call_ctor calls")
 	validateSpecWasm(t, out.Wasm)
 }
+
+const (
+	testAtomNorm qjsbc.AtomID = 207
+	testAtomMag  qjsbc.AtomID = 208
+)
+
+// makeVec3NormCallee builds
+// `function norm() { var m = this.mag(); return this.x / m + this.y; }`
+// whose `this.mag()` is a nested inline consumer of the same receiver.
+func makeVec3NormCallee() *qjsbc.Func {
+	return &qjsbc.Func{
+		Kind:     qjsbc.FuncNormal,
+		VarCount: 2,
+		Insts: []qjsbc.Inst{
+			{Op: qjsbc.OpPushThis, PC: 0},                     // 0
+			{Op: qjsbc.OpPutLoc, A: 0, PC: 1},                 // 1
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 2},                 // 2
+			{Op: qjsbc.OpGetField2, Atom: testAtomMag, PC: 3}, // 3 (ic 0)
+			{Op: qjsbc.OpCallMethod, A: 0, PC: 8},             // 4
+			{Op: qjsbc.OpPutLoc, A: 1, PC: 11},                // 5
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 12},                // 6
+			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 13},   // 7 (ic 1)
+			{Op: qjsbc.OpGetLoc, A: 1, PC: 18},                // 8
+			{Op: qjsbc.OpDiv, PC: 19},                         // 9
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 20},                // 10
+			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 21},   // 11 (ic 2)
+			{Op: qjsbc.OpAdd, PC: 26},                         // 12
+			{Op: qjsbc.OpReturn, PC: 27},                      // 13
+		},
+	}
+}
+
+// makeVec3MagCallee builds `function mag() { return this.x * this.x + this.z; }`.
+func makeVec3MagCallee() *qjsbc.Func {
+	return &qjsbc.Func{
+		Kind: qjsbc.FuncNormal,
+		Insts: []qjsbc.Inst{
+			{Op: qjsbc.OpPushThis, PC: 0},
+			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 1}, // 1 (ic 0)
+			{Op: qjsbc.OpPushThis, PC: 6},
+			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 7}, // 3 (ic 1)
+			{Op: qjsbc.OpMul, PC: 12},
+			{Op: qjsbc.OpPushThis, PC: 13},
+			{Op: qjsbc.OpGetField, Atom: testAtomZ, PC: 14}, // 6 (ic 2)
+			{Op: qjsbc.OpAdd, PC: 19},
+			{Op: qjsbc.OpReturn, PC: 20},
+		},
+	}
+}
+
+// makeSelfCallee builds `function self() { return this; }`, which lets its
+// receiver escape.
+func makeSelfCallee() *qjsbc.Func {
+	return &qjsbc.Func{
+		Kind: qjsbc.FuncNormal,
+		Insts: []qjsbc.Inst{
+			{Op: qjsbc.OpPushThis, PC: 0},
+			{Op: qjsbc.OpReturn, PC: 1},
+		},
+	}
+}
+
+func makeNormFeedback(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedback) *SpecFeedback {
+	return &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: vecShape, SlotOffset: 24, ProtoEpoch: 7, HolderPtr: 0x1000},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
+		},
+		Inlines: map[int][]SpecInlineTarget{
+			4: {{
+				Kind:           InlineProtoMethod,
+				CallInstIdx:    4,
+				LookupInstIdx:  3,
+				ShapeID:        vecShape,
+				SlotOffset:     24,
+				ProtoEpoch:     7,
+				HolderPtr:      0x1000,
+				ExpectedFunc:   ObjectTagThreshold | 0x2030,
+				CalleeBC:       0x3030,
+				Callee:         nested,
+				CalleeFeedback: nestedFB,
+			}},
+		},
+		ProtoEpoch: 7,
+	}
+}
+
+func makeMagFeedback(vecShape uint32) *SpecFeedback {
+	return &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+		},
+		ProtoEpoch: 7,
+	}
+}
+
+// makeAddNormCaller builds `function f(a, b) { return a.add(b).norm(); }` with
+// feedback inlining add (virtual producer) and norm (consumer whose nested
+// `this.mag()` call is given by nested / nestedFB).
+func makeAddNormCaller(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedback) (*qjsbc.Func, *SpecFeedback) {
+	caller := &qjsbc.Func{
+		Kind:     qjsbc.FuncNormal,
+		ArgCount: 2,
+		Insts: []qjsbc.Inst{
+			{Op: qjsbc.OpGetArg, A: 0, PC: 0},                   // 0: a
+			{Op: qjsbc.OpGetField2, Atom: testAtomAdd, PC: 1},   // 1: a.add
+			{Op: qjsbc.OpGetArg, A: 1, PC: 6},                   // 2: b
+			{Op: qjsbc.OpCallMethod, A: 1, PC: 7},               // 3: a.add(b)
+			{Op: qjsbc.OpGetField2, Atom: testAtomNorm, PC: 10}, // 4: .norm
+			{Op: qjsbc.OpCallMethod, A: 0, PC: 15},              // 5: .norm()
+			{Op: qjsbc.OpReturn, PC: 18},                        // 6
+		},
+	}
+
+	fb := &SpecFeedback{
+		Inlines: map[int][]SpecInlineTarget{
+			3: {{
+				Kind:           InlineProtoMethod,
+				CallInstIdx:    3,
+				LookupInstIdx:  1,
+				ShapeID:        vecShape,
+				SlotOffset:     0,
+				ProtoEpoch:     7,
+				HolderPtr:      0x1000,
+				ExpectedFunc:   ObjectTagThreshold | 0x2000,
+				CalleeBC:       0x3000,
+				Callee:         makeVec3AddMethodCallee(),
+				CalleeFeedback: makeVec3AddFeedback(vecShape, makeVec3CtorFn()),
+			}},
+			5: {{
+				Kind:           InlineProtoMethod,
+				CallInstIdx:    5,
+				LookupInstIdx:  4,
+				ShapeID:        vecShape,
+				SlotOffset:     16,
+				ProtoEpoch:     7,
+				HolderPtr:      0x1000,
+				ExpectedFunc:   ObjectTagThreshold | 0x2020,
+				CalleeBC:       0x3020,
+				Callee:         makeVec3NormCallee(),
+				CalleeFeedback: makeNormFeedback(vecShape, nested, nestedFB),
+			}},
+		},
+		ProtoEpoch: 7,
+	}
+
+	return caller, fb
+}
+
+func TestEscapeNestedInlineConsumerVirtualized(t *testing.T) {
+	t.Parallel()
+
+	const vecShape uint32 = 42
+
+	caller, fb := makeAddNormCaller(vecShape, makeVec3MagCallee(), makeMagFeedback(vecShape))
+
+	cfg, err := buildCFG(caller)
+	require.NoError(t, err)
+
+	byCall, _ := prepareSpecInlines(cfg, fb)
+	require.Len(t, byCall, 2)
+	require.NotNil(t, byCall[5].nestedInlines[4], "norm() must nest-inline this.mag()")
+	require.NotNil(t, byCall[3].vobjOut, "a.add(b) must be scalar-replaced despite the nested consumer")
+
+	cons := byCall[5].vobjCons
+	require.NotNil(t, cons)
+	require.NotNil(t, cons.thisBind)
+	assert.True(t, cons.thisBind.isLastUse)
+	require.Len(t, cons.thisBind.nested, 1)
+	assert.Equal(t, 4, cons.thisBind.nested[0].callIdx)
+	assert.Equal(t, -1, cons.thisBind.nested[0].pSlot)
+	assert.Equal(t, map[int]int{7: 0, 11: 1}, cons.thisBind.instToField)
+
+	nested := byCall[5].nestedInlines[4].vobjCons
+	require.NotNil(t, nested, "the nested mag() prep must receive the virtual binding")
+	require.NotNil(t, nested.thisBind)
+	assert.False(t, nested.thisBind.isLastUse, "only the outermost consumer releases the virtual fields")
+	assert.Same(t, byCall[3].vobjOut, nested.thisBind.vobj)
+	assert.Equal(t, map[int]int{1: 0, 3: 0, 6: 2}, nested.thisBind.instToField)
+
+	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		EnableArrayFastPath: true,
+		EnableICFastPath:    true,
+	}, fb)
+	require.NoError(t, err)
+	assert.Equal(t, 2, out.InlinedSites)
+	validateSpecWasm(t, out.Wasm)
+}
+
+func TestEscapeNestedInlineConsumerDeclined(t *testing.T) {
+	t.Parallel()
+
+	const vecShape uint32 = 42
+
+	tests := []struct {
+		name     string
+		nested   *qjsbc.Func
+		nestedFB *SpecFeedback
+	}{
+		{
+			// `return this` lets the receiver escape from the nested consumer.
+			name:     "nested consumer returns this",
+			nested:   makeSelfCallee(),
+			nestedFB: &SpecFeedback{ProtoEpoch: 7},
+		},
+		{
+			// `this.x` resolved through a prototype holder (getter-like slot).
+			name:   "nested proto-held field",
+			nested: makeVec3MagCallee(),
+			nestedFB: &SpecFeedback{
+				Fields: map[int]SpecFieldFeedback{
+					0: {ShapeID: vecShape, SlotOffset: 0, ProtoEpoch: 7, HolderPtr: 0x1000},
+					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
+					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+				},
+				ProtoEpoch: 7,
+			},
+		},
+		{
+			// A field observed on a different shape (proxy / exotic receiver).
+			name:   "nested field on foreign shape",
+			nested: makeVec3MagCallee(),
+			nestedFB: &SpecFeedback{
+				Fields: map[int]SpecFieldFeedback{
+					0: {ShapeID: vecShape + 1, SlotOffset: 0, ValHint: ValHintFloat64},
+					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
+					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+				},
+				ProtoEpoch: 7,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			caller, fb := makeAddNormCaller(vecShape, tc.nested, tc.nestedFB)
+
+			cfg, err := buildCFG(caller)
+			require.NoError(t, err)
+
+			byCall, _ := prepareSpecInlines(cfg, fb)
+			require.NotNil(t, byCall[3], "a.add(b) itself stays inlined")
+			assert.Nil(t, byCall[3].vobjOut, "the virtual object must not be created")
+
+			norm := byCall[5]
+			require.NotNil(t, norm, "norm() itself stays inlined; only virtualization is declined")
+			require.NotNil(t, norm.nestedInlines[4], "the nested call itself stays inlined")
+			assert.Nil(t, norm.vobjCons)
+			assert.Nil(t, norm.nestedInlines[4].vobjCons, "no binding may leak into the nested prep")
+
+			out, err := CompileSpeculative(caller, DefaultABI(), Options{EnableICFastPath: true}, fb)
+			require.NoError(t, err)
+			validateSpecWasm(t, out.Wasm)
+		})
+	}
+}
+
+func TestEscapeNestedInlineConsumerDepthLimit(t *testing.T) {
+	t.Parallel()
+
+	const vecShape uint32 = 42
+
+	caller, fb := makeAddNormCaller(vecShape, makeVec3MagCallee(), makeMagFeedback(vecShape))
+
+	cfg, err := buildCFG(caller)
+	require.NoError(t, err)
+
+	byCall, _ := prepareSpecInlines(cfg, fb)
+	require.NotNil(t, byCall[3].vobjOut)
+
+	prod := byCall[3].vobjOut.prod
+	norm := byCall[5]
+
+	_, ok := checkCalleeParamVirtualSafeAt(cfg, norm, -1, prod, maxNestedVirtualDepth-1)
+	assert.True(t, ok, "one nested level below the limit is allowed")
+
+	_, ok = checkCalleeParamVirtualSafeAt(cfg, norm, -1, prod, maxNestedVirtualDepth)
+	assert.False(t, ok, "nesting beyond maxNestedVirtualDepth must be declined")
+}
+
+// makeDeadCtorCaller builds
+//
+//	function f(c) { var r = new Vec(1, 2, 3); <mid>; r = c; return r; }
+//
+// where mid is spliced between the constructor's put_loc and the overwrite.
+func makeDeadCtorCaller(mid []qjsbc.Inst) *qjsbc.Func {
+	insts := []qjsbc.Inst{
+		{Op: qjsbc.OpGetVar, Atom: testAtomVec, PC: 0}, // 0 (ic 0)
+		{Op: qjsbc.OpDup, PC: 5},                       // 1
+		{Op: qjsbc.OpPushI32, A: 1, PC: 6},             // 2
+		{Op: qjsbc.OpPushI32, A: 2, PC: 7},             // 3
+		{Op: qjsbc.OpPushI32, A: 3, PC: 8},             // 4
+		{Op: qjsbc.OpCallConstructor, A: 3, PC: 9},     // 5
+		{Op: qjsbc.OpPutLoc, A: 0, PC: 12},             // 6
+	}
+
+	pc := 13
+	for _, in := range mid {
+		in.PC = pc
+		pc += 2
+		insts = append(insts, in)
+	}
+
+	insts = append(insts,
+		qjsbc.Inst{Op: qjsbc.OpGetArg, A: 0, PC: pc},
+		qjsbc.Inst{Op: qjsbc.OpPutLoc, A: 0, PC: pc + 1},
+		qjsbc.Inst{Op: qjsbc.OpGetLoc, A: 0, PC: pc + 2},
+		qjsbc.Inst{Op: qjsbc.OpReturn, PC: pc + 3},
+	)
+
+	return &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 1, VarCount: 1, Insts: insts}
+}
+
+func makeDeadCtorFeedback(delegated bool) *SpecFeedback {
+	ct := SpecCtorTarget{
+		ExpectedCtor:    ObjectTagThreshold | 0x6000,
+		ProtoEpoch:      7,
+		CtorBC:          0x7000,
+		CtorFn:          makeVec3CtorFn(),
+		ResultShapeID:   42,
+		CtorShapeID:     90,
+		ProtoSlotOffset: 16,
+		ExpectedProto:   ObjectTagThreshold | 0x1000,
+	}
+
+	if delegated {
+		ct.Delegated = true
+		ct.InitBC = 0x7100
+		ct.InitHolder = 0x1000
+		ct.InitSlotOffset = 24
+		ct.ExpectedInit = ObjectTagThreshold | 0x6100
+		ct.InitShapeID = 92
+		ct.FnProto = 0x1300
+		ct.ApplySlotOffset = 32
+		ct.ExpectedApply = ObjectTagThreshold | 0x6400
+	}
+
+	return &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2},
+		},
+		Ctors:      map[int]SpecCtorTarget{5: ct},
+		ProtoEpoch: 7,
+	}
+}
+
+func TestDeadCtorElisionOverwrittenLocal(t *testing.T) {
+	t.Parallel()
+
+	for _, delegated := range []bool{false, true} {
+		caller := makeDeadCtorCaller(nil)
+		fb := makeDeadCtorFeedback(delegated)
+
+		cfg, err := buildCFG(caller)
+		require.NoError(t, err)
+
+		dead, bcs := prepareDeadCtorElision(cfg, fb, nil)
+		require.Contains(t, dead, 5, "`var r = new Vec(...); r = c;` must elide the dead allocation")
+		assert.Contains(t, bcs, uint32(0x7000), "constructor bytecode must be marked aot_inlined")
+
+		if delegated {
+			assert.Contains(t, bcs, uint32(0x7100), "delegated initializer bytecode must be marked aot_inlined")
+		}
+
+		out, err := CompileSpeculative(caller, DefaultABI(), Options{EnableICFastPath: true}, fb)
+		require.NoError(t, err)
+		assert.Contains(t, out.InlinedCalleeBCs, uint32(0x7000))
+		assert.True(t, slices.Contains(out.Imports, "qjs_rt_call_ctor"),
+			"the guarded slow path still needs the real constructor call")
+		validateSpecWasm(t, out.Wasm)
+	}
+}
+
+func TestDeadCtorElisionDeclined(t *testing.T) {
+	t.Parallel()
+
+	captured := makeDeadCtorCaller(nil)
+	captured.VarRefCount = 1
+	captured.VarDefs = []qjsbc.VarDef{{}, {IsCaptured: true}}
+
+	withCtor := func(mut func(ct *SpecCtorTarget)) func() *SpecFeedback {
+		return func() *SpecFeedback {
+			fb := makeDeadCtorFeedback(false)
+			ct := fb.Ctors[5]
+			mut(&ct)
+			fb.Ctors[5] = ct
+
+			return fb
+		}
+	}
+
+	tests := []struct {
+		name   string
+		caller *qjsbc.Func
+		fb     func() *SpecFeedback
+	}{
+		{
+			name: "local read before overwrite",
+			caller: makeDeadCtorCaller([]qjsbc.Inst{
+				{Op: qjsbc.OpGetLoc, A: 0},
+				{Op: qjsbc.OpDrop},
+			}),
+		},
+		{
+			name:   "local updated in place",
+			caller: makeDeadCtorCaller([]qjsbc.Inst{{Op: qjsbc.OpIncLoc, A: 0}}),
+		},
+		{
+			name:   "captured local",
+			caller: captured,
+		},
+		{
+			name:   "no verified template (arbitrary constructor body)",
+			caller: makeDeadCtorCaller(nil),
+			fb:     withCtor(func(ct *SpecCtorTarget) { ct.CtorFn = makeVec3AddMethodCallee() }),
+		},
+		{
+			name:   "missing constructor shape / prototype guard",
+			caller: makeDeadCtorCaller(nil),
+			fb:     withCtor(func(ct *SpecCtorTarget) { ct.CtorShapeID = 0 }),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fb := makeDeadCtorFeedback(false)
+			if tc.fb != nil {
+				fb = tc.fb()
+			}
+
+			cfg, err := buildCFG(tc.caller)
+			require.NoError(t, err)
+
+			dead, _ := prepareDeadCtorElision(cfg, fb, nil)
+			assert.Empty(t, dead)
+		})
+	}
+}

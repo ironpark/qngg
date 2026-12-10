@@ -121,6 +121,27 @@ func readMonoICEntry(icBytes []byte, icIdx int) (rawICEntry, bool) {
 	return e0, true
 }
 
+// readLiveICEntry returns the (possibly polymorphic) IC way at icIdx whose
+// shape_id equals liveShape, the current shape of the IC's single receiver.
+func readLiveICEntry(icBytes []byte, icIdx int, liveShape uint32) (rawICEntry, bool) {
+	if liveShape == 0 || liveShape == 0xFFFFFFFF {
+		return rawICEntry{}, false
+	}
+
+	entries, ok := readPolyICEntries(icBytes, icIdx)
+	if !ok {
+		return rawICEntry{}, false
+	}
+
+	for _, e := range entries {
+		if e.shapeID == liveShape {
+			return e, true
+		}
+	}
+
+	return rawICEntry{}, false
+}
+
 func (rc *specReadCtx) recordSiteFeedback(
 	fb *baseline.SpecFeedback,
 	icBytes []byte,
@@ -434,17 +455,21 @@ func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, 
 
 		objPtr := uint32(curVal)
 
-		stepIC, ok := readMonoICEntry(icBytes, icIdx)
+		sid, ok := rc.readObjShapeID(objPtr)
+		if !ok {
+			return 0, nil, false
+		}
+
+		// Each step's receiver is one fixed object (a namespace such as Math
+		// or Flog.RayTracer), so only the IC way matching its live shape
+		// matters. A stale way recorded before the object changed shape (as
+		// Octane's base.js does by replacing Math.random) is ignored.
+		stepIC, ok := readLiveICEntry(icBytes, icIdx, sid)
 		if !ok {
 			return 0, nil, false
 		}
 
 		chain = append(chain, stepIC)
-
-		sid, ok := rc.readObjShapeID(objPtr)
-		if !ok || sid != stepIC.shapeID {
-			return 0, nil, false
-		}
 
 		holder := objPtr
 
@@ -982,12 +1007,20 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 	}
 
 	// Case 2: Own method on global chain (e.g. Math.{sqrt,abs,floor,ceil,trunc,min,max,imul}).
-	if len(entries) != 1 || len(site.ChainICs) < 2 {
+	// The receiver is a single namespace object, so a polymorphic IC only
+	// carries stale ways; walkGlobalChain selects the way matching its live
+	// shape (the last chain step is this site's own IC).
+	if len(site.ChainICs) < 2 || site.ChainICs[len(site.ChainICs)-1] != site.ICIndex {
 		return nil, false
 	}
 
 	fnVal, chain, ok := rc.walkGlobalChain(icBytes, site.ChainICs)
-	if !ok {
+	if !ok || len(chain) == 0 {
+		return nil, false
+	}
+
+	e0 := chain[len(chain)-1]
+	if e0.holderPtr != 0 {
 		return nil, false
 	}
 
@@ -996,7 +1029,6 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 		return nil, false
 	}
 
-	e0 := entries[0]
 	fb.Intrinsics[site.CallInstIdx] = baseline.SpecIntrinsicTarget{
 		Kind:          kind,
 		CallInstIdx:   site.CallInstIdx,
