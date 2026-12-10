@@ -227,7 +227,7 @@ func BenchmarkColdStart(b *testing.B) {
 			process := func(b *testing.B, cfg *aot.BaselineConfig) {
 				dir := b.TempDir()
 				open := func() qngg.Option {
-					cache, err := qngg.NewDirCache(dir)
+					cache, err := qngg.NewDirCache(dir, dirCacheOpts()...)
 					if err != nil {
 						b.Fatal(err)
 					}
