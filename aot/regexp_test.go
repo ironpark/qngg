@@ -179,6 +179,71 @@ func TestRegExpJITDifferentialParity(t *testing.T) {
 		{`(a*)*b`, ``, []string{"aaab", "b", "aaa"}},
 		{`(?:a*)+b`, ``, []string{"aaab", "b", "aaaa"}},
 
+		// Multi-literal Teddy SIMD alternations (2..10 arms, /i, /iu, leading ^, interior RequiredTeddy)
+		{`Fnsnev|Xbadhrebe|XUGZY`, `gi`, []string{
+			strings.Repeat("ab", 15) + "fnsnev" + strings.Repeat("cd", 12) + "XUGZY",
+			strings.Repeat("F", 20) + "Xbadhrebe",
+			strings.Repeat("fxFX", 16),
+			"Fnsne",
+			"\u2030" + strings.Repeat("a", 20) + "xugzy",
+		}},
+		{`(?:ZFVR.(\d+\.\d+))|(?:(?:Sversbk|TenaCnenqvfb|Vprjrnfry).(\d+\.\d+))|(?:Bcren.(\d+\.\d+))|(?:NccyrJroXvg.(\d+(?:\.\d+)?))`, ``, []string{
+			"Zbmvyyn/5.0 (Jvaqbjf; H; Jvaqbjf AG 5.1; ra-HF) NccyrJroXvg/528.9 (XUGZY, yvxr Trpxb)",
+			strings.Repeat("Z S T V B N ", 8) + "Bcren/9.64",
+			strings.Repeat("Z S T V B N ", 8),
+		}},
+		{`(\$\{0\})|(\$0\b)`, `g`, []string{
+			strings.Repeat("x", 18) + "${0}" + strings.Repeat("$1", 10) + "$0 end",
+			"$0",
+			"${0}",
+			strings.Repeat("$a", 20),
+		}},
+		{`^zz|foo|bar|qux`, `g`, []string{
+			"zz" + strings.Repeat("a", 20) + "qux" + strings.Repeat("b", 17) + "foo",
+			strings.Repeat("fbq", 15) + "zz",
+			"zz",
+			"fo",
+		}},
+		{`(?:a|b)cd`, `g`, []string{strings.Repeat("ab", 16) + "bcd" + strings.Repeat("x", 17) + "acd", "ac", "bc"}},
+		{`a(b|c)`, `g`, []string{strings.Repeat("ax", 17) + "ac" + strings.Repeat("ay", 16) + "ab", "a"}},
+		{`aa|bb|cc|dd|ee|ff|gg|hh|ii|jj`, `g`, []string{
+			strings.Repeat("abcdefghij", 4) + "jj" + strings.Repeat("xy", 16) + "ii",
+			strings.Repeat("abcdefghij", 5),
+		}},
+		{`sk|kx`, `iu`, []string{
+			strings.Repeat("a", 20) + "\u017fk",
+			strings.Repeat("a", 20) + "\u212ax",
+			"SK KX",
+		}},
+		{`\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=([^\&\?#]*)`, `i`, []string{
+			"http://example.com/?" + strings.Repeat("a=1&", 40) + "SeVrAqVq=42&z=1",
+			"http://example.com/?" + strings.Repeat("s=1&p=2&t=3&", 20),
+			"http://example.com/noquery",
+			"?tebhcvq=ok",
+			"?se",
+			"\u2030?" + strings.Repeat("x", 20) + "punaaryvq=99",
+		}},
+		{`.+(?:ei|vg|en|vr)[\/: ]([\d.]+)`, ``, []string{
+			strings.Repeat("abcde", 20) + "en/1.2",
+			strings.Repeat("abcde", 20),
+			"xen:3.4",
+			"en:3.4",
+		}},
+		{`(^|\s)lhv\-h(\s|$)`, ``, []string{
+			strings.Repeat("a ", 20) + "lhv-h",
+			"lhv-h",
+			strings.Repeat(" ", 25) + "lhv-h ",
+			strings.Repeat("a ", 20),
+		}},
+
+		// EndQuant / Trim patterns including UTF-16 surrogate pairs
+		{`^\s*|\s*$`, `gu`, []string{"  a😀b  ", "a😀b", "   ", "", strings.Repeat("x", 30)}},
+		{`^\s+|\s+$`, `gu`, []string{"  a😀b  ", "a😀b", "   ", "", "a😀  ", "  😀"}},
+		{`\s+$`, `g`, []string{"hello   ", "   ", "hello", "", strings.Repeat("a", 30) + "  "}},
+		{`\s*$`, `g`, []string{"hello   ", "   ", "hello", ""}},
+		{`^a|b+$`, `g`, []string{"abbb", "bbb", "cccbbb", "ccc", "a"}},
+		{`^a|b*$`, `g`, []string{"abbb", "bbb", "cccbbb", "ccc", "a", ""}},
+
 		// Bounded quantifiers {n}, {n,m}, {n,} (REOP_set_i32 / REOP_loop* / check_advance)
 		{`a{3}`, `g`, []string{"aa", "aaa", "aaaaaa"}},
 		{`a{2,4}`, `g`, []string{"a", "aa", "aaa", "aaaa", "aaaaa"}},
@@ -370,6 +435,40 @@ func TestRegExpJITBacktrackOverflowAndTimeout(t *testing.T) {
 		_, err = rt.Eval(ctx, `evil.test("a".repeat(40) + "X")`, qngg.WithFilename("timeout.js"))
 		if err == nil {
 			t.Fatal("expected interruption error on catastrophic backtracking")
+		}
+	})
+
+	t.Run("long SIMD scan loop honors context timeout promptly", func(t *testing.T) {
+		rt, err := qngg.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctrl, err := aot.EnableRegExpJIT(rt, aot.RegExpConfig{Threshold: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+
+		evalString(t, rt, `
+			var big = "abcdefghij".repeat(20000);
+			var reTeddy = /sevraqvq|punaaryvq|tebhcvq/g;
+			reTeddy.test(big);
+			reTeddy.test(big);
+		`)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		t0 := time.Now()
+		_, err = rt.Eval(ctx, `while (true) { reTeddy.lastIndex = 0; reTeddy.test(big); }`, qngg.WithFilename("simd_timeout.js"))
+		if err == nil {
+			t.Fatal("expected interruption error on infinite SIMD scan loop")
+		}
+
+		if elapsed := time.Since(t0); elapsed > 2*time.Second {
+			t.Fatalf("SIMD interruption took too long: %v", elapsed)
 		}
 	})
 }
@@ -609,13 +708,22 @@ func TestRegExpJITSIMDBoundaries(t *testing.T) {
 			/needle/g,
 			/NeEdLe/gi,
 			/ab/g,
+			/=/g,
+			/d1/g,
 			/[+, ]/g,
 			/\s+/g,
 			/\b\w+\b/g,
 			/qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l|mm|m/g,
 			/[^\/:]+/g,
 			/(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"/g,
-			/[aeiou\u00e9\u00a0]+/g
+			/[aeiou\u00e9\u00a0]+/g,
+			/Fnsnev|Xbadhrebe|XUGZY/gi,
+			/^zz|foo|bar|qux/g,
+			/(\$\{0\})|(\$0\b)/g,
+			/\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=/gi,
+			/^\s*|\s*$/g,
+			/^\s+|\s+$/g,
+			/\s+$/g
 		];
 		var out = [];
 		for (var p = 0; p < pats.length; p++) {
@@ -623,11 +731,13 @@ func TestRegExpJITSIMDBoundaries(t *testing.T) {
 			for (var round = 0; round < 2; round++) {
 				for (var n = 0; n <= 48; n++) {
 					var pad = "x".repeat(n);
-					var s8 = pad + "needle, \u00e9 qqq \"\\/Qngr(42)\\/\" " + pad;
-					var s16 = "\u2030" + pad + "NeEdLe \"\\/Qngr(-7)\\/\" " + pad;
+					var s8 = pad + "needle, d1=1 $0 \u00e9 qqq XUGZY foo ?sevraqvq= \"\\/Qngr(42)\\/\" " + pad;
+					var s16 = "\u2030" + pad + "NeEdLe d1=1 ${0} Fnsnev bar ?tebhcvq= \"\\/Qngr(-7)\\/\" " + pad;
+					var tail8 = pad + "foo";
+					var tail16 = "\u2030" + pad + "bar";
 					var miss8 = "x".repeat(n);
 					var miss16 = "\u2030" + "x".repeat(n);
-					var inputs = [s8, s16, miss8, miss16];
+					var inputs = [s8, s16, tail8, tail16, miss8, miss16];
 					if (round === 1) {
 						for (var k = 0; k < inputs.length; k++) {
 							re.lastIndex = 0;
@@ -742,6 +852,35 @@ func BenchmarkRegExpJIT(b *testing.B) {
 				for (var i = 0; i < 200; i++) {
 					var m = re.exec(s);
 					if (m) sum += m[7].length;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "MultiLiteralTeddy8Bit",
+			src: `
+			var s = "s1p2t3f4x5z6n7b8".repeat(250) + "punaaryvq" + "s1p2t3f4x5z6n7b8".repeat(250);
+			var re = /sevraqvq|punaaryvq|tebhcvq|Fnsnev|Xbadhrebe|XUGZY/gi;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					re.lastIndex = 0;
+					var m = re.exec(s);
+					if (m) sum += m.index;
+				}
+				return sum;
+			}`,
+		},
+		{
+			name: "RequiredTeddyQuery8Bit",
+			src: `
+			var s = "http://example.com/?" + "foo=bar&baz=qux&s=1&p=2&t=3&".repeat(140);
+			var re = /\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=([^\&\?#]*)/i;
+			function run() {
+				var sum = 0;
+				for (var i = 0; i < 200; i++) {
+					var m = re.exec(s);
+					if (m) sum += m.index;
 				}
 				return sum;
 			}`,

@@ -274,3 +274,169 @@ func TestAnalyzeFusedPlusNoBacktrackAndGuards(t *testing.T) {
 		}
 	})
 }
+
+func buildUnanchoredBody(inner []byte) []byte {
+	var body []byte
+	body = append(body, byte(regexpjit.OpSplitGotoFirst))
+	body = appendU32(body, 6) // jump over OpAny (1) + OpGoto (5)
+	body = append(body, byte(regexpjit.OpAny))
+	rel := int32(-11)
+	body = append(body, byte(regexpjit.OpGoto))
+	body = appendU32(body, uint32(rel))
+	body = append(body, inner...)
+
+	return body
+}
+
+func appendChar16(b []byte, op regexpjit.Opcode, c uint16) []byte {
+	b = append(b, byte(op))
+
+	return appendU16(b, c)
+}
+
+func teddyMatches(tp *regexpjit.TeddyPlan, b0, b1 byte) bool {
+	m0 := tp.Lo0[b0&0x0f] & tp.Hi0[b0>>4]
+	m1 := tp.Lo1[b1&0x0f] & tp.Hi1[b1>>4]
+
+	return (m0 & m1) != 0
+}
+
+func TestAnalyzeTeddyEndQuantStartOnlyAndInlineTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multi-literal alternation builds 2-nibble Teddy tables", func(t *testing.T) {
+		t.Parallel()
+		// Unanchored: save_start 0, split_next_first -> arm2, "foo", goto end, arm2: "Bar" (icase), end: save_end 0, match.
+		var inner []byte
+		inner = append(inner, byte(regexpjit.OpSaveStart), 0)
+		splitPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpSplitNextFirst))
+		inner = appendU32(inner, 0) // patch -> arm2
+		inner = appendChar16(inner, regexpjit.OpChar, 'f')
+		inner = appendChar16(inner, regexpjit.OpChar, 'o')
+		inner = appendChar16(inner, regexpjit.OpChar, 'o')
+		gotoPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpGoto))
+		inner = appendU32(inner, 0) // patch -> end
+		arm2Pos := len(inner)
+		inner = appendChar16(inner, regexpjit.OpCharI, 'b')
+		inner = appendChar16(inner, regexpjit.OpCharI, 'a')
+		inner = appendChar16(inner, regexpjit.OpCharI, 'r')
+		endPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpSaveEnd), 0, byte(regexpjit.OpMatch))
+
+		binary.LittleEndian.PutUint32(inner[splitPos+1:splitPos+5], uint32(int32(arm2Pos-(splitPos+5))))
+		binary.LittleEndian.PutUint32(inner[gotoPos+1:gotoPos+5], uint32(int32(endPos-(gotoPos+5))))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(0, 1, 0, buildUnanchoredBody(inner)))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		if a.Teddy == nil {
+			t.Fatalf("expected TeddyPlan, got nil")
+		}
+
+		if !a.Teddy.ValidAtStart || a.Teddy.MinLen != 3 || a.Teddy.ArmCount != 2 {
+			t.Fatalf("unexpected TeddyPlan: %+v", a.Teddy)
+		}
+
+		if !teddyMatches(a.Teddy, 'f', 'o') || !teddyMatches(a.Teddy, 'b', 'a') ||
+			!teddyMatches(a.Teddy, 'B', 'A') || !teddyMatches(a.Teddy, 'b', 'A') {
+			t.Fatalf("expected Teddy tables to match foo and Bar (icase)")
+		}
+
+		if teddyMatches(a.Teddy, 'F', 'o') || teddyMatches(a.Teddy, 'f', 'a') ||
+			teddyMatches(a.Teddy, 'b', 'o') || teddyMatches(a.Teddy, 0xe6, 0xef) {
+			t.Fatalf("unexpected false positive in Teddy tables")
+		}
+
+		wasm, err := regexpjit.CompileProgramWithOptions(prog, regexpjit.CompileOptions{
+			OffCtxInterruptCounter: 200,
+		})
+		if err != nil {
+			t.Fatalf("CompileProgramWithOptions: %v", err)
+		}
+
+		if !bytes.HasPrefix(wasm, []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}) {
+			t.Fatalf("invalid wasm header")
+		}
+
+		if !bytes.Contains(wasm, []byte{0xfd, 0x0e}) {
+			t.Fatalf("expected i8x16.swizzle (0xfd 0x0e) in compiled Teddy Wasm")
+		}
+	})
+
+	t.Run("trim alternation detects EndQuantPlan", func(t *testing.T) {
+		t.Parallel()
+		// Unanchored: save_start 0, split_next_first -> arm2, ^, \s*, goto end, arm2: \s*, $, end: save_end 0, match.
+		var inner []byte
+		inner = append(inner, byte(regexpjit.OpSaveStart), 0)
+		splitPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpSplitNextFirst))
+		inner = appendU32(inner, 0) // patch -> arm2
+		inner = append(inner, byte(regexpjit.OpLineStart))
+		// \s* = split_next_first +6; space; goto -7
+		q1Start := len(inner)
+		inner = append(inner, byte(regexpjit.OpSplitNextFirst))
+		inner = appendU32(inner, 6)
+		inner = append(inner, byte(regexpjit.OpSpace))
+		inner = append(inner, byte(regexpjit.OpGoto))
+		inner = appendU32(inner, uint32(int32(q1Start-(len(inner)+4))))
+		gotoPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpGoto))
+		inner = appendU32(inner, 0) // patch -> end
+		arm2Pos := len(inner)
+		q2Start := len(inner)
+		inner = append(inner, byte(regexpjit.OpSplitNextFirst))
+		inner = appendU32(inner, 6)
+		inner = append(inner, byte(regexpjit.OpSpace))
+		inner = append(inner, byte(regexpjit.OpGoto))
+		inner = appendU32(inner, uint32(int32(q2Start-(len(inner)+4))))
+		inner = append(inner, byte(regexpjit.OpLineEnd))
+		endPos := len(inner)
+		inner = append(inner, byte(regexpjit.OpSaveEnd), 0, byte(regexpjit.OpMatch))
+
+		binary.LittleEndian.PutUint32(inner[splitPos+1:splitPos+5], uint32(int32(arm2Pos-(splitPos+5))))
+		binary.LittleEndian.PutUint32(inner[gotoPos+1:gotoPos+5], uint32(int32(endPos-(gotoPos+5))))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(0, 1, 0, buildUnanchoredBody(inner)))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		if a.EndQuant == nil || !a.EndQuant.HasLeadArm || a.EndQuant.MinOne || a.EndQuant.Matcher.Op != regexpjit.OpSpace {
+			t.Fatalf("expected EndQuantPlan{HasLeadArm:true, MinOne:false, OpSpace}, got %+v", a.EndQuant)
+		}
+
+		if _, err := regexpjit.CompileProgramWithOptions(prog, regexpjit.CompileOptions{OffCtxInterruptCounter: 200}); err != nil {
+			t.Fatalf("CompileProgramWithOptions: %v", err)
+		}
+	})
+
+	t.Run("always-matching pattern sets StartOnly and omits unanchored timeout", func(t *testing.T) {
+		t.Parallel()
+		// Unanchored: save_start 0, \s*, save_end 0, match.
+		var inner []byte
+		inner = append(inner, byte(regexpjit.OpSaveStart), 0)
+		qStart := len(inner)
+		inner = append(inner, byte(regexpjit.OpSplitNextFirst))
+		inner = appendU32(inner, 6)
+		inner = append(inner, byte(regexpjit.OpSpace))
+		inner = append(inner, byte(regexpjit.OpGoto))
+		inner = appendU32(inner, uint32(int32(qStart-(len(inner)+4))))
+		inner = append(inner, byte(regexpjit.OpSaveEnd), 0, byte(regexpjit.OpMatch))
+
+		prog, err := regexpjit.Decode(buildTestBytecode(0, 1, 0, buildUnanchoredBody(inner)))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+
+		a := regexpjit.Analyze(prog)
+		if !a.StartOnly || a.HasBacktrack || a.NeedsTimeout {
+			t.Fatalf("expected StartOnly=true HasBacktrack=false NeedsTimeout=false, got %+v", a)
+		}
+	})
+}

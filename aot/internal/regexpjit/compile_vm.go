@@ -23,7 +23,9 @@ const (
 	vmIntCount  uint32 = 18
 	vmCapsDirty uint32 = 19
 	vmReqFound  uint32 = 20
-	vmVec0      uint32 = 21
+	vmVecEnd    uint32 = 21
+	vmChunkEnd  uint32 = 22
+	vmVec0      uint32 = 23
 )
 
 type vmGen struct {
@@ -31,6 +33,7 @@ type vmGen struct {
 	a         *Analysis
 	plan      *statePlan
 	imps      vmImports
+	opts      CompileOptions
 	isWide    bool
 	isUnicode bool
 	usedVec0  bool
@@ -88,10 +91,11 @@ func (g *vmGen) emitFunc() []byte {
 		w.end()
 	}
 
+	singleAttempt := !g.a.Unanchored || g.a.StartAnchored || g.a.StartOnly
+
 	// Fast entry first-char reject for single-attempt (sticky / start-anchored)
 	// patterns before touching captures, timeout counter, or backtrack state.
-	if (!g.a.Unanchored || g.a.StartAnchored) &&
-		g.a.FirstAtStart.Usable && !g.a.FirstAtStart.CanMatchEmptyMid {
+	if singleAttempt && g.a.FirstAtStart.Usable && !g.a.FirstAtStart.CanMatchEmptyMid {
 		g.emitFirstAtStartGuard()
 	}
 
@@ -103,9 +107,12 @@ func (g *vmGen) emitFunc() []byte {
 		w.localSet(vmIntCount)
 	}
 
-	if g.a.Unanchored && !g.a.StartAnchored {
+	switch {
+	case g.a.EndQuant != nil:
+		g.emitEndQuant()
+	case !singleAttempt:
 		g.emitUnanchoredLoop()
-	} else {
+	default:
 		g.emitSingleAttempt()
 	}
 
@@ -137,13 +144,18 @@ func (g *vmGen) emitPollTimeout() {
 	w.ifStart(blockVoid)
 	w.i32Const(interruptCounterInit)
 	w.localSet(vmIntCount)
-	w.localGet(vmCtx)
-	w.call(g.imps.fnTimeout)
-	w.ifStart(blockVoid)
-	w.i32Const(retTimeout)
-	w.op(wReturn)
+	emitTimeoutCheckSlow(w, vmCtx, vmTmp3, g.imps.fnTimeout, g.opts.OffCtxInterruptCounter)
 	w.end()
-	w.end()
+}
+
+func (g *vmGen) pollChunkFn() func() {
+	if !g.a.NeedsTimeout {
+		return nil
+	}
+
+	return func() {
+		emitTimeoutCheckSlow(&g.w, vmCtx, vmTmp3, g.imps.fnTimeout, g.opts.OffCtxInterruptCounter)
+	}
 }
 
 func (g *vmGen) emitFirstAtStartGuard() {
@@ -240,6 +252,64 @@ func (g *vmGen) emitSingleAttempt() {
 	w.end()
 }
 
+func (g *vmGen) emitEndQuant() {
+	w := &g.w
+	eq := g.a.EndQuant
+
+	if eq.HasLeadArm {
+		w.localGet(vmPos)
+		w.localGet(vmCBuf)
+		w.op(wI32Eq)
+		w.ifStart(blockVoid)
+		g.emitSingleAttempt()
+		w.end()
+	}
+
+	// Backward scan from vmCBufEnd clamped below at vmPos: find the leftmost
+	// k >= vmPos such that every character in [k, vmCBufEnd) matches eq.Matcher.
+	w.localGet(vmCBufEnd)
+	w.localSet(vmCPtr)
+
+	scanDone := w.block(blockVoid)
+	scanLoop := w.loop(blockVoid)
+
+	w.localGet(vmCPtr)
+	w.localGet(vmPos)
+	w.op(wI32LeU)
+	w.brIf(scanDone)
+
+	emitPeekPrevChar(w, vmCPtr, vmPos, vmChar, vmTmp1, g.isWide, g.isUnicode)
+	g.emitAtomicCharPred(eq.Matcher)
+	w.op(wI32Eqz)
+	w.brIf(scanDone)
+
+	emitPrevChar(w, vmCPtr, vmPos, g.isWide, g.isUnicode)
+	g.emitPollTimeout()
+	w.br(scanLoop)
+
+	w.end() // scanLoop
+	w.end() // scanDone
+
+	if eq.MinOne {
+		w.localGet(vmCPtr)
+		w.localGet(vmCBufEnd)
+		w.op(wI32GeU)
+		w.ifStart(blockVoid)
+		w.i32Const(0)
+		w.op(wReturn)
+		w.end()
+	}
+
+	w.localGet(vmCapture)
+	w.localGet(vmCPtr)
+	w.store32(0)
+	w.localGet(vmCapture)
+	w.localGet(vmCBufEnd)
+	w.store32(4)
+	w.i32Const(1)
+	w.op(wReturn)
+}
+
 func (g *vmGen) emitUnanchoredLoop() {
 	w := &g.w
 	omitDispatch := g.canOmitDispatchLoop()
@@ -248,10 +318,20 @@ func (g *vmGen) emitUnanchoredLoop() {
 	outerLoop := w.loop(blockVoid)
 
 	// Optional outer fast-scan skip before attempting NFA match.
-	if g.a.FirstAfterStart.Usable {
-		g.emitFirstFilterSkip()
-	} else if g.a.RequiredLiteral != nil {
+	switch {
+	case !g.isWide && g.a.Teddy != nil:
+		g.emitTeddySkip()
+	case g.a.RequiredLiteral != nil:
 		g.emitReqLiteralSkip()
+	case g.a.FirstAfterStart.Usable:
+		g.emitFirstFilterSkip()
+	}
+
+	// Required interior multi-literal existence check (8-bit): if none of the
+	// required alternation arms appear anywhere in [vmPos+minOff .. cbufEnd),
+	// return 0 immediately without entering backtracking quantifiers.
+	if !g.isWide && g.a.RequiredTeddy != nil {
+		g.emitReqTeddyCheck()
 	}
 
 	// Attempt match starting at vmPos.
@@ -303,6 +383,169 @@ func (g *vmGen) emitUnanchoredLoop() {
 	w.end() // outerDone
 }
 
+func (g *vmGen) emitTeddySkip() {
+	w := &g.w
+	teddy := g.a.Teddy
+
+	if !teddy.ValidAtStart {
+		w.localGet(vmPos)
+		w.localGet(vmCBuf)
+		w.op(wI32GtU)
+		w.ifStart(blockVoid)
+	}
+
+	// No Teddy arm can match if fewer than teddy.MinLen bytes remain.
+	w.localGet(vmCBufEnd)
+	w.localGet(vmPos)
+	w.op(wI32Sub)
+	w.i32Const(int32(teddy.MinLen))
+	w.op(wI32LtU)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+
+	// vmTmp2 = limit = vmCBufEnd - teddy.MinLen (inclusive upper bound on vmPos).
+	w.localGet(vmCBufEnd)
+	w.i32Const(int32(teddy.MinLen))
+	w.op(wI32Sub)
+	w.localSet(vmTmp2)
+
+	emitSIMDAdvanceToTeddy8(w, vmPos, vmTmp2, vmTmp1, vmVecEnd, vmChunkEnd, vmVec0, teddy, g.pollChunkFn())
+	g.usedVec0 = true
+
+	// Scalar tail over remaining bytes <= limit.
+	skipDone := w.block(blockVoid)
+	skipLoop := w.loop(blockVoid)
+
+	w.localGet(vmPos)
+	w.localGet(vmTmp2)
+	w.op(wI32GtU)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+
+	if g.a.FirstAfterStart.Usable {
+		w.localGet(vmPos)
+		w.load8U(0)
+		w.localSet(vmChar)
+		emitCharFilterMatch(w, vmChar, &g.a.FirstAfterStart, false)
+		w.brIf(skipDone)
+
+		w.localGet(vmPos)
+		w.i32Const(1)
+		w.op(wI32Add)
+		w.localSet(vmPos)
+		g.emitPollTimeout()
+		w.br(skipLoop)
+	} else {
+		w.br(skipDone)
+	}
+
+	w.end() // skipLoop
+	w.end() // skipDone
+
+	if !teddy.ValidAtStart {
+		w.end() // if vmPos > vmCBuf
+	}
+}
+
+func (g *vmGen) emitReqTeddyCheck() {
+	w := &g.w
+	rt := g.a.RequiredTeddy
+	teddy := rt.Plan
+	minBytes := int32(rt.MinOff)
+
+	// Re-verify existence only if not yet found or vmPos + minBytes moved past vmReqFound.
+	w.localGet(vmReqFound)
+	w.op(wI32Eqz)
+	w.localGet(vmPos)
+
+	if minBytes > 0 {
+		w.i32Const(minBytes)
+		w.op(wI32Add)
+	}
+
+	w.localGet(vmReqFound)
+	w.op(wI32GtU)
+	w.op(wI32Or)
+	w.ifStart(blockVoid)
+
+	// startPtr (vmTmp1) = vmPos + minBytes
+	w.localGet(vmPos)
+
+	if minBytes > 0 {
+		w.i32Const(minBytes)
+		w.op(wI32Add)
+	}
+
+	w.localSet(vmTmp1)
+
+	w.localGet(vmTmp1)
+	w.localGet(vmCBufEnd)
+	w.op(wI32GeU)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+
+	w.localGet(vmCBufEnd)
+	w.localGet(vmTmp1)
+	w.op(wI32Sub)
+	w.i32Const(int32(teddy.MinLen))
+	w.op(wI32LtU)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+
+	// vmTmp2 = limit = vmCBufEnd - teddy.MinLen
+	w.localGet(vmCBufEnd)
+	w.i32Const(int32(teddy.MinLen))
+	w.op(wI32Sub)
+	w.localSet(vmTmp2)
+
+	emitSIMDAdvanceToTeddy8(w, vmTmp1, vmTmp2, vmTmp3, vmVecEnd, vmChunkEnd, vmVec0, teddy, g.pollChunkFn())
+	g.usedVec0 = true
+
+	// Scalar tail check on remaining bytes <= limit using FirstByte filter.
+	tailDone := w.block(blockVoid)
+	tailLoop := w.loop(blockVoid)
+
+	w.localGet(vmTmp1)
+	w.localGet(vmTmp2)
+	w.op(wI32GtU)
+	w.ifStart(blockVoid)
+	w.i32Const(0)
+	w.op(wReturn)
+	w.end()
+
+	if teddy.FirstByte.Usable {
+		w.localGet(vmTmp1)
+		w.load8U(0)
+		w.localSet(vmChar)
+		emitCharFilterMatch(w, vmChar, &teddy.FirstByte, false)
+		w.brIf(tailDone)
+
+		w.localGet(vmTmp1)
+		w.i32Const(1)
+		w.op(wI32Add)
+		w.localSet(vmTmp1)
+		g.emitPollTimeout()
+		w.br(tailLoop)
+	} else {
+		w.br(tailDone)
+	}
+
+	w.end() // tailLoop
+	w.end() // tailDone
+
+	w.localGet(vmTmp1)
+	w.localSet(vmReqFound)
+	w.end() // if rescan needed
+}
+
 func (g *vmGen) emitFirstFilterSkip() {
 	w := &g.w
 	f := &g.a.FirstAfterStart
@@ -317,7 +560,7 @@ func (g *vmGen) emitFirstFilterSkip() {
 	// SIMD128 fast-skip across 16 bytes for any 8-bit FirstAfterStart filter
 	// (single byte, ASCII fold pair, small set, ranges, \s, \w, or swizzle) and
 	// 16-bit single/fold/small-set filters.
-	if emitSIMDAdvanceToFilter(w, vmPos, vmCBufEnd, vmTmp1, vmVec0, f, g.isWide, g.emitPollTimeout) {
+	if emitSIMDAdvanceToFilter(w, vmPos, vmCBufEnd, vmTmp1, vmVecEnd, vmChunkEnd, vmVec0, f, g.isWide, g.pollChunkFn()) {
 		g.usedVec0 = true
 	}
 
@@ -470,7 +713,7 @@ func (g *vmGen) emitReqLiteralRescan(rl *ReqLiteral, step, minBytes, litBytes in
 	foundBlk := w.block(blockVoid)
 	scanLoop := w.loop(blockVoid)
 
-	emitSIMDAdvanceToLiteral(w, vmTmp1, vmTmp2, vmTmp3, rl.Chars, g.isWide, g.emitPollTimeout)
+	emitSIMDAdvanceToLiteral(w, vmTmp1, vmTmp2, vmTmp3, vmVecEnd, vmChunkEnd, rl.Chars, g.isWide, g.pollChunkFn(), nil)
 
 	w.localGet(vmTmp1)
 	w.localGet(vmTmp2)
@@ -794,7 +1037,11 @@ func (g *vmGen) emitFusedQuant(fq FusedQuant, stateID, dispatchLoop, noMatchBlk 
 	// 8-bit SIMD128 16-byte fast scan before scalar tail loop.
 	if !g.isWide {
 		if b0, b1, b2, b3, ok := atomicByteSet8(fq.Matcher); ok {
-			if emitSIMDFusedQuant8(w, vmCPtr, vmCBufEnd, vmTmp2, vmVec0, ^b0, ^b1, ^b2, ^b3, qDone) {
+			usedVec := emitSIMDFusedQuant8(
+				w, vmCPtr, vmCBufEnd, vmTmp2, vmVecEnd, vmChunkEnd, vmVec0,
+				^b0, ^b1, ^b2, ^b3, qDone, g.pollChunkFn(),
+			)
+			if usedVec {
 				g.usedVec0 = true
 			}
 		}
@@ -926,6 +1173,10 @@ func (g *vmGen) emitInst(stateID, idx int, inst Inst, dispatchLoop, noMatchBlk i
 			w.localSet(vmState)
 			w.br(dispatchLoop)
 			w.end()
+
+			if guard.NoBacktrack {
+				return false
+			}
 		}
 
 		g.emitPushFrame3(btSplit, targetState)
@@ -939,7 +1190,11 @@ func (g *vmGen) emitInst(stateID, idx int, inst Inst, dispatchLoop, noMatchBlk i
 		if guard, ok := g.a.SplitGuards[idx]; ok {
 			g.emitSplitGuard(guard)
 			w.ifStart(blockVoid)
-			g.emitPushFrame3(btSplit, nextState)
+
+			if !guard.NoBacktrack {
+				g.emitPushFrame3(btSplit, nextState)
+			}
+
 			w.i32Const(int32(targetState))
 			w.localSet(vmState)
 			w.br(dispatchLoop)

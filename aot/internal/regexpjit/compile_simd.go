@@ -2,6 +2,104 @@ package regexpjit
 
 import "math/bits"
 
+// emitSIMDChunkedLoop emits a 16-byte SIMD128 scan loop over
+// [ptrLocal .. vecEndLocal] (inclusive) with coarsened 16 KB chunk timeout
+// polling. Caller must ensure ptrLocal <= vecEndLocal before entry.
+//
+// emitMask pushes the lane bitmask (i32) for ptrLocal onto the stack.
+// If onHit is non-nil, it is emitted right after ptrLocal is updated to the
+// matching lane address (and must return or branch out of simdDone).
+// Otherwise, matching branches to simdDone.
+func emitSIMDChunkedLoop(
+	w *wasmBuf,
+	ptrLocal, vecEndLocal, chunkEndLocal, maskLocal uint32,
+	isWide bool,
+	simdDone int,
+	pollChunk func(),
+	emitMask func(),
+	onHit func(),
+) {
+	emitHit := func() {
+		w.localTee(maskLocal)
+		w.ifStart(blockVoid)
+		w.localGet(ptrLocal)
+		w.localGet(maskLocal)
+		w.op(wI32Ctz)
+
+		if isWide {
+			w.i32Const(1)
+			w.op(wI32Shl)
+		}
+
+		w.op(wI32Add)
+		w.localSet(ptrLocal)
+
+		if onHit != nil {
+			onHit()
+		} else {
+			w.br(simdDone)
+		}
+
+		w.end()
+	}
+
+	if pollChunk == nil {
+		innerLoop := w.loop(blockVoid)
+
+		emitMask()
+		emitHit()
+
+		w.localGet(ptrLocal)
+		w.i32Const(16)
+		w.op(wI32Add)
+		w.localTee(ptrLocal)
+		w.localGet(vecEndLocal)
+		w.op(wI32LeU)
+		w.brIf(innerLoop)
+		w.end() // innerLoop
+
+		return
+	}
+
+	chunkLoop := w.loop(blockVoid)
+
+	// chunkEnd = (vecEnd - ptr > simdChunkBytes) ? (ptr + simdChunkBytes) : vecEnd
+	w.localGet(ptrLocal)
+	w.i32Const(simdChunkBytes)
+	w.op(wI32Add)
+	w.localGet(vecEndLocal)
+	w.localGet(vecEndLocal)
+	w.localGet(ptrLocal)
+	w.op(wI32Sub)
+	w.i32Const(simdChunkBytes)
+	w.op(wI32GtU)
+	w.op(wSelect)
+	w.localSet(chunkEndLocal)
+
+	innerLoop := w.loop(blockVoid)
+
+	emitMask()
+	emitHit()
+
+	w.localGet(ptrLocal)
+	w.i32Const(16)
+	w.op(wI32Add)
+	w.localTee(ptrLocal)
+	w.localGet(chunkEndLocal)
+	w.op(wI32LeU)
+	w.brIf(innerLoop)
+	w.end() // innerLoop
+
+	w.localGet(ptrLocal)
+	w.localGet(vecEndLocal)
+	w.op(wI32GtU)
+	w.brIf(simdDone)
+
+	pollChunk()
+	w.br(chunkLoop)
+	w.end() // chunkLoop
+}
+
 // emitSIMDAdvanceToChar advances ptrLocal in 16-byte SIMD128 chunks (16 bytes
 // for 8-bit strings, 8 code units for 16-bit strings) until a lane matches
 // target (stopping at the exact matching address) or fewer than 16 bytes
@@ -11,10 +109,10 @@ import "math/bits"
 // whenever ptrLocal <= limitLocal and limitLocal - ptrLocal >= 16 - step.
 func emitSIMDAdvanceToChar(
 	w *wasmBuf,
-	ptrLocal, limitLocal, maskLocal uint32,
+	ptrLocal, limitLocal, maskLocal, vecEndLocal, chunkEndLocal uint32,
 	target uint32,
 	icaseASCII, isWide bool,
-	pollTimeout func(),
+	pollChunk, onHit func(),
 ) {
 	minRem := int32(15)
 	if isWide {
@@ -22,7 +120,6 @@ func emitSIMDAdvanceToChar(
 	}
 
 	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
 
 	w.localGet(ptrLocal)
 	w.localGet(limitLocal)
@@ -36,38 +133,21 @@ func emitSIMDAdvanceToChar(
 	w.op(wI32LtU)
 	w.brIf(simdDone)
 
-	emitSIMDLoadMatchChar(w, ptrLocal, 0, target, icaseASCII, isWide)
+	w.localGet(limitLocal)
+	w.i32Const(minRem)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
 
-	if isWide {
-		w.simdOp(simdI16x8Bitmask)
-	} else {
-		w.simdOp(simdI8x16Bitmask)
-	}
+	emitSIMDChunkedLoop(w, ptrLocal, vecEndLocal, chunkEndLocal, maskLocal, isWide, simdDone, pollChunk, func() {
+		emitSIMDLoadMatchChar(w, ptrLocal, 0, target, icaseASCII, isWide)
 
-	w.localTee(maskLocal)
-	w.ifStart(blockVoid)
-	w.localGet(ptrLocal)
-	w.localGet(maskLocal)
-	w.op(wI32Ctz)
+		if isWide {
+			w.simdOp(simdI16x8Bitmask)
+		} else {
+			w.simdOp(simdI8x16Bitmask)
+		}
+	}, onHit)
 
-	if isWide {
-		w.i32Const(1)
-		w.op(wI32Shl)
-	}
-
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	w.br(simdDone)
-	w.end()
-
-	w.localGet(ptrLocal)
-	w.i32Const(16)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	pollTimeout()
-	w.br(simdLoop)
-
-	w.end() // simdLoop
 	w.end() // simdDone
 }
 
@@ -112,14 +192,15 @@ func emitSIMDLoadMatchChar(
 // Precondition: limitLocal == cbufEnd - len(chars)*step.
 func emitSIMDAdvanceToLiteral(
 	w *wasmBuf,
-	ptrLocal, limitLocal, maskLocal uint32,
+	ptrLocal, limitLocal, maskLocal, vecEndLocal, chunkEndLocal uint32,
 	chars []LiteralChar,
 	isWide bool,
-	pollTimeout func(),
+	pollChunk, onHit func(),
 ) {
 	if len(chars) == 1 {
 		first := chars[0]
-		emitSIMDAdvanceToChar(w, ptrLocal, limitLocal, maskLocal, first.Char, isASCIIICaseLetter(first), isWide, pollTimeout)
+		emitSIMDAdvanceToChar(w, ptrLocal, limitLocal, maskLocal, vecEndLocal, chunkEndLocal,
+			first.Char, isASCIIICaseLetter(first), isWide, pollChunk, onHit)
 
 		return
 	}
@@ -138,7 +219,6 @@ func emitSIMDAdvanceToLiteral(
 	icaseA, icaseB := isASCIIICaseLetter(chA), isASCIIICaseLetter(chB)
 
 	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
 
 	w.localGet(ptrLocal)
 	w.localGet(limitLocal)
@@ -152,40 +232,137 @@ func emitSIMDAdvanceToLiteral(
 	w.op(wI32LtU)
 	w.brIf(simdDone)
 
-	emitSIMDLoadMatchChar(w, ptrLocal, offA, chA.Char, icaseA, isWide)
-	emitSIMDLoadMatchChar(w, ptrLocal, offB, chB.Char, icaseB, isWide)
-	w.simdOp(simdV128And)
+	w.localGet(limitLocal)
+	w.i32Const(minRem)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
 
-	if isWide {
-		w.simdOp(simdI16x8Bitmask)
-	} else {
+	emitSIMDChunkedLoop(w, ptrLocal, vecEndLocal, chunkEndLocal, maskLocal, isWide, simdDone, pollChunk, func() {
+		emitSIMDLoadMatchChar(w, ptrLocal, offA, chA.Char, icaseA, isWide)
+		emitSIMDLoadMatchChar(w, ptrLocal, offB, chB.Char, icaseB, isWide)
+		w.simdOp(simdV128And)
+
+		if isWide {
+			w.simdOp(simdI16x8Bitmask)
+		} else {
+			w.simdOp(simdI8x16Bitmask)
+		}
+	}, onHit)
+
+	w.end() // simdDone
+}
+
+// emitSIMDAdvanceToTeddy8 scans 8-bit input 16 bytes per iteration using a
+// 2-byte, 2-nibble Teddy SIMD128 (i8x16.swizzle) multi-literal prefix filter.
+//
+// Precondition: limitLocal == cbufEnd - teddy.MinLen with teddy.MinLen >= 2,
+// so whenever ptrLocal <= limitLocal - 15, ptrLocal + 16 < cbufEnd (both
+// v128.load(0) and v128.load(1) are strictly in bounds).
+func emitSIMDAdvanceToTeddy8(
+	w *wasmBuf,
+	ptrLocal, limitLocal, maskLocal, vecEndLocal, chunkEndLocal, vecLocal uint32,
+	teddy *TeddyPlan,
+	pollChunk func(),
+) {
+	const minRem = int32(15)
+
+	simdDone := w.block(blockVoid)
+
+	w.localGet(ptrLocal)
+	w.localGet(limitLocal)
+	w.op(wI32GtU)
+	w.brIf(simdDone)
+
+	w.localGet(limitLocal)
+	w.localGet(ptrLocal)
+	w.op(wI32Sub)
+	w.i32Const(minRem)
+	w.op(wI32LtU)
+	w.brIf(simdDone)
+
+	w.localGet(limitLocal)
+	w.i32Const(minRem)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
+
+	emitTeddyMask := func() {
+		// Byte 0 nibble lookup: swizzle(Lo0, v0 & 0x0f) & swizzle(Hi0, v0 >> 4).
+		w.localGet(ptrLocal)
+		w.v128Load(0)
+		w.localSet(vecLocal)
+
+		w.v128Const(teddy.Lo0)
+		w.localGet(vecLocal)
+		w.v128ConstByte(0x0f)
+		w.simdOp(simdV128And)
+		w.simdOp(simdI8x16Swizzle)
+
+		w.v128Const(teddy.Hi0)
+		w.localGet(vecLocal)
+		w.i32Const(4)
+		w.simdOp(simdI8x16ShrU)
+		w.simdOp(simdI8x16Swizzle)
+		w.simdOp(simdV128And)
+
+		// Byte 1 nibble lookup: swizzle(Lo1, v1 & 0x0f) & swizzle(Hi1, v1 >> 4).
+		w.localGet(ptrLocal)
+		w.v128Load(1)
+		w.localSet(vecLocal)
+
+		w.v128Const(teddy.Lo1)
+		w.localGet(vecLocal)
+		w.v128ConstByte(0x0f)
+		w.simdOp(simdV128And)
+		w.simdOp(simdI8x16Swizzle)
+
+		w.v128Const(teddy.Hi1)
+		w.localGet(vecLocal)
+		w.i32Const(4)
+		w.simdOp(simdI8x16ShrU)
+		w.simdOp(simdI8x16Swizzle)
+		w.simdOp(simdV128And)
+
+		// A lane is a candidate iff byte 0 and byte 1 share at least one bucket bit.
+		w.simdOp(simdV128And)
+		w.v128ConstByte(0)
+		w.simdOp(simdI8x16Ne)
 		w.simdOp(simdI8x16Bitmask)
 	}
 
+	scanEnd := w.block(blockVoid)
+	emitSIMDChunkedLoop(
+		w, ptrLocal, vecEndLocal, chunkEndLocal, maskLocal, false, scanEnd, pollChunk, emitTeddyMask,
+		func() { w.br(simdDone) },
+	)
+	w.end() // scanEnd
+
+	// Final overlapping 16-byte vector at vecEnd = limit - 15 covers any
+	// remaining 1..15 start positions with full 2-byte Teddy precision (every
+	// lane < old ptrLocal was already verified zero by the loop above).
+	w.localGet(ptrLocal)
+	w.localGet(limitLocal)
+	w.op(wI32LeU)
+	w.ifStart(blockVoid)
+	w.localGet(vecEndLocal)
+	w.localSet(ptrLocal)
+
+	emitTeddyMask()
 	w.localTee(maskLocal)
 	w.ifStart(blockVoid)
 	w.localGet(ptrLocal)
 	w.localGet(maskLocal)
 	w.op(wI32Ctz)
-
-	if isWide {
-		w.i32Const(1)
-		w.op(wI32Shl)
-	}
-
 	w.op(wI32Add)
 	w.localSet(ptrLocal)
 	w.br(simdDone)
 	w.end()
 
-	w.localGet(ptrLocal)
-	w.i32Const(16)
+	w.localGet(limitLocal)
+	w.i32Const(1)
 	w.op(wI32Add)
 	w.localSet(ptrLocal)
-	pollTimeout()
-	w.br(simdLoop)
+	w.end()
 
-	w.end() // simdLoop
 	w.end() // simdDone
 }
 
@@ -272,17 +449,18 @@ func pickLiteralPair(chars []LiteralChar) (int, int) {
 // Returns true if vecLocal was referenced.
 func emitSIMDAdvanceToFilter(
 	w *wasmBuf,
-	ptrLocal, cbufEndLocal, maskLocal, vecLocal uint32,
+	ptrLocal, cbufEndLocal, maskLocal, vecEndLocal, chunkEndLocal, vecLocal uint32,
 	f *CharFilter,
 	isWide bool,
-	pollTimeout func(),
+	pollChunk func(),
 ) bool {
 	if isWide {
-		return emitSIMDAdvanceToFilter16(w, ptrLocal, cbufEndLocal, maskLocal, vecLocal, f, pollTimeout)
+		return emitSIMDAdvanceToFilter16(
+			w, ptrLocal, cbufEndLocal, maskLocal, vecEndLocal, chunkEndLocal, vecLocal, f, pollChunk,
+		)
 	}
 
 	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
 
 	w.localGet(ptrLocal)
 	w.localGet(cbufEndLocal)
@@ -296,30 +474,20 @@ func emitSIMDAdvanceToFilter(
 	w.op(wI32LtU)
 	w.brIf(simdDone)
 
-	w.localGet(ptrLocal)
-	w.v128Load(0)
-	w.localSet(vecLocal)
-
-	emitSIMDByteSetMask8(w, vecLocal, f.ASCIILo, f.ASCIIHi, f.Latin1Lo, f.Latin1Hi)
-	w.simdOp(simdI8x16Bitmask)
-	w.localTee(maskLocal)
-	w.ifStart(blockVoid)
-	w.localGet(ptrLocal)
-	w.localGet(maskLocal)
-	w.op(wI32Ctz)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	w.br(simdDone)
-	w.end()
-
-	w.localGet(ptrLocal)
+	w.localGet(cbufEndLocal)
 	w.i32Const(16)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	pollTimeout()
-	w.br(simdLoop)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
 
-	w.end() // simdLoop
+	emitSIMDChunkedLoop(w, ptrLocal, vecEndLocal, chunkEndLocal, maskLocal, false, simdDone, pollChunk, func() {
+		w.localGet(ptrLocal)
+		w.v128Load(0)
+		w.localSet(vecLocal)
+
+		emitSIMDByteSetMask8(w, vecLocal, f.ASCIILo, f.ASCIIHi, f.Latin1Lo, f.Latin1Hi)
+		w.simdOp(simdI8x16Bitmask)
+	}, nil)
+
 	w.end() // simdDone
 
 	return true
@@ -327,9 +495,9 @@ func emitSIMDAdvanceToFilter(
 
 func emitSIMDAdvanceToFilter16(
 	w *wasmBuf,
-	ptrLocal, cbufEndLocal, maskLocal, vecLocal uint32,
+	ptrLocal, cbufEndLocal, maskLocal, vecEndLocal, chunkEndLocal, vecLocal uint32,
 	f *CharFilter,
-	pollTimeout func(),
+	pollChunk func(),
 ) bool {
 	if f.MatchNonLatin1 {
 		return false
@@ -347,7 +515,6 @@ func emitSIMDAdvanceToFilter16(
 	usedVec := false
 
 	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
 
 	w.localGet(ptrLocal)
 	w.localGet(cbufEndLocal)
@@ -361,50 +528,38 @@ func emitSIMDAdvanceToFilter16(
 	w.op(wI32LtU)
 	w.brIf(simdDone)
 
-	switch {
-	case f.SingleByte >= 0:
-		emitSIMDLoadMatchChar(w, ptrLocal, 0, uint32(f.SingleByte), false, true)
-	case f.CaseFoldASCII >= 0:
-		emitSIMDLoadMatchChar(w, ptrLocal, 0, uint32(f.CaseFoldASCII), true, true)
-	default:
-		usedVec = true
+	w.localGet(cbufEndLocal)
+	w.i32Const(16)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
 
-		w.localGet(ptrLocal)
-		w.v128Load(0)
-		w.localSet(vecLocal)
+	emitSIMDChunkedLoop(w, ptrLocal, vecEndLocal, chunkEndLocal, maskLocal, true, simdDone, pollChunk, func() {
+		switch {
+		case f.SingleByte >= 0:
+			emitSIMDLoadMatchChar(w, ptrLocal, 0, uint32(f.SingleByte), false, true)
+		case f.CaseFoldASCII >= 0:
+			emitSIMDLoadMatchChar(w, ptrLocal, 0, uint32(f.CaseFoldASCII), true, true)
+		default:
+			usedVec = true
 
-		for i, b := range small {
-			w.localGet(vecLocal)
-			w.v128ConstU16(uint16(b))
-			w.simdOp(simdI16x8Eq)
+			w.localGet(ptrLocal)
+			w.v128Load(0)
+			w.localSet(vecLocal)
 
-			if i > 0 {
-				w.simdOp(simdV128Or)
+			for i, b := range small {
+				w.localGet(vecLocal)
+				w.v128ConstU16(uint16(b))
+				w.simdOp(simdI16x8Eq)
+
+				if i > 0 {
+					w.simdOp(simdV128Or)
+				}
 			}
 		}
-	}
 
-	w.simdOp(simdI16x8Bitmask)
-	w.localTee(maskLocal)
-	w.ifStart(blockVoid)
-	w.localGet(ptrLocal)
-	w.localGet(maskLocal)
-	w.op(wI32Ctz)
-	w.i32Const(1)
-	w.op(wI32Shl)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	w.br(simdDone)
-	w.end()
+		w.simdOp(simdI16x8Bitmask)
+	}, nil)
 
-	w.localGet(ptrLocal)
-	w.i32Const(16)
-	w.op(wI32Add)
-	w.localSet(ptrLocal)
-	pollTimeout()
-	w.br(simdLoop)
-
-	w.end() // simdLoop
 	w.end() // simdDone
 
 	return usedVec
@@ -418,9 +573,10 @@ func emitSIMDAdvanceToFilter16(
 // Returns true if vecLocal was referenced.
 func emitSIMDFusedQuant8(
 	w *wasmBuf,
-	cptrLocal, cbufEndLocal, maskLocal, vecLocal uint32,
+	cptrLocal, cbufEndLocal, maskLocal, vecEndLocal, chunkEndLocal, vecLocal uint32,
 	stopB0, stopB1, stopB2, stopB3 uint64,
 	qDoneBlk int,
+	pollChunk func(),
 ) bool {
 	// If stop set is empty (e.g. OpAny in 8-bit), jump straight to cbufEnd.
 	if stopB0|stopB1|stopB2|stopB3 == 0 {
@@ -432,7 +588,6 @@ func emitSIMDFusedQuant8(
 	}
 
 	simdDone := w.block(blockVoid)
-	simdLoop := w.loop(blockVoid)
 
 	w.localGet(cptrLocal)
 	w.localGet(cbufEndLocal)
@@ -446,29 +601,22 @@ func emitSIMDFusedQuant8(
 	w.op(wI32LtU)
 	w.brIf(simdDone)
 
-	w.localGet(cptrLocal)
-	w.v128Load(0)
-	w.localSet(vecLocal)
-
-	emitSIMDByteSetMask8(w, vecLocal, stopB0, stopB1, stopB2, stopB3)
-	w.simdOp(simdI8x16Bitmask)
-	w.localTee(maskLocal)
-	w.ifStart(blockVoid)
-	w.localGet(cptrLocal)
-	w.localGet(maskLocal)
-	w.op(wI32Ctz)
-	w.op(wI32Add)
-	w.localSet(cptrLocal)
-	w.br(qDoneBlk)
-	w.end()
-
-	w.localGet(cptrLocal)
+	w.localGet(cbufEndLocal)
 	w.i32Const(16)
-	w.op(wI32Add)
-	w.localSet(cptrLocal)
-	w.br(simdLoop)
+	w.op(wI32Sub)
+	w.localSet(vecEndLocal)
 
-	w.end() // simdLoop
+	emitSIMDChunkedLoop(w, cptrLocal, vecEndLocal, chunkEndLocal, maskLocal, false, simdDone, pollChunk, func() {
+		w.localGet(cptrLocal)
+		w.v128Load(0)
+		w.localSet(vecLocal)
+
+		emitSIMDByteSetMask8(w, vecLocal, stopB0, stopB1, stopB2, stopB3)
+		w.simdOp(simdI8x16Bitmask)
+	}, func() {
+		w.br(qDoneBlk)
+	})
+
 	w.end() // simdDone
 
 	return true

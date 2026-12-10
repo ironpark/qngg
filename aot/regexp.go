@@ -135,15 +135,16 @@ type regexpEntry struct {
 }
 
 type regexpManager struct {
-	host       aotbridge.Host
-	gen        uint64
-	threshold  uint16
-	maxSlots   int
-	byBytecode map[string]*regexpEntry
-	lru        *list.List
-	declined   map[string]bool
-	owners     map[any]bool
-	stats      RegExpStats
+	host                   aotbridge.Host
+	gen                    uint64
+	threshold              uint16
+	maxSlots               int
+	offCtxInterruptCounter uint32
+	byBytecode             map[string]*regexpEntry
+	lru                    *list.List
+	declined               map[string]bool
+	owners                 map[any]bool
+	stats                  RegExpStats
 }
 
 var (
@@ -184,15 +185,21 @@ func getOrCreateRegExpManager(
 	}
 
 	if mgr == nil {
+		var offCtxInt uint32
+		if abiOffsets, err := host.ABIOffsets(); err == nil {
+			offCtxInt = abiOffsets.CtxInterruptCounter
+		}
+
 		mgr = &regexpManager{
-			host:       host,
-			gen:        gen,
-			threshold:  threshold,
-			maxSlots:   maxSlots,
-			byBytecode: make(map[string]*regexpEntry),
-			lru:        list.New(),
-			declined:   make(map[string]bool),
-			owners:     make(map[any]bool),
+			host:                   host,
+			gen:                    gen,
+			threshold:              threshold,
+			maxSlots:               maxSlots,
+			offCtxInterruptCounter: offCtxInt,
+			byBytecode:             make(map[string]*regexpEntry),
+			lru:                    list.New(),
+			declined:               make(map[string]bool),
+			owners:                 make(map[any]bool),
 		}
 		regexpManagers[tbl] = mgr
 		created = true
@@ -312,7 +319,9 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 		return 0, 0
 	}
 
-	wasmBytes, err := regexpjit.Compile(bc)
+	wasmBytes, err := regexpjit.CompileWithOptions(bc, regexpjit.CompileOptions{
+		OffCtxInterruptCounter: m.offCtxInterruptCounter,
+	})
 	if err != nil {
 		if len(m.declined) < maxDeclinedRegExps {
 			m.declined[key] = true

@@ -2,7 +2,7 @@ package regexpjit
 
 // compilePureLiteral emits a dedicated zero-backtrack Wasm module for ASCII
 // literal patterns (optionally anchored with ^, $, or \b).
-func compilePureLiteral(prog *Program, a *Analysis) []byte {
+func compilePureLiteral(prog *Program, a *Analysis, opts CompileOptions) []byte {
 	plan := a.PureLiteral
 	unanchored := a.Unanchored && !plan.LeadLineStart
 	needsTimeout := unanchored && !plan.TrailLineEnd
@@ -25,8 +25,8 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 	subParams := []byte{valI32, valI32, valI32, valI32, valI32}
 	subType := mod.addType(subParams, []byte{valI32})
 
-	fn16 := mod.addFunc(subType, []localDecl{{count: 6, typ: valI32}},
-		emitPureLiteralBody(plan, unanchored, true, prog.Flags.IsUnicode(), fnTimeout, 5))
+	fn16 := mod.addFunc(subType, []localDecl{{count: 8, typ: valI32}},
+		emitPureLiteralBody(plan, unanchored, true, prog.Flags.IsUnicode(), fnTimeout, opts.OffCtxInterruptCounter, 5))
 
 	// Inline the 8-bit fast path directly in exec to avoid a sub-call on the
 	// dominant Latin-1/ASCII case; dispatch cbuf_type != 0 to fn16.
@@ -42,9 +42,12 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 	w.op(wReturn)
 	w.end()
 
-	w.b = append(w.b, emitPureLiteralBody(plan, unanchored, false, prog.Flags.IsUnicode(), fnTimeout, 8)...)
+	body8 := emitPureLiteralBody(
+		plan, unanchored, false, prog.Flags.IsUnicode(), fnTimeout, opts.OffCtxInterruptCounter, 8,
+	)
+	w.b = append(w.b, body8...)
 
-	fnExec := mod.addFunc(execType, []localDecl{{count: 6, typ: valI32}}, w.b)
+	fnExec := mod.addFunc(execType, []localDecl{{count: 8, typ: valI32}}, w.b)
 	mod.addExport("exec", fnExec)
 
 	return mod.encode()
@@ -52,11 +55,12 @@ func compilePureLiteral(prog *Program, a *Analysis) []byte {
 
 // Local layout for emitPureLiteralBody:
 // Params: 0=ctx, 1=capture, 2=cbuf, 3=cindex, 4=clen
-// Locals starting at localBase: +0=pos, +1=limit, +2=cbufEnd, +3=ch, +4=tmp, +5=intCounter.
+// Locals starting at localBase:
+// +0=pos, +1=limit, +2=cbufEnd, +3=ch, +4=tmp, +5=intCounter, +6=vecEnd, +7=chunkEnd.
 func emitPureLiteralBody(
 	plan *PureLiteralPlan,
 	unanchored, isWide, isUnicode bool,
-	fnTimeout, localBase uint32,
+	fnTimeout, offCtxIntCounter, localBase uint32,
 ) []byte {
 	const (
 		lCtx     = 0
@@ -72,6 +76,8 @@ func emitPureLiteralBody(
 	lChar := localBase + 3
 	lTmp := localBase + 4
 	lIntCount := localBase + 5
+	lVecEnd := localBase + 6
+	lChunkEnd := localBase + 7
 
 	step := int32(1)
 	shift := int32(0)
@@ -130,8 +136,8 @@ func emitPureLiteralBody(
 	}
 
 	emitPureLiteralScanLoop(
-		&w, plan, lCtx, lCapture, lCBuf, lCBufEnd, lPos, lLimit, lChar, lTmp, lIntCount,
-		isWide, isUnicode, step, litBytes, fnTimeout,
+		&w, plan, lCtx, lCapture, lCBuf, lCBufEnd, lPos, lLimit, lChar, lTmp, lIntCount, lVecEnd, lChunkEnd,
+		isWide, isUnicode, step, litBytes, fnTimeout, offCtxIntCounter,
 	)
 	w.i32Const(0)
 
@@ -184,10 +190,10 @@ func emitPureLiteralPrologue(
 func emitPureLiteralScanLoop(
 	w *wasmBuf,
 	plan *PureLiteralPlan,
-	lCtx, lCapture, lCBuf, lCBufEnd, lPos, lLimit, lChar, lTmp, lIntCount uint32,
+	lCtx, lCapture, lCBuf, lCBufEnd, lPos, lLimit, lChar, lTmp, lIntCount, lVecEnd, lChunkEnd uint32,
 	isWide, isUnicode bool,
 	step, litBytes int32,
-	fnTimeout uint32,
+	fnTimeout, offCtxIntCounter uint32,
 ) {
 	w.localGet(lCBufEnd)
 	w.i32Const(litBytes)
@@ -196,6 +202,10 @@ func emitPureLiteralScanLoop(
 
 	w.i32Const(interruptCounterInit)
 	w.localSet(lIntCount)
+
+	pollChunk := func() {
+		emitTimeoutCheckSlow(w, lCtx, lTmp, fnTimeout, offCtxIntCounter)
+	}
 
 	pollTimeout := func() {
 		w.localGet(lIntCount)
@@ -206,13 +216,27 @@ func emitPureLiteralScanLoop(
 		w.ifStart(blockVoid)
 		w.i32Const(interruptCounterInit)
 		w.localSet(lIntCount)
-		w.localGet(lCtx)
-		w.call(fnTimeout)
-		w.ifStart(blockVoid)
-		w.i32Const(retTimeout)
-		w.op(wReturn)
+		emitTimeoutCheckSlow(w, lCtx, lTmp, fnTimeout, offCtxIntCounter)
 		w.end()
-		w.end()
+	}
+
+	// For 1-char or 2-char pure literals without word boundaries, a SIMD hit
+	// already verified every character in the pattern — write captures and
+	// return 1 immediately without reloading from memory.
+	var onSIMDHit func()
+	if len(plan.Chars) <= 2 && !plan.LeadWordBoundary && !plan.TrailWordBoundary {
+		onSIMDHit = func() {
+			w.localGet(lCapture)
+			w.localGet(lPos)
+			w.store32(0)
+			w.localGet(lCapture)
+			w.localGet(lPos)
+			w.i32Const(litBytes)
+			w.op(wI32Add)
+			w.store32(4)
+			w.i32Const(1)
+			w.op(wReturn)
+		}
 	}
 
 	first := plan.Chars[0]
@@ -221,7 +245,7 @@ func emitPureLiteralScanLoop(
 	scanLoop := w.loop(blockVoid)
 
 	// SIMD128 16-byte / 8-code-unit dual-offset fast skip straight to next candidate.
-	emitSIMDAdvanceToLiteral(w, lPos, lLimit, lTmp, plan.Chars, isWide, pollTimeout)
+	emitSIMDAdvanceToLiteral(w, lPos, lLimit, lTmp, lVecEnd, lChunkEnd, plan.Chars, isWide, pollChunk, onSIMDHit)
 
 	w.localGet(lPos)
 	w.localGet(lLimit)

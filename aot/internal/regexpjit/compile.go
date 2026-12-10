@@ -9,8 +9,25 @@ const (
 	retTimeout  = -2
 	retFallback = -100
 
-	interruptCounterInit = 10000
+	// interruptCounterInit is the coarsened per-call Wasm local countdown
+	// between inline ctx->interrupt_counter checks on scalar loops and
+	// backtracking steps.
+	interruptCounterInit = 4096
+
+	// simdChunkBytes is the number of bytes scanned in a tight inner SIMD loop
+	// before performing one coarsened interrupt check (16 KB = 1024 vectors).
+	simdChunkBytes = 16384
 )
+
+// CompileOptions configures optional QuickJS runtime ABI metadata used to
+// inline timeout checks during RegExp Wasm execution.
+type CompileOptions struct {
+	// OffCtxInterruptCounter is the byte offset of JSContext.interrupt_counter
+	// from exec parameter 0 (JSContext*). When non-zero, coarsened timeout
+	// checks decrement and test ctx->interrupt_counter inline and only call
+	// qjs_rt_lre_check_timeout when the counter reaches <= 0.
+	OffCtxInterruptCounter uint32
+}
 
 // Compile decodes QuickJS-NG libregexp bytecode and compiles it into a Core
 // WebAssembly binary exporting "exec" with signature:
@@ -20,23 +37,72 @@ const (
 // Unsupported or oversized patterns return a *DeclinedError so the runtime
 // leaves them on QuickJS's lre_exec interpreter with 100% parity.
 func Compile(bc []byte) ([]byte, error) {
+	return CompileWithOptions(bc, CompileOptions{})
+}
+
+// CompileWithOptions decodes QuickJS-NG libregexp bytecode and compiles it with
+// the supplied ABI options.
+func CompileWithOptions(bc []byte, opts CompileOptions) ([]byte, error) {
 	prog, err := Decode(bc)
 	if err != nil {
 		return nil, err
 	}
 
-	return CompileProgram(prog)
+	return CompileProgramWithOptions(prog, opts)
 }
 
 // CompileProgram compiles an already-decoded Program into a Core Wasm binary.
 func CompileProgram(prog *Program) ([]byte, error) {
+	return CompileProgramWithOptions(prog, CompileOptions{})
+}
+
+// CompileProgramWithOptions compiles an already-decoded Program with the
+// supplied ABI options.
+func CompileProgramWithOptions(prog *Program, opts CompileOptions) ([]byte, error) {
 	a := Analyze(prog)
 
 	if a.PureLiteral != nil {
-		return compilePureLiteral(prog, a), nil
+		return compilePureLiteral(prog, a, opts), nil
 	}
 
-	return compileGeneral(prog, a)
+	return compileGeneral(prog, a, opts)
+}
+
+// emitTimeoutCheckSlow checks whether execution should be interrupted. When
+// offCtxIntCounter != 0, it decrements JSContext.interrupt_counter inline and
+// only invokes qjs_rt_lre_check_timeout when the counter reaches <= 0 (either
+// naturally or because the host stored 0 on context cancellation).
+func emitTimeoutCheckSlow(w *wasmBuf, ctxLocal, tmpLocal, fnTimeout, offCtxIntCounter uint32) {
+	if offCtxIntCounter != 0 {
+		w.localGet(ctxLocal)
+		w.localGet(ctxLocal)
+		w.load32(offCtxIntCounter)
+		w.i32Const(1)
+		w.op(wI32Sub)
+		w.localTee(tmpLocal)
+		w.store32(offCtxIntCounter)
+
+		w.localGet(tmpLocal)
+		w.i32Const(0)
+		w.op(wI32LeS)
+		w.ifStart(blockVoid)
+		w.localGet(ctxLocal)
+		w.call(fnTimeout)
+		w.ifStart(blockVoid)
+		w.i32Const(retTimeout)
+		w.op(wReturn)
+		w.end()
+		w.end()
+
+		return
+	}
+
+	w.localGet(ctxLocal)
+	w.call(fnTimeout)
+	w.ifStart(blockVoid)
+	w.i32Const(retTimeout)
+	w.op(wReturn)
+	w.end()
 }
 
 type vmImports struct {
@@ -102,7 +168,7 @@ func buildStatePlan(prog *Program, a *Analysis) (*statePlan, error) {
 	return &statePlan{stateInsts: stateInsts, instState: instState}, nil
 }
 
-func compileGeneral(prog *Program, a *Analysis) ([]byte, error) {
+func compileGeneral(prog *Program, a *Analysis, opts CompileOptions) ([]byte, error) {
 	plan, err := buildStatePlan(prog, a)
 	if err != nil {
 		return nil, err
@@ -134,11 +200,11 @@ func compileGeneral(prog *Program, a *Analysis) ([]byte, error) {
 	}
 
 	g16 := &vmGen{
-		prog: prog, a: a, plan: plan, imps: imps,
+		prog: prog, a: a, plan: plan, imps: imps, opts: opts,
 		isWide: true, isUnicode: prog.Flags.IsUnicode(),
 	}
 	body16 := g16.emitFunc()
-	locals16 := []localDecl{{count: 13, typ: valI32}}
+	locals16 := []localDecl{{count: 15, typ: valI32}}
 
 	if g16.usedVec0 {
 		locals16 = append(locals16, localDecl{count: 1, typ: valV128})
@@ -163,12 +229,12 @@ func compileGeneral(prog *Program, a *Analysis) ([]byte, error) {
 	w.end()
 
 	g8 := &vmGen{
-		prog: prog, a: a, plan: plan, imps: imps,
+		prog: prog, a: a, plan: plan, imps: imps, opts: opts,
 		isWide: false, isUnicode: prog.Flags.IsUnicode(),
 	}
 	w.b = append(w.b, g8.emitFunc()...)
 
-	locals8 := []localDecl{{count: 13, typ: valI32}}
+	locals8 := []localDecl{{count: 15, typ: valI32}}
 	if g8.usedVec0 {
 		locals8 = append(locals8, localDecl{count: 1, typ: valV128})
 	}

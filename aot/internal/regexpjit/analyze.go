@@ -43,8 +43,9 @@ const (
 
 // SplitGuard describes a speculative guard checked before pushing a split frame.
 type SplitGuard struct {
-	Kind    SplitGuardKind
-	Matcher Inst
+	Kind        SplitGuardKind
+	Matcher     Inst
+	NoBacktrack bool // true if branch 1 is guaranteed to match once the guard succeeds
 }
 
 // CharFilter records the set of first characters that can start a match when
@@ -70,18 +71,53 @@ type ReqLiteral struct {
 	Chars  []LiteralChar
 }
 
+// TeddyPlan describes a 2-byte, 2-nibble SIMD128 (i8x16.swizzle) multi-literal
+// prefix prefilter for finite alternation patterns where every branch (for
+// cptr > cbuf) starts with at least two safe ASCII literal bytes.
+type TeddyPlan struct {
+	ValidAtStart bool // true if no leading ^ branch was pruned
+	MinLen       int  // minimum guaranteed ASCII literal prefix length (>= 2)
+	ArmCount     int  // number of distinct 2-byte prefix pairs (2..maxTeddyPrefixes)
+	FirstByte    CharFilter
+	Lo0          [16]byte
+	Hi0          [16]byte
+	Lo1          [16]byte
+	Hi1          [16]byte
+}
+
+// ReqTeddy describes a required multi-literal alternation that must occur at
+// character offset >= MinOff from any match start (e.g.
+// `/\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=/i` or `/.+(?:ei|vg|en|vr)/`).
+type ReqTeddy struct {
+	MinOff int
+	Plan   *TeddyPlan
+}
+
+// EndQuantPlan describes an unanchored pattern whose only matches after cbuf
+// (or after a start-anchored prefix arm fails) are a greedy single-char
+// quantifier anchored to the end of input: `<atomic>*$` or `<atomic>+$`.
+type EndQuantPlan struct {
+	HasLeadArm bool // true for `^...|<atomic>[*+]$`, false for `<atomic>[*+]$`
+	Matcher    Inst // atomic char matcher of trailing `<atomic>[*+]$`
+	MinOne     bool // true for `+`, false for `*`
+}
+
 // Analysis holds static optimization metadata derived from a decoded Program.
 type Analysis struct {
 	Unanchored         bool
 	BodyStart          int
 	StartAnchored      bool
+	StartOnly          bool // unanchored pattern guaranteed to match at the initial position
 	PureLiteral        *PureLiteralPlan
+	EndQuant           *EndQuantPlan
 	FusedQuants        map[int]FusedQuant
 	SplitGuards        map[int]SplitGuard
 	GuaranteedMatch    []bool // GuaranteedMatch[i] is true if reaching i always reaches OpMatch
 	FirstAtStart       CharFilter
 	FirstAfterStart    CharFilter
 	RequiredLiteral    *ReqLiteral
+	Teddy              *TeddyPlan
+	RequiredTeddy      *ReqTeddy
 	NeedsTimeout       bool
 	NeedsCanonicalize  bool
 	NeedsSpaceNonASCII bool
@@ -102,6 +138,9 @@ func Analyze(prog *Program) *Analysis {
 
 	if a.Unanchored {
 		a.StartAnchored = isStartAnchored(prog, a.BodyStart)
+		if !a.StartAnchored {
+			a.StartOnly = isGuaranteedToMatch(prog.Insts, a.BodyStart)
+		}
 	}
 
 	a.PureLiteral = detectPureLiteral(prog, a)
@@ -110,6 +149,7 @@ func Analyze(prog *Program) *Analysis {
 	}
 
 	detectFusedQuants(prog, a)
+	a.EndQuant = detectEndQuant(prog, a)
 	detectImports(prog, a)
 	detectSplitGuards(prog, a)
 	detectBacktrack(prog, a)
@@ -118,12 +158,20 @@ func Analyze(prog *Program) *Analysis {
 		a.GuaranteedMatch = computeGuaranteedMatch(prog.Insts)
 	}
 
-	if a.Unanchored && !a.StartAnchored {
+	if a.Unanchored && !a.StartAnchored && !a.StartOnly && a.EndQuant == nil {
 		a.FirstAfterStart = computeFirstFilter(prog, a.BodyStart, false)
-		if !a.FirstAfterStart.Usable && !a.FirstAfterStart.CanMatchEmptyMid {
-			a.RequiredLiteral = findRequiredLiteral(prog, a.BodyStart)
+		if !a.FirstAfterStart.CanMatchEmptyMid {
+			a.Teddy = findLeadingTeddy(prog, a.BodyStart)
+			if a.Teddy == nil {
+				rl := findRequiredLiteral(prog, a.BodyStart)
+				if shouldUseRequiredLiteral(rl, &a.FirstAfterStart) {
+					a.RequiredLiteral = rl
+				} else {
+					a.RequiredTeddy = findRequiredTeddy(prog, a)
+				}
+			}
 		}
-	} else {
+	} else if !a.Unanchored || a.StartAnchored || a.StartOnly {
 		a.FirstAtStart = computeFirstFilter(prog, a.BodyStart, true)
 	}
 
@@ -152,7 +200,7 @@ func detectUnanchored(prog *Program, a *Analysis) {
 }
 
 func detectImports(prog *Program, a *Analysis) {
-	if a.Unanchored && !a.StartAnchored {
+	if a.Unanchored && !a.StartAnchored && !a.StartOnly {
 		a.NeedsTimeout = true
 	}
 
@@ -353,8 +401,6 @@ func detectFusedQuants(prog *Program, a *Analysis) {
 		}
 	}
 
-	isUnicode := prog.Flags.IsUnicode()
-
 	for i := a.BodyStart; i < len(insts); i++ {
 		// Greedy `*`: split_next_first exit; <atomic>; goto loop
 		if i+2 < len(insts) &&
@@ -368,7 +414,7 @@ func detectFusedQuants(prog *Program, a *Analysis) {
 				Span:    3,
 				MinOne:  false,
 			}
-			fq.NoBacktrack = isGuaranteedNoBacktrack(insts, fq, isUnicode)
+			fq.NoBacktrack = isGuaranteedNoBacktrack(prog, fq)
 			a.FusedQuants[i] = fq
 			i += 2
 
@@ -386,14 +432,17 @@ func detectFusedQuants(prog *Program, a *Analysis) {
 				Span:    2,
 				MinOne:  true,
 			}
-			fq.NoBacktrack = isGuaranteedNoBacktrack(insts, fq, isUnicode)
+			fq.NoBacktrack = isGuaranteedNoBacktrack(prog, fq)
 			a.FusedQuants[i] = fq
 			i++
 		}
 	}
 }
 
-func isGuaranteedNoBacktrack(insts []Inst, fq FusedQuant, isUnicode bool) bool {
+func isGuaranteedNoBacktrack(prog *Program, fq FusedQuant) bool {
+	insts := prog.Insts
+	isUnicode := prog.Flags.IsUnicode()
+
 	if isGuaranteedToMatch(insts, fq.ExitIdx) {
 		return true
 	}
@@ -429,11 +478,79 @@ func isGuaranteedNoBacktrack(insts []Inst, fq FusedQuant, isUnicode bool) bool {
 				return true
 			}
 
+			// General disjoint-first-set proof across branches (e.g. `\S*` before `(\s+\S+)*\s*$`).
+			if !seenLineEnd {
+				return isExitFirstDisjoint(prog, fq.Matcher, fq.ExitIdx)
+			}
+
 			return false
 		}
 	}
 
 	return false
+}
+
+func isExitFirstDisjoint(prog *Program, matcher Inst, exitIdx int) bool {
+	isUnicode := prog.Flags.IsUnicode()
+
+	if matcher.Op == OpNotSpace && allFirstOpsMatchKind(prog, exitIdx, OpSpace) {
+		return true
+	}
+
+	if matcher.Op == OpSpace && allFirstOpsMatchKind(prog, exitIdx, OpNotSpace) {
+		return true
+	}
+
+	ef := computeFirstFilter(prog, exitIdx, true)
+	if ef.CanMatchEmptyMid {
+		return false
+	}
+
+	fa := atomicCharFilter(matcher, isUnicode)
+	if fa.MatchNonLatin1 && ef.MatchNonLatin1 {
+		return false
+	}
+
+	return (fa.ASCIILo&ef.ASCIILo) == 0 &&
+		(fa.ASCIIHi&ef.ASCIIHi) == 0 &&
+		(fa.Latin1Lo&ef.Latin1Lo) == 0 &&
+		(fa.Latin1Hi&ef.Latin1Hi) == 0
+}
+
+// allFirstOpsMatchKind returns true if every reachable execution path from
+// start either hits OpLineEnd or first consumes an instruction with op == wantOp.
+func allFirstOpsMatchKind(prog *Program, start int, wantOp Opcode) bool {
+	visited := make([]bool, len(prog.Insts))
+
+	var walk func(idx int) bool
+
+	walk = func(idx int) bool {
+		for idx >= 0 && idx < len(prog.Insts) {
+			if visited[idx] {
+				return true
+			}
+
+			visited[idx] = true
+			inst := prog.Insts[idx]
+
+			switch inst.Op {
+			case wantOp, OpLineEnd:
+				return true
+			case OpSaveStart, OpSaveEnd, OpSaveReset, OpSetI32, OpSetCharPos, OpCheckAdvance:
+				idx++
+			case OpGoto, OpLookahead, OpNegativeLookahead:
+				idx = inst.TargetIdx
+			case OpSplitNextFirst, OpSplitGotoFirst:
+				return walk(idx+1) && walk(inst.TargetIdx)
+			default:
+				return false
+			}
+		}
+
+		return false
+	}
+
+	return walk(start)
 }
 
 func isGuaranteedToMatch(insts []Inst, start int) bool {
@@ -572,11 +689,15 @@ func findLeadingGuard(insts []Inst, start int) SplitGuard {
 		case OpSaveStart, OpSaveEnd, OpSaveReset:
 			idx++
 		case OpLineStart:
-			return SplitGuard{Kind: GuardLineStart}
+			return SplitGuard{Kind: GuardLineStart, NoBacktrack: isGuaranteedToMatch(insts, idx+1)}
 		case OpLineEnd:
-			return SplitGuard{Kind: GuardLineEnd}
-		case OpChar, OpChar32, OpSpace, OpNotSpace, OpDot, OpAny:
-			return SplitGuard{Kind: GuardAtomicChar, Matcher: inst}
+			return SplitGuard{Kind: GuardLineEnd, NoBacktrack: isGuaranteedToMatch(insts, idx+1)}
+		case OpChar, OpChar32, OpSpace, OpNotSpace, OpDot, OpAny, OpRange, OpRange32:
+			return SplitGuard{
+				Kind:        GuardAtomicChar,
+				Matcher:     inst,
+				NoBacktrack: isGuaranteedToMatch(insts, idx+1),
+			}
 		default:
 			return SplitGuard{}
 		}
@@ -600,8 +721,13 @@ func detectBacktrack(prog *Program, a *Analysis) {
 		}
 
 		switch insts[i].Op {
-		case OpSplitGotoFirst, OpSplitNextFirst,
-			OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
+		case OpSplitGotoFirst, OpSplitNextFirst:
+			if guard, ok := a.SplitGuards[i]; ok && guard.NoBacktrack {
+				continue
+			}
+
+			a.HasBacktrack = true
+		case OpLoopSplitGotoFirst, OpLoopSplitNextFirst,
 			OpLoopCheckAdvSplitGotoFirst, OpLoopCheckAdvSplitNextFirst,
 			OpLookahead, OpNegativeLookahead:
 			a.HasBacktrack = true
@@ -1017,4 +1143,391 @@ func extractASCIILiteralAt(insts []Inst, idx int, isUnicode bool) []LiteralChar 
 	}
 
 	return chars
+}
+
+func shouldUseRequiredLiteral(rl *ReqLiteral, first *CharFilter) bool {
+	if rl == nil {
+		return false
+	}
+
+	if !first.Usable {
+		return true
+	}
+
+	// Exact-start multi-byte literal (e.g. /Fnsnev\/(\d+\.\d+)/) beats 1-byte
+	// FirstAfterStart because dual-offset SIMD filters on two distinct positions.
+	if len(rl.Chars) >= 2 && rl.MinOff == 0 && rl.MaxOff == 0 {
+		return true
+	}
+
+	// A bounded-offset literal of length >= 3 (e.g. /(^|\s)lhv-h(\s|$)/) beats
+	// a broad multi-byte FirstAfterStart filter such as \s.
+	if len(rl.Chars) >= 3 && rl.MaxOff <= 2 && first.SingleByte < 0 && first.CaseFoldASCII < 0 {
+		return true
+	}
+
+	return false
+}
+
+const (
+	maxTeddyPrefixes = 16
+	maxTeddyVisits   = 128
+)
+
+type teddyPair struct {
+	c0, c1 LiteralChar
+}
+
+type teddyPairKey struct {
+	b0, b1 byte
+	i0, i1 bool
+}
+
+func makeTeddyPairKey(c0, c1 LiteralChar) teddyPairKey {
+	k := teddyPairKey{
+		b0: byte(c0.Char),
+		b1: byte(c1.Char),
+		i0: isASCIIICaseLetter(c0),
+		i1: isASCIIICaseLetter(c1),
+	}
+	if k.i0 {
+		k.b0 |= 0x20
+	}
+
+	if k.i1 {
+		k.b1 |= 0x20
+	}
+
+	return k
+}
+
+type teddyCollector struct {
+	insts        []Inst
+	isUnicode    bool
+	seenPairs    map[teddyPairKey]struct{}
+	pairs        []teddyPair
+	active0      []bool
+	active1      []bool
+	sawLineStart bool
+	minLen       int
+	visits       int
+}
+
+func (tc *teddyCollector) recordPair(c0, c1 LiteralChar, nextIdx int) bool {
+	key := makeTeddyPairKey(c0, c1)
+	if _, exists := tc.seenPairs[key]; !exists {
+		if len(tc.pairs) >= maxTeddyPrefixes {
+			return false
+		}
+
+		tc.seenPairs[key] = struct{}{}
+		tc.pairs = append(tc.pairs, teddyPair{c0: c0, c1: c1})
+	}
+
+	armLen := 2 + countExtraASCIILiterals(tc.insts, nextIdx, tc.isUnicode)
+	if armLen < tc.minLen {
+		tc.minLen = armLen
+	}
+
+	return true
+}
+
+func (tc *teddyCollector) walk(idx int, hasC0 bool, c0 LiteralChar) bool {
+	if idx < 0 || idx >= len(tc.insts) {
+		return false
+	}
+
+	tc.visits++
+	if tc.visits > maxTeddyVisits {
+		return false
+	}
+
+	active := tc.active0
+	if hasC0 {
+		active = tc.active1
+	}
+
+	if active[idx] {
+		return false
+	}
+
+	active[idx] = true
+	defer func() { active[idx] = false }()
+
+	inst := tc.insts[idx]
+	switch inst.Op {
+	case OpLineStart:
+		if !hasC0 {
+			tc.sawLineStart = true
+		}
+
+		return true
+
+	case OpSaveStart, OpSaveEnd, OpSaveReset, OpSetI32, OpSetCharPos,
+		OpCheckAdvance, OpLineStartM,
+		OpWordBoundary, OpWordBoundaryI, OpNotWordBoundary, OpNotWordBoundaryI:
+		return tc.walk(idx+1, hasC0, c0)
+
+	case OpGoto, OpLookahead, OpNegativeLookahead:
+		return tc.walk(inst.TargetIdx, hasC0, c0)
+
+	case OpSplitGotoFirst, OpSplitNextFirst:
+		return tc.walk(idx+1, hasC0, c0) && tc.walk(inst.TargetIdx, hasC0, c0)
+
+	case OpChar, OpChar32, OpCharI, OpChar32I:
+		icase := inst.Op == OpCharI || inst.Op == OpChar32I
+		if !isSafeASCIILiteralChar(inst.Char, icase, tc.isUnicode) {
+			return false
+		}
+
+		lc := LiteralChar{Char: inst.Char, IgnoreCase: icase}
+		if !hasC0 {
+			return tc.walk(idx+1, true, lc)
+		}
+
+		return tc.recordPair(c0, lc, idx+1)
+
+	default:
+		return false
+	}
+}
+
+// findLeadingTeddy extracts a 2-byte Teddy SIMD128 (i8x16.swizzle) prefix
+// prefilter when every non-`^` branch of prog starts with >= 2 safe ASCII
+// literal bytes and there are 2..maxTeddyPrefixes distinct 2-byte prefixes.
+func findLeadingTeddy(prog *Program, start int) *TeddyPlan {
+	tc := teddyCollector{
+		insts:     prog.Insts,
+		isUnicode: prog.Flags.IsUnicode(),
+		seenPairs: make(map[teddyPairKey]struct{}),
+		pairs:     make([]teddyPair, 0, maxTeddyPrefixes),
+		active0:   make([]bool, len(prog.Insts)),
+		active1:   make([]bool, len(prog.Insts)),
+		minLen:    64,
+	}
+
+	if !tc.walk(start, false, LiteralChar{}) || len(tc.pairs) < 2 || tc.minLen < 2 {
+		return nil
+	}
+
+	return buildTeddyPlan(tc.pairs, tc.minLen, !tc.sawLineStart)
+}
+
+func buildTeddyPlan(pairs []teddyPair, minLen int, validAtStart bool) *TeddyPlan {
+	plan := &TeddyPlan{
+		ValidAtStart: validAtStart,
+		MinLen:       minLen,
+		ArmCount:     len(pairs),
+		FirstByte:    CharFilter{SingleByte: -1, CaseFoldASCII: -1},
+	}
+
+	addByte := func(loTbl, hiTbl *[16]byte, lc LiteralChar, bit byte) {
+		if isASCIIICaseLetter(lc) {
+			lo := byte(lc.Char | 0x20)
+			up := byte(lc.Char &^ 0x20)
+			loTbl[lo&0x0f] |= bit
+			hiTbl[lo>>4] |= bit
+			hiTbl[up>>4] |= bit
+
+			return
+		}
+
+		b := byte(lc.Char)
+		loTbl[b&0x0f] |= bit
+		hiTbl[b>>4] |= bit
+	}
+
+	for i, p := range pairs {
+		bit := byte(1 << (uint(i) % 8))
+		addByte(&plan.Lo0, &plan.Hi0, p.c0, bit)
+		addByte(&plan.Lo1, &plan.Hi1, p.c1, bit)
+
+		if isASCIIICaseLetter(p.c0) {
+			plan.FirstByte.addByte(p.c0.Char | 0x20)
+			plan.FirstByte.addByte(p.c0.Char &^ 0x20)
+		} else {
+			plan.FirstByte.addByte(p.c0.Char)
+		}
+	}
+
+	asciiCount := bits.OnesCount64(plan.FirstByte.ASCIILo) + bits.OnesCount64(plan.FirstByte.ASCIIHi)
+	if asciiCount < 96 {
+		plan.FirstByte.Usable = true
+	}
+
+	switch asciiCount {
+	case 1:
+		plan.FirstByte.SingleByte = findOnlyByte(&plan.FirstByte)
+	case 2:
+		plan.FirstByte.CaseFoldASCII = findASCIIFoldPair(&plan.FirstByte)
+	}
+
+	return plan
+}
+
+// findRequiredTeddy searches past straight-line prefixes and fused quantifiers
+// for a required finite multi-literal alternation (e.g.
+// `/\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=/i` or `/.+(?:ei|vg|en|vr)/`).
+func findRequiredTeddy(prog *Program, a *Analysis) *ReqTeddy {
+	insts := prog.Insts
+	idx := a.BodyStart
+	minOff := 0
+
+	for steps := 0; steps < 32 && idx >= 0 && idx < len(insts); steps++ {
+		if fq, ok := a.FusedQuants[idx]; ok {
+			if fq.MinOne {
+				minOff++
+			}
+
+			idx = fq.ExitIdx
+
+			continue
+		}
+
+		inst := insts[idx]
+		switch {
+		case inst.Op == OpSaveStart || inst.Op == OpSaveEnd || inst.Op == OpSaveReset ||
+			inst.Op == OpLineStart || inst.Op == OpLineStartM ||
+			inst.Op == OpWordBoundary || inst.Op == OpWordBoundaryI ||
+			inst.Op == OpNotWordBoundary || inst.Op == OpNotWordBoundaryI ||
+			inst.Op == OpSetI32 || inst.Op == OpSetCharPos || inst.Op == OpCheckAdvance:
+			idx++
+		case inst.Op == OpGoto:
+			idx = inst.TargetIdx
+		case inst.Op.IsAtomicChar():
+			minOff++
+			idx++
+		case inst.Op == OpSplitNextFirst || inst.Op == OpSplitGotoFirst:
+			if teddy := findLeadingTeddy(prog, idx); teddy != nil && teddy.ValidAtStart {
+				return &ReqTeddy{MinOff: minOff, Plan: teddy}
+			}
+
+			joinIdx, bMin, _, ok := measureSimpleSplit(insts, idx)
+			if !ok {
+				return nil
+			}
+
+			minOff += bMin
+			idx = joinIdx
+		default:
+			return nil
+		}
+	}
+
+	return nil
+}
+
+func countExtraASCIILiterals(insts []Inst, idx int, isUnicode bool) int {
+	extra := 0
+
+	for steps := 0; steps < 16 && extra < 14 && idx >= 0 && idx < len(insts); steps++ {
+		inst := insts[idx]
+		switch inst.Op {
+		case OpSaveStart, OpSaveEnd, OpSaveReset:
+			idx++
+		case OpGoto:
+			idx = inst.TargetIdx
+		case OpChar, OpChar32:
+			if !isSafeASCIILiteralChar(inst.Char, false, isUnicode) {
+				return extra
+			}
+
+			extra++
+			idx++
+		case OpCharI, OpChar32I:
+			if !isSafeASCIILiteralChar(inst.Char, true, isUnicode) {
+				return extra
+			}
+
+			extra++
+			idx++
+		default:
+			return extra
+		}
+	}
+
+	return extra
+}
+
+// detectEndQuant recognizes unanchored patterns whose only matches after cbuf
+// (or after a leading `^` arm fails) are a greedy single-char quantifier
+// anchored to `$`: `<atomic>[*+]$` or `^<lead>|<atomic>[*+]$` (e.g.
+// `/^\s*|\s*$/g`, `/^[\s\xa0]+|[\s\xa0]+$/g`, `/^\s+|\s+$/g`).
+func detectEndQuant(prog *Program, a *Analysis) *EndQuantPlan {
+	if !a.Unanchored || a.StartAnchored || a.StartOnly || prog.CaptureCount != 1 || prog.RegCount != 0 {
+		return nil
+	}
+
+	insts := prog.Insts
+	if a.BodyStart+1 >= len(insts) || insts[a.BodyStart].Op != OpSaveStart || insts[a.BodyStart].CapIdx != 0 {
+		return nil
+	}
+
+	followGoto := func(idx int) int {
+		for steps := 0; steps < 8 && idx >= 0 && idx < len(insts) && insts[idx].Op == OpGoto; steps++ {
+			idx = insts[idx].TargetIdx
+		}
+
+		return idx
+	}
+
+	matchTrailingQuant := func(startIdx int) (FusedQuant, bool) {
+		idx := followGoto(startIdx)
+
+		fq, ok := a.FusedQuants[idx]
+		if !ok {
+			return FusedQuant{}, false
+		}
+
+		idx = followGoto(fq.ExitIdx)
+		if idx < 0 || idx >= len(insts) || insts[idx].Op != OpLineEnd {
+			return FusedQuant{}, false
+		}
+
+		idx = followGoto(idx + 1)
+		if idx < 0 || idx >= len(insts) || insts[idx].Op != OpSaveEnd || insts[idx].CapIdx != 0 {
+			return FusedQuant{}, false
+		}
+
+		idx = followGoto(idx + 1)
+		if idx < 0 || idx >= len(insts) || insts[idx].Op != OpMatch {
+			return FusedQuant{}, false
+		}
+
+		return fq, true
+	}
+
+	idx := a.BodyStart + 1
+	if fq, ok := matchTrailingQuant(idx); ok {
+		return &EndQuantPlan{
+			HasLeadArm: false,
+			Matcher:    fq.Matcher,
+			MinOne:     fq.MinOne,
+		}
+	}
+
+	inst := insts[idx]
+	if inst.Op != OpSplitNextFirst && inst.Op != OpSplitGotoFirst {
+		return nil
+	}
+
+	arm1, arm2 := idx+1, inst.TargetIdx
+	if inst.Op == OpSplitGotoFirst {
+		arm1, arm2 = inst.TargetIdx, idx+1
+	}
+
+	if !isStartAnchored(prog, arm1) {
+		return nil
+	}
+
+	fq, ok := matchTrailingQuant(arm2)
+	if !ok {
+		return nil
+	}
+
+	return &EndQuantPlan{
+		HasLeadArm: true,
+		Matcher:    fq.Matcher,
+		MinOne:     fq.MinOne,
+	}
 }
