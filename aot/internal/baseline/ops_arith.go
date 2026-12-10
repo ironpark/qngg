@@ -727,6 +727,21 @@ func (fc *funcCompiler) emitEqCmp(ci *cfgInst) {
 func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	aIdx := ci.depth - 2
 	bIdx := ci.depth - 1
+
+	if _, isNeg, ok := fc.matchTypeofLitCmp(fc.curInstIdx - 2); ok {
+		// OpTypeof at curInstIdx-2 computed `typeof(x) == targetAtom` as
+		// JSFalse/JSTrue in stackSlot[aIdx], and OpPushAtomValue at
+		// curInstIdx-1 was skipped (leaving non-RC JSUndefined in stackSlot[bIdx]).
+		fc.c.localGet(fc.stackSlot[aIdx])
+		fc.c.op(opI32WrapI64)
+
+		if isNeg {
+			fc.c.op(opI32Eqz)
+		}
+
+		return
+	}
+
 	aT, bT := fc.inType(aIdx), fc.inType(bIdx)
 	op := ci.inst.Op
 
@@ -796,7 +811,10 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	fc.pushFrame(ctrlBlock, -1)
 
 	if isEqOp {
-		fc.emitEqObjAndNullishFast(aReg, bReg, borrowA || aT.isNonRC(), borrowB || bT.isNonRC(), op)
+		skipFreeA := borrowA || aT.isNonRC()
+		skipFreeB := borrowB || bT.isNonRC()
+		fc.emitEqObjAndNullishFast(aReg, bReg, skipFreeA, skipFreeB, op)
+		fc.emitEqStringFast(aReg, bReg, skipFreeA, skipFreeB, op)
 	}
 
 	fc.emitUnboxNumberToF64OrSlow(aReg, fc.tmpF0, 0)
@@ -1127,6 +1145,134 @@ func (fc *funcCompiler) emitEqObjAndNullishFast(a, b uint32, skipFreeA, skipFree
 
 	fc.c.localGet(fc.tmpI0)
 	fc.c.br(2) // -> $cmp_done with i32 result
+	fc.c.end()
+}
+
+// emitEqStringFast handles JS_TAG_STRING equality (===, !==, ==, !=) inline
+// inside emitCmpBoolI32's $cmp_slow block (branching to $cmp_done at label 3
+// inside each inner if with the i32 result):
+//   - identical JSString* pointer -> immediate true (=== / ==) or false (!== / !=),
+//   - unequal UTF-16 lengths -> immediate false / true,
+//   - distinct pointers where both are interned JS_ATOM_TYPE_STRING atoms ->
+//     immediate false / true.
+//
+// Ropes, equal-length non-atom strings, and symbol descriptions (atom_type !=
+// JS_ATOM_TYPE_STRING) fall through to C qjs_rt_cmp for full comparison.
+func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool, op qjsbc.Op) {
+	eqRes := int32(0)
+	neqRes := int32(1)
+
+	if op == qjsbc.OpEq || op == qjsbc.OpStrictEq {
+		eqRes = 1
+		neqRes = 0
+	}
+
+	// Both operands are JS_TAG_STRING iff ((tag(a) ^ TagString) | (tag(b) ^ TagString)) == 0.
+	fc.c.localGet(a)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Xor)
+	fc.c.localGet(b)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Xor)
+	fc.c.op(opI32Or)
+	fc.c.op(opI32Eqz)
+	fc.c.ifOpen(tVoid) // inside outer if: label 1 = $cmp_slow, label 2 = $cmp_done
+
+	// Fast path 1: identical JSString* pointer -> always equal.
+	fc.c.localGet(a)
+	fc.c.localGet(b)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid) // inside inner if: label 2 = $cmp_slow, label 3 = $cmp_done
+
+	if !skipFreeA {
+		fc.emitFreeKnownRC(a, 0, false)
+	}
+
+	if !skipFreeB {
+		fc.emitFreeKnownRC(b, 0, false)
+	}
+
+	fc.c.i32Const(eqRes)
+	fc.c.br(3) // -> $cmp_done
+	fc.c.end()
+
+	// Fast path 2: unequal lengths or dual JS_ATOM_TYPE_STRING atoms -> unequal.
+	if fc.abi.StrLenMask != 0 {
+		fc.mod.needMemory = true
+		fc.c.localGet(a)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffStrLen)
+
+		if fc.abi.StrLenShift != 0 {
+			fc.c.i32Const(int32(fc.abi.StrLenShift))
+			fc.c.op(opI32ShrU)
+		}
+
+		if fc.abi.StrLenMask != 0xffffffff {
+			fc.c.i32Const(int32(fc.abi.StrLenMask))
+			fc.c.op(opI32And)
+		}
+
+		fc.c.localGet(b)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpI1)
+		fc.c.mem(opI32Load, 2, fc.abi.OffStrLen)
+
+		if fc.abi.StrLenShift != 0 {
+			fc.c.i32Const(int32(fc.abi.StrLenShift))
+			fc.c.op(opI32ShrU)
+		}
+
+		if fc.abi.StrLenMask != 0xffffffff {
+			fc.c.i32Const(int32(fc.abi.StrLenMask))
+			fc.c.op(opI32And)
+		}
+
+		fc.c.op(opI32Ne)
+
+		if fc.abi.MaskStrAtomType != 0 {
+			fc.c.localGet(fc.tmpPtr)
+			fc.c.mem(opI32Load8U, 0, fc.abi.OffStrAtomTypeByte)
+			fc.c.i32Const(int32(fc.abi.MaskStrAtomType))
+			fc.c.op(opI32And)
+			fc.c.i32Const(int32(fc.abi.ValStrAtomTypeString))
+			fc.c.op(opI32Eq)
+
+			fc.c.localGet(fc.tmpI1)
+			fc.c.mem(opI32Load8U, 0, fc.abi.OffStrAtomTypeByte)
+			fc.c.i32Const(int32(fc.abi.MaskStrAtomType))
+			fc.c.op(opI32And)
+			fc.c.i32Const(int32(fc.abi.ValStrAtomTypeString))
+			fc.c.op(opI32Eq)
+
+			fc.c.op(opI32And)
+			fc.c.op(opI32Or)
+		}
+
+		fc.c.ifOpen(tVoid) // inside inner if: label 3 = $cmp_done
+
+		if !skipFreeA {
+			fc.emitFreeKnownRC(a, fc.tmpPtr, true)
+		}
+
+		if !skipFreeB {
+			fc.emitFreeKnownRC(b, fc.tmpI1, true)
+		}
+
+		fc.c.i32Const(neqRes)
+		fc.c.br(3) // -> $cmp_done
+		fc.c.end()
+	}
+
+	// Both operands are strings (not numbers): jump directly to $cmp_slow.
+	fc.c.br(1) // -> $cmp_slow
 	fc.c.end()
 }
 
@@ -1767,6 +1913,23 @@ func (fc *funcCompiler) emitTypeCoerceOp(ci *cfgInst) {
 
 	switch ci.inst.Op {
 	case qjsbc.OpTypeof:
+		if kind, _, ok := fc.matchTypeofLitCmp(fc.curInstIdx); ok {
+			if fc.skipInlineLookup == nil {
+				fc.skipInlineLookup = make(map[int]bool)
+			}
+
+			fc.skipInlineLookup[fc.curInstIdx+1] = true
+			fc.emitTypeofIsKind(topIdx, topT, kind)
+
+			return
+		}
+
+		if fc.abi.OffRTAtomArray != 0 && fc.abi.RefcountNegOffset != 0 && fc.abi.AtomNumber != 0 {
+			fc.emitTypeofInline(ci, topIdx, topT)
+
+			return
+		}
+
 		fc.emitEnsureStackBoxed(topIdx, topT)
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtTypeof)
@@ -1776,27 +1939,10 @@ func (fc *funcCompiler) emitTypeCoerceOp(ci *cfgInst) {
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(top)
 		fc.emitCheckException(fc.tmpRes, d-1, ci.catches)
-	case qjsbc.OpTypeofIsUndefined, qjsbc.OpTypeofIsFunction:
-		if topT.isNum() {
-			fc.c.u64Const(JSFalse)
-			fc.c.localSet(top)
-
-			return
-		}
-
-		fc.emitEnsureStackBoxed(topIdx, topT)
-		fc.mod.useRT(rtTypeofIs)
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(top)
-
-		if ci.inst.Op == qjsbc.OpTypeofIsFunction {
-			fc.c.i32Const(1)
-		} else {
-			fc.c.i32Const(0)
-		}
-
-		fc.c.callRT(rtTypeofIs)
-		fc.c.localSet(top)
+	case qjsbc.OpTypeofIsUndefined:
+		fc.emitTypeofIsKind(topIdx, topT, typeofUndefined)
+	case qjsbc.OpTypeofIsFunction:
+		fc.emitTypeofIsKind(topIdx, topT, typeofFunction)
 	case qjsbc.OpIsUndefined:
 		fc.emitIsExactConst(top, topT, JSUndefined)
 	case qjsbc.OpIsNull:
@@ -1933,4 +2079,490 @@ func (fc *funcCompiler) emitToPropkey(slot uint32, unwindDepth int, catches []ca
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
 	fc.popFrame()
 	fc.c.end()
+}
+
+type typeofKind uint8
+
+const (
+	typeofUnknown typeofKind = iota
+	typeofUndefined
+	typeofBoolean
+	typeofNumber
+	typeofString
+	typeofObject
+	typeofFunction
+	typeofSymbol
+	typeofBigInt
+)
+
+// matchTypeofLitCmp reports whether cfg.insts[typeofIdx..typeofIdx+2] forms an
+// intra-block `typeof x === "lit"` (or !== / == / !=) check against one of the
+// 8 standard typeof result strings (encoded as predefined atoms).
+func (fc *funcCompiler) matchTypeofLitCmp(typeofIdx int) (typeofKind, bool, bool) {
+	if typeofIdx < 0 || typeofIdx+2 >= len(fc.cfg.insts) {
+		return typeofUnknown, false, false
+	}
+
+	if fc.cfg.blockAt[typeofIdx+1] >= 0 || fc.cfg.blockAt[typeofIdx+2] >= 0 {
+		return typeofUnknown, false, false
+	}
+
+	tCI := &fc.cfg.insts[typeofIdx]
+	aCI := &fc.cfg.insts[typeofIdx+1]
+	cCI := &fc.cfg.insts[typeofIdx+2]
+
+	if tCI.inst.Op != qjsbc.OpTypeof || aCI.inst.Op != qjsbc.OpPushAtomValue {
+		return typeofUnknown, false, false
+	}
+
+	if aCI.depth != tCI.depth || cCI.depth != tCI.depth+1 {
+		return typeofUnknown, false, false
+	}
+
+	var isNeg bool
+
+	switch cCI.inst.Op {
+	case qjsbc.OpStrictEq, qjsbc.OpEq:
+		isNeg = false
+	case qjsbc.OpStrictNeq, qjsbc.OpNeq:
+		isNeg = true
+	default:
+		return typeofUnknown, false, false
+	}
+
+	atom := aCI.inst.Atom
+	if atom == 0 || atom >= qjsbc.FirstLocalAtom {
+		return typeofUnknown, false, false
+	}
+
+	kind := fc.typeofKindForAtom(uint32(atom))
+	if kind == typeofUnknown {
+		return typeofUnknown, false, false
+	}
+
+	return kind, isNeg, true
+}
+
+func (fc *funcCompiler) typeofKindForAtom(atom uint32) typeofKind {
+	switch atom {
+	case fc.abi.AtomUndefined:
+		return typeofUndefined
+	case fc.abi.AtomBoolean:
+		return typeofBoolean
+	case fc.abi.AtomNumber:
+		return typeofNumber
+	case fc.abi.AtomString:
+		return typeofString
+	case fc.abi.AtomObject:
+		return typeofObject
+	case fc.abi.AtomFunction:
+		return typeofFunction
+	case fc.abi.AtomSymbol:
+		return typeofSymbol
+	case fc.abi.AtomBigInt:
+		return typeofBigInt
+	default:
+		return typeofUnknown
+	}
+}
+
+// emitTypeofIsKind evaluates `typeof(stackSlot[topIdx]) === kind`, consumes the
+// operand (freeing if RC), and writes JSTrue/JSFalse into stackSlot[topIdx].
+func (fc *funcCompiler) emitTypeofIsKind(topIdx int, topT valType, kind typeofKind) {
+	top := fc.stackSlot[topIdx]
+
+	if topT.isNum() {
+		if kind == typeofNumber {
+			fc.c.u64Const(JSTrue)
+		} else {
+			fc.c.u64Const(JSFalse)
+		}
+
+		fc.c.localSet(top)
+
+		return
+	}
+
+	fc.emitEnsureStackBoxed(topIdx, topT)
+
+	switch kind {
+	case typeofUndefined:
+		fc.emitIsExactConst(top, topT, JSUndefined)
+	case typeofNumber:
+		fc.emitIsNumber(top)
+		fc.emitTypeofCondResult(top, topT, false)
+	case typeofBoolean:
+		fc.c.localGet(top)
+		fc.c.i64Const(32)
+		fc.c.op(opI64ShrU)
+		fc.c.op(opI32WrapI64)
+		fc.c.i32Const(TagBool)
+		fc.c.op(opI32Eq)
+		fc.emitTypeofCondResult(top, topT, false)
+	case typeofString:
+		fc.c.localGet(top)
+		fc.c.i64Const(32)
+		fc.c.op(opI64ShrU)
+		fc.c.op(opI32WrapI64)
+		fc.c.i32Const(TagString)
+		fc.c.op(opI32Sub)
+		fc.c.i32Const(1)
+		fc.c.op(opI32LeU)
+		fc.emitTypeofCondResult(top, topT, true)
+	case typeofSymbol:
+		fc.c.localGet(top)
+		fc.c.i64Const(32)
+		fc.c.op(opI64ShrU)
+		fc.c.op(opI32WrapI64)
+		fc.c.i32Const(TagSymbol)
+		fc.c.op(opI32Eq)
+		fc.emitTypeofCondResult(top, topT, true)
+	case typeofBigInt:
+		fc.c.localGet(top)
+		fc.c.i64Const(32)
+		fc.c.op(opI64ShrU)
+		fc.c.op(opI32WrapI64)
+		fc.c.localTee(fc.tmpI0)
+		fc.c.i32Const(TagShortBigInt)
+		fc.c.op(opI32Eq)
+		fc.c.ifOpen(tVoid)
+		fc.c.u64Const(JSTrue)
+		fc.c.localSet(top)
+		fc.c.elseOp()
+		fc.c.localGet(fc.tmpI0)
+		fc.c.i32Const(TagBigInt)
+		fc.c.op(opI32Eq)
+		fc.emitTypeofCondResult(top, topT, true)
+		fc.c.end()
+	case typeofFunction:
+		fc.emitTypeofIsObjKind(top, topT, true)
+	case typeofObject:
+		fc.emitTypeofIsObjKind(top, topT, false)
+	}
+}
+
+// emitTypeofCondResult finishes an inline typeof predicate given an i32 match
+// flag on the Wasm stack. matchIsRC indicates whether a matching value is
+// refcounted (and therefore must be freed on the true branch).
+func (fc *funcCompiler) emitTypeofCondResult(top uint32, topT valType, matchIsRC bool) {
+	fc.c.ifOpen(tVoid)
+
+	if matchIsRC {
+		fc.emitFreeKnownRC(top, 0, false)
+	}
+
+	fc.c.u64Const(JSTrue)
+	fc.c.localSet(top)
+	fc.c.elseOp()
+
+	if topT == vtAny {
+		fc.emitFreeIfRC(top)
+	}
+
+	fc.c.u64Const(JSFalse)
+	fc.c.localSet(top)
+	fc.c.end()
+}
+
+// emitTypeofIsObjKind handles `typeof x === "function"` (wantFunc == true) and
+// `typeof x === "object"` (wantFunc == false) inline for primitives, plain
+// objects, arrays, and bytecode functions, falling back to qjs_rt_typeof_is
+// only for other object classes (C functions, bound functions, Proxy, etc.).
+func (fc *funcCompiler) emitTypeofIsObjKind(top uint32, topT valType, wantFunc bool) {
+	fc.mod.needMemory = true
+
+	if !wantFunc {
+		// typeof null === "object"
+		fc.c.localGet(top)
+		fc.c.u64Const(JSNull)
+		fc.c.op(opI64Eq)
+		fc.c.ifOpen(tVoid)
+		fc.c.u64Const(JSTrue)
+		fc.c.localSet(top)
+		fc.c.elseOp()
+	}
+
+	fc.c.localGet(top)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+
+	if topT == vtAny {
+		fc.emitFreeIfRC(top)
+	}
+
+	fc.c.u64Const(JSFalse)
+	fc.c.localSet(top)
+	fc.c.elseOp()
+
+	fc.c.localGet(top)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownObj(top, fc.tmpPtr)
+
+	if wantFunc {
+		fc.c.u64Const(JSTrue)
+	} else {
+		fc.c.u64Const(JSFalse)
+	}
+
+	fc.c.localSet(top)
+	fc.c.elseOp()
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassObject))
+	fc.c.op(opI32Eq)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassArray))
+	fc.c.op(opI32Eq)
+	fc.c.op(opI32Or)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownObj(top, fc.tmpPtr)
+
+	if wantFunc {
+		fc.c.u64Const(JSFalse)
+	} else {
+		fc.c.u64Const(JSTrue)
+	}
+
+	fc.c.localSet(top)
+	fc.c.elseOp()
+
+	// Other object classes (C function, Proxy, bound function, Date, RegExp, ...).
+	// HTMLDDA is unused in qngg, so for any JS_TAG_OBJECT, typeof is "object"
+	// iff it is not "function".
+	fc.mod.useRT(rtTypeofIs)
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(top)
+	fc.c.i32Const(1)
+	fc.c.callRT(rtTypeofIs)
+
+	if !wantFunc {
+		fc.c.i64Const(1)
+		fc.c.op(opI64Xor)
+	}
+
+	fc.c.localSet(top)
+	fc.c.end()
+	fc.c.end()
+	fc.c.end()
+
+	if !wantFunc {
+		fc.c.end()
+	}
+}
+
+// tagStringHigh is the NaN-boxed upper 32 bits of JS_TAG_STRING (-7).
+const tagStringHigh uint64 = 0xfffffff9 << 32
+
+// emitTypeofInline lowers standalone OpTypeof inline in Wasm for all primitive
+// tags plus plain objects, arrays, and bytecode functions by loading the
+// predefined atom JSString* from rt->atom_array[atom] and bumping its refcount.
+func (fc *funcCompiler) emitTypeofInline(ci *cfgInst, topIdx int, topT valType) {
+	top := fc.stackSlot[topIdx]
+	fc.mod.needMemory = true
+
+	if topT.isNum() {
+		fc.emitLoadPredefAtomStringConst(fc.abi.AtomNumber)
+		fc.c.localSet(top)
+
+		return
+	}
+
+	fc.emitEnsureStackBoxed(topIdx, topT)
+
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tI32) // $have_atom (result i32 = predefined JSAtom)
+
+	fc.emitTypeofInlineDispatch(top)
+
+	fc.c.br(1) // -> $slow
+	fc.c.end() // $have_atom: leaves predefined JSAtom i32 on stack
+
+	// Load rt->atom_array[atom], bump refcount, and box as JS_TAG_STRING.
+	fc.c.i32Const(2)
+	fc.c.op(opI32Shl)
+	fc.c.localGet(paramCtx)
+	fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
+	fc.c.mem(opI32Load, 2, fc.abi.OffRTAtomArray)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Load, 2, 0)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.i32Const(int32(fc.abi.RefcountNegOffset))
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcPtr)
+	fc.c.localGet(fc.rcPtr)
+	fc.c.mem(opI32Load, 2, 0)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Store, 2, 0)
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.op(opI64ExtendI32U)
+	fc.c.u64Const(tagStringHigh)
+	fc.c.op(opI64Or)
+	fc.c.localSet(top)
+	fc.c.br(1) // -> $done
+
+	fc.popFrame()
+	fc.c.end() // $slow
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtTypeof)
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(top)
+	fc.c.callRT(rtTypeof)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localSet(top)
+	fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
+
+	fc.popFrame()
+	fc.c.end() // $done
+}
+
+// emitTypeofInlineDispatch classifies top inside emitTypeofInline's $have_atom
+// block (label 0 = $have_atom, label 1 = $slow), freeing top if RC on every
+// branch that targets $have_atom.
+func (fc *funcCompiler) emitTypeofInlineDispatch(top uint32) {
+	// Fast path 1: number (int32 or float64, non-RC).
+	fc.emitIsNumber(top)
+	fc.c.ifOpen(tVoid)
+	fc.c.i32Const(int32(fc.abi.AtomNumber))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// Fast path 2: JS_TAG_OBJECT -> inline plain object / array / bytecode function.
+	fc.c.localGet(top)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid)
+	fc.c.localGet(top)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassObject))
+	fc.c.op(opI32Eq)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassArray))
+	fc.c.op(opI32Eq)
+	fc.c.op(opI32Or)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownObj(top, fc.tmpPtr)
+	fc.c.i32Const(int32(fc.abi.AtomObject))
+	fc.c.br(2) // -> $have_atom
+	fc.c.end()
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownObj(top, fc.tmpPtr)
+	fc.c.i32Const(int32(fc.abi.AtomFunction))
+	fc.c.br(2) // -> $have_atom
+	fc.c.end()
+	fc.c.br(2) // -> $slow (other object classes)
+	fc.c.end()
+
+	// Fast path 3: remaining primitive tags.
+	fc.c.localGet(top)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpI0)
+
+	// String / rope (RC).
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Sub)
+	fc.c.i32Const(1)
+	fc.c.op(opI32LeU)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownRC(top, 0, false)
+	fc.c.i32Const(int32(fc.abi.AtomString))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// Undefined (non-RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagUndefined)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.i32Const(int32(fc.abi.AtomUndefined))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// Bool (non-RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagBool)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.i32Const(int32(fc.abi.AtomBoolean))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// Null (non-RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagNull)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.i32Const(int32(fc.abi.AtomObject))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// Symbol (RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagSymbol)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownRC(top, 0, false)
+	fc.c.i32Const(int32(fc.abi.AtomSymbol))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// ShortBigInt (non-RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagShortBigInt)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.i32Const(int32(fc.abi.AtomBigInt))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+
+	// BigInt (RC).
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(TagBigInt)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.emitFreeKnownRC(top, 0, false)
+	fc.c.i32Const(int32(fc.abi.AtomBigInt))
+	fc.c.br(1) // -> $have_atom
+	fc.c.end()
+}
+
+// emitLoadPredefAtomStringConst pushes a newly refcounted JS_TAG_STRING value
+// for a compile-time constant predefined string atom (e.g. JS_ATOM_number).
+func (fc *funcCompiler) emitLoadPredefAtomStringConst(atom uint32) {
+	fc.c.localGet(paramCtx)
+	fc.c.mem(opI32Load, 2, fc.abi.OffCtxRuntime)
+	fc.c.mem(opI32Load, 2, fc.abi.OffRTAtomArray)
+	fc.c.mem(opI32Load, 2, atom*4)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.i32Const(int32(fc.abi.RefcountNegOffset))
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcPtr)
+	fc.c.localGet(fc.rcPtr)
+	fc.c.mem(opI32Load, 2, 0)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI32Store, 2, 0)
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.op(opI64ExtendI32U)
+	fc.c.u64Const(tagStringHigh)
+	fc.c.op(opI64Or)
 }

@@ -462,7 +462,25 @@ enum {
     /* Speculative Tier 1.5 recompilation budget field */
     QJS_ABI_BC_OFF_AOT_SPEC_BUDGET = 98,
 
-    QJS_ABI_NUM_FIELDS             = 99
+    /* Primitive string length, atom_type, and typeof inline fast-path fields */
+    QJS_ABI_STR_OFF_LEN            = 99,
+    QJS_ABI_STR_LEN_SHIFT          = 100,
+    QJS_ABI_STR_LEN_MASK           = 101,
+    QJS_ABI_STR_ATOM_TYPE_OFF      = 102,
+    QJS_ABI_STR_ATOM_TYPE_MASK     = 103,
+    QJS_ABI_STR_ATOM_TYPE_STRING   = 104,
+    QJS_ABI_ROPE_OFF_LEN           = 105,
+    QJS_ABI_RT_OFF_ATOM_ARRAY      = 106,
+    QJS_ABI_ATOM_UNDEFINED         = 107,
+    QJS_ABI_ATOM_BOOLEAN           = 108,
+    QJS_ABI_ATOM_NUMBER            = 109,
+    QJS_ABI_ATOM_STRING            = 110,
+    QJS_ABI_ATOM_OBJECT            = 111,
+    QJS_ABI_ATOM_FUNCTION          = 112,
+    QJS_ABI_ATOM_SYMBOL            = 113,
+    QJS_ABI_ATOM_BIGINT            = 114,
+
+    QJS_ABI_NUM_FIELDS             = 115
 };
 
 static void qjs_find_set_bit(const void *buf, size_t len,
@@ -502,6 +520,7 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     JSContext ctx_probe;
     JSStackFrame sf_probe;
     JSFunctionBytecode bc_probe;
+    JSString str_probe;
     uint32_t fast_array_off = 0, fast_array_mask = 0;
     uint32_t extensible_off = 0, extensible_mask = 0;
     uint32_t is_exotic_off = 0, is_exotic_mask = 0;
@@ -510,6 +529,8 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     uint32_t sf_is_ctor_off = 0, sf_is_ctor_mask = 0;
     uint32_t sf_is_strict_off = 0, sf_is_strict_mask = 0;
     uint32_t bc_is_strict_off = 0, bc_is_strict_mask = 0;
+    uint32_t str_len_off = 0, str_len_shift = 0, str_len_mask = 0;
+    uint32_t str_atom_type_off = 0, str_atom_type_mask = 0, str_atom_type_string = 0;
 
     if (!out || cap == 0)
         return QJS_ABI_NUM_FIELDS;
@@ -545,6 +566,32 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     memset(&bc_probe, 0, sizeof(bc_probe));
     bc_probe.is_strict_mode = 1;
     qjs_find_set_bit(&bc_probe, sizeof(bc_probe), &bc_is_strict_off, &bc_is_strict_mask);
+
+    memset(&str_probe, 0, sizeof(str_probe));
+    str_probe.len = 0x7fffffffu;
+    {
+        const uint32_t *words = (const uint32_t *)&str_probe;
+        size_t nwords = sizeof(str_probe) / sizeof(uint32_t);
+        for (size_t i = 0; i < nwords; i++) {
+            if (words[i] != 0) {
+                str_len_off = (uint32_t)(i * sizeof(uint32_t));
+                str_len_shift = (uint32_t)__builtin_ctz(words[i]);
+                str_len_mask = words[i] >> str_len_shift;
+                break;
+            }
+        }
+    }
+
+    memset(&str_probe, 0, sizeof(str_probe));
+    str_probe.atom_type = 3u;
+    qjs_find_set_bit(&str_probe, sizeof(str_probe), &str_atom_type_off, &str_atom_type_mask);
+
+    memset(&str_probe, 0, sizeof(str_probe));
+    str_probe.atom_type = JS_ATOM_TYPE_STRING;
+    {
+        const uint8_t *bytes = (const uint8_t *)&str_probe;
+        str_atom_type_string = (uint32_t)bytes[str_atom_type_off];
+    }
 
     f[QJS_ABI_VERSION]                = QJS_ABI_CURRENT_VERSION;
     f[QJS_ABI_FIELD_COUNT]            = QJS_ABI_NUM_FIELDS;
@@ -657,6 +704,22 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_SF_IS_STRICT_OFF]       = sf_is_strict_off;
     f[QJS_ABI_SF_IS_STRICT_MASK]      = sf_is_strict_mask;
     f[QJS_ABI_BC_OFF_AOT_SPEC_BUDGET] = (uint32_t)offsetof(JSFunctionBytecode, aot_spec_budget);
+    f[QJS_ABI_STR_OFF_LEN]            = str_len_off;
+    f[QJS_ABI_STR_LEN_SHIFT]          = str_len_shift;
+    f[QJS_ABI_STR_LEN_MASK]           = str_len_mask;
+    f[QJS_ABI_STR_ATOM_TYPE_OFF]      = str_atom_type_off;
+    f[QJS_ABI_STR_ATOM_TYPE_MASK]     = str_atom_type_mask;
+    f[QJS_ABI_STR_ATOM_TYPE_STRING]   = str_atom_type_string;
+    f[QJS_ABI_ROPE_OFF_LEN]           = (uint32_t)offsetof(JSStringRope, len);
+    f[QJS_ABI_RT_OFF_ATOM_ARRAY]      = (uint32_t)offsetof(JSRuntime, atom_array);
+    f[QJS_ABI_ATOM_UNDEFINED]         = (uint32_t)JS_ATOM_undefined;
+    f[QJS_ABI_ATOM_BOOLEAN]           = (uint32_t)JS_ATOM_boolean;
+    f[QJS_ABI_ATOM_NUMBER]            = (uint32_t)JS_ATOM_number;
+    f[QJS_ABI_ATOM_STRING]            = (uint32_t)JS_ATOM_string;
+    f[QJS_ABI_ATOM_OBJECT]            = (uint32_t)JS_ATOM_object;
+    f[QJS_ABI_ATOM_FUNCTION]          = (uint32_t)JS_ATOM_function;
+    f[QJS_ABI_ATOM_SYMBOL]            = (uint32_t)JS_ATOM_symbol;
+    f[QJS_ABI_ATOM_BIGINT]            = (uint32_t)JS_ATOM_bigint;
 
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;

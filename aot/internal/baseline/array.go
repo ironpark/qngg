@@ -395,9 +395,11 @@ func (fc *funcCompiler) emitPutArrayElSlow(ci *cfgInst) {
 	fc.emitCheckStatus(ci.depth-3, ci.catches)
 }
 
-// emitGetLengthFast lowers OpGetLength with an inline fast path for dense
+// emitGetLengthFast lowers OpGetLength with inline fast paths for dense
 // JS_CLASS_ARRAY (fast_array == 1), where p->prop[0].u.value is always the own
-// non-configurable length (int32 or float64, never refcounted).
+// non-configurable length (int32 or float64, never refcounted), and primitive
+// strings (JS_TAG_STRING / JS_TAG_STRING_ROPE), whose UTF-16 code-unit length
+// lives directly in the header without rope flattening or C calls.
 func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	if fc.emitLoopVerGetLength(ci) {
 		return
@@ -419,8 +421,8 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 
 	fc.c.localGet(objReadSlot)
 	fc.c.u64Const(ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(0) // -> $slow
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid) // inside if/else: label 1 = $slow, label 2 = $done
 
 	fc.c.localGet(objReadSlot)
 	fc.c.op(opI32WrapI64)
@@ -428,14 +430,14 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
 	fc.c.i32Const(int32(fc.abi.ClassArray))
 	fc.c.op(opI32Ne)
-	fc.c.brIf(0) // -> $slow
+	fc.c.brIf(1) // -> $slow
 
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
 	fc.c.i32Const(int32(fc.abi.MaskObjFastArray))
 	fc.c.op(opI32And)
 	fc.c.op(opI32Eqz)
-	fc.c.brIf(0) // -> $slow
+	fc.c.brIf(1) // -> $slow
 
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
@@ -448,7 +450,15 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 
 	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(stackObjSlot)
-	fc.c.br(1) // -> $done
+	fc.c.br(2) // -> $done
+
+	fc.c.elseOp()
+
+	if fc.abi.StrLenMask != 0 {
+		fc.emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSlot, borrowed)
+	}
+
+	fc.c.end()
 
 	fc.popFrame()
 	fc.c.end() // $slow
@@ -465,6 +475,69 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 
 	fc.popFrame()
 	fc.c.end() // $done
+}
+
+// emitGetPrimitiveStringLengthFast emits the inline length load for primitive
+// JS_TAG_STRING and JS_TAG_STRING_ROPE inside emitGetLengthFast's non-object
+// else branch (label 1 = $slow, label 2 = $done).
+func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSlot uint32, borrowed bool) {
+	// TagString (-7) and TagStringRope (-6) form a contiguous 2-tag range.
+	fc.c.localGet(objReadSlot)
+	fc.c.i64Const(32)
+	fc.c.op(opI64ShrU)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.i32Const(TagString)
+	fc.c.op(opI32Sub)
+	fc.c.i32Const(1)
+	fc.c.op(opI32GtU)
+	fc.c.brIf(1) // -> $slow
+
+	fc.c.localGet(objReadSlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpPtr)
+
+	if fc.abi.OffStrLen == fc.abi.OffRopeLen && fc.abi.StrLenShift == 0 && fc.abi.StrLenMask == 0x7fffffff {
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffStrLen)
+		fc.c.i32Const(0x7fffffff)
+		fc.c.op(opI32And)
+	} else {
+		fc.c.localGet(fc.tmpI0)
+		fc.c.i32Const(TagString)
+		fc.c.op(opI32Eq)
+		fc.c.ifOpen(tI32)
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffStrLen)
+
+		if fc.abi.StrLenShift != 0 {
+			fc.c.i32Const(int32(fc.abi.StrLenShift))
+			fc.c.op(opI32ShrU)
+		}
+
+		if fc.abi.StrLenMask != 0xffffffff {
+			fc.c.i32Const(int32(fc.abi.StrLenMask))
+			fc.c.op(opI32And)
+		}
+
+		fc.c.elseOp()
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI32Load, 2, fc.abi.OffRopeLen)
+		fc.c.end()
+	}
+
+	// QuickJS string lengths are bounded by JS_STRING_LEN_MAX (< 2^30), so
+	// zero-extending to i64 produces BoxInt32(len) with JS_TAG_INT (0).
+	fc.c.op(opI64ExtendI32U)
+	fc.c.localSet(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownRC(stackObjSlot, fc.tmpPtr, true)
+	}
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(stackObjSlot)
+	fc.c.br(2) // -> $done
 }
 
 // buildTAGetHelper emits internal helper $ta_get(objPtr i32, idx i32, cid i32) -> i64.

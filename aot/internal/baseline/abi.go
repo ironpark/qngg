@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change.
-const CompilerVersion = "baseline-v2.5"
+const CompilerVersion = "baseline-v2.6"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -229,6 +229,24 @@ type ABI struct {
 	ClassFloat16Array     uint32
 	ClassFloat32Array     uint32
 	ClassFloat64Array     uint32
+
+	// Primitive string / rope header & predefined typeof atom fields.
+	OffStrLen            uint32
+	StrLenShift          uint32
+	StrLenMask           uint32
+	OffStrAtomTypeByte   uint32
+	MaskStrAtomType      uint32
+	ValStrAtomTypeString uint32
+	OffRopeLen           uint32
+	OffRTAtomArray       uint32
+	AtomUndefined        uint32
+	AtomBoolean          uint32
+	AtomNumber           uint32
+	AtomString           uint32
+	AtomObject           uint32
+	AtomFunction         uint32
+	AtomSymbol           uint32
+	AtomBigInt           uint32
 }
 
 // DefaultABI returns a valid wasm32 QuickJS-NG ABI layout for standalone unit
@@ -324,6 +342,22 @@ func DefaultABI() ABI {
 		ClassFloat16Array:         29,
 		ClassFloat32Array:         30,
 		ClassFloat64Array:         31,
+		OffStrLen:                 0,
+		StrLenShift:               0,
+		StrLenMask:                0x7fffffff,
+		OffStrAtomTypeByte:        7,
+		MaskStrAtomType:           0xc0,
+		ValStrAtomTypeString:      0x40,
+		OffRopeLen:                0,
+		OffRTAtomArray:            64,
+		AtomUndefined:             73,
+		AtomBoolean:               75,
+		AtomNumber:                74,
+		AtomString:                76,
+		AtomObject:                77,
+		AtomFunction:              27,
+		AtomSymbol:                78,
+		AtomBigInt:                149,
 	}
 }
 
@@ -448,6 +482,28 @@ func ParseABI(raw []uint32) (ABI, error) {
 
 	if len(raw) > 98 {
 		abi.OffFuncBCAOTSpecBudget = raw[98]
+	}
+
+	if len(raw) >= 107 {
+		abi.OffStrLen = raw[99]
+		abi.StrLenShift = raw[100]
+		abi.StrLenMask = raw[101]
+		abi.OffStrAtomTypeByte = raw[102]
+		abi.MaskStrAtomType = raw[103]
+		abi.ValStrAtomTypeString = raw[104]
+		abi.OffRopeLen = raw[105]
+		abi.OffRTAtomArray = raw[106]
+	}
+
+	if len(raw) >= 115 {
+		abi.AtomUndefined = raw[107]
+		abi.AtomBoolean = raw[108]
+		abi.AtomNumber = raw[109]
+		abi.AtomString = raw[110]
+		abi.AtomObject = raw[111]
+		abi.AtomFunction = raw[112]
+		abi.AtomSymbol = raw[113]
+		abi.AtomBigInt = raw[114]
 	}
 
 	if err := abi.Validate(); err != nil {
