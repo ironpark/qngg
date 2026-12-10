@@ -7,7 +7,6 @@ import (
 	"github.com/dop251/goja"
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
-	v8 "github.com/tommie/v8go"
 )
 
 // Cold start: the latency until the first result in a fresh runtime, what
@@ -290,95 +289,7 @@ func BenchmarkColdStart(b *testing.B) {
 				}
 			})
 
-			v8Run := func(b *testing.B, iso *v8.Isolate, v8ctx *v8.Context) {
-				b.Helper()
-
-				fnVal, err := v8ctx.Global().Get("run")
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				fn, err := fnVal.AsFunction()
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				in, err := v8.NewValue(iso, cs.input)
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				v, err := fn.Call(v8ctx.Global(), in)
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				check(b, v.String())
-				v.Release()
-				in.Release()
-				fnVal.Release()
-				v8ctx.Close()
-				iso.Dispose()
-			}
-
-			b.Run("v8go", func(b *testing.B) {
-				for b.Loop() {
-					iso := v8.NewIsolate()
-					v8ctx := v8.NewContext(iso)
-
-					v, err := v8ctx.RunScript(cs.src, "cold.js")
-					if err != nil {
-						b.Fatal(err)
-					}
-
-					v.Release()
-					v8Run(b, iso, v8ctx)
-				}
-			})
-
-			// A V8 code cache created once skips parsing and compiling.
-			b.Run("v8go-codecache", func(b *testing.B) {
-				iso := v8.NewIsolate()
-
-				script, err := iso.CompileUnboundScript(cs.src, "cold.js", v8.CompileOptions{})
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				// Run the script once so that the cache covers the functions
-				// it compiled lazily.
-				v8ctx := v8.NewContext(iso)
-				if _, err := script.Run(v8ctx); err != nil {
-					b.Fatal(err)
-				}
-
-				code := script.CreateCodeCache()
-				v8ctx.Close()
-				iso.Dispose()
-
-				for b.Loop() {
-					iso := v8.NewIsolate()
-
-					script, err := iso.CompileUnboundScript(cs.src, "cold.js", v8.CompileOptions{CachedData: code})
-					if err != nil {
-						b.Fatal(err)
-					}
-
-					if code.Rejected {
-						b.Fatal("V8 rejected the code cache")
-					}
-
-					v8ctx := v8.NewContext(iso)
-
-					v, err := script.Run(v8ctx)
-					if err != nil {
-						b.Fatal(err)
-					}
-
-					v.Release()
-					v8Run(b, iso, v8ctx)
-				}
-			})
+			v8goColdStart(b, cs, check)
 		})
 	}
 }

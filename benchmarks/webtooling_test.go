@@ -10,7 +10,6 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
 	"github.com/ironpark/qngg/benchmarks/webtooling"
-	v8 "github.com/tommie/v8go"
 )
 
 // webToolingSkip lists workload/engine combinations that cannot run, with the
@@ -22,10 +21,12 @@ var webToolingSkip = map[string]string{}
 // driver, see package webtooling) on each engine. Each returns run and
 // tearDown callers; setup cost (evaluating the multi-megabyte bundle, and AOT
 // compilation for qngg-aot) is excluded from timing by the caller.
-var webToolingEngines = []struct {
+type webToolingEngine struct {
 	name string
 	load func(tb testing.TB, name, src string) (run, tearDown func() error)
-}{
+}
+
+var webToolingEngines = []webToolingEngine{
 	{"qngg", func(tb testing.TB, _, src string) (func() error, func() error) {
 		// Like BenchmarkOctane, load through indirect globalThis.eval so the
 		// classic (sloppy-mode) webpack bundle runs unmodified, matching
@@ -77,37 +78,6 @@ var webToolingEngines = []struct {
 				tb.Fatalf("%s is not a function", name)
 			}
 			return func() error { _, err := f(goja.Undefined()); return err }
-		}
-		return fn("run"), fn("tearDown")
-	}},
-	{"v8go", func(tb testing.TB, _, src string) (func() error, func() error) {
-		iso := v8.NewIsolate()
-		v8ctx := v8.NewContext(iso)
-		tb.Cleanup(func() {
-			v8ctx.Close()
-			iso.Dispose()
-		})
-		v, err := v8ctx.RunScript(src, "webtooling.js")
-		if err != nil {
-			tb.Fatal(err)
-		}
-		v.Release()
-		fn := func(name string) func() error {
-			fv, err := v8ctx.Global().Get(name)
-			if err != nil {
-				tb.Fatal(err)
-			}
-			f, err := fv.AsFunction()
-			if err != nil {
-				tb.Fatal(err)
-			}
-			return func() error {
-				v, err := f.Call(v8ctx.Global())
-				if err == nil {
-					v.Release()
-				}
-				return err
-			}
 		}
 		return fn("run"), fn("tearDown")
 	}},

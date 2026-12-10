@@ -7,7 +7,9 @@
 //	go run ./cmd/gen-svg -in results.txt -out ../docs/benchmarks.svg
 //
 //	# Or pipe directly from `go test -bench`:
-//	CGO_CXXFLAGS=-nostdinc++ go test -bench . -count 3 | go run ./cmd/gen-svg -out ../docs/benchmarks.svg
+//	go test -bench . -count 3 > results.txt
+//	go test -tags v8go -bench '^BenchmarkOctane$/./^v8go$' -count 3 >> results.txt  # and so on for each benchmark's v8go rows
+//	go run ./cmd/gen-svg -in results.txt -out ../docs/benchmarks.svg
 //
 //	# Or run benchmarks and generate automatically:
 //	go run ./cmd/gen-svg -run -out ../docs/benchmarks.svg
@@ -163,6 +165,22 @@ func executeBenchmarks(dst *bytes.Buffer, benchTime string, count int) error {
 		"-count", cnt,
 	); err != nil {
 		return fmt.Errorf("benchmarks module: %w", err)
+	}
+
+	// The v8go rows run in a binary of their own (the v8go build tag):
+	// linking v8go would slow down Wasmtime's compilation for the rows above.
+	for _, bench := range []string{
+		"^(BenchmarkNewRuntime|BenchmarkGoCall)$/^v8go$",
+		"^(BenchmarkCompute|BenchmarkOctane|BenchmarkSIMDTypedArray)$/./^v8go$",
+	} {
+		if err := runCmd(".",
+			"test", "-tags", "v8go", "-run=^$",
+			"-bench", bench,
+			"-benchtime", benchTime,
+			"-count", cnt,
+		); err != nil {
+			return fmt.Errorf("benchmarks module (v8go): %w", err)
+		}
 	}
 
 	// Best-effort: also gather Tier 2 SIMD throughput & snapshot restore numbers from root module.

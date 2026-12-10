@@ -7,7 +7,7 @@ It lives in its own Go module (`benchmarks/go.mod`, pointing at `replace github.
 ## Prerequisites
 
 - **Go 1.27+**
-- **CGO and Clang 21+** (required by `v8go`; QNGG and `goja` themselves require no C toolchain)
+- For the `v8go` rows only: **CGO and Clang 21+** (QNGG and `goja` themselves require no C toolchain)
 - Optional: [`benchstat`](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) for comparing runs (`go install golang.org/x/perf/cmd/benchstat@latest`)
 
 ## Running the Benchmarks
@@ -20,20 +20,21 @@ go test -bench . -count 8 | tee results.txt
 benchstat results.txt
 ```
 
-On **macOS**, `v8go`'s bundled `libc++` headers conflict with the Xcode SDK headers unless `-nostdinc++` is passed:
+This runs every engine except `v8go`. **The `v8go` rows only build with the `v8go` tag, and run in a test binary of their own.** Linking `v8go` changes how everything else in the process performs: V8's allocator (PartitionAlloc) takes over `malloc` for the whole process, and Wasmtime's parallel Cranelift compilation then contends on its locks. In a binary with `v8go` linked, compiling `qjs.wasm` took 950 ms of wall time and 24 s of CPU instead of 47 ms and 0.8 s, so QNGG's cold-start and `aot` compilation numbers measured next to `v8go` are many times too slow. Run the `v8go` rows separately, selecting them per benchmark (`-bench` matches each `/`-separated level of the name):
 
 ```bash
-cd benchmarks
-CGO_CXXFLAGS=-nostdinc++ go test -bench . -count 8 | tee results.txt
-benchstat results.txt
+go test -tags v8go -run '^$' -bench '^(BenchmarkNewRuntime|BenchmarkGoCall|BenchmarkConvert)$/^v8go$' -count 8
+go test -tags v8go -run '^$' -bench '^(BenchmarkCompute|BenchmarkOctane|BenchmarkSIMDTypedArray|BenchmarkWebTooling|BenchmarkScenario|BenchmarkColdStart)$/./^v8go' -count 8
 ```
+
+On **macOS**, `v8go`'s bundled `libc++` headers conflict with the Xcode SDK headers unless `-nostdinc++` is passed: prefix the `-tags v8go` commands with `CGO_CXXFLAGS=-nostdinc++`.
 
 To run a single category or workload (for example, only the compute benchmarks or Octane 2.0):
 
 ```bash
-CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkCompute$' -count 8
-CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkCompute/Sieve100k' -count 8
-CGO_CXXFLAGS=-nostdinc++ go test -bench '^BenchmarkOctane$' -count 8
+go test -bench '^BenchmarkCompute$' -count 8
+go test -bench '^BenchmarkCompute/Sieve100k' -count 8
+go test -bench '^BenchmarkOctane$' -count 8
 ```
 
 ### Web Tooling Benchmark
@@ -48,9 +49,10 @@ The script downloads the pinned upstream commit, checks its SHA-256, runs `npm c
 
 ```bash
 cd benchmarks
-CGO_CXXFLAGS=-nostdinc++ go test -run '^$' -bench '^BenchmarkWebTooling$' -count 3
-CGO_CXXFLAGS=-nostdinc++ go test -run '^$' -bench '^BenchmarkWebTooling/acorn/' -count 3
-CGO_CXXFLAGS=-nostdinc++ go test -run '^TestWebTooling$' -v   # correctness only: 2 runs per workload and engine
+go test -run '^$' -bench '^BenchmarkWebTooling$' -count 3
+go test -run '^$' -bench '^BenchmarkWebTooling/acorn/' -count 3
+go test -run '^TestWebTooling$' -v   # correctness only: 2 runs per workload and engine
+CGO_CXXFLAGS=-nostdinc++ go test -tags v8go -run '^TestWebTooling$/./^v8go$' -v   # the same for v8go
 ```
 
 `qngg-aot` compiles each multi-megabyte bundle before timing starts, which takes seconds to over a minute per workload; a full `-count 3` run takes about 20 minutes. Package [`webtooling`](webtooling) (`webtooling.Script(name)`, `webtooling.Workloads`) exposes the bundles with their driver for other tools.
@@ -66,8 +68,8 @@ make bench-svg
 # 2. Or generate from previously saved go test -bench output (supports multiple -in files):
 go -C benchmarks run ./cmd/gen-svg -in results.txt -out ../docs/benchmarks.svg
 
-# 3. Or pipe directly from go test -bench:
-CGO_CXXFLAGS=-nostdinc++ go -C benchmarks test -bench . -count 3 | \
+# 3. Or pipe directly from go test -bench (without the v8go rows):
+go -C benchmarks test -bench . -count 3 | \
   go -C benchmarks run ./cmd/gen-svg -out ../docs/benchmarks.svg
 ```
 
@@ -106,7 +108,7 @@ All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_t
 [scenario_test.go](scenario_test.go) and [coldstart_test.go](coldstart_test.go) measure what Go programs embed a JavaScript engine for, with real libraries, rather than micro-kernels. Inputs are generated deterministically ([scenario_data_test.go](scenario_data_test.go)); every benchmark computes its output on the QuickJS interpreter first and fails if any other engine or mode returns something different (full string or response comparison during warmup, then a length/status check per op).
 
 ```bash
-CGO_CXXFLAGS=-nostdinc++ go test -run '^$' -bench '^(BenchmarkScenario|BenchmarkColdStart)$' -count 3 -benchmem
+go test -run '^$' -bench '^(BenchmarkScenario|BenchmarkColdStart)$' -count 3 -benchmem
 ```
 
 Vendored libraries ([scenarios/](scenarios)), unmodified from their npm packages, with their licenses next to them:

@@ -197,34 +197,7 @@ func BenchmarkOctane(b *testing.B) {
 				}
 			})
 
-			b.Run("v8go", func(b *testing.B) {
-				v8ctx, run := v8Func(b, nil, src)
-				tdVal, err := v8ctx.Global().Get("tearDown")
-				if err != nil {
-					b.Fatal(err)
-				}
-				tearDown, err := tdVal.AsFunction()
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.Cleanup(func() {
-					v, err := tearDown.Call(v8ctx.Global())
-					if err != nil {
-						b.Errorf("tearDown: %v", err)
-					} else {
-						v.Release()
-					}
-					tdVal.Release()
-				})
-
-				for b.Loop() {
-					v, err := run.Call(v8ctx.Global())
-					if err != nil {
-						b.Fatal(err)
-					}
-					v.Release()
-				}
-			})
+			v8goOctane(b, src)
 		})
 	}
 }

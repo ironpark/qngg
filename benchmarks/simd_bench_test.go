@@ -6,7 +6,6 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/ironpark/qngg/aot"
-	v8 "github.com/tommie/v8go"
 )
 
 const (
@@ -143,30 +142,7 @@ func BenchmarkSIMDTypedArray(b *testing.B) {
 				}
 			})
 
-			b.Run("v8go", func(b *testing.B) {
-				v8ctx, fn := v8FuncNamed(b, nil, w.src, w.fnName)
-				iso := v8ctx.Isolate()
-
-				v8Args := make([]v8.Valuer, len(w.args))
-				for i, a := range w.args {
-					v, err := v8.NewValue(iso, a)
-					if err != nil {
-						b.Fatal(err)
-					}
-					b.Cleanup(v.Release)
-					v8Args[i] = v
-				}
-
-				for b.Loop() {
-					v, err := fn.Call(v8ctx.Global(), v8Args...)
-					if err != nil {
-						b.Fatal(err)
-					}
-
-					checkFloat(b, v.Number(), want, false)
-					v.Release()
-				}
-			})
+			v8goCompute(b, w, want, false)
 		})
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
 	"github.com/ironpark/qngg/typescript"
-	v8 "github.com/tommie/v8go"
 )
 
 // Third-party libraries the scenarios run, unmodified from their npm
@@ -277,48 +276,7 @@ func benchStringScenario(b *testing.B, src, fnName string, arg any) {
 		}
 	})
 
-	b.Run("v8go", func(b *testing.B) {
-		v8ctx, fn := v8FuncNamed(b, nil, src, fnName)
-		iso := v8ctx.Isolate()
-		call := func() string {
-			var (
-				in  *v8.Value
-				err error
-			)
-
-			if s, ok := arg.(string); ok {
-				in, err = v8.NewValue(iso, s)
-			} else {
-				var raw []byte
-				if raw, err = json.Marshal(arg); err == nil {
-					in, err = v8.JSONParse(v8ctx, string(raw))
-				}
-			}
-
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			v, err := fn.Call(v8ctx.Global(), in)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			s := v.String()
-			v.Release()
-			in.Release()
-
-			return s
-		}
-
-		scenarioWarmup(func() { checkString(b, call(), want) })
-
-		for b.Loop() {
-			if s := call(); len(s) != len(want) {
-				checkString(b, s, want)
-			}
-		}
-	})
+	v8goStringScenario(b, src, fnName, arg, want)
 }
 
 // BenchmarkScenario measures the steady-state throughput of typical
@@ -370,18 +328,11 @@ func benchTypeScript(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	v8ctx, runAll := v8FuncNamed(b, nil, js, "runAll")
-
-	v, err := runAll.Call(v8ctx.Global())
-	if err != nil {
-		b.Fatal(err)
+	if got <= 0 {
+		b.Fatalf("runAll() = %d on QuickJS", got)
 	}
 
-	if want := int(v.Integer()); got != want || got <= 0 {
-		b.Fatalf("runAll() = %d on QuickJS, %d on V8", got, want)
-	}
-
-	v.Release()
+	v8goCheckRunAll(b, js, got)
 
 	b.Run("transpile", func(b *testing.B) {
 		b.SetBytes(int64(len(src)))
@@ -668,73 +619,5 @@ func benchRequestHandler(b *testing.B) {
 
 	// v8go has no conversion of Go values: requests, users and responses go
 	// through JSON, and the callbacks read their arguments directly.
-	b.Run("v8go", func(b *testing.B) {
-		be := newAPIBackend()
-		v8ctx, handle := v8FuncNamed(b, func(iso *v8.Isolate, global *v8.ObjectTemplate) error {
-			lookup := v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
-				u := be.lookupUser(int(info.Args()[0].Int32()))
-				if u == nil {
-					return v8.Null(iso)
-				}
-
-				raw, _ := json.Marshal(u)
-				v, _ := v8.JSONParse(info.Context(), string(raw))
-
-				return v
-			})
-
-			logFn := v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
-				args := info.Args()
-				be.log(args[0].String(), args[1].String())
-
-				return nil
-			})
-
-			rate := v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
-				v, _ := v8.NewValue(iso, be.checkRate(info.Args()[0].String()))
-
-				return v
-			})
-
-			for name, fn := range map[string]*v8.FunctionTemplate{"lookupUser": lookup, "log": logFn, "checkRate": rate} {
-				if err := global.Set(name, fn); err != nil {
-					return err
-				}
-			}
-
-			return nil
-		}, requestHandlerJS, "handle")
-
-		run(b, func(req *httpRequest) httpResponse {
-			raw, err := json.Marshal(req)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			in, err := v8.JSONParse(v8ctx, string(raw))
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			v, err := handle.Call(v8ctx.Global(), in)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			out, err := v8.JSONStringify(v8ctx, v)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			in.Release()
-			v.Release()
-
-			var resp httpResponse
-			if err := json.Unmarshal([]byte(out), &resp); err != nil {
-				b.Fatal(err)
-			}
-
-			return resp
-		})
-	})
+	v8goRequestHandler(b, run)
 }

@@ -4,22 +4,23 @@
 //
 //	go test -bench . -count 8 | tee new.txt && benchstat new.txt
 //
-// On macOS, v8go's own libc++ headers clash with the SDK's unless the
-// compiler is told not to add the latter:
+// The v8go rows only build with the v8go tag (see v8go_test.go), so that
+// v8go, whose allocator slows down Wasmtime's compilation, is not linked
+// into the binary that measures the other engines. On macOS, v8go's own
+// libc++ headers clash with the SDK's unless the compiler is told not to
+// add the latter:
 //
-//	CGO_CXXFLAGS=-nostdinc++ go test -bench . -count 8
+//	CGO_CXXFLAGS=-nostdinc++ go test -tags v8go -bench '^BenchmarkOctane$/./^v8go$' -count 8
 package benchmarks
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"testing"
 
 	"github.com/dop251/goja"
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot"
-	v8 "github.com/tommie/v8go"
 )
 
 // Workloads, written once for every engine.
@@ -161,21 +162,7 @@ func BenchmarkNewRuntime(b *testing.B) {
 		}
 	})
 
-	b.Run("v8go", func(b *testing.B) {
-		for b.Loop() {
-			iso := v8.NewIsolate()
-			v8ctx := v8.NewContext(iso)
-
-			v, err := v8ctx.RunScript(`1 + 1`, "new.js")
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			v.Release()
-			v8ctx.Close()
-			iso.Dispose()
-		}
-	})
+	v8goNewRuntime(b)
 }
 
 // BenchmarkQNGGFirstRuntime measures the first runtime of a process, which
@@ -339,30 +326,7 @@ func BenchmarkCompute(b *testing.B) {
 				}
 			})
 
-			b.Run("v8go", func(b *testing.B) {
-				v8ctx, fn := v8FuncNamed(b, nil, w.src, w.fnName)
-				iso := v8ctx.Isolate()
-
-				v8Args := make([]v8.Valuer, len(w.args))
-				for i, a := range w.args {
-					v, err := v8.NewValue(iso, a)
-					if err != nil {
-						b.Fatal(err)
-					}
-					b.Cleanup(v.Release)
-					v8Args[i] = v
-				}
-
-				for b.Loop() {
-					v, err := fn.Call(v8ctx.Global(), v8Args...)
-					if err != nil {
-						b.Fatal(err)
-					}
-
-					checkFloat(b, v.Number(), want, w.approx)
-					v.Release()
-				}
-			})
+			v8goCompute(b, w, want, w.approx)
 		})
 	}
 }
@@ -427,28 +391,7 @@ func BenchmarkGoCall(b *testing.B) {
 		}
 	})
 
-	b.Run("v8go", func(b *testing.B) {
-		v8ctx, run := v8Func(b, func(iso *v8.Isolate, global *v8.ObjectTemplate) error {
-			add := v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
-				args := info.Args()
-				v, _ := v8.NewValue(iso, int32(args[0].Int32()+args[1].Int32()))
-
-				return v
-			})
-
-			return global.Set("add", add)
-		}, goCallJS)
-
-		for b.Loop() {
-			v, err := run.Call(v8ctx.Global())
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			check(b, v.Integer(), goCallResult)
-			v.Release()
-		}
-	})
+	v8goGoCall(b)
 }
 
 // Convert: pass a Go struct to JavaScript and get the object it returns
@@ -493,40 +436,7 @@ func BenchmarkConvert(b *testing.B) {
 		}
 	})
 
-	b.Run("v8go", func(b *testing.B) {
-		v8ctx, run := v8Func(b, nil, convertJS)
-
-		for b.Loop() {
-			in, err := json.Marshal(sampleOrder)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			arg, err := v8.JSONParse(v8ctx, string(in))
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			v, err := run.Call(v8ctx.Global(), arg)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			s, err := v8.JSONStringify(v8ctx, v)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			var out map[string]any
-			if err := json.Unmarshal([]byte(s), &out); err != nil {
-				b.Fatal(err)
-			}
-
-			arg.Release()
-			v.Release()
-			checkOrder(b, out)
-		}
-	})
+	v8goConvert(b)
 }
 
 // qnggFunc returns the function run that src defines in a new runtime,
@@ -586,47 +496,4 @@ func gojaFuncNamed(b *testing.B, vm *goja.Runtime, src, fnName string) goja.Call
 	}
 
 	return run
-}
-
-// v8Func returns a new context, set up with setup, and the function run
-// that src defines in it.
-func v8Func(
-	b *testing.B, setup func(*v8.Isolate, *v8.ObjectTemplate) error, src string,
-) (*v8.Context, *v8.Function) {
-	b.Helper()
-
-	return v8FuncNamed(b, setup, src, "run")
-}
-
-func v8FuncNamed(
-	b *testing.B, setup func(*v8.Isolate, *v8.ObjectTemplate) error, src, fnName string,
-) (*v8.Context, *v8.Function) {
-	b.Helper()
-
-	iso := v8.NewIsolate()
-	global := v8.NewObjectTemplate(iso)
-
-	if setup != nil {
-		if err := setup(iso, global); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	v8ctx := v8.NewContext(iso, global)
-	b.Cleanup(func() {
-		v8ctx.Close()
-		iso.Dispose()
-	})
-
-	v, err := v8ctx.RunScript(src+"\n"+fnName, "bench.js")
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	run, err := v.AsFunction()
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	return v8ctx, run
 }
