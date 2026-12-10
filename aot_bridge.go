@@ -408,6 +408,9 @@ func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
 	return abi, nil
 }
 
+// ContextPtr returns the wasm address of the runtime's JSContext.
+func (h aotHost) ContextPtr() uint32 { return uint32(h.rt.jsCtx) }
+
 // BuiltinFuncs queries and caches QJS_GetBuiltinFuncs from qjs.wasm.
 // Safe to call inside synchronous host callbacks once pre-warmed by setHotHook.
 func (h aotHost) BuiltinFuncs() (res []uint64, ok bool) {

@@ -1195,7 +1195,7 @@ QJS_AOT_EXPORT void qjs_rt_speculate(JSContext *ctx, uint32_t bc_ptr)
             uint32_t cb_ptr = inlined_buf[1 + i];
             if (cb_ptr != 0) {
                 JSFunctionBytecode *cb = (JSFunctionBytecode *)(uintptr_t)cb_ptr;
-                cb->aot_inlined = 1;
+                cb->aot_inlined |= QJS_AOT_BC_SPEC;
             }
         }
         b->aot_fallback_slot = b->aot_slot;

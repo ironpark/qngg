@@ -231,6 +231,13 @@ type BuiltinFuncsProvider interface {
 	BuiltinFuncs() ([]uint64, bool)
 }
 
+// ContextProvider is optionally implemented by a Host to expose the wasm
+// address of its JSContext, for tests that inspect runtime state through
+// Memory and ABIOffsets (for example JSRuntime.proto_epoch).
+type ContextProvider interface {
+	ContextPtr() uint32
+}
+
 // ScriptFlags selects compilation and evaluation semantics for Loader methods.
 type ScriptFlags uint32
 

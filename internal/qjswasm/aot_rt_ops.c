@@ -508,9 +508,23 @@ QJS_AOT_EXPORT JSValue qjs_rt_get_field_ic(JSContext *ctx, JSValueConst obj,
     return JS_GetPropertyInternal(ctx, obj, atom, orig_obj, false);
 }
 
+static void qjs_call_ic_set_megamorphic(QJSAOTPropIC *ic)
+{
+    for (int i = 0; i < QJS_AOT_IC_WAYS; i++)
+        ic->e[i].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+}
+
 /* Borrows fn. Records up to 4 live bytecode function targets into ic for
- * Tier 1.5 standalone OpCall/OpTailCall specialization, marking b->aot_inlined
- * immediately so freeing fn or b bumps rt->proto_epoch (strict ABA safety). */
+ * Tier 1.5 standalone OpCall/OpTailCall specialization. Entries hold the
+ * function's address, so the recorded function is pinned (p->aot_pinned):
+ * freeing it bumps rt->proto_epoch, which invalidates the entry (ABA safety),
+ * and its bytecode is marked QJS_AOT_BC_CALL_IC, so freeing the bytecode bumps
+ * it too. Only the recorded function object is pinned, not every closure of
+ * its bytecode: freeing other closures leaves proto_epoch, and so every
+ * prototype IC entry of the runtime, alone. A pinned function that is freed
+ * marks its bytecode QJS_AOT_BC_CHURN: a closure created per call, which no
+ * entry keyed by function address can predict. A site that calls such a
+ * closure goes megamorphic instead of pinning, and bumping for, each one. */
 QJS_AOT_EXPORT void qjs_rt_record_call_ic(JSContext *ctx, JSValueConst fn,
                                           uint32_t ic_addr)
 {
@@ -532,12 +546,17 @@ QJS_AOT_EXPORT void qjs_rt_record_call_ic(JSContext *ctx, JSValueConst fn,
         ctx->rt->proto_epoch = 1;
         epoch = 1;
     }
+    if (unlikely((b->aot_inlined & QJS_AOT_BC_CHURN) && !p->aot_pinned)) {
+        qjs_call_ic_set_megamorphic(ic);
+        return;
+    }
     for (int i = 0; i < QJS_AOT_IC_WAYS; i++) {
         if (ic->e[i].shape_id == fn_ptr) {
             ic->e[i].slot_offset = bc_ptr;
             ic->e[i].proto_epoch = epoch;
             ic->e[i].holder_ptr = 0;
-            b->aot_inlined = 1;
+            b->aot_inlined |= QJS_AOT_BC_CALL_IC;
+            p->aot_pinned = 1;
             return;
         }
     }
@@ -547,12 +566,12 @@ QJS_AOT_EXPORT void qjs_rt_record_call_ic(JSContext *ctx, JSValueConst fn,
             ic->e[i].slot_offset = bc_ptr;
             ic->e[i].proto_epoch = epoch;
             ic->e[i].holder_ptr = 0;
-            b->aot_inlined = 1;
+            b->aot_inlined |= QJS_AOT_BC_CALL_IC;
+            p->aot_pinned = 1;
             return;
         }
     }
-    for (int i = 0; i < QJS_AOT_IC_WAYS; i++)
-        ic->e[i].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+    qjs_call_ic_set_megamorphic(ic);
 }
 
 static inline bool qjs_proto_chain_allows_create(JSObject *proto, JSAtom atom)
