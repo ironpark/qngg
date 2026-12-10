@@ -52,6 +52,17 @@ CGO_CXXFLAGS=-nostdinc++ go -C benchmarks test -bench . -count 3 | \
   go -C benchmarks run ./cmd/gen-svg -out ../docs/benchmarks.svg
 ```
 
+## Profiling
+
+To see where the time of the Octane suites goes under AOT, run the report generator from the repository root:
+
+```bash
+scripts/profile-report.sh                       # all suites
+scripts/profile-report.sh '^(Richards|Splay)$'  # selected suites
+```
+
+It writes `profile-reports/<date>-<time>/report.md`, with native samples (macOS `sample` or Linux `perf`, resolved through Wasmtime's perf map), guest profiles, and the overhead of profiling, plus the raw artifacts. [docs/profiling.md](../docs/profiling.md) explains how to run it, how to read the report, and why guest profiles are biased. [`cmd/octane-profile`](cmd/octane-profile) takes guest profiles only.
+
 ## Workloads
 
 All benchmarks live in [bench_test.go](bench_test.go), [octane_test.go](octane_test.go), and [simd_bench_test.go](simd_bench_test.go):

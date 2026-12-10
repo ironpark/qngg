@@ -22,6 +22,16 @@
 // much less affected. Time spent in the host (Go functions called from
 // JavaScript, the Wasmtime runtime) is not visible at all: it is credited to
 // the next check after wasm resumes.
+//
+// # Native samples
+//
+// Native profilers have no such bias and see the host. ParseMacSample and
+// ParsePerfScript read the output of macOS's sample and Linux's perf script
+// for a process whose runtime writes a perf map (qngg.WithPerfMap);
+// ParsePerfMap and PerfMap.Bind resolve their addresses to the runtime's
+// modules (qngg.Runtime.ProfileModules), and AnalyzeNative categorizes them
+// with the same rules. docs/profiling.md shows how scripts/profile-report.sh
+// puts it together.
 package profile
 
 import (

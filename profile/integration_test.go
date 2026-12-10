@@ -3,7 +3,9 @@ package profile_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +126,72 @@ func TestProfileEvalBaseline(t *testing.T) {
 	out, err := profile.Symbolize(data, mods, opts)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "work loop.js:3")
+}
+
+func TestPerfMapEvalBaseline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("perf maps are written on Unix only")
+	}
+
+	path := fmt.Sprintf("/tmp/perf-%d.map", os.Getpid())
+	t.Cleanup(func() { _ = os.Remove(path) })
+
+	ctx := context.Background()
+
+	rt, err := qngg.New(qngg.WithPerfMap())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	v, binding, err := aot.EvalBaseline(ctx, rt, loopJS, aot.BaselineConfig{Filename: "loop.js"})
+	require.NoError(t, err)
+	v.Free()
+	t.Cleanup(func() { _ = binding.Close() })
+
+	work, err := rt.Get("work")
+	require.NoError(t, err)
+	t.Cleanup(work.Free)
+
+	for range 3 {
+		r, err := work.Call(ctx, nil, 200_000)
+		require.NoError(t, err)
+		r.Free()
+	}
+
+	mods := rt.ProfileModules()
+	require.GreaterOrEqual(t, len(mods), 2)
+
+	f, err := os.Open(path)
+	require.NoError(t, err)
+
+	defer f.Close()
+
+	pm, err := profile.ParsePerfMap(f)
+	require.NoError(t, err)
+	// Modules compiled in the background and not instantiated yet are not
+	// the store's: they stay unbound.
+	pm.Bind(mods)
+
+	bound := map[string]bool{}
+
+	for _, s := range pm.Segments {
+		if s.Module != "" {
+			bound[s.Module] = true
+		}
+	}
+
+	for _, m := range mods {
+		require.True(t, bound[m.Name], "module %s (%d imports, %d functions) in the perf map", m.Name, m.FuncImports, m.NumFuncs)
+	}
+
+	// Resolve the first function of an AOT module by address.
+	for _, s := range pm.Segments {
+		if s.Kind == "aot" || s.Kind == "spec" {
+			sym, ok := pm.Lookup(s.Start)
+			require.True(t, ok)
+			require.Equal(t, s.Module, sym.Module)
+			require.Equal(t, 0, sym.Func)
+		}
+	}
 }
 
 func TestStartProfileDisabled(t *testing.T) {

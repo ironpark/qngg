@@ -51,3 +51,35 @@ func (rep *Report) WriteText(w io.Writer, top int) error {
 
 	return nil
 }
+
+// WriteText writes what the native samples were spent on to w as text
+// tables: the busy samples of threads without wasm on the stack, then the
+// samples with wasm on the stack (see Report.WriteText).
+func (nr *NativeReport) WriteText(w io.Writer, top int) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+
+	fmt.Fprintf(tw, "native samples: %d; idle: %d; with wasm on the stack: %d\n\n", nr.Total, nr.Idle, nr.Samples)
+	fmt.Fprintln(tw, "samples\tbackground activity (threads without wasm)\t")
+
+	for _, c := range nr.Background {
+		fmt.Fprintf(tw, "%d\t%s\t\n", c.Self, c.Category)
+	}
+
+	fmt.Fprintln(tw, "\nsamples\tbackground function\tactivity\t")
+
+	for i, f := range nr.BackgroundFuncs {
+		if i == top {
+			break
+		}
+
+		fmt.Fprintf(tw, "%d\t%s\t%s\t\n", f.Self, f.Name, f.Category)
+	}
+
+	fmt.Fprintln(tw)
+
+	if err := tw.Flush(); err != nil {
+		return fmt.Errorf("profile: write report: %w", err)
+	}
+
+	return nr.Report.WriteText(w, top)
+}

@@ -6,3 +6,6 @@ releases
 # such as by make build-linux
 .gvx_meta
 .gvx_meta.lock
+
+# Reports of scripts/profile-report.sh
+profile-reports

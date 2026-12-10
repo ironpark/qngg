@@ -256,7 +256,7 @@ func (r *resolver) analyzeThread(t *rawThread, rep *Report) error {
 		if s == nil {
 			rep.Empty++
 
-			c.addJS(nil)
+			c.addJS(nil, 1)
 
 			continue
 		}
@@ -267,7 +267,7 @@ func (r *resolver) analyzeThread(t *rawThread, rep *Report) error {
 		var innerJS *funcInfo
 
 		err := walkStack(t, len(funcs), *s, func(fn int, leaf bool) {
-			c.add(&funcs[fn], leaf)
+			c.add(&funcs[fn], leaf, 1)
 
 			if innerJS == nil && funcs[fn].jsFunc {
 				innerJS = &funcs[fn]
@@ -277,7 +277,7 @@ func (r *resolver) analyzeThread(t *rawThread, rep *Report) error {
 			return err
 		}
 
-		c.addJS(innerJS)
+		c.addJS(innerJS, 1)
 	}
 
 	c.flush(rep)
@@ -351,9 +351,9 @@ func newCounter(rep *Report) *counter {
 	return c
 }
 
-// addJS counts a sample whose innermost compiled JavaScript function is fi,
-// or which has none if fi is nil.
-func (c *counter) addJS(fi *funcInfo) {
+// addJS counts w samples whose innermost compiled JavaScript function is fi,
+// or which have none if fi is nil.
+func (c *counter) addJS(fi *funcInfo, w int) {
 	key := statKey{name: noAOTFrame}
 	if fi != nil {
 		key = statKey{module: fi.module, name: fi.name}
@@ -365,12 +365,12 @@ func (c *counter) addJS(fi *funcInfo) {
 		c.js[key] = js
 	}
 
-	js.Self++
+	js.Self += w
 }
 
-// add counts a frame of fi in the current sample; leaf tells whether it is
-// the innermost one. Recursive functions count once in totals.
-func (c *counter) add(fi *funcInfo, leaf bool) {
+// add counts a frame of fi in the current stack, sampled w times; leaf tells
+// whether it is the innermost one. Recursive functions count once in totals.
+func (c *counter) add(fi *funcInfo, leaf bool, w int) {
 	key := statKey{fi.module, fi.name}
 
 	fs := c.funcs[key]
@@ -386,18 +386,18 @@ func (c *counter) add(fi *funcInfo, leaf bool) {
 	}
 
 	if leaf {
-		fs.Self++
-		cs.Self++
+		fs.Self += w
+		cs.Self += w
 	}
 
 	if !c.seenFn[key] {
 		c.seenFn[key] = true
-		fs.Total++
+		fs.Total += w
 	}
 
 	if !c.seenCt[fi.category] {
 		c.seenCt[fi.category] = true
-		cs.Total++
+		cs.Total += w
 	}
 }
 

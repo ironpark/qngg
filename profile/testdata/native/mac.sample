@@ -1,0 +1,33 @@
+Analysis of sampling fixture (pid 1234) every 1 millisecond
+Process:         fixture [1234]
+Path:            /tmp/fixture
+Code Type:       ARM64
+Platform:        macOS
+----
+
+Call graph:
+    10 Thread_100   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 10 runtime.main  (in fixture) + 16  [0x9000]
+    +   10 ???  (in <unknown binary>)  [0x1005]
+    +     9 ???  (in <unknown binary>)  [0x20005]
+    +     ! 4 ???  (in <unknown binary>)  [0x30005]
+    +     ! : 3 ???  (in <unknown binary>)  [0x1045]
+    +     ! :   2 ???  (in <unknown binary>)  [0x1100]
+    +     ! 3 ???  (in <unknown binary>)  [0x20035]
+    +     ! 2 __psynch_cvwait  (in libsystem_kernel.dylib) + 8  [0x7000]
+    5 Thread_200
+    + 5 thread_start  (in libsystem_pthread.dylib) + 8  [0x8000]
+    +   3 _RNvNtCs1a2b_17cranelift_codegen7compile  (in libwasmtime.dylib) + 4  [0x8100]
+    +   2 __psynch_cvwait  (in libsystem_kernel.dylib) + 8,16  [0x7000,0x7008]
+    3 Thread_300
+    + 3 runtime.gcBgMarkWorker  (in fixture) + 10  [0x9100]
+    +   3 runtime.scanobject  (in fixture) + 4  [0x9200]
+
+Total number in stack (recursive counted multiple, when >=5):
+        10       runtime.main  (in fixture) + 16  [0x9000]
+
+Sort by top of stack, same collapsed (when >= 5):
+        __psynch_cvwait  (in libsystem_kernel.dylib)        4
+
+Binary Images:
+       0x9000 -        0x9fff  +fixture (0) <00000000-0000-0000-0000-000000000000> /tmp/fixture
