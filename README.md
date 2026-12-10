@@ -262,6 +262,7 @@ msg, _ := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (st
 - **Built-in ES Modules**: register modules via `rt.LoadModule(ctx, "math.js", src)` or `qngg.WithModuleLoader(fn)`, evaluate with `qngg.WithModule()` (and `WithFilename` for relative imports), or read files from `WithDir` / `WithFS` via `EvalFile` / `EvalFileAs` / `LoadModuleFile`.
 - **Unified CJS + ESM Registry (`github.com/ironpark/qngg/registry`)**: Goja-style reusable `Registry` supporting `io/fs.FS`, custom loaders, Node-style resolution (`node_modules`, `package.json` `exports`/`main`), native Go modules, and transparent interop between CommonJS `require()` and native QuickJS ES `import` (with zero leaked `*Value`s; call `ms.Detach()` before `Snapshot()`).
 - **Optional TypeScript (`github.com/ironpark/qngg/typescript`)**: powered by the Go port of TypeScript 7 ([exits](https://github.com/ironpark/exits)) with an LRU cache. Pass `qngg.WithTransform(typescript.Transform)` (or `registry.WithTransformer(typescript.Transform)`). Transpile/type-stripping only; adds ~19 MB only if imported.
+- **Optional WebAssembly JS API (`github.com/ironpark/qngg/webassembly`)**: exposes browser/Node-compatible `globalThis.WebAssembly` (`Module`, `Instance`, `Memory`, `Table`, `Global`, `validate`, `compile`, `instantiate`) backed by QNGG's embedded Wasmtime JIT with isolated per-runtime `Store` resource caps and uncatchable `context.Context` interruption. Attach via `webassembly.WithWebAssembly(...)`.
 - **Virtual Filesystems (`WithFS` / `WithWritableFS`)**: mount any `qngg.FS` at `/` (wrap [afero](https://github.com/spf13/afero) backends via `qngg.AdaptFS(afero.NewMemMapFs())`). Read-only by default; symlinks are rejected.
 
 ```go
@@ -342,7 +343,7 @@ Pass any combination of `qngg.Option` to `qngg.New(opts...)`, `snap.New(opts...)
 | `WithCache(c)` | Unified `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, or custom) shared across `qjs.wasm` and `aot` |
 | `WithCacheDir(dir)` / `WithDisableBuildCache()` | Shorthand on-disk / in-memory QuickJS Wasm module cache control |
 | `WithSnapshot(snap)` | Restore initialized JS state from a `Runtime.Snapshot` |
-| `WithExtension(fn)` | Compose lifecycle extensions (`aot.WithAOT()`, `registry.WithRegistry(reg)`, or custom) with auto-cleanup & `Restore` re-attach |
+| `WithExtension(fn)` | Compose lifecycle extensions (`aot.WithAOT()`, `registry.WithRegistry(reg)`, `webassembly.WithWebAssembly()`, or custom) with auto-cleanup & `Restore` re-attach |
 | `WithLeakCheck()` | Track `*Value` allocation stacks and report leaks on `Close()` |
 | `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 16,384) |
 

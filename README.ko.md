@@ -262,6 +262,7 @@ msg, _ := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (st
 - **내장 ES 모듈**: `rt.LoadModule(ctx, "math.js", src)` 또는 `qngg.WithModuleLoader(fn)`로 모듈을 제공하고 `qngg.WithModule()`(상대 경로는 `WithFilename`)로 평가합니다. 파일 실행은 `WithDir`/`WithFS` 기반 `EvalFile`/`EvalFileAs`/`LoadModuleFile`을 사용하세요.
 - **통합 CJS + ESM 레지스트리 (`github.com/ironpark/qngg/registry`)**: `io/fs.FS`, 커스텀 로더, Node 스타일 경로 해석(`node_modules`, `package.json` `exports`/`main`), 네이티브 Go 모듈을 지원하며 CommonJS `require()`와 네이티브 QuickJS ES `import`가 같은 모듈 그래프를 공유합니다(누수 0; `Snapshot()` 전 `ms.Detach()` 호출).
 - **선택적 TypeScript (`github.com/ironpark/qngg/typescript`)**: TypeScript 7의 Go 포트([exits](https://github.com/ironpark/exits)) + LRU 캐시. `qngg.WithTransform(typescript.Transform)`(또는 `registry.WithTransformer`)로 연결합니다. 타입 제거 전용이며 import할 때만 바이너리가 ~19 MB 증가합니다.
+- **선택적 WebAssembly JS API (`github.com/ironpark/qngg/webassembly`)**: 브라우저·Node와 호환되는 `globalThis.WebAssembly`(`Module`, `Instance`, `Memory`, `Table`, `Global`, `validate`, `compile`, `instantiate`)를 내장 Wasmtime JIT로 제공합니다. 런타임별 격리 `Store` 리소스 상한과 `try/catch`로 가로챌 수 없는 `context.Context` 인터럽트를 지원하며 `webassembly.WithWebAssembly(...)`로 연결합니다.
 - **가상 파일시스템 (`WithFS` / `WithWritableFS`)**: 임의의 `qngg.FS`를 `/`에 마운트합니다([afero](https://github.com/spf13/afero) 백엔드는 `qngg.AdaptFS(afero.NewMemMapFs())`로 래핑). 기본 읽기 전용이며 심볼릭 링크는 거부됩니다.
 
 ```go
@@ -342,7 +343,7 @@ defer binding.Close()
 | `WithCache(c)` | `qjs.wasm`과 `aot`가 함께 공유하는 통합 `qngg.Cache` (`NewMemoryCache()`, `NewDirCache(dir)`, 커스텀 구현) |
 | `WithCacheDir(dir)` / `WithDisableBuildCache()` | QuickJS Wasm 모듈 전용 디스크·인메모리 캐시 제어 |
 | `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
-| `WithExtension(fn)` | 라이프사이클 확장 조립 (`aot.WithAOT()`, `registry.WithRegistry(reg)`, 커스텀 확장 — 자동 정리·`Restore` 재연결) |
+| `WithExtension(fn)` | 라이프사이클 확장 조립 (`aot.WithAOT()`, `registry.WithRegistry(reg)`, `webassembly.WithWebAssembly()`, 커스텀 확장 — 자동 정리·`Restore` 재연결) |
 | `WithLeakCheck()` | `*Value` 생성 스택을 기록해 `Close()` 시 누수 보고 |
 | `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |
 
