@@ -855,13 +855,13 @@ func (r *Runtime) exit() {
 }
 
 // checkInterrupted reports whether the runtime is closed, already interrupted,
-// or whose active call context was canceled under fast interruption.
+// or whose active call context was canceled while interruption is enabled.
 func (r *Runtime) checkInterrupted() error {
 	if err := r.interruptErr(); err != nil {
 		return err
 	}
 
-	if !r.config.disableInterruption() && !r.config.strictInterruption() &&
+	if !r.config.disableInterruption() &&
 		r.interrupt.ctx != nil && r.interrupt.ctx.Err() != nil {
 		r.interrupt.err = fmt.Errorf("%w: %w", ErrInterrupted, context.Cause(r.interrupt.ctx))
 
