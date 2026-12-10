@@ -46,10 +46,10 @@ func dumpModule(wasm []byte, mod *wasmtime.Module) {
 	prefix := filepath.Join(dir, fmt.Sprintf("%d-%d", os.Getpid(), dumpSeq.Add(1)))
 	dumpMods.Store(mod, prefix)
 
-	_ = os.WriteFile(prefix+".wasm", wasm, 0o644)
+	_ = os.WriteFile(prefix+".wasm", wasm, 0o600)
 
 	if native, err := mod.Serialize(); err == nil {
-		_ = os.WriteFile(prefix+".cwasm", native, 0o644)
+		_ = os.WriteFile(prefix+".cwasm", native, 0o600)
 	}
 }
 
@@ -100,5 +100,5 @@ func dumpDescription(mod *wasmtime.Module, info aotbridge.ModuleInfo) {
 		fmt.Fprintf(&b, "-\t-\t%s\t%s\n", name, labels[name])
 	}
 
-	_ = os.WriteFile(v.(string)+".txt", []byte(b.String()), 0o644)
+	_ = os.WriteFile(v.(string)+".txt", []byte(b.String()), 0o600)
 }
