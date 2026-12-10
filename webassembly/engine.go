@@ -78,37 +78,84 @@ func moduleCacheKey(wasmBytes []byte) qngg.CacheKey {
 	return key
 }
 
-func (e *Env) compileModule(wasmBytes []byte) (*wasmtime.Module, error) {
+// compileModuleDetached compiles wasmBytes on engine (with optional cache) and
+// scans section metadata without touching any Runtime or Env state, so it is
+// safe to invoke concurrently from background goroutines.
+func compileModuleDetached(
+	engine *wasmtime.Engine,
+	cache qngg.Cache,
+	wasmBytes []byte,
+) (*wasmtime.Module, moduleMeta, bool, error) {
 	var (
 		cacheKey qngg.CacheKey
-		hasCache = e.cfg.cache != nil
+		hasCache = cache != nil
 	)
 
 	if hasCache {
 		cacheKey = moduleCacheKey(wasmBytes)
-		if encoded, ok := e.cfg.cache.Get(cacheKey); ok && len(encoded) > 0 {
-			mod, err := wasmtime.NewModuleDeserialize(e.engine, encoded)
+		if encoded, ok := cache.Get(cacheKey); ok && len(encoded) > 0 {
+			mod, err := wasmtime.NewModuleDeserialize(engine, encoded)
 			if err == nil {
-				e.stats.CacheHits++
-				e.stats.CompiledModules++
-
-				return mod, nil
+				return mod, scanModuleMeta(wasmBytes), true, nil
 			}
 		}
 	}
 
-	mod, err := wasmtime.NewModule(e.engine, wasmBytes)
+	mod, err := wasmtime.NewModule(engine, wasmBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%w", err)
+		return nil, moduleMeta{}, false, fmt.Errorf("%w", err)
 	}
-
-	e.stats.CompiledModules++
 
 	if hasCache {
 		if encoded, err := mod.Serialize(); err == nil && len(encoded) > 0 {
-			e.cfg.cache.Put(cacheKey, encoded)
+			cache.Put(cacheKey, encoded)
 		}
 	}
 
-	return mod, nil
+	return mod, scanModuleMeta(wasmBytes), false, nil
+}
+
+func (e *Env) compileModule(wasmBytes []byte) (*wasmtime.Module, moduleMeta, error) {
+	mod, meta, cacheHit, err := compileModuleDetached(e.engine, e.cfg.cache, wasmBytes)
+	if err != nil {
+		return nil, moduleMeta{}, err
+	}
+
+	e.stats.CompiledModules++
+	if cacheHit {
+		e.stats.CacheHits++
+	}
+
+	return mod, meta, nil
+}
+
+func (e *Env) storePendingModule(mod *wasmtime.Module, meta moduleMeta, cacheHit bool) (uint32, bool) {
+	e.pendingMu.Lock()
+	defer e.pendingMu.Unlock()
+
+	if e.pendingClosed {
+		return 0, false
+	}
+
+	e.nextPendingID++
+	id := e.nextPendingID
+	e.pendingMods[id] = &pendingModule{
+		mod:      mod,
+		meta:     meta,
+		cacheHit: cacheHit,
+	}
+
+	return id, true
+}
+
+func (e *Env) popPendingModule(id uint32) (*pendingModule, bool) {
+	e.pendingMu.Lock()
+	defer e.pendingMu.Unlock()
+
+	pm, ok := e.pendingMods[id]
+	if ok {
+		delete(e.pendingMods, id)
+	}
+
+	return pm, ok
 }

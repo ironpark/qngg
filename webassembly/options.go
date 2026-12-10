@@ -43,6 +43,7 @@ type config struct {
 	maxMemories        int64
 	cache              qngg.Cache
 	cacheSet           bool
+	wasi               wasiConfig
 }
 
 func defaultConfig() config {
@@ -178,10 +179,11 @@ func WithWebAssembly(opts ...Option) qngg.Option {
 // Env owns the isolated Wasmtime Store and native bridges backing
 // globalThis.WebAssembly on one qngg.Runtime.
 type Env struct {
-	rt     *qngg.Runtime
-	cfg    config
-	engine *wasmtime.Engine
-	store  *wasmtime.Store
+	rt         *qngg.Runtime
+	cfg        config
+	engine     *wasmtime.Engine
+	store      *wasmtime.Store
+	wasiLinker *wasmtime.Linker
 
 	// Optional qngg host integration (cache inheritance + interruption sync).
 	hostEngine          *wasmtime.Engine
@@ -204,6 +206,12 @@ type Env struct {
 	// Weak tracking of live compiled modules for deterministic Close & cap enforcement.
 	modules []weak.Pointer[wasmtime.Module]
 
+	// Pending async compiled modules awaiting hand-off on the JS goroutine.
+	pendingMu     sync.Mutex
+	pendingClosed bool
+	nextPendingID uint32
+	pendingMods   map[uint32]*pendingModule
+
 	// Externref slot reclamation queue populated by runtime.AddCleanup.
 	freedExternMu    sync.Mutex
 	freedExternSlots []uint32
@@ -212,6 +220,12 @@ type Env struct {
 	// Counters & lifecycle.
 	stats  Stats
 	closed bool
+}
+
+type pendingModule struct {
+	mod      *wasmtime.Module
+	meta     moduleMeta
+	cacheHit bool
 }
 
 type activeCallFrame struct {
@@ -263,8 +277,15 @@ func Enable(rt *qngg.Runtime, opts ...Option) (*Env, error) {
 		memIDs:              make(map[wasmtime.Memory]uint32),
 		tableIDs:            make(map[wasmtime.Table]uint32),
 		globalIDs:           make(map[wasmtime.Global]uint32),
+		pendingMods:         make(map[uint32]*pendingModule),
 	}
 	env.initStore()
+
+	if err := env.initWASI(); err != nil {
+		_ = env.Close()
+
+		return nil, err
+	}
 
 	if err := env.installJS(); err != nil {
 		_ = env.Close()
@@ -293,6 +314,18 @@ func (e *Env) Close() error {
 
 	e.closed = true
 
+	e.pendingMu.Lock()
+
+	e.pendingClosed = true
+	for id, pm := range e.pendingMods {
+		if pm != nil && pm.mod != nil {
+			pm.mod.Close()
+		}
+
+		delete(e.pendingMods, id)
+	}
+	e.pendingMu.Unlock()
+
 	for _, wp := range e.modules {
 		if m := wp.Value(); m != nil {
 			m.Close()
@@ -306,6 +339,11 @@ func (e *Env) Close() error {
 	e.globalIDs = nil
 	e.storeStack = nil
 	e.callFrames = nil
+
+	if e.wasiLinker != nil {
+		e.wasiLinker.Close()
+		e.wasiLinker = nil
+	}
 
 	if e.store != nil {
 		e.store.Close()

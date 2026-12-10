@@ -82,38 +82,40 @@
     return ex;
   }
 
+  function mapBridgeError(e) {
+    const msg = e && typeof e.message === "string" ? e.message : "";
+    const prefix = "WASM_ERR:";
+    const idx = msg.indexOf(prefix);
+    if (idx >= 0) {
+      const rest = msg.slice(idx + prefix.length);
+      const sep = rest.indexOf(":");
+      if (sep > 0) {
+        const kind = NumberCtor(rest.slice(0, sep));
+        const payload = rest.slice(sep + 1);
+        switch (kind) {
+          case 1:
+            return new TypeErrorCtor(payload);
+          case 2:
+            return new RangeErrorCtor(payload);
+          case 3:
+            return new CompileError(payload);
+          case 4:
+            return new LinkError(payload);
+          case 5:
+            return new RuntimeError(payload);
+          case 6:
+            return popException(NumberCtor(payload));
+        }
+      }
+    }
+    return e;
+  }
+
   function callBridge(fn) {
     try {
       return fn();
     } catch (e) {
-      const msg = e && typeof e.message === "string" ? e.message : "";
-      const prefix = "WASM_ERR:";
-      const idx = msg.indexOf(prefix);
-      if (idx >= 0) {
-        const rest = msg.slice(idx + prefix.length);
-        const sep = rest.indexOf(":");
-        if (sep > 0) {
-          const kind = NumberCtor(rest.slice(0, sep));
-          const payload = rest.slice(sep + 1);
-          switch (kind) {
-            case 1:
-              throw new TypeErrorCtor(payload);
-            case 2:
-              throw new RangeErrorCtor(payload);
-            case 3:
-              throw new CompileError(payload);
-            case 4:
-              throw new LinkError(payload);
-            case 5:
-              throw new RuntimeError(payload);
-            case 6: {
-              const ex = popException(NumberCtor(payload));
-              throw ex;
-            }
-          }
-        }
-      }
-      throw e;
+      throw mapBridgeError(e);
     }
   }
 
@@ -644,7 +646,15 @@
   // --- WebAssembly.Module ---
 
   class Module {
-    constructor(bytes) {
+    constructor(bytes, precompiled) {
+      if (bytes === internalToken) {
+        moduleState.set(this, {
+          handle: precompiled.handle,
+          imports: precompiled.imports,
+          exports: precompiled.exports,
+        });
+        return;
+      }
       const src = normalizeBufferSource(bytes);
       const compiled = callBridge(() => bridge.compileModule(src));
       moduleState.set(this, {
@@ -688,7 +698,8 @@
         throw new TypeErrorCtor("importObject must be an object");
       }
       const imps = mst.imports;
-      if (imps.length > 0 && importObject === undefined) {
+      const hasNonWasiImport = imps.some((imp) => !(bridge.wasiEnabled && imp.module === "wasi_snapshot_preview1"));
+      if (hasNonWasiImport && importObject === undefined) {
         throw new TypeErrorCtor("importObject is required when module has imports");
       }
 
@@ -697,7 +708,12 @@
 
       for (let i = 0; i < imps.length; i++) {
         const imp = imps[i];
-        const modObj = importObject[imp.module];
+        const canAutoWasi = bridge.wasiEnabled && imp.module === "wasi_snapshot_preview1";
+        let modObj = importObject !== undefined ? importObject[imp.module] : undefined;
+        if (canAutoWasi && (modObj === undefined || modObj === null || !(imp.name in modObj))) {
+          importDescs[i] = { kind: "wasi" };
+          continue;
+        }
         if (modObj === null || (typeof modObj !== "object" && typeof modObj !== "function")) {
           throw new TypeErrorCtor("import object field '" + imp.module + "' is not an Object");
         }
@@ -824,29 +840,71 @@
   }
 
   function compile(bytes) {
-    return new PromiseCtor((resolve, reject) => {
-      try {
-        resolve(new Module(bytes));
-      } catch (err) {
-        reject(err);
+    let src;
+    try {
+      src = normalizeBufferSource(bytes);
+    } catch (err) {
+      return PromiseCtor.reject(err);
+    }
+
+    let pendingPromise;
+    try {
+      pendingPromise = callBridge(() => bridge.compileAsync(src));
+    } catch (err) {
+      return PromiseCtor.reject(err);
+    }
+
+    return pendingPromise.then(
+      (pendingID) => {
+        const compiled = callBridge(() => bridge.takeCompiledModule(pendingID));
+        return new Module(internalToken, compiled);
+      },
+      (err) => {
+        throw mapBridgeError(err);
       }
-    });
+    );
   }
 
   function instantiate(first, importObject) {
-    return new PromiseCtor((resolve, reject) => {
-      try {
-        if (first && typeof first === "object" && moduleState.has(first)) {
+    if (first && typeof first === "object" && moduleState.has(first)) {
+      return new PromiseCtor((resolve, reject) => {
+        try {
           resolve(new Instance(first, importObject));
-          return;
+        } catch (err) {
+          reject(err);
         }
-        const mod = new Module(first);
-        const instance = new Instance(mod, importObject);
-        resolve({ module: mod, instance });
-      } catch (err) {
-        reject(err);
+      });
+    }
+    return compile(first).then((mod) => ({
+      module: mod,
+      instance: new Instance(mod, importObject),
+    }));
+  }
+
+  function resolveStreamingSource(source) {
+    return PromiseCtor.resolve(source).then((resp) => {
+      if (resp === null || (typeof resp !== "object" && typeof resp !== "function")) {
+        throw new TypeErrorCtor("WebAssembly streaming source must be a Response-like object");
       }
+      if (resp.ok === false) {
+        throw new TypeErrorCtor("WebAssembly streaming response was not ok (status " + resp.status + ")");
+      }
+      if (typeof resp.arrayBuffer === "function") {
+        return resp.arrayBuffer();
+      }
+      if (typeof resp.bytes === "function") {
+        return resp.bytes();
+      }
+      throw new TypeErrorCtor("WebAssembly streaming source must implement arrayBuffer() or bytes()");
     });
+  }
+
+  function compileStreaming(source) {
+    return resolveStreamingSource(source).then((buf) => compile(buf));
+  }
+
+  function instantiateStreaming(source, importObject) {
+    return resolveStreamingSource(source).then((buf) => instantiate(buf, importObject));
   }
 
   const WebAssemblyNS = {
@@ -861,6 +919,8 @@
     validate,
     compile,
     instantiate,
+    compileStreaming,
+    instantiateStreaming,
   };
   ObjectDefineProperty(WebAssemblyNS, SymbolToStringTag, { value: "WebAssembly", configurable: true });
 

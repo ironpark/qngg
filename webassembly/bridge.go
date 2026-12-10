@@ -66,25 +66,33 @@ func (e *Env) buildBridgeObject() (*qngg.Value, error) {
 	obj := rt.NewObject()
 
 	methods := map[string]qngg.Function{
-		"validate":          e.jsValidate,
-		"compileModule":     e.jsCompileModule,
-		"customSections":    e.jsCustomSections,
-		"newMemory":         e.jsNewMemory,
-		"memReadAll":        e.jsMemReadAll,
-		"memSyncToWasm":     e.jsMemSyncToWasm,
-		"memSyncFromWasm":   e.jsMemSyncFromWasm,
-		"memGrow":           e.jsMemGrow,
-		"newTable":          e.jsNewTable,
-		"tableLength":       e.jsTableLength,
-		"tableGet":          e.jsTableGet,
-		"tableSet":          e.jsTableSet,
-		"tableGrow":         e.jsTableGrow,
-		"newGlobal":         e.jsNewGlobal,
-		"globalGet":         e.jsGlobalGet,
-		"globalSet":         e.jsGlobalSet,
-		"instantiate":       e.jsInstantiate,
-		"callExport":        e.jsCallExport,
-		"drainFreedExterns": e.jsDrainFreedExterns,
+		"validate":           e.jsValidate,
+		"compileModule":      e.jsCompileModule,
+		"compileAsync":       e.jsCompileAsync,
+		"takeCompiledModule": e.jsTakeCompiledModule,
+		"customSections":     e.jsCustomSections,
+		"newMemory":          e.jsNewMemory,
+		"memReadAll":         e.jsMemReadAll,
+		"memSyncToWasm":      e.jsMemSyncToWasm,
+		"memSyncFromWasm":    e.jsMemSyncFromWasm,
+		"memGrow":            e.jsMemGrow,
+		"newTable":           e.jsNewTable,
+		"tableLength":        e.jsTableLength,
+		"tableGet":           e.jsTableGet,
+		"tableSet":           e.jsTableSet,
+		"tableGrow":          e.jsTableGrow,
+		"newGlobal":          e.jsNewGlobal,
+		"globalGet":          e.jsGlobalGet,
+		"globalSet":          e.jsGlobalSet,
+		"instantiate":        e.jsInstantiate,
+		"callExport":         e.jsCallExport,
+		"drainFreedExterns":  e.jsDrainFreedExterns,
+	}
+
+	if err := obj.Set("wasiEnabled", e.wasiLinker != nil); err != nil {
+		obj.Free()
+
+		return nil, fmt.Errorf("webassembly: set bridge.wasiEnabled: %w", err)
 	}
 
 	for name, fn := range methods {
@@ -168,7 +176,7 @@ func (e *Env) jsCompileModule(call *qngg.FunctionCall) (*qngg.Value, error) {
 		return nil, taggedErr(errCompileError, msg)
 	}
 
-	mod, err := e.compileModule(bytes)
+	mod, meta, err := e.compileModule(bytes)
 	if err != nil {
 		return nil, taggedErr(errCompileError, err.Error())
 	}
@@ -182,7 +190,81 @@ func (e *Env) jsCompileModule(call *qngg.FunctionCall) (*qngg.Value, error) {
 	mh := &moduleHandle{
 		env:  e,
 		mod:  mod,
-		meta: scanModuleMeta(bytes),
+		meta: meta,
+	}
+
+	return e.buildModuleDescriptor(mh)
+}
+
+func (e *Env) jsCompileAsync(call *qngg.FunctionCall) (*qngg.Value, error) {
+	if e.closed {
+		return nil, ErrClosed
+	}
+
+	bytes, err := extractBufferBytes(call.Arg(0))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(bytes) > e.cfg.maxModuleBytes {
+		msg := fmt.Sprintf("module size %d exceeds limit %d", len(bytes), e.cfg.maxModuleBytes)
+
+		return nil, taggedErr(errCompileError, msg)
+	}
+
+	promise, resolver := e.rt.NewPromise()
+	engine := e.engine
+	cache := e.cfg.cache
+
+	go func() {
+		mod, meta, cacheHit, compErr := compileModuleDetached(engine, cache, bytes)
+		if compErr != nil {
+			resolver.Reject(taggedErr(errCompileError, compErr.Error()))
+
+			return
+		}
+
+		id, ok := e.storePendingModule(mod, meta, cacheHit)
+		if !ok {
+			mod.Close()
+			resolver.Reject(ErrClosed)
+
+			return
+		}
+
+		resolver.Resolve(id)
+	}()
+
+	return promise, nil
+}
+
+func (e *Env) jsTakeCompiledModule(call *qngg.FunctionCall) (*qngg.Value, error) {
+	if e.closed {
+		return nil, ErrClosed
+	}
+
+	id := uint32(call.Arg(0).Int64())
+
+	pm, ok := e.popPendingModule(id)
+	if !ok || pm == nil {
+		return nil, ErrClosed
+	}
+
+	e.stats.CompiledModules++
+	if pm.cacheHit {
+		e.stats.CacheHits++
+	}
+
+	if err := e.trackModule(pm.mod); err != nil {
+		pm.mod.Close()
+
+		return nil, taggedErr(errCompileError, err.Error())
+	}
+
+	mh := &moduleHandle{
+		env:  e,
+		mod:  pm.mod,
+		meta: pm.meta,
 	}
 
 	return e.buildModuleDescriptor(mh)
@@ -786,6 +868,8 @@ func (e *Env) resolveOneImport(
 		return e.resolveJSFuncImport(imp, meta, entry)
 	case "global_const":
 		return e.resolveConstGlobalImport(imp, meta, entry)
+	case "wasi":
+		return e.resolveWASIImport(meta.name)
 	default:
 		return nil, taggedErr(errLinkError, "unknown import descriptor kind: "+kind)
 	}
