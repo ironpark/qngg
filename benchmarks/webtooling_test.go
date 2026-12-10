@@ -19,14 +19,6 @@ import (
 //
 // TODO(aot): remove these once the baseline compiler bugs are fixed.
 var webToolingSkip = map[string]string{
-	// Baseline AOT emits invalid Wasm ("type mismatch: expected f64, found
-	// i32"); in jshint the culprit is lodash's composeArgsRight.
-	"babel/qngg-aot":      "aot: invalid Wasm (type mismatch: expected f64, found i32)",
-	"jshint/qngg-aot":     "aot: invalid Wasm (type mismatch: expected f64, found i32)",
-	"prepack/qngg-aot":    "aot: invalid Wasm (type mismatch: expected f64, found i32)",
-	"terser/qngg-aot":     "aot: invalid Wasm (type mismatch: expected f64, found i32)",
-	"typescript/qngg-aot": "aot: invalid Wasm (type mismatch: expected f64, found i32)",
-	"uglify-js/qngg-aot":  "aot: invalid Wasm (type mismatch: expected f64, found i32)",
 	// Wrong result: recast's Lines.guessTabWidth (a sparse-array argmax
 	// loop) returns 0 instead of the tab width, so the output is
 	// over-indented.

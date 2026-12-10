@@ -115,3 +115,87 @@ func TestTypeInferenceLocalPromotion(t *testing.T) {
 	assert.Equal(t, repAny, varRepByName(t, file, fn, info, "diff"))
 	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "nonRC"))
 }
+
+// TestTypeInferenceStoreMatchesLocalRep checks that every OpPutLoc/OpSetLoc
+// into an unboxed repI32/repF64 local stores a value whose final stack type
+// lives in the matching unboxed slot (emitPutOrSetLocTyped reads stackI32 or
+// stackF64 unconditionally), including when the stored value comes from a
+// local whose own representation makes it read less precisely than the
+// representation-agnostic first pass assumed.
+func TestTypeInferenceStoreMatchesLocalRep(t *testing.T) {
+	t.Parallel()
+
+	src := `
+		function arrayKeyCopy(args, holders) {
+			var argsIndex = -1, holdersIndex = -1, result = [];
+			while (++argsIndex < 1) {}
+			var offset = argsIndex;
+			while (++holdersIndex < holders.length) {
+				result[offset + holders[holdersIndex]] = args[argsIndex++];
+			}
+			return result;
+		}
+
+		function widenedCopy(n, c) {
+			var i = 3;
+			if (c) n = n + 1;
+			var j = i;
+			i = i + 0.5;
+			return j + i + n;
+		}
+
+		function addAssignArrayKey(a, c) {
+			var k = 0;
+			while (++k < 1) {}
+			var s = 0.5;
+			if (c) s += k;
+			return [s + a[k]];
+		}
+	`
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	check := func(name string) (*qjsbc.File, *qjsbc.Func, *funcTypeInfo) {
+		file, fn, info := analyzeNamedFunc(t, rt, src, name)
+		cfg, err := buildCFG(fn)
+		require.NoError(t, err)
+
+		for i, ci := range cfg.insts {
+			op := ci.inst.Op
+			if (op != qjsbc.OpPutLoc && op != qjsbc.OpSetLoc && op != qjsbc.OpAddLoc) || info.instIn[i] == nil {
+				continue
+			}
+
+			// For OpAddLoc this is the right-hand side, which emitAddLoc's
+			// repF64 fast path reads from stackF64.
+			valT := info.instIn[i][ci.depth-1]
+
+			switch info.varRep[ci.inst.A] {
+			case repI32:
+				assert.Equal(t, vtInt32, valT, "%s: inst %d %v stores %v into repI32 local %d", name, i, op, valT, ci.inst.A)
+				assert.NotEqual(t, qjsbc.OpAddLoc, op, "%s: inst %d adds into repI32 local %d", name, i, ci.inst.A)
+			case repF64:
+				assert.True(t, valT.isNum(), "%s: inst %d %v stores %v into repF64 local %d", name, i, op, valT, ci.inst.A)
+			}
+		}
+
+		return file, fn, info
+	}
+
+	// argsIndex stays boxed (array index), so its copy offset must too.
+	file, fn, info := check("arrayKeyCopy")
+	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "argsIndex"))
+	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "offset"))
+
+	// i is widened to repF64, so its int32 copy j becomes repF64 too.
+	file, fn, info = check("widenedCopy")
+	assert.Equal(t, repF64, varRepByName(t, file, fn, info, "i"))
+	assert.Equal(t, repF64, varRepByName(t, file, fn, info, "j"))
+
+	// s += k adds the boxed array-index local k, so s must stay boxed.
+	file, fn, info = check("addAssignArrayKey")
+	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "k"))
+	assert.Equal(t, repNonRC, varRepByName(t, file, fn, info, "s"))
+}
