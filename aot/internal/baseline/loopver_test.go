@@ -898,6 +898,269 @@ func TestLoopVersioningParityAndBailouts(t *testing.T) {
 				]);
 			`,
 		},
+		{
+			name: "spec_i32_range_proof_negzero_signed_shift_overflow_and_self_alias",
+			body: `
+				function am3(i, x, w, j, c, n) {
+					var this_array = this.array;
+					var w_array = w.array;
+					var xl = x & 0x3fff, xh = x >> 14;
+					while (--n >= 0) {
+						var l = this_array[i] & 0x3fff;
+						var h = this_array[i++] >> 14;
+						var m = xh * l + h * xl;
+						l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+						c = (l >> 28) + (m >> 14) + xh * h;
+						w_array[j++] = l & 0xfffffff;
+					}
+					return c;
+				}
+				function am2(i, x, w, j, c, n) {
+					var this_array = this.array;
+					var w_array = w.array;
+					var xl = x & 0x7fff, xh = x >> 15;
+					while (--n >= 0) {
+						var l = this_array[i] & 0x7fff;
+						var h = this_array[i++] >> 15;
+						var m = xh * l + h * xl;
+						l = xl * l + ((m & 0x7fff) << 15) + w_array[j] + (c & 0x3fffffff);
+						c = (l >>> 30) + (m >>> 15) + xh * h + (c >>> 30);
+						w_array[j++] = l & 0x3fffffff;
+					}
+					return c;
+				}
+				function mulNegZeroCheck(a, x) {
+					var xl = x & 0x3fff, xh = x >> 14;
+					var last = 0;
+					for (var i = 0; i < a.length; i++) {
+						var l = a[i] & 0x3fff;
+						var h = a[i] >> 14;
+						// xh * l has noOvf + mulBNonNeg; h * xl has noOvf + mulBNonNeg.
+						var p1 = xh * l;
+						var p2 = h * xl;
+						last = (i === 0) ? p1 : p2;
+					}
+					return [last, Object.is(last, -0)];
+				}
+				function shiftOverflowEdge(a) {
+					var s = 0;
+					for (var i = 0; i < a.length; i++) {
+						// (a[i] & 0x3ffff) << 14 wraps bit 31 -> must NOT falsely prove non-negative!
+						var v = (a[i] & 0x3ffff) << 14;
+						s = (s + v) | 0;
+					}
+					return s;
+				}
+				function negRangeEdge(a) {
+					var out = [];
+					var last = 0;
+					for (var i = 0; i < a.length; i++) {
+						var m = a[i] & 0x3fff;
+						var negM = -m; // [0, 16383] -> can produce -0 when m === 0!
+						last = negM;
+					}
+					return [last, Object.is(last, -0)];
+				}
+				function preLoopBranchClobber(a, x, cond) {
+					var xl = x & 0x3fff;
+					if (cond) xl = x; // must invalidate preheader [0, 16383] proof!
+					var last = 0;
+					for (var i = 0; i < a.length; i++) {
+						var l = a[i] & 0x3fff;
+						last = xl * l;
+					}
+					return [last, Object.is(last, -0)];
+				}
+				// Self-aliasing am3(0, x, a, 0, 0, n) where this === w!
+				const selfA = { array: [1234567, 2345678, 3456789, 4567890] };
+				const cSelf = am3.call(selfA, 0, 9876543, selfA, 0, 0, 4);
+				// Negative x & limbs (tests -0 bailout and signed shift negative inputs).
+				const negA = { array: [-1, -16384, -0x7fffffff, 0] };
+				const negW = { array: [1, 2, 3, 4] };
+				const cNegX = am3.call(negA, 0, -16384, negW, 0, 0, 4);
+				// Overflow bailout in am3 (large x & c).
+				const bigA = { array: [0x7fffffff, 0x7fffffff] };
+				const bigW = { array: [0x7fffffff, 0x7fffffff] };
+				const cBig = am3.call(bigA, 0, 0x7fffffff, bigW, 0, 0x7fffffff, 2);
+				// am2 with >>> 30, >>> 15.
+				const a2 = { array: [0x3fffffff, 0x12345678, 0x2abcdef0, 17] };
+				const w2 = { array: [1, 2, 3, 4] };
+				const c2 = am2.call(a2, 0, 0x2fffffff, w2, 0, 5, 4);
+				return JSON.stringify([
+					cSelf, selfA.array,
+					cNegX, negW.array,
+					cBig, bigW.array,
+					c2, w2.array,
+					mulNegZeroCheck([0], -16384),
+					mulNegZeroCheck([1, -16384], 0),
+					shiftOverflowEdge([0x20000, 0x3ffff, 1]),
+					negRangeEdge([5, 0]),
+					preLoopBranchClobber([0x3fff], 0x400000, true),
+					preLoopBranchClobber([0], -5, true),
+				]);
+			`,
+		},
+		{
+			name: "multi_array_no_alias_bce_prescan_and_self_alias_parity",
+			body: `
+				function linSolve2Like(x, x0, y, y0, a, invC, width) {
+					var currentRow = 1, lastRow = 0, nextRow = 2;
+					var lastX = x[0], lastY = y[0];
+					for (var i = 1; i <= width; i++) {
+						lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[currentRow] + x[lastRow] + x[nextRow])) * invC;
+						lastY = y[currentRow] = (y0[currentRow] + a * (lastY + y[++currentRow] + y[++lastRow] + y[++nextRow])) * invC;
+					}
+					return [lastX, lastY, x[width], y[width]];
+				}
+				function project2Like(u, v, p, wScale, hScale, width) {
+					var currentPos = 0, nextPos = 1, prevPos = 0, nextRow = 2, prevRow = 0;
+					for (var i = 1; i <= width; i++) {
+						u[++currentPos] -= wScale * (p[++nextPos] - p[++prevPos]);
+						v[currentPos]   -= hScale * (p[++nextRow] - p[++prevRow]);
+					}
+					return [u[1], u[width], v[1], v[width]];
+				}
+				function lShiftLike(src, dst, t, ds, bs, cbs, bm) {
+					var c = 0;
+					for (var i = t - 1; i >= 0; --i) {
+						dst[i + ds + 1] = (src[i] >> cbs) | c;
+						c = (src[i] & bm) << bs;
+					}
+					return c;
+				}
+				// 1. Distinct dense arrays.
+				const x1 = [1, 2, 3, 4, 5, 6, 7], x01 = [0.5, 1, 1.5, 2, 2.5, 3, 3.5];
+				const y1 = [2, 3, 4, 5, 6, 7, 8], y01 = [1, 0.5, 1, 0.5, 1, 0.5, 1];
+				const rDistinct = linSolve2Like(x1, x01, y1, y01, 0.25, 0.5, 4);
+				// 2. Self-aliased arrays (x === y, x0 === y0): must hit no-alias guard -> fallback parity!
+				const aliasXY = [1, 2, 3, 4, 5, 6, 7], aliasX0 = [0.5, 1, 1.5, 2, 2.5, 3, 3.5];
+				const rAlias = linSolve2Like(aliasXY, aliasX0, aliasXY, aliasX0, 0.25, 0.5, 4);
+				// 3. Mid-range non-numeric in y -> pre-scan bails cleanly before mutating x!
+				const xBad = [1, 2, 3, 4, 5, 6, 7], yBad = [1, 2, 3, "oops", 5, 6, 7];
+				const rBad = linSolve2Like(xBad, x01, yBad, y01, 0.25, 0.5, 4);
+				// 4. project2Like distinct, aliased (u === v), and Float64Array / Uint8ClampedArray.
+				const u1 = [10, 20, 30, 40, 50, 60], v1 = [5, 15, 25, 35, 45, 55], p1 = [1, 2, 4, 8, 16, 32, 64, 128];
+				const rp1 = project2Like(u1, v1, p1, 0.5, 0.25, 4);
+				const uvAlias = [10, 20, 30, 40, 50, 60];
+				const rpAlias = project2Like(uvAlias, uvAlias, p1, 0.5, 0.25, 4);
+				const uTA = new Float64Array([10, 20, 30, 40, 50, 60]);
+				const vTA = new Float64Array([5, 15, 25, 35, 45, 55]);
+				const pTA = new Float64Array([1, 2, 4, 8, 16, 32, 64, 128]);
+				const rpTA = project2Like(uTA, vTA, pTA, 0.5, 0.25, 4);
+				// 5. lShiftLike distinct vs self-aliased (src === dst, ds = 0) vs non-i32 element.
+				const lsSrc = [0x12345, 0x23456, 0x34567, 0x45678];
+				const lsDst = [0, 0, 0, 0, 0];
+				const ls1 = lShiftLike(lsSrc, lsDst, 4, 0, 4, 24, 0xffffff);
+				const lsAlias = [0x12345, 0x23456, 0x34567, 0x45678, 0];
+				const ls2 = lShiftLike(lsAlias, lsAlias, 4, 0, 4, 24, 0xffffff);
+				const lsMix = [0x12345, "7", 0x34567, 0x45678];
+				const lsDst2 = [0, 0, 0, 0, 0];
+				const ls3 = lShiftLike(lsMix, lsDst2, 4, 0, 4, 24, 0xffffff);
+				return JSON.stringify([
+					rDistinct, rAlias, String(rBad[1]), xBad,
+					rp1, rpAlias, rpTA,
+					ls1, lsDst, ls2, lsAlias, ls3, lsDst2,
+				]);
+			`,
+		},
+		{
+			name: "store_sinking_bnpclamp_early_return_bailout_nonwritable_setter_alias",
+			body: `
+				function bnpClamp() {
+					var this_array = this.array;
+					var c = this.s & 0xfffffff;
+					while (this.t > 0 && this_array[this.t - 1] == c) --this.t;
+				}
+				function clampStrict() {
+					"use strict";
+					var this_array = this.array;
+					var c = this.s & 0xfffffff;
+					while (this.t > 0 && this_array[this.t - 1] == c) --this.t;
+				}
+				function earlyReturnSunk(arr) {
+					while (this.t > 0) {
+						--this.t;
+						if (arr[this.t] === 7) return this.t;
+					}
+					return -1;
+				}
+				function sumIntoObj(o, a) {
+					for (var i = 0; i < a.length; i++) {
+						o.sum = o.sum + a[i];
+					}
+					return o.sum;
+				}
+				function aliasedObjs(a, b, n) {
+					for (var i = 0; i < n; i++) {
+						a.t = a.t + b.t;
+					}
+					return a.t;
+				}
+				// Warm up Tier 1 PutField IC on first call, then exercise fast sunk path.
+				const b1 = { array: [1, 2, 0, 0, 0], t: 5, s: 0 };
+				bnpClamp.call(b1);
+				const b2 = { array: [9, 0, 0, 0, 0, 0], t: 6, s: 0 };
+				bnpClamp.call(b2);
+				const bZero = { array: [0, 0], t: 0, s: 0 };
+				bnpClamp.call(bZero);
+				// Mid-loop bailout: element "0" is a string (== 0 in JS!) -> must flush & finish in fallback.
+				const bMidBail = { array: [5, 0, "0", 0, 0], t: 5, s: 0 };
+				bnpClamp.call(bMidBail);
+				// Early return must flush updated this.t before returning.
+				const er1 = { t: 5 };
+				const erRet1 = earlyReturnSunk.call(er1, [1, 7, 3, 4, 5]);
+				const er2 = { t: 5 };
+				const erRet2 = earlyReturnSunk.call(er2, [1, 2, 7, 4, 5]);
+				// Non-writable property in strict mode MUST throw TypeError!
+				const warmS = { array: [1, 0, 0], t: 3, s: 0 };
+				clampStrict.call(warmS);
+				const nw = { array: [1, 0, 0], s: 0 };
+				Object.defineProperty(nw, "t", { value: 3, writable: false, configurable: true });
+				let nwErr = "";
+				try { clampStrict.call(nw); } catch (e) { nwErr = e.name; }
+				// Accessor getter/setter MUST fire on every iteration!
+				const accLog = [];
+				const accObj = {
+					array: [5, 0, 0, 0],
+					s: 0,
+					_t: 4,
+					get t() { accLog.push("g" + this._t); return this._t; },
+					set t(v) { accLog.push("s" + v); this._t = v; },
+				};
+				bnpClamp.call(accObj);
+				// Prototype property must not mutate prototype!
+				const proto = { t: 3 };
+				const child = Object.create(proto);
+				child.array = [9, 0, 0];
+				child.s = 0;
+				bnpClamp.call(child);
+				// RC string initial property must bail cleanly without leak or corruption.
+				const rcObj = { array: [0, 0, 0], t: "3", s: 0 };
+				bnpClamp.call(rcObj);
+				// f64 sunk field with floats, -0, and mid-loop string bailout.
+				const sObj1 = { sum: 0.5 };
+				sumIntoObj(sObj1, [1.25, 2.25, 3.5]);
+				const sObj2 = { sum: 0.5 };
+				sumIntoObj(sObj2, [1.25, 2.25, 3.5]);
+				const sObj3 = { sum: 1 };
+				sumIntoObj(sObj3, [2, "x", 3]);
+				// Aliased objects (a === b): hits objAliasPairs guard -> fallback exact parity!
+				const ao1 = { t: 1 }, ao2 = { t: 2 };
+				const ar1 = aliasedObjs(ao1, ao2, 5);
+				const aoSelf = { t: 1 };
+				const arSelf = aliasedObjs(aoSelf, aoSelf, 5);
+				return JSON.stringify([
+					b1.t, b2.t, bZero.t, bMidBail.t,
+					erRet1, er1.t, erRet2, er2.t,
+					warmS.t, nwErr, nw.t,
+					accObj._t, accLog,
+					proto.t, child.t,
+					rcObj.t,
+					sObj1.sum, sObj2.sum, sObj3.sum,
+					ar1, ao1.t, arSelf, aoSelf.t,
+				]);
+			`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -936,4 +1199,302 @@ func TestLoopVersioningSpeculativeObjectParity(t *testing.T) {
 	defer res.Free()
 
 	assert.Equal(t, "37500", res.String())
+}
+
+func TestLoopVersioningI32RangeProofAnalysis(t *testing.T) {
+	t.Parallel()
+
+	src := `
+function am3(i, x, w, j, c, n) {
+	var this_array = this.array;
+	var w_array = w.array;
+	var xl = x & 0x3fff, xh = x >> 14;
+	while (--n >= 0) {
+		var l = this_array[i] & 0x3fff;
+		var h = this_array[i++] >> 14;
+		var m = xh * l + h * xl;
+		l = xl * l + ((m & 0x3fff) << 14) + w_array[j] + c;
+		c = (l >> 28) + (m >> 14) + xh * h;
+		w_array[j++] = l & 0xfffffff;
+	}
+	return c;
+}
+
+function am2(i, x, w, j, c, n) {
+	var this_array = this.array;
+	var w_array = w.array;
+	var xl = x & 0x7fff, xh = x >> 15;
+	while (--n >= 0) {
+		var l = this_array[i] & 0x7fff;
+		var h = this_array[i++] >> 15;
+		var m = xh * l + h * xl;
+		l = xl * l + ((m & 0x7fff) << 15) + w_array[j] + (c & 0x3fffffff);
+		c = (l >>> 30) + (m >>> 15) + xh * h + (c >>> 30);
+		w_array[j++] = l & 0x3fffffff;
+	}
+	return c;
+}
+
+function preLoopClobber(a, x, cond) {
+	var xl = x & 0x3fff;
+	if (cond) xl = x;
+	var last = 0;
+	for (var i = 0; i < a.length; i++) {
+		var l = a[i] & 0x3fff;
+		last = xl * l;
+	}
+	return last;
+}
+`
+
+	fcAm3 := compileJSFuncForLoopVerTest(t, src, "am3", nil)
+	require.Len(t, fcAm3.versionedLoops, 1)
+
+	for _, lp := range fcAm3.versionedLoops {
+		require.True(t, lp.specI32)
+		require.NotEmpty(t, lp.i32Proof)
+
+		bareMuls, noOvfMuls, bareAdds := 0, 0, 0
+		for instIdx, p := range lp.i32Proof {
+			switch fcAm3.cfg.insts[instIdx].inst.Op {
+			case qjsbc.OpMul:
+				if p&(i32ProofNoOvf|i32ProofNoNegZero) == (i32ProofNoOvf | i32ProofNoNegZero) {
+					bareMuls++
+				}
+
+				if p&i32ProofNoOvf != 0 {
+					noOvfMuls++
+				}
+			case qjsbc.OpAdd:
+				if p&i32ProofNoOvf != 0 {
+					bareAdds++
+				}
+			}
+		}
+
+		assert.GreaterOrEqual(t, bareMuls, 1, "am3 xl * l should be proven bare i32.mul (no ovf, no -0)")
+		assert.GreaterOrEqual(t, noOvfMuls, 3, "am3 xl*l, xh*l, h*xl should be proven overflow-free")
+		assert.GreaterOrEqual(t, bareAdds, 2, "am3 xl*l+((m&0x3fff)<<14) and (l>>28)+(m>>14) should be bare i32.add")
+	}
+
+	fcAm2 := compileJSFuncForLoopVerTest(t, src, "am2", nil)
+	require.Len(t, fcAm2.versionedLoops, 1)
+
+	for _, lp := range fcAm2.versionedLoops {
+		require.True(t, lp.specI32)
+
+		shrProven := 0
+		for instIdx, p := range lp.i32Proof {
+			if fcAm2.cfg.insts[instIdx].inst.Op == qjsbc.OpShr && p&i32ProofShrNonNeg != 0 {
+				shrProven++
+			}
+		}
+
+		assert.Equal(t, 3, shrProven, "am2 l>>>30, m>>>15, c>>>30 should all be proven non-negative")
+	}
+
+	fcClob := compileJSFuncForLoopVerTest(t, src, "preLoopClobber", nil)
+	require.Len(t, fcClob.versionedLoops, 1)
+
+	for _, lp := range fcClob.versionedLoops {
+		require.True(t, lp.specI32)
+
+		for instIdx, p := range lp.i32Proof {
+			if fcClob.cfg.insts[instIdx].inst.Op == qjsbc.OpMul {
+				assert.Zero(t, p&i32ProofNoOvf, "clobbered preheader local must not be proven overflow-free")
+				assert.Zero(t, p&i32ProofNoNegZero, "clobbered preheader local must not be proven -0-free")
+			}
+		}
+	}
+}
+
+func TestLoopVersioningMultiArrayNoAliasAndStoreSinkingAnalysis(t *testing.T) {
+	t.Parallel()
+
+	src := `
+function linSolve2Like(x, x0, y, y0, a, invC, width) {
+	var currentRow = 1, lastRow = 0, nextRow = 2;
+	var lastX = x[0], lastY = y[0];
+	for (var i = 1; i <= width; i++) {
+		lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[currentRow] + x[lastRow] + x[nextRow])) * invC;
+		lastY = y[currentRow] = (y0[currentRow] + a * (lastY + y[++currentRow] + y[++lastRow] + y[++nextRow])) * invC;
+	}
+	return lastX + lastY;
+}
+
+function bnpClamp() {
+	var this_array = this.array;
+	var c = this.s & 0xfffffff;
+	while (this.t > 0 && this_array[this.t - 1] == c) --this.t;
+}
+
+function twoObjSunk(a, b, n) {
+	for (var i = 0; i < n; i++) {
+		a.t = a.t + b.x;
+	}
+	return a.t;
+}
+
+function nonInvPutField(arr) {
+	for (var i = 0; i < arr.length; i++) {
+		arr[i].t = 0;
+	}
+}
+`
+
+	fcLin2 := compileJSFuncForLoopVerTest(t, src, "linSolve2Like", nil)
+	require.Len(t, fcLin2.versionedLoops, 1)
+
+	for _, lp := range fcLin2.versionedLoops {
+		assert.True(t, lp.specUnbox)
+		assert.True(t, lp.hasPostMutOps)
+		assert.True(t, lp.hasPostMutPut)
+		assert.True(t, lp.hasPrescanArr())
+		assert.NotEmpty(t, lp.aliasPairs)
+		require.NotNil(t, lp.bce)
+		assert.Len(t, lp.bce.bceInsts, 10)
+	}
+
+	fcClamp := compileJSFuncForLoopVerTest(t, src, "bnpClamp", nil)
+	require.Len(t, fcClamp.versionedLoops, 1)
+
+	for _, lp := range fcClamp.versionedLoops {
+		assert.True(t, lp.specUnbox)
+		require.Len(t, lp.sunkFields, 1)
+		assert.True(t, lp.sunkFields[0].isI32, "bnpClamp --this.t should promote this.t to i32")
+	}
+
+	fbTwo := &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: 55, SlotOffset: 0, ValHint: ValHintInt},
+			1: {ShapeID: 55, SlotOffset: 8, ValHint: ValHintInt},
+			2: {ShapeID: 55, SlotOffset: 0, ValHint: ValHintInt},
+		},
+	}
+	fcTwo := compileJSFuncForLoopVerTest(t, src, "twoObjSunk", fbTwo)
+	require.Len(t, fcTwo.versionedLoops, 1)
+
+	for _, lp := range fcTwo.versionedLoops {
+		assert.True(t, lp.specUnbox)
+		require.Len(t, lp.sunkFields, 1)
+		assert.Len(t, lp.objAliasPairs, 1, "two hoisted objects with sunk field must emit non-aliasing guard")
+	}
+
+	fcNonInv := compileJSFuncForLoopVerTest(t, src, "nonInvPutField", nil)
+	assert.Empty(t, fcNonInv.versionedLoops, "OpPutField on non-invariant receiver must not be versioned")
+}
+
+func TestLoopVersioningInlinedCallEligibility(t *testing.T) {
+	t.Parallel()
+
+	src := `
+function pureDbl(v) {
+	return v + v;
+}
+function mutBump(o) {
+	o.x = 1;
+	return 0;
+}
+function loopWithPure(a) {
+	var s = 0;
+	for (var i = 0; i < a.length; i++) {
+		var v = a[i];
+		s += pureDbl(v);
+	}
+	return s;
+}
+function loopWithMut(a, o) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) {
+		s += mutBump(o) + a[i];
+	}
+	return s;
+}
+`
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	bc, err := rt.Compile(src, qngg.WithFilename("loopver_inline.js"))
+	require.NoError(t, err)
+
+	file, err := qjsbc.Decode(bc.Bytes(), qjsbc.Limits{})
+	require.NoError(t, err)
+
+	funcs := make(map[string]*qjsbc.Func)
+	for preIdx, fn := range file.Funcs() {
+		funcs[funcDebugName(file, fn, preIdx)] = fn
+	}
+
+	buildWithInline := func(callerName, calleeName string, calleeFB *SpecFeedback) *funcCompiler {
+		callerCFG, err := buildCFG(funcs[callerName])
+		require.NoError(t, err)
+
+		callIdx, lookupIdx := -1, -1
+		for i, ci := range callerCFG.insts {
+			if ci.inst.Op == qjsbc.OpGetVar || ci.inst.Op == qjsbc.OpGetVarUndef {
+				lookupIdx = i
+			} else if ci.inst.Op == qjsbc.OpCall && lookupIdx >= 0 {
+				callIdx = i
+
+				break
+			}
+		}
+
+		require.Greater(t, callIdx, 0)
+		require.GreaterOrEqual(t, lookupIdx, 0)
+
+		spec := &SpecFeedback{
+			Inlines: map[int][]SpecInlineTarget{
+				callIdx: {
+					{
+						Kind:           InlineGlobalFunc,
+						CallInstIdx:    callIdx,
+						LookupInstIdx:  lookupIdx,
+						ShapeID:        11,
+						SlotOffset:     0,
+						ProtoEpoch:     1,
+						HolderPtr:      1,
+						ExpectedFunc:   0xFFFF000012345678,
+						CalleeBC:       0x1000,
+						Callee:         funcs[calleeName],
+						CalleeFeedback: calleeFB,
+					},
+				},
+			},
+			ProtoEpoch: 1,
+		}
+
+		fc := &funcCompiler{
+			mod:       &wasmModule{},
+			cfg:       callerCFG,
+			fn:        callerCFG.fn,
+			abi:       new(DefaultABI()),
+			opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
+			c:         &wasmCode{},
+			argVarRef: make(map[int]int),
+			locVarRef: make(map[int]int),
+			spec:      spec,
+		}
+		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(callerCFG, spec, fc.abi)
+		fc.analyzePrologueNeeds()
+
+		return fc
+	}
+
+	fcPure := buildWithInline("loopWithPure", "pureDbl", nil)
+	require.Len(t, fcPure.versionedLoops, 1, "pure loop-free specInline should allow Level 1 loopver")
+
+	for _, lp := range fcPure.versionedLoops {
+		assert.True(t, lp.hasInlinedCall)
+		assert.False(t, lp.specUnbox, "inlined-call loop must stay Level 1 (not specUnbox)")
+	}
+
+	mutFB := &SpecFeedback{
+		Fields: map[int]SpecFieldFeedback{
+			0: {ShapeID: 22, SlotOffset: 0, HolderPtr: 0},
+		},
+	}
+	fcMut := buildWithInline("loopWithMut", "mutBump", mutFB)
+	assert.Empty(t, fcMut.versionedLoops, "mutating specInline must not be admitted into loopver")
 }
