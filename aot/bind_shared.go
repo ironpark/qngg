@@ -312,6 +312,8 @@ func sharedABIFromOffsets(a aotbridge.ABIOffsets) wasmgen.SharedABI {
 		OffArrayBufferImmutable:  a.ArrayBufferImmutable,
 		OffArrayBufferMaxByteLen: a.ArrayBufferMaxByteLen,
 		ClassFloat64Array:        a.ClassFloat64Array,
+		OffObjFuncVarRefs:        a.ObjFuncVarRefs,
+		OffVarRefPValue:          a.VarRefPValue,
 	}
 }
 

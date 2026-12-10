@@ -486,3 +486,173 @@ func TestEmitSharedGuardsZeroCopyDeoptAndInterrupt(t *testing.T) {
 			getStat(wasmgen.SharedExportDeoptBailouts))
 	}
 }
+
+// TestEmitSharedCaptures checks SharedFuncSpec.Captures: trailing parameters
+// are reloaded from funcObj->u.func.var_refs[idx]->pvalue on every call, a
+// non-number capture declines, and invalid specs are rejected.
+func TestEmitSharedCaptures(t *testing.T) {
+	t.Parallel()
+
+	f64Arr := ir.Type{Kind: ir.KindArray, Elem: ir.ElemFloat64}
+
+	// f0: mulAdd(a, c0, c1) -> a * c0 + c1, where c0, c1 are captures.
+	f0 := irtest.New(0, "mulAdd", []ir.Type{ir.Number, ir.Number, ir.Number}, ir.Number)
+	{
+		e := f0.Block()
+		prod := f0.Op(e, ir.OpMul, f0.Param(e, 0), f0.Param(e, 1))
+		irtest.Return(e, f0.Op(e, ir.OpAdd, prod, f0.Param(e, 2)))
+	}
+
+	// f1: size(arr) -> arr.length (an array cannot be a capture).
+	f1 := irtest.New(1, "size", []ir.Type{f64Arr}, ir.Number)
+	{
+		e := f1.Block()
+		irtest.Return(e, f1.Len(e, f1.Param(e, 0)))
+	}
+
+	for i, b := range []*irtest.Builder{f0, f1} {
+		if err := b.Finalize(); err != nil {
+			t.Fatalf("Finalize f%d: %v", i, err)
+		}
+	}
+
+	irMod := irtest.NewModule(f0.F, f1.F)
+
+	abi := mockSharedABI()
+	abi.OffObjFuncVarRefs = 28
+	abi.OffVarRefPValue = 12
+
+	for name, cfg := range map[string]struct {
+		abi  wasmgen.SharedABI
+		spec wasmgen.SharedFuncSpec
+	}{
+		"array capture":           {abi, wasmgen.SharedFuncSpec{FuncIndex: 1, Captures: []int{0}}},
+		"too many captures":       {abi, wasmgen.SharedFuncSpec{FuncIndex: 0, Captures: []int{0, 1, 2, 3}}},
+		"negative var_ref":        {abi, wasmgen.SharedFuncSpec{FuncIndex: 0, Captures: []int{-1}}},
+		"missing var_ref offsets": {mockSharedABI(), wasmgen.SharedFuncSpec{FuncIndex: 0, Captures: []int{2, 0}}},
+	} {
+		if _, err := wasmgen.EmitShared(irMod, cfg.abi, wasmgen.SharedConfig{
+			Funcs: []wasmgen.SharedFuncSpec{cfg.spec},
+		}); err == nil {
+			t.Fatalf("EmitShared accepted %s", name)
+		}
+	}
+
+	// var_refs[2] feeds param 1, var_refs[0] feeds param 2.
+	out, err := wasmgen.EmitShared(irMod, abi, wasmgen.SharedConfig{
+		Funcs: []wasmgen.SharedFuncSpec{{FuncIndex: 0, Captures: []int{2, 0}}},
+	})
+	if err != nil {
+		t.Fatalf("EmitShared: %v", err)
+	}
+
+	if len(out.Funcs) != 1 {
+		t.Fatalf("eligible = %+v, want f0", out.Funcs)
+	}
+
+	eng, _ := engine(t)
+
+	mod, err := wasmtime.NewModule(eng, out.Wasm)
+	if err != nil {
+		t.Fatalf("wasmtime.NewModule(shared): %v", err)
+	}
+	defer mod.Close()
+
+	store := wasmtime.NewStore(eng)
+	store.SetEpochDeadline(callTicks)
+
+	linker := wasmtime.NewLinker(eng)
+
+	memType, err := wasmtime.NewMemoryType(1, false, 0, false)
+	if err != nil {
+		t.Fatalf("NewMemoryType: %v", err)
+	}
+
+	mem, err := wasmtime.NewMemory(store, memType)
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+
+	if err := linker.Define(store, wasmgen.SharedQJSModule, wasmgen.SharedMemoryName, mem); err != nil {
+		t.Fatalf("define memory: %v", err)
+	}
+
+	inst, err := linker.Instantiate(store, mod)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+
+	const (
+		funcObjAddr uint32 = 0x1000
+		varRefsAddr uint32 = 0x1100
+		varRefBase  uint32 = 0x1200 // var_refs[i] at varRefBase + i*0x20
+		pvalueBase  uint32 = 0x1400 // *var_refs[i]->pvalue at pvalueBase + i*8
+	)
+
+	data := mem.UnsafeData(store)
+	binary.LittleEndian.PutUint32(data[mockCtxAddr+abi.OffCtxRuntime:], mockRTAddr)
+	binary.LittleEndian.PutUint32(data[mockRTAddr+abi.OffRTCurStackFrame:], mockSFAddr)
+	binary.LittleEndian.PutUint32(data[funcObjAddr+abi.OffObjFuncVarRefs:], varRefsAddr)
+
+	for i := range uint32(3) {
+		vr := varRefBase + i*0x20
+		binary.LittleEndian.PutUint32(data[varRefsAddr+i*4:], vr)
+		binary.LittleEndian.PutUint32(data[vr+abi.OffVarRefPValue:], pvalueBase+i*8)
+	}
+
+	setCapture := func(i uint32, v uint64) {
+		binary.LittleEndian.PutUint64(data[pvalueBase+i*8:], v)
+	}
+
+	fn := inst.GetFunc(store, wasmgen.SharedFuncExportName(0))
+	funcObj := mockObjTag | uint64(funcObjAddr)
+	call := func(args ...uint64) uint64 {
+		t.Helper()
+
+		for i, a := range args {
+			binary.LittleEndian.PutUint64(data[mockArgvAddr+uint32(i)*8:], a)
+		}
+
+		res, err := fn.Call(store, int32(mockCtxAddr), int64(funcObj),
+			int64(mockJSUndefined), int32(len(args)), int32(mockArgvAddr), int32(0))
+		if err != nil {
+			t.Fatalf("guard trapped: %v", err)
+		}
+
+		return uint64(res.(int64))
+	}
+
+	setCapture(2, mockBoxInt(3))
+	setCapture(0, mockBoxFloat(0.5))
+
+	if got := mockUnboxNum(t, call(mockBoxInt(4))); got != 12.5 {
+		t.Fatalf("mulAdd(4) = %v, want 4*3+0.5", got)
+	}
+
+	// Captured values are reloaded on every entry.
+	setCapture(2, mockBoxFloat(-1.5))
+	setCapture(0, mockBoxInt(10))
+
+	if got := mockUnboxNum(t, call(mockBoxInt(4))); got != 4 {
+		t.Fatalf("mulAdd(4) after update = %v, want 4*-1.5+10", got)
+	}
+
+	// The JS argument count ignores captures; non-number captures decline.
+	if got := call(); got != mockJSUninit {
+		t.Fatalf("mulAdd() = %#x, want JSUninitialized", got)
+	}
+
+	for _, bad := range []uint64{mockJSUndefined, mockJSUninit, funcObj} {
+		setCapture(0, bad)
+
+		if got := call(mockBoxInt(4)); got != mockJSUninit {
+			t.Fatalf("mulAdd(4) with capture %#x = %#x, want JSUninitialized", bad, got)
+		}
+	}
+
+	setCapture(0, mockBoxInt(1))
+
+	if got := call(mockBoxInt(2)); got != mockBoxInt(-2) {
+		t.Fatalf("mulAdd(2) = %#x, want int32(-2)", got)
+	}
+}

@@ -19,6 +19,15 @@ type Options struct {
 	// MathFn with Transcendental set, or OpPow with an exponent other than a
 	// constant 0, 1 or 2.
 	StrictTranscendentals bool
+
+	// CaptureReads compiles functions that read (but never write) variables
+	// captured from an enclosing function. Every such closure variable that
+	// is not a statically resolved module binding becomes an extra trailing
+	// number parameter of the ir.Func (see FuncMeta.Captures); the caller
+	// must load it from the closure's var_refs on every entry and decline
+	// when it is not a number. Functions with captures are never callees of
+	// other compiled functions.
+	CaptureReads bool
 }
 
 // SkipCode says why a function was not compiled. The values equal the
@@ -119,6 +128,11 @@ type FuncMeta struct {
 	// memory (array parameters or allocations).
 	UsesMemory bool
 	Deps       Deps
+	// Captures lists, only under Options.CaptureReads, the closure-variable
+	// (var_refs) indexes the function reads: Module.Funcs[Index].Params has
+	// len(Params)+len(Captures) entries, and parameter len(Params)+k is the
+	// number held by var_refs[Captures[k]] (ir.KindNumber).
+	Captures []int
 }
 
 // Result is the output of Compile.

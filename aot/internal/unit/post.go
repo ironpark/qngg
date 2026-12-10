@@ -16,9 +16,13 @@ func (b *builder) finish() {
 	b.eliminateDead()
 	b.chooseOOB()
 
-	b.f.Params = make([]ir.Type, b.fn.ArgCount)
-	for i := range b.f.Params {
+	b.f.Params = make([]ir.Type, b.fn.ArgCount+len(b.c.captures))
+	for i := range b.fn.ArgCount {
 		b.f.Params[i] = b.c.paramKind(i).irType()
+	}
+
+	for k := range b.c.captures {
+		b.f.Params[b.fn.ArgCount+k] = ir.Number
 	}
 
 	b.f.Result = b.c.ret.irType()

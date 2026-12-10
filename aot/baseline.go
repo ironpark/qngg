@@ -148,6 +148,7 @@ type BaselineBinding struct {
 	mod        *wasmtime.Module
 	slots      []uint32
 	tier2Mod   *wasmtime.Module
+	tier2Inst  *wasmtime.Instance // for guard counters (tests)
 	tier2Slots []uint32
 	specMgr    *specManager
 	regexpMgr  *regexpManager
@@ -353,6 +354,8 @@ func (b *BaselineBinding) Close() error {
 		b.tier2Mod.Close()
 		b.tier2Mod = nil
 	}
+
+	b.tier2Inst = nil
 
 	for _, sm := range b.specMods {
 		sm.Close()
@@ -662,7 +665,7 @@ func bindTier2ToBinding(
 		return 0, nil
 	}
 
-	t2Slots, t2Gen, err := instantiateAndInstallTier2(host, t2, t2Bind)
+	t2Slots, t2Gen, t2Inst, err := instantiateAndInstallTier2(host, t2, t2Bind)
 	if err != nil {
 		return 0, err
 	}
@@ -677,6 +680,7 @@ func bindTier2ToBinding(
 	}
 
 	binding.tier2Mod = t2.mod
+	binding.tier2Inst = t2Inst
 	binding.tier2Slots = t2Slots
 	binding.gen = t2Gen
 

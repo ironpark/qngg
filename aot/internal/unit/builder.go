@@ -3,6 +3,7 @@ package unit
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -122,6 +123,7 @@ type builder struct {
 
 	undef, uninit, ignored, poison *ir.Value
 	params                         []*ir.Value
+	captures                       []*ir.Value // per candidate.captures entry
 	syms                           map[symbol]*ir.Value
 	symOf                          map[*ir.Value]symbol
 
@@ -138,18 +140,19 @@ type builder struct {
 
 func newBuilder(r *resolver, c *candidate, final bool) *builder {
 	b := &builder{
-		r:      r,
-		c:      c,
-		fn:     c.fn,
-		final:  final,
-		f:      &ir.Func{Name: c.debug},
-		byIR:   make(map[*ir.Block]*bblock),
-		params: make([]*ir.Value, c.fn.ArgCount),
-		syms:   make(map[symbol]*ir.Value),
-		symOf:  make(map[*ir.Value]symbol),
-		fwd:    make(map[*ir.Value]*ir.Value),
-		forced: make(map[*ir.Value]bool),
-		facts:  newFacts(),
+		r:        r,
+		c:        c,
+		fn:       c.fn,
+		final:    final,
+		f:        &ir.Func{Name: c.debug},
+		byIR:     make(map[*ir.Block]*bblock),
+		params:   make([]*ir.Value, c.fn.ArgCount),
+		captures: make([]*ir.Value, len(c.captures)),
+		syms:     make(map[symbol]*ir.Value),
+		symOf:    make(map[*ir.Value]symbol),
+		fwd:      make(map[*ir.Value]*ir.Value),
+		forced:   make(map[*ir.Value]bool),
+		facts:    newFacts(),
 	}
 
 	b.undef = &ir.Value{Op: ir.OpUndef, Type: ir.Undef, PC: -1}
@@ -813,6 +816,28 @@ func (b *builder) param(i int) *ir.Value {
 	}
 
 	b.params[i] = p
+
+	return p
+}
+
+// capture returns the value of closure variable idx read as a trailing
+// number parameter (Options.CaptureReads): an OpParam in the entry block.
+// The caller loads it from var_refs[idx] on every entry and declines when it
+// is not a number, so a number is all the body ever observes. Compiled code
+// cannot run JavaScript, so the variable cannot change during the call.
+func (b *builder) capture(idx int) *ir.Value {
+	k := slices.Index(b.c.captures, idx)
+	if k < 0 {
+		return b.internal("closure variable %d is not a capture", idx)
+	}
+
+	if p := b.captures[k]; p != nil {
+		return p
+	}
+
+	p := &ir.Value{Op: ir.OpParam, Type: ir.Number, Aux: int64(b.fn.ArgCount + k), Block: b.entry.ir, PC: -1}
+	b.entry.ir.Insts = append(b.entry.ir.Insts, p)
+	b.captures[k] = p
 
 	return p
 }

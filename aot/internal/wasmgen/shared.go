@@ -52,12 +52,22 @@ type SharedABI struct {
 	OffArrayBufferImmutable  uint32
 	OffArrayBufferMaxByteLen uint32
 	ClassFloat64Array        uint32
+	// OffObjFuncVarRefs (JSObject.u.func.var_refs) and OffVarRefPValue
+	// (JSVarRef.pvalue) are required only by specs with Captures.
+	OffObjFuncVarRefs uint32
+	OffVarRefPValue   uint32
 }
 
 // SharedFuncSpec names one public ir.Func to expose via a JSAOTFunc guard.
 type SharedFuncSpec struct {
 	FuncIndex int    // index into ir.Module.Funcs
 	Mutated   []bool // optional per-param mutability (len == len(f.Params))
+	// Captures, if non-empty, makes the last len(Captures) parameters of the
+	// function closure-variable reads instead of JS arguments: parameter
+	// len(f.Params)-len(Captures)+k is loaded on every entry from
+	// funcObj->u.func.var_refs[Captures[k]]->pvalue and must be a number
+	// (the guard declines otherwise). Those parameters must be KindNumber.
+	Captures []int
 }
 
 // SharedConfig configures EmitShared.
@@ -174,6 +184,10 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 		return nil, err
 	}
 
+	if err := validateSharedCaptureABI(abi, eligible); err != nil {
+		return nil, err
+	}
+
 	needed := reachableFuncs(mod, eligible)
 
 	m := &moduleEmitter{
@@ -227,7 +241,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 		mut := effectiveMutated(f, spec.Mutated, an.funcStores[spec.FuncIndex])
 		mayBail := m.funcCanBail[spec.FuncIndex]
 		guardLocalIdx := uint32(len(sw.funcs))
-		sw.funcs = append(sw.funcs, buildSharedGuard(f, abi, mut, mayBail, m.needPollInt, m.needRecDepth))
+		sw.funcs = append(sw.funcs, buildSharedGuard(f, abi, mut, spec.Captures, mayBail, m.needPollInt, m.needRecDepth))
 		name := SharedFuncExportName(spec.FuncIndex)
 		sw.guardExports = append(sw.guardExports, sharedExport{name: name, localFuncIdx: guardLocalIdx})
 		out.Funcs = append(out.Funcs, SharedFunc{FuncIndex: spec.FuncIndex, ExportName: name})
@@ -297,6 +311,32 @@ func validateSharedInputs(mod *ir.Module, cfg SharedConfig) error {
 			return fmt.Errorf("wasmgen: f%d Mutated length %d != param count %d",
 				spec.FuncIndex, len(spec.Mutated), len(f.Params))
 		}
+
+		if err := validateSharedCaptures(f, spec.Captures); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateSharedCaptures(f *ir.Func, captures []int) error {
+	if len(captures) > len(f.Params) {
+		return fmt.Errorf("wasmgen: f%d has %d captures but %d params",
+			f.Index, len(captures), len(f.Params))
+	}
+
+	first := len(f.Params) - len(captures)
+
+	for k, idx := range captures {
+		if idx < 0 || idx > math.MaxUint16 {
+			return fmt.Errorf("wasmgen: f%d capture %d has invalid var_ref index %d", f.Index, k, idx)
+		}
+
+		if f.Params[first+k].Kind != ir.KindNumber {
+			return fmt.Errorf("wasmgen: f%d capture param %d is %v, want number",
+				f.Index, first+k, f.Params[first+k].Kind)
+		}
 	}
 
 	return nil
@@ -324,6 +364,16 @@ func validateSharedArrayABI(mod *ir.Module, abi SharedABI, eligible []SharedFunc
 		abi.OffObjArrayTypedArray == 0 || abi.OffObjArrayBuffer == 0 ||
 		abi.OffTypedArrayBuffer == 0 || abi.MaskObjFastArray == 0 {
 		return errors.New("wasmgen: SharedABI missing required TypedArray offsets")
+	}
+
+	return nil
+}
+
+func validateSharedCaptureABI(abi SharedABI, eligible []SharedFuncSpec) error {
+	for _, spec := range eligible {
+		if len(spec.Captures) > 0 && (abi.OffObjFuncVarRefs == 0 || abi.OffVarRefPValue == 0) {
+			return errors.New("wasmgen: SharedABI missing required closure var_ref offsets")
+		}
 	}
 
 	return nil
@@ -1037,10 +1087,12 @@ func buildSharedGuard(
 	f *ir.Func,
 	abi SharedABI,
 	mutated []bool,
+	captures []int,
 	mayBail, needPollInt, needRecDepth bool,
 ) moduleFunc {
 	gl := allocGuardLocals(f)
 	c := &code{}
+	numArgs := len(f.Params) - len(captures)
 
 	c.structured(opBlock, tVoid) // $decline (depth 0)
 
@@ -1058,7 +1110,7 @@ func buildSharedGuard(
 	// 2. Require argc >= last non-ignored parameter index + 1.
 	minArgs := 0
 
-	for i, p := range f.Params {
+	for i, p := range f.Params[:numArgs] {
 		if p.Kind != ir.KindIgnored {
 			minArgs = i + 1
 		}
@@ -1072,12 +1124,30 @@ func buildSharedGuard(
 	}
 
 	// 3. Guard and unbox each non-ignored parameter in-place.
-	for i, p := range f.Params {
+	for i, p := range f.Params[:numArgs] {
 		switch p.Kind {
 		case ir.KindNumber:
 			emitGuardUnboxNumber(c, uint32(i)*8, gl.argLocal[i], gl.tmpVal)
 		case ir.KindArray:
 			emitGuardUnboxFloat64Array(c, abi, uint32(i)*8, mutated[i], gl.argLocal[i], gl.tmpVal, gl.tmpPtr, gl.tmpI0)
+		}
+	}
+
+	// 3b. Load each captured closure variable from the live closure's
+	// var_refs: compiled code cannot run JavaScript, so the values are
+	// invariant for the whole call and are reloaded on every entry.
+	if len(captures) > 0 {
+		c.localGet(guardParamFuncObj)
+		c.op(opI32WrapI64)
+		c.memOff(opI32Load, 2, abi.OffObjFuncVarRefs)
+		c.localSet(gl.tmpPtr)
+
+		for k, idx := range captures {
+			c.localGet(gl.tmpPtr)
+			c.memOff(opI32Load, 2, uint32(idx)*4)
+			c.memOff(opI32Load, 2, abi.OffVarRefPValue)
+			c.memOff(opI64Load, 3, 0)
+			emitGuardUnboxNumberTOS(c, gl.argLocal[numArgs+k], gl.tmpVal)
 		}
 	}
 
@@ -1136,6 +1206,13 @@ func buildSharedGuard(
 func emitGuardUnboxNumber(c *code, argvOff, dstF64, tmpVal uint32) {
 	c.localGet(guardParamArgv)
 	c.memOff(opI64Load, 3, argvOff)
+	emitGuardUnboxNumberTOS(c, dstF64, tmpVal)
+}
+
+// emitGuardUnboxNumberTOS unboxes the JSValue (i64) on top of the Wasm stack
+// into dstF64, branching to $decline (which must be the innermost enclosing
+// label) on any non-number.
+func emitGuardUnboxNumberTOS(c *code, dstF64, tmpVal uint32) {
 	c.localTee(tmpVal)
 	c.u64Const(1 << 32)
 	c.op(opI64LtU)

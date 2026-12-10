@@ -28,6 +28,12 @@ func addSlotHandlers(h *[qjsbc.OpCount]handler) {
 	h[qjsbc.OpGetVar] = func(b *builder, in *qjsbc.Inst) { b.pushRef(b.r.lookupGlobal(in.Atom), in.Atom) }
 	h[qjsbc.OpGetVarUndef] = h[qjsbc.OpGetVar]
 	h[qjsbc.OpGetVarRef] = func(b *builder, in *qjsbc.Inst) {
+		if b.r.isCaptureRead(b.fn, int(in.A)) {
+			b.push(b.capture(int(in.A)))
+
+			return
+		}
+
 		b.pushRef(b.r.lookupVarRef(b.fn, int(in.A)), qjsbc.AtomNull)
 	}
 	h[qjsbc.OpGetVarRefCheck] = h[qjsbc.OpGetVarRef]
