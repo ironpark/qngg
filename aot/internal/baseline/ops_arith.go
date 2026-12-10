@@ -1706,7 +1706,7 @@ func (fc *funcCompiler) emitIncDecLoc(ci *cfgInst, idx int, isInc bool) {
 	// Fast path knows old value is int32 (non-RC), store directly.
 	if vrIdx, isCap := fc.locVarRef[idx]; isCap {
 		fc.mod.needMemory = true
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.localGet(fc.tmpRes)
 		fc.c.mem(opI64Store, 3, fc.abi.OffVarRefValue)
 	} else {
@@ -1757,7 +1757,7 @@ func (fc *funcCompiler) emitAddLoc(ci *cfgInst, idx int) {
 
 	if vrIdx, isCap := fc.locVarRef[idx]; isCap {
 		fc.mod.needMemory = true
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.localGet(fc.tmpRes)
 		fc.c.mem(opI64Store, 3, fc.abi.OffVarRefValue)
 	} else {
@@ -1781,7 +1781,7 @@ func (fc *funcCompiler) emitAddLoc(ci *cfgInst, idx int) {
 
 	if vrIdx, isCap := fc.locVarRef[idx]; isCap {
 		fc.mod.needMemory = true
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.localGet(fc.tmpRes)
 		fc.c.mem(opI64Store, 3, fc.abi.OffVarRefValue)
 	} else {

@@ -213,9 +213,11 @@ type storageState struct {
 	varI32         []uint32 // unboxed i32 locals (valid when types.varRep[i] == repI32)
 	varF64         []uint32 // unboxed f64 locals (valid when types.varRep[i] == repF64)
 	stackSlot      []uint32
-	stackI32       []uint32 // unboxed i32 stack slots (valid when types.needI32Slot[s])
-	stackF64       []uint32 // unboxed f64 stack slots (valid when types.needF64Slot[s])
-	capVR          []uint32
+	stackI32       []uint32    // unboxed i32 stack slots (valid when types.needI32Slot[s])
+	stackF64       []uint32    // unboxed f64 stack slots (valid when types.needF64Slot[s])
+	capVR          []uint32    // per-var-ref Wasm locals (valid when !vrSpill)
+	vrSpill        bool        // var ref pointers live in a shadow-stack array at vrBase
+	vrBase         uint32      // i32 local: base of the var ref pointer array (valid when vrSpill)
 	argVarRef      map[int]int // argIdx -> var_ref_idx (iff captured)
 	locVarRef      map[int]int // varIdx -> var_ref_idx (iff captured)
 	curInstIdx     int
@@ -735,9 +737,16 @@ func (fc *funcCompiler) assignLocals() {
 	}
 
 	if fn.VarRefCount > 0 {
-		fc.capVR = make([]uint32, fn.VarRefCount)
-		for i := range fn.VarRefCount {
-			fc.capVR[i] = fc.allocLocal(tI32)
+		if spillVarRefs(fn) {
+			fc.vrSpill = true
+			fc.vrBase = fc.allocLocal(tI32)
+			fc.mod.needSP = true
+			fc.mod.needMemory = true
+		} else {
+			fc.capVR = make([]uint32, fn.VarRefCount)
+			for i := range fn.VarRefCount {
+				fc.capVR[i] = fc.allocLocal(tI32)
+			}
 		}
 	}
 
@@ -865,6 +874,10 @@ func (fc *funcCompiler) emitPrologue() {
 		fc.c.localSet(fc.fnRT)
 	}
 
+	// Reserve the var ref pointer array before the stack check, which then
+	// covers it too.
+	fc.emitReserveVarRefSpill()
+
 	if !fc.opt.DisableStackCheck {
 		fc.mod.useRT(rtCheckStack)
 
@@ -879,6 +892,7 @@ func (fc *funcCompiler) emitPrologue() {
 			fc.c.localGet(paramCtx)
 			fc.c.callRT(rtCheckStack)
 			fc.c.ifOpen(tVoid)
+			fc.emitReleaseVarRefSpill()
 			fc.c.u64Const(JSException)
 			fc.c.op(opReturn)
 			fc.c.end()
@@ -887,6 +901,7 @@ func (fc *funcCompiler) emitPrologue() {
 			fc.c.localGet(paramCtx)
 			fc.c.callRT(rtCheckStack)
 			fc.c.ifOpen(tVoid)
+			fc.emitReleaseVarRefSpill()
 			fc.c.u64Const(JSException)
 			fc.c.op(opReturn)
 			fc.c.end()
@@ -966,7 +981,7 @@ func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
 	fc.c.i32Const(int32(vrIdx))
 	fc.c.localGet(fc.tmpA)
 	fc.c.callRT(rtNewVarRef)
-	fc.c.localTee(fc.capVR[vrIdx])
+	fc.emitTeeVarRefPtr(vrIdx)
 	fc.c.op(opI32Eqz)
 	fc.c.ifOpen(tVoid)
 
@@ -976,9 +991,11 @@ func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
 		}
 	}
 
+	fc.emitReleaseVarRefSpill()
 	fc.c.u64Const(JSException)
 	fc.c.op(opReturn)
 	fc.c.end()
+	fc.emitStoreVarRefPtr(vrIdx)
 }
 
 func (fc *funcCompiler) emitBodyAndEpilogue() {
@@ -1012,6 +1029,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.emitStackWaterfall()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(true)
+	fc.emitReleaseVarRefSpill()
 	fc.c.u64Const(JSException)
 	fc.c.op(opReturn)
 
@@ -1026,6 +1044,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 		fc.emitStackWaterfall()
 		fc.emitFreeVarsAndArgs()
 		fc.emitLazyFrameEpilogue(false)
+		fc.emitReleaseVarRefSpill()
 		fc.c.u64Const(JSUninitialized)
 		fc.c.op(opReturn)
 	}
@@ -1036,6 +1055,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.emitStackWaterfall()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(false)
+	fc.emitReleaseVarRefSpill()
 	fc.c.localGet(fc.retVal)
 }
 

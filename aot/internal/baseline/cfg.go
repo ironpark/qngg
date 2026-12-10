@@ -123,7 +123,11 @@ func unsupportedReason(fn *qjsbc.Func) (string, int) {
 	}
 
 	// Reserve headroom for params (6), internal pointers, and scratch locals.
-	estLocals := fn.ArgCount + fn.VarCount + fn.StackSize + fn.VarRefCount + 32
+	estLocals := fn.ArgCount + fn.VarCount + fn.StackSize + 32
+	if !spillVarRefs(fn) {
+		estLocals += fn.VarRefCount
+	}
+
 	if estLocals > maxBaselineLocals {
 		return fmt.Sprintf("local count %d exceeds limit %d", estLocals, maxBaselineLocals), -1
 	}

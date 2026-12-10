@@ -619,6 +619,12 @@ function kernelObjectsAndChecks(x, s) {
 function kernelClosure(base) {
 	return function(v) { return base + v; };
 }
+function kernelManyCaptured(a) {
+	let c0 = a + 0, c1 = a + 1, c2 = a + 2, c3 = a + 3, c4 = a + 4, c5 = a + 5, c6 = a + 6, c7 = a + 7, c8 = a + 8,
+		c9 = a + 9, c10 = a + 10, c11 = a + 11, c12 = a + 12, c13 = a + 13, c14 = a + 14, c15 = a + 15, c16 = a + 16;
+	c0++;
+	return function() { return c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13 + c14 + c15 + c16; };
+}
 `
 
 	rt, err := qngg.New()
@@ -644,8 +650,8 @@ function kernelClosure(base) {
 
 	// Pair baseline.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
 	const (
-		wantVersion = "baseline-v2.9"
-		wantDigest  = "de8f63bc5afcc310c329bf975c6d40900591e000e0afe4b4eeee9cadcc87cea6"
+		wantVersion = "baseline-v2.10"
+		wantDigest  = "25c2231694d7b5e3b7635b796c73255fb38c27b5f9bec5c467d206b88f135c2e"
 	)
 
 	assert.Equal(t, wantVersion, baseline.CompilerVersion,

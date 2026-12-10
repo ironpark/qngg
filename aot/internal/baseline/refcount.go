@@ -125,7 +125,7 @@ func (fc *funcCompiler) emitReplaceLocal(dstLocal, newValLocal uint32) {
 func (fc *funcCompiler) emitLoadSlotBorrowed(vrMap map[int]int, locals []uint32, idx int, dstLocal uint32) {
 	if vrIdx, ok := vrMap[idx]; ok {
 		fc.mod.needMemory = true
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.mem(opI64Load, 3, fc.abi.OffVarRefValue)
 		fc.c.localSet(dstLocal)
 
@@ -139,11 +139,11 @@ func (fc *funcCompiler) emitLoadSlotBorrowed(vrMap map[int]int, locals []uint32,
 func (fc *funcCompiler) emitStoreSlot(vrMap map[int]int, locals []uint32, idx int, newValLocal uint32) {
 	if vrIdx, ok := vrMap[idx]; ok {
 		fc.mod.needMemory = true
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.mem(opI64Load, 3, fc.abi.OffVarRefValue)
 		fc.c.localSet(fc.tmpOld)
 
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.emitVarRefPtr(vrIdx)
 		fc.c.localGet(newValLocal)
 		fc.c.mem(opI64Store, 3, fc.abi.OffVarRefValue)
 

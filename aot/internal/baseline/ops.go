@@ -517,13 +517,14 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 			fc.c.localGet(paramCtx)
 			fc.c.i32Const(int32(vrIdx))
 			fc.c.callRT(rtCloseLoc)
-			fc.c.localTee(fc.capVR[vrIdx])
+			fc.emitTeeVarRefPtr(vrIdx)
 			fc.c.op(opI32Eqz)
 			fc.c.ifOpen(tVoid)
 			fc.pushFrame(ctrlIf, -1)
 			fc.emitOnException(d, ci.catches)
 			fc.popFrame()
 			fc.c.end()
+			fc.emitStoreVarRefPtr(vrIdx)
 		}
 	case qjsbc.OpIncLoc:
 		fc.emitIncDecLoc(ci, idx, true)

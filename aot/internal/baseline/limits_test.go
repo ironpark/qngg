@@ -11,9 +11,10 @@ import (
 
 // genBigFunc returns the source of function big(h): k variables initialized
 // by calls of h, then n statements each assigning one of them the result of
-// calling h on another. With capture, big returns a closure over all k
-// variables, so each one is a captured variable (and a Wasm local holding
-// its var ref) instead of a plain local.
+// calling h on another. Without capture, each variable is a Wasm local. With
+// capture, big returns a closure over all k variables, so each one is a
+// captured variable, kept in a JSVarRef whose pointer big holds in a Wasm
+// local only when it has few (see maxVarRefLocals).
 func genBigFunc(k, n int, capture bool) string {
 	var b strings.Builder
 
@@ -73,9 +74,9 @@ func TestCompileSkipsFunctionsTooLargeForCranelift(t *testing.T) {
 		want string // substring of the skip reason of big
 	}{
 		{
-			// 1,028 Wasm locals x 18,020 control constructs.
-			name: "captured_vars_x_joins",
-			src:  genBigFunc(1000, 1500, true),
+			// 1,028 Wasm locals x 17,520 control constructs.
+			name: "locals_x_joins",
+			src:  genBigFunc(1000, 1750, false),
 			want: "Wasm locals x",
 		},
 		{
@@ -114,8 +115,10 @@ func TestCompileSkipsFunctionsTooLargeForCranelift(t *testing.T) {
 	}
 }
 
-// TestSSACostBelowLimitCompiles checks that the SSA cost limit leaves a
-// function with many captured variables but few joins compiled.
+// TestSSACostBelowLimitCompiles checks that the SSA cost limit leaves
+// compiled a function with many variables but few joins, and one with many
+// captured variables and many joins, whose JSVarRef pointers are not Wasm
+// locals.
 func TestSSACostBelowLimitCompiles(t *testing.T) {
 	rt, err := qngg.New()
 	if err != nil {
@@ -126,13 +129,24 @@ func TestSSACostBelowLimitCompiles(t *testing.T) {
 	eng := wasmtime.NewEngine()
 	defer eng.Close()
 
-	out := compileAndValidate(t, rt, eng, "below.js", genBigFunc(1000, 10, true))
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"locals_few_joins", genBigFunc(1000, 10, false)},
+		{"captured_few_joins", genBigFunc(1000, 10, true)},
+		{"captured_many_joins", genBigFunc(1000, 1500, true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := compileAndValidate(t, rt, eng, tc.name+".js", tc.src)
 
-	for _, f := range out.Funcs {
-		if f.Name == "big" {
-			return
-		}
+			for _, f := range out.Funcs {
+				if f.Name == "big" {
+					return
+				}
+			}
+
+			t.Fatalf("big not compiled; skipped: %+v", out.Skipped)
+		})
 	}
-
-	t.Fatalf("big not compiled; skipped: %+v", out.Skipped)
 }
