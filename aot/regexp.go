@@ -39,8 +39,9 @@ type RegExpConfig struct {
 
 // RegExpStats reports compilation and cache activity for the RegExp JIT.
 type RegExpStats struct {
-	// CompiledPatterns is the total number of distinct RegExp bytecodes
-	// compiled to Wasm and installed in __indirect_function_table.
+	// CompiledPatterns is the total number of distinct RegExp bytecodes whose
+	// compiled Wasm was installed in __indirect_function_table, whether this
+	// runtime compiled it (NativeCompiles) or reused it (SharedModuleHits).
 	CompiledPatterns int
 	// DeclinedPatterns is the number of RegExp bytecodes declined (for example
 	// backreferences, lookbehind, or oversized patterns) and left on lre_exec.
@@ -48,6 +49,14 @@ type RegExpStats struct {
 	// CacheHits is the number of host compilation requests satisfied directly
 	// from the per-runtime content-addressed RegExp slot cache.
 	CacheHits int
+	// NativeCompiles is the number of RegExp modules this runtime compiled to
+	// native code with Cranelift. Patterns found in the process-wide module
+	// cache are not compiled again.
+	NativeCompiles int
+	// SharedModuleHits is the number of patterns installed from the
+	// process-wide cache of compiled RegExp modules, which runtimes on the same
+	// Wasmtime engine share, without compiling them.
+	SharedModuleHits int
 	// EvictedPatterns is the number of least-recently-used compiled RegExp
 	// slots evicted and recycled to stay within MaxSlots or MaxAOTTableSlots.
 	EvictedPatterns int
@@ -61,9 +70,16 @@ type RegExpStats struct {
 // A RegExpController follows the single-goroutine discipline of its owning
 // Runtime. Calling Close disables the RegExp JIT (unless another active owner
 // such as a BaselineBinding is using it), unbinds compiled RegExp slots,
-// recycles their table slots, and closes their Wasmtime modules. Close is
-// idempotent and safe after Runtime.Close, Runtime.Snapshot, or
-// Runtime.Restore.
+// recycles their table slots, and releases the runtime's references to their
+// Wasmtime modules. Close is idempotent and safe after Runtime.Close,
+// Runtime.Snapshot, or Runtime.Restore.
+//
+// Compiled RegExp modules are shared process-wide: every runtime on the same
+// Wasmtime engine (that is, with the same interruption configuration) reuses a
+// pattern's native code once any runtime compiled it, so only instantiation
+// and a table slot remain per runtime. The shared cache keeps a bounded
+// number of modules in least-recently-used order; modules still installed in
+// some runtime stay alive until that runtime evicts them or closes.
 type RegExpController struct {
 	mgr    *regexpManager
 	closed bool
@@ -128,10 +144,10 @@ func (c *RegExpController) Close() error {
 }
 
 type regexpEntry struct {
-	key  string
-	slot uint32
-	mod  *wasmtime.Module
-	elem *list.Element
+	key    string
+	slot   uint32
+	shared *sharedRegExpModule
+	elem   *list.Element
 }
 
 type regexpManager struct {
@@ -276,9 +292,8 @@ func (m *regexpManager) unregisterOwner(owner any) {
 
 func (m *regexpManager) closeModulesOnly() {
 	for _, e := range m.byBytecode {
-		if e.mod != nil {
-			e.mod.Close()
-		}
+		sharedRegExpModules.release(e.shared)
+		e.shared = nil
 	}
 
 	clear(m.byBytecode)
@@ -319,69 +334,89 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 		return 0, 0
 	}
 
-	wasmBytes, err := regexpjit.CompileWithOptions(bc, regexpjit.CompileOptions{
-		OffCtxInterruptCounter: m.offCtxInterruptCounter,
-	})
-	if err != nil {
-		if len(m.declined) < maxDeclinedRegExps {
-			m.declined[key] = true
+	opts := regexpjit.CompileOptions{OffCtxInterruptCounter: m.offCtxInterruptCounter}
+	modKey := newRegExpModKey(bc, opts)
+
+	shared := sharedRegExpModules.acquire(m.host.Engine(), modKey)
+	if shared != nil {
+		m.stats.SharedModuleHits++
+	} else {
+		if sharedRegExpModules.isDeclined(modKey) {
+			m.decline(key)
+
+			return 0, 0
 		}
 
-		m.stats.DeclinedPatterns++
+		wasmBytes, err := regexpjit.CompileWithOptions(bc, opts)
+		if err != nil {
+			sharedRegExpModules.markDeclined(modKey)
+			m.decline(key)
 
-		return 0, 0
+			return 0, 0
+		}
+
+		mod, err := m.host.CompileModule(wasmBytes)
+		if err != nil {
+			return 0, 0
+		}
+
+		m.stats.NativeCompiles++
+		shared = sharedRegExpModules.add(m.host.Engine(), modKey, mod, estimateRegExpModuleSize(wasmBytes))
 	}
 
-	mod, err := m.host.CompileModule(wasmBytes)
-	if err != nil {
-		return 0, 0
+	slot, evictedSlot, ok := m.install(key, shared)
+	if !ok {
+		sharedRegExpModules.release(shared)
 	}
 
-	inst, err := m.host.Instantiate(mod)
-	if err != nil {
-		mod.Close()
+	return slot, evictedSlot
+}
 
-		return 0, 0
+func (m *regexpManager) decline(key string) {
+	if len(m.declined) < maxDeclinedRegExps {
+		m.declined[key] = true
+	}
+
+	m.stats.DeclinedPatterns++
+}
+
+// install instantiates shared in the runtime's store and installs its exec
+// function in a table slot, evicting the least-recently-used pattern when the
+// runtime is at MaxSlots or out of table slots. On success the new entry owns
+// the caller's reference to shared.
+func (m *regexpManager) install(key string, shared *sharedRegExpModule) (slot, evictedSlot uint32, ok bool) {
+	inst, err := m.host.Instantiate(shared.mod)
+	if err != nil {
+		return 0, 0, false
 	}
 
 	fn := inst.GetFunc(m.host.Store(), "exec")
 	if fn == nil {
-		mod.Close()
-
-		return 0, 0
+		return 0, 0, false
 	}
-
-	var evictedSlot uint32
 
 	if len(m.byBytecode) >= m.maxSlots || m.host.Table().Available() == 0 {
 		if victim := m.evictLRU(); victim != nil {
 			evictedSlot = victim.slot
 			m.host.Table().FreeSlots([]uint32{victim.slot}, m.gen)
-
-			if victim.mod != nil {
-				victim.mod.Close()
-			}
+			sharedRegExpModules.release(victim.shared)
+			victim.shared = nil
 
 			m.stats.EvictedPatterns++
 		} else if m.host.Table().Available() == 0 {
-			mod.Close()
-
-			return 0, 0
+			return 0, 0, false
 		}
 	}
 
 	slots, gen, err := m.host.Table().InstallFuncs([]*wasmtime.Func{fn})
 	if err != nil {
-		mod.Close()
-
-		return 0, evictedSlot
+		return 0, evictedSlot, false
 	}
 
-	slot := slots[0]
 	entry := &regexpEntry{
-		key:  key,
-		slot: slot,
-		mod:  mod,
+		key:    key,
+		slot:   slots[0],
+		shared: shared,
 	}
 	entry.elem = m.lru.PushFront(entry)
 	m.byBytecode[key] = entry
@@ -389,5 +424,10 @@ func (m *regexpManager) handleCompileRegExp(bc []byte) (uint32, uint32) {
 	m.stats.CompiledPatterns++
 	m.stats.ActiveSlots = len(m.byBytecode)
 
-	return slot, evictedSlot
+	return entry.slot, evictedSlot, true
 }
+
+// estimateRegExpModuleSize approximates the native code and metadata size of a
+// compiled RegExp module from its Wasm encoding when no serialized form is at
+// hand.
+func estimateRegExpModuleSize(wasm []byte) int { return 3 * len(wasm) }
