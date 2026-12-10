@@ -904,6 +904,8 @@ func loadOrCompileBaseline(
 		return nil, baselineCacheMeta{}, false, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
 
+	dumpModule(out.Wasm, mod)
+
 	if err := checkBaselineModuleABI(mod, &meta); err != nil {
 		mod.Close()
 

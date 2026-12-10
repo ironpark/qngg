@@ -745,6 +745,8 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
+	dumpModule(batchOut.Wasm, mod)
+
 	describeModule(m.host, mod, aotbridge.ModuleInfo{
 		Kind:      profileKindSpec,
 		FuncNames: batchOut.FuncNames,

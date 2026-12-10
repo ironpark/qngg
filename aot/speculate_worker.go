@@ -234,6 +234,8 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		}
 	}
 
+	dumpModule(batchOut.Wasm, mod)
+
 	regularBCs := make(map[uint32]bool, len(group))
 	for _, job := range group {
 		if job.bcPtr != 0 {

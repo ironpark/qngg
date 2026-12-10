@@ -30,6 +30,8 @@ const fastSuffix = ".fast"
 // qngg.WithProfiling; info.Labels is only called when a profile reads
 // symbols.
 func describeModule(host aotbridge.Host, mod *wasmtime.Module, info aotbridge.ModuleInfo) {
+	dumpDescription(mod, info)
+
 	p, ok := host.(aotbridge.ModuleProfiler)
 	if !ok || !p.ProfilingEnabled() || mod == nil {
 		return
