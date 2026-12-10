@@ -44,31 +44,38 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
     list(APPEND qjs_libs ${CMAKE_THREAD_LIBS_INIT})
 endif()
 
-# The qjs library compiles a copy of quickjs.c with the patches in
-# internal/qjswasm/patches applied, so the submodule stays at its upstream commit.
+# The qjs library compiles copies of quickjs.c and libregexp.c with the
+# patches in internal/qjswasm/patches applied, so the submodule stays at its
+# upstream commit.
 set(QJSWASM_DIR ${CMAKE_CURRENT_LIST_DIR})
 set(QJSWASM_PATCH_DIR ${CMAKE_CURRENT_LIST_DIR}/patches)
+set(QJSWASM_PATCHED_SOURCES quickjs.c libregexp.c)
 function(qjswasm_patch_quickjs)
     set(dir ${CMAKE_BINARY_DIR}/patched)
     file(MAKE_DIRECTORY ${dir})
-    configure_file(${CMAKE_SOURCE_DIR}/quickjs.c ${dir}/quickjs.c COPYONLY)
+    foreach(src IN LISTS QJSWASM_PATCHED_SOURCES)
+        configure_file(${CMAKE_SOURCE_DIR}/${src} ${dir}/${src} COPYONLY)
+    endforeach()
     file(GLOB patches ${QJSWASM_PATCH_DIR}/*.patch)
     list(SORT patches)
     foreach(patch IN LISTS patches)
         # The ceiling keeps git from finding the submodule's repository, so
-        # it applies the patch to the copy like patch(1) would.
+        # it applies the patch to the copies like patch(1) would.
         execute_process(
             COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
                     git apply ${patch}
             WORKING_DIRECTORY ${dir}
             RESULT_VARIABLE failed)
         if(failed)
-            message(FATAL_ERROR "cannot apply ${patch} to quickjs.c")
+            message(FATAL_ERROR "cannot apply ${patch}")
         endif()
     endforeach()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
     get_target_property(sources qjs SOURCES)
-    list(TRANSFORM sources REPLACE "^quickjs\\.c$" ${dir}/quickjs.c)
+    foreach(src IN LISTS QJSWASM_PATCHED_SOURCES)
+        string(REPLACE "." "\\." re ${src})
+        list(TRANSFORM sources REPLACE "^${re}$" ${dir}/${src})
+    endforeach()
     set_target_properties(qjs PROPERTIES SOURCES "${sources}")
     target_include_directories(qjs PRIVATE ${QJSWASM_DIR})
 endfunction()

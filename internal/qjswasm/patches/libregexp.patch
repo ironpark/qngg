@@ -1,0 +1,81 @@
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -3377,6 +3377,47 @@
+     }
+ }
+ 
++/* Return true if every path from 'pc' reaches REOP_line_start before
++   anything that reads the input or tests the position: such code fails
++   at any position but the start of the input. Only forward jumps are
++   followed, which keeps the walk short and finite. */
++static bool is_start_anchored(const uint8_t *pc, const uint8_t *pc_end,
++                              int depth)
++{
++    int opcode, len;
++    while (pc < pc_end) {
++        opcode = pc[0];
++        switch(opcode) {
++        case REOP_line_start:
++            return true;
++        case REOP_save_start:
++        case REOP_save_end:
++        case REOP_save_reset:
++        case REOP_set_i32:
++        case REOP_set_char_pos:
++            pc += reopcode_info[opcode].size;
++            break;
++        case REOP_goto:
++        case REOP_split_goto_first:
++        case REOP_split_next_first:
++            len = (int)get_u32(pc + 1);
++            if (len < 0)
++                return false;
++            pc += 5;
++            if (opcode != REOP_goto) {
++                /* the code after the split, then its target */
++                if (depth >= 8 || !is_start_anchored(pc, pc_end, depth + 1))
++                    return false;
++            }
++            pc += len;
++            break;
++        default:
++            return false;
++        }
++    }
++    return false;
++}
++
+ /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
+    starting position of the match and must be such as 0 <= cindex <=
+    clen. */
+@@ -3386,7 +3427,7 @@
+ {
+     REExecContext s_s, *s = &s_s;
+     int re_flags, i, ret;
+-    const uint8_t *cptr;
++    const uint8_t *cptr, *pc, *pc_end;
+ 
+     re_flags = lre_get_flags(bc_buf);
+     s->is_unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
+@@ -3413,8 +3454,20 @@
+         }
+     }
+ 
+-    ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
++    pc = bc_buf + RE_HEADER_LEN;
++    pc_end = pc + get_u32(bc_buf + RE_HEADER_BYTECODE_LEN);
++    /* A regexp that is not sticky starts with the loop that tries
++       every position (see lre_compile()). Skip it if the regexp can
++       only match at the start of the input ('^' without the 'm' flag):
++       the start position is then the only one to try. */
++    if (!(re_flags & LRE_FLAG_STICKY) && pc_end - pc >= 11 &&
++        pc[0] == REOP_split_goto_first && pc[5] == REOP_any &&
++        pc[6] == REOP_goto && is_start_anchored(pc + 11, pc_end, 0)) {
++        pc += 11;
++    }
+ 
++    ret = lre_exec_backtrack(s, capture, pc, cptr);
++
+     if (s->stack_buf != s->static_stack_buf)
+         lre_realloc(s->opaque, s->stack_buf, 0);
+     return ret;
