@@ -221,8 +221,13 @@
     return new Uint8ArrayCtor(buf, off, len);
   }
 
+  // Numeric coercions below use unary `+v` for ToNumber: unlike Number(v), it
+  // throws TypeError for a BigInt, as WebIDL and ToWebAssemblyValue require.
+  // Like `v | 0` (ToInt32) and BigInt.asIntN (ToBigInt64), it runs valueOf
+  // exactly once.
+
   function toEnforceRangeUint32(v, label) {
-    const n = NumberCtor(v);
+    const n = +v;
     if (!NumberIsFinite(n)) {
       throw new TypeErrorCtor(label + " must be a finite unsigned 32-bit integer");
     }
@@ -240,9 +245,9 @@
       case "i64":
         return BigIntAsIntN(64, v);
       case "f32":
-        return MathFround(NumberCtor(v));
+        return MathFround(+v);
       case "f64":
-        return NumberCtor(v);
+        return +v;
       case "funcref": {
         if (v === null) return null;
         const fs = v && (typeof v === "function" || typeof v === "object") ? funcState.get(v) : null;
@@ -427,9 +432,9 @@
       case K_I64:
         return BigIntAsIntN(64, v);
       case K_F32:
-        return MathFround(NumberCtor(v));
+        return MathFround(+v);
       default:
-        return NumberCtor(v);
+        return +v;
     }
   }
 
@@ -439,7 +444,8 @@
   // for multi-value) is already the JS result.
   //
   // Coercion matches toWasmEncoded: i32 inline as `v | 0`, f64 numbers pass
-  // through unchanged (Number(v) === v), everything else via coerceNum.
+  // through unchanged (ToNumber(v) === v), everything else via coerceNum.
+  // `v | 0` is ToInt32, which throws TypeError for a BigInt like ToNumber.
 
   function wrapNumericExport(fid, params) {
     const n = params.length;

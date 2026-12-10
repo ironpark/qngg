@@ -151,7 +151,7 @@ func classifyFuncType(ft *wasmtime.FuncType) (params, results []valKind, hasV128
 }
 
 // jsToValRaw converts a pre-coerced JS value (already coerced by bootstrap.js
-// via ToInt32 / BigInt.asIntN(64, v) / Number) into a wasmtime.ValRaw.
+// via ToInt32 / BigInt.asIntN(64, v) / ToNumber) into a wasmtime.ValRaw.
 func jsToValRaw(k valKind, v *qngg.Value) wasmtime.ValRaw {
 	switch k {
 	case vkI32:
