@@ -86,6 +86,7 @@ func (e *Env) buildBridgeObject() (*qngg.Value, error) {
 		"globalSet":          e.jsGlobalSet,
 		"instantiate":        e.jsInstantiate,
 		"callExport":         e.jsCallExport,
+		"callExportDirect":   e.jsCallExportDirect,
 		"drainFreedExterns":  e.jsDrainFreedExterns,
 	}
 
@@ -410,6 +411,7 @@ func (e *Env) jsNewMemory(call *qngg.FunctionCall) (*qngg.Value, error) {
 		id:  e.memEntityID(mem),
 		mem: mem,
 	}
+	e.registerMemHandle(mh)
 
 	obj := e.rt.NewObject()
 	_ = obj.Set("id", mh.id)
@@ -432,6 +434,9 @@ func (e *Env) jsMemReadAll(call *qngg.FunctionCall) (*qngg.Value, error) {
 
 	data := mh.mem.UnsafeData(e.activeStore())
 
+	// bootstrap.js exposes the returned buffer: syncs are needed from now on.
+	e.memExposed = true
+
 	return e.rt.NewArrayBuffer(data), nil
 }
 
@@ -440,8 +445,8 @@ func (e *Env) jsMemSyncToWasm(call *qngg.FunctionCall) (*qngg.Value, error) {
 		return nil, ErrClosed
 	}
 
-	mh, ok := unwrapHandle[*memoryHandle](call.Arg(0))
-	if !ok || mh.env != e {
+	mh, ok := e.lookupMemHandle(call.Arg(0))
+	if !ok {
 		return nil, taggedErr(errTypeError, "invalid WebAssembly.Memory handle")
 	}
 
@@ -469,8 +474,8 @@ func (e *Env) jsMemSyncFromWasm(call *qngg.FunctionCall) (*qngg.Value, error) {
 		return nil, ErrClosed
 	}
 
-	mh, ok := unwrapHandle[*memoryHandle](call.Arg(0))
-	if !ok || mh.env != e {
+	mh, ok := e.lookupMemHandle(call.Arg(0))
+	if !ok {
 		return nil, taggedErr(errTypeError, "invalid WebAssembly.Memory handle")
 	}
 
@@ -771,8 +776,7 @@ func (e *Env) jsInstantiate(call *qngg.FunctionCall) (*qngg.Value, error) {
 	}
 
 	importDescs := call.Arg(1)
-	syncHook := call.Arg(2)
-	importDispatch := call.Arg(3)
+	hook := call.Arg(2)
 
 	imps := mh.mod.Imports()
 
@@ -783,25 +787,25 @@ func (e *Env) jsInstantiate(call *qngg.FunctionCall) (*qngg.Value, error) {
 
 	ctx := call.Context()
 
-	e.pushCallFrame(syncHook, importDispatch)
+	e.pushCallFrame(hook)
 	defer e.popCallFrame()
 
 	// Sync exposed memories JS -> Wasm before running start function.
-	if err := e.invokeSyncHook(ctx, syncHook, 0); err != nil {
+	if err := e.invokeSyncHook(ctx, hook, syncToWasm); err != nil {
 		return nil, err
 	}
 
-	leaveGuest, err := e.enterGuest(ctx)
+	guest, err := e.enterGuest(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	inst, instErr := wasmtime.NewInstance(e.activeStore(), mh.mod, externs)
 
-	leaveGuest()
+	e.leaveGuest(guest)
 
 	// Always sync Wasm -> JS (even on trap) so start function memory writes are visible.
-	_ = e.invokeSyncHook(ctx, syncHook, 1)
+	_ = e.invokeSyncHook(ctx, hook, syncFromWasm)
 	e.maybeGCExterns()
 
 	if instErr != nil {
@@ -1010,7 +1014,7 @@ func (e *Env) trampolineJSImport(
 	}
 
 	// 1. Sync Wasm -> JS so the JS import sees up-to-date memory.
-	if err := e.invokeSyncHook(ctx, frame.syncHook, 1); err != nil {
+	if err := e.invokeSyncHook(ctx, frame.hook, syncFromWasm); err != nil {
 		return nil, wasmtime.NewTrap(err.Error())
 	}
 
@@ -1023,11 +1027,13 @@ func (e *Env) trampolineJSImport(
 	}
 
 	// 3. Call JS import dispatcher: returns { ok: true, values: [...] } or { ok: false, exID }.
-	resObj, callErr := frame.importDispatch.Call(ctx, nil, importID, jsArgs)
+	resObj, callErr := frame.hook.Call(ctx, nil, hookImportDispatch, importID, jsArgs)
 	jsArgs.Free()
 
 	// 4. Always sync JS -> Wasm before returning to guest Wasm (even on throw).
-	_ = e.invokeSyncHook(ctx, frame.syncHook, 0)
+	// The import may have exposed a memory for the first time, which sets
+	// memExposed, so this is decided after the import returns.
+	_ = e.invokeSyncHook(ctx, frame.hook, syncToWasm)
 
 	if callErr != nil {
 		if resObj != nil {
@@ -1145,6 +1151,8 @@ func (e *Env) buildInstanceExports(mh *moduleHandle, inst *wasmtime.Instance) (*
 		case ext.Memory() != nil:
 			mem := ext.Memory()
 			memH := &memoryHandle{env: e, id: e.memEntityID(mem), mem: mem, exported: true}
+			e.registerMemHandle(memH)
+
 			_ = entry.Set("kind", kindMemory)
 			_ = entry.Set("id", memH.id)
 			hv := rt.NewProxyValue(memH)
@@ -1184,11 +1192,14 @@ func (e *Env) buildInstanceExports(mh *moduleHandle, inst *wasmtime.Instance) (*
 }
 
 func (e *Env) buildFuncDescriptor(fh *funcHandle) *qngg.Value {
+	e.registerFuncHandle(fh)
+
 	rt := e.rt
 	obj := rt.NewObject()
 	_ = obj.Set("id", fh.id)
 	_ = obj.Set("name", fh.funcName)
 	_ = obj.Set("hasV128", fh.hasV128)
+	_ = obj.Set("pureNumeric", fh.pureNumeric)
 	hv := rt.NewProxyValue(fh)
 	_ = obj.Set("handle", hv)
 	hv.Free()
@@ -1204,36 +1215,113 @@ func (e *Env) buildFuncDescriptor(fh *funcHandle) *qngg.Value {
 	return obj
 }
 
-func (e *Env) jsCallExport(call *qngg.FunctionCall) (*qngg.Value, error) {
+// Host hook modes understood by bootstrap.js hostHook.
+const (
+	syncToWasm         int32 = 0 // copy exposed JS buffers into Wasm memory
+	syncFromWasm       int32 = 1 // copy Wasm memory into exposed JS buffers
+	hookImportDispatch int32 = 2 // call a JS import: hook(2, importID, args)
+)
+
+// registerMemHandle records mh under its entity ID so the per-call memory
+// sync bridges can take the numeric ID instead of unwrapping a proxy handle.
+func (e *Env) registerMemHandle(mh *memoryHandle) {
+	id := int(mh.id)
+	if id >= len(e.memHandles) {
+		e.memHandles = append(e.memHandles, make([]*memoryHandle, id+1-len(e.memHandles))...)
+	}
+
+	if e.memHandles[id] == nil {
+		e.memHandles[id] = mh
+	}
+}
+
+func (e *Env) lookupMemHandle(v *qngg.Value) (*memoryHandle, bool) {
+	id := v.Int32()
+	if id <= 0 || int(id) >= len(e.memHandles) || e.memHandles[id] == nil {
+		return nil, false
+	}
+
+	return e.memHandles[id], true
+}
+
+// registerFuncHandle records fh under its entity ID for callExport lookups.
+// All handles for one entity share a signature, so the first one is kept.
+func (e *Env) registerFuncHandle(fh *funcHandle) {
+	id := int(fh.id)
+	if id >= len(e.funcHandles) {
+		e.funcHandles = append(e.funcHandles, make([]*funcHandle, id+1-len(e.funcHandles))...)
+	}
+
+	if e.funcHandles[id] == nil {
+		e.funcHandles[id] = fh
+	}
+}
+
+// lookupFuncHandle resolves the numeric function ID bootstrap.js passes to
+// callExport and callExportDirect (a small integer: no Go->JS round trip).
+func (e *Env) lookupFuncHandle(v *qngg.Value) (*funcHandle, error) {
 	if e.closed {
 		return nil, ErrClosed
 	}
 
-	fh, ok := unwrapHandle[*funcHandle](call.Arg(0))
-	if !ok || fh.env != e {
+	id := v.Int32()
+	if id <= 0 || int(id) >= len(e.funcHandles) || e.funcHandles[id] == nil {
 		return nil, taggedErr(errTypeError, "invalid WebAssembly function handle")
 	}
 
+	fh := e.funcHandles[id]
 	if fh.hasV128 {
 		return nil, taggedErr(errTypeError, "cannot call WebAssembly function with v128 signature from JS")
 	}
 
-	argsArr := call.Arg(1)
-	syncHook := call.Arg(2)
-	importDispatch := call.Arg(3)
+	return fh, nil
+}
 
-	ctx := call.Context()
+// jsCallExport implements bridge.callExport(funcID, hook, coercedArgs): the
+// general path for any signature, with arguments already coerced by JS.
+func (e *Env) jsCallExport(call *qngg.FunctionCall) (*qngg.Value, error) {
+	fh, err := e.lookupFuncHandle(call.Arg(0))
+	if err != nil {
+		return nil, err
+	}
 
-	e.pushCallFrame(syncHook, importDispatch)
+	return e.callExport(call.Context(), fh, call.Arg(1), call.Arg(2), nil)
+}
+
+// jsCallExportDirect implements bridge.callExportDirect(funcID, hook, ...args):
+// the fast path for pure-numeric exports, whose coerced scalar arguments are
+// passed directly instead of in an array.
+func (e *Env) jsCallExportDirect(call *qngg.FunctionCall) (*qngg.Value, error) {
+	fh, err := e.lookupFuncHandle(call.Arg(0))
+	if err != nil {
+		return nil, err
+	}
+
+	if !fh.pureNumeric || len(call.Args()) != 2+len(fh.paramKinds) {
+		return nil, taggedErr(errTypeError, "invalid direct WebAssembly call")
+	}
+
+	return e.callExport(call.Context(), fh, call.Arg(1), nil, call.Args()[2:])
+}
+
+// callExport invokes fh with its arguments taken from argsArr when non-nil,
+// or else from direct (pure-numeric only).
+func (e *Env) callExport(
+	ctx context.Context,
+	fh *funcHandle,
+	hook, argsArr *qngg.Value,
+	direct []*qngg.Value,
+) (*qngg.Value, error) {
+	e.pushCallFrame(hook)
 	defer e.popCallFrame()
 
 	// 1. Sync exposed memories JS -> Wasm (after JS has already coerced all args!).
-	if err := e.invokeSyncHook(ctx, syncHook, 0); err != nil {
+	if err := e.invokeSyncHook(ctx, hook, syncToWasm); err != nil {
 		return nil, err
 	}
 
 	// 2. Arm epoch interruption and invoke Wasmtime.
-	leaveGuest, err := e.enterGuest(ctx)
+	guest, err := e.enterGuest(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1243,16 +1331,19 @@ func (e *Env) jsCallExport(call *qngg.FunctionCall) (*qngg.Value, error) {
 		callErr error
 	)
 
-	if fh.pureNumeric {
-		resVal, callErr = e.callExportNumeric(fh, argsArr)
-	} else {
+	switch {
+	case !fh.pureNumeric:
 		resVal, callErr = e.callExportGeneral(fh, argsArr)
+	case argsArr != nil:
+		resVal, callErr = e.callExportNumeric(fh, argsArr, nil)
+	default:
+		resVal, callErr = e.callExportNumeric(fh, nil, direct)
 	}
 
-	leaveGuest()
+	e.leaveGuest(guest)
 
 	// 3. Always sync Wasm -> JS (even on trap).
-	_ = e.invokeSyncHook(ctx, syncHook, 1)
+	_ = e.invokeSyncHook(ctx, hook, syncFromWasm)
 	e.maybeGCExterns()
 
 	if callErr != nil {
@@ -1266,11 +1357,45 @@ func (e *Env) jsCallExport(call *qngg.FunctionCall) (*qngg.Value, error) {
 	return resVal, nil
 }
 
-func (e *Env) callExportNumeric(fh *funcHandle, argsArr *qngg.Value) (*qngg.Value, error) {
+// acquireRaw returns a ValRaw buffer of n slots, pooled per nesting level of
+// export calls when n fits rawScratchSlots. release must be called once the
+// results have been read, in LIFO order with nested calls.
+func (e *Env) acquireRaw(n int) []wasmtime.ValRaw {
+	if n > rawScratchSlots {
+		return make([]wasmtime.ValRaw, n)
+	}
+
+	if e.rawDepth == len(e.rawScratch) {
+		e.rawScratch = append(e.rawScratch, new([rawScratchSlots]wasmtime.ValRaw))
+	}
+
+	buf := e.rawScratch[e.rawDepth]
+	e.rawDepth++
+
+	return buf[:n]
+}
+
+func (e *Env) releaseRaw(n int) {
+	if n <= rawScratchSlots {
+		e.rawDepth--
+	}
+}
+
+// callExportNumeric calls a pure-numeric export with its arguments read from
+// argsArr when non-nil, or else from direct.
+func (e *Env) callExportNumeric(fh *funcHandle, argsArr *qngg.Value, direct []*qngg.Value) (*qngg.Value, error) {
 	slots := max(len(fh.paramKinds), len(fh.resultKinds))
-	raw := make([]wasmtime.ValRaw, slots)
+
+	raw := e.acquireRaw(slots)
+	defer e.releaseRaw(slots)
 
 	for i, k := range fh.paramKinds {
+		if argsArr == nil {
+			raw[i] = jsToValRaw(k, direct[i])
+
+			continue
+		}
+
 		elem, err := argsArr.Index(uint32(i))
 		if err != nil {
 			return nil, fmt.Errorf("webassembly: read arg %d: %w", i, err)
@@ -1347,18 +1472,29 @@ func (e *Env) callExportGeneral(fh *funcHandle, argsArr *qngg.Value) (*qngg.Valu
 	}
 }
 
-func (e *Env) invokeSyncHook(ctx context.Context, syncHook *qngg.Value, mode int32) error {
-	if syncHook == nil || !syncHook.IsFunction() {
+// invokeSyncHook runs the memory sync hook in mode syncToWasm or
+// syncFromWasm. It skips the JS round trip entirely while no memory buffer is
+// exposed to JS; the hook reports whether any exposed memory remains.
+func (e *Env) invokeSyncHook(ctx context.Context, hook *qngg.Value, mode int32) error {
+	if !e.memExposed || hook == nil || hook.IsUndefined() {
 		return nil
 	}
 
-	v, err := syncHook.Call(ctx, nil, mode)
-	if v != nil {
-		v.Free()
+	v, err := hook.Call(ctx, nil, mode)
+	if err != nil {
+		if v != nil {
+			v.Free()
+		}
+
+		return fmt.Errorf("webassembly: sync memory: %w", err)
 	}
 
-	if err != nil {
-		return fmt.Errorf("webassembly: sync memory: %w", err)
+	if v != nil {
+		if v.IsBool() {
+			e.memExposed = v.Bool()
+		}
+
+		v.Free()
 	}
 
 	return nil

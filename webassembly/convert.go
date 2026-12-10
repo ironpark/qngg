@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/ironpark/qngg"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -182,6 +183,16 @@ func valRawToJS(rt *qngg.Runtime, k valKind, raw wasmtime.ValRaw) *qngg.Value {
 }
 
 func jsBigIntToInt64(v *qngg.Value) int64 {
+	if !v.IsBigInt() {
+		return 0
+	}
+
+	// bootstrap.js passes BigInt.asIntN(64, v), so the decimal form always
+	// fits an int64; this avoids the big.Int that Value.BigInt allocates.
+	if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+		return n
+	}
+
 	bi := v.BigInt()
 	if bi == nil {
 		return 0

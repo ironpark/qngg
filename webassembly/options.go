@@ -25,6 +25,7 @@ const (
 	maxWasm32Pages  uint64 = 65536 // 4 GiB Wasm32 architectural max (wasmtime panics above this)
 	maxCustomSecs   int    = 1024
 	externGCTrigger uint64 = 256
+	rawScratchSlots int    = 8 // ValRaw slots per pooled export-call buffer
 )
 
 // ErrClosed is returned when a WebAssembly operation is invoked after Env.Close.
@@ -196,12 +197,30 @@ type Env struct {
 	activeCtx      context.Context
 	interrupted    bool
 
+	// rawScratch holds one argument/result buffer per level of nested export
+	// calls, so pure-numeric calls do not allocate (CallUnchecked retains the
+	// slice, which would force a stack array onto the heap anyway).
+	rawScratch []*[rawScratchSlots]wasmtime.ValRaw
+	rawDepth   int
+
+	// memExposed reports whether JS may hold an exposed Memory.buffer that
+	// must be synced around guest calls. memReadAll sets it; the sync hook
+	// clears it once bootstrap.js has no exposed memory left. While it is
+	// false, the per-call JS sync hook round trips are skipped.
+	memExposed bool
+
 	// Entity identity tables (keyed by comparable Wasmtime handles within store).
 	nextEntityID uint32
 	funcIDs      map[wasmtime.Func]uint32
 	memIDs       map[wasmtime.Memory]uint32
 	tableIDs     map[wasmtime.Table]uint32
 	globalIDs    map[wasmtime.Global]uint32
+
+	// Entity ID -> handle, so the hot bridges (callExport, memory sync) take a
+	// small integer instead of unwrapping a proxy handle. Like funcIDs and
+	// memIDs, they live as long as the Store, which keeps every entity alive.
+	funcHandles []*funcHandle
+	memHandles  []*memoryHandle
 
 	// Weak tracking of live compiled modules for deterministic Close & cap enforcement.
 	modules []weak.Pointer[wasmtime.Module]
@@ -229,8 +248,10 @@ type pendingModule struct {
 }
 
 type activeCallFrame struct {
-	syncHook       *qngg.Value // borrowed for the duration of the Go host call
-	importDispatch *qngg.Value // borrowed for the duration of the Go host call
+	// hook is bootstrap.js hostHook, borrowed for the duration of the Go host
+	// call: hook(0|1) syncs exposed memories, hook(2, importID, args)
+	// dispatches a JS import.
+	hook *qngg.Value
 }
 
 // Enable installs globalThis.WebAssembly onto rt. Prefer WithWebAssembly so
@@ -334,6 +355,8 @@ func (e *Env) Close() error {
 
 	e.modules = nil
 	e.funcIDs = nil
+	e.funcHandles = nil
+	e.memHandles = nil
 	e.memIDs = nil
 	e.tableIDs = nil
 	e.globalIDs = nil

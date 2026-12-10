@@ -73,11 +73,8 @@ func (e *Env) popCaller() {
 	e.storeStack = e.storeStack[:len(e.storeStack)-1]
 }
 
-func (e *Env) pushCallFrame(syncHook, importDispatch *qngg.Value) {
-	e.callFrames = append(e.callFrames, activeCallFrame{
-		syncHook:       syncHook,
-		importDispatch: importDispatch,
-	})
+func (e *Env) pushCallFrame(hook *qngg.Value) {
+	e.callFrames = append(e.callFrames, activeCallFrame{hook: hook})
 }
 
 func (e *Env) popCallFrame() {
@@ -92,46 +89,59 @@ func (e *Env) currentCallFrame() (activeCallFrame, bool) {
 	return e.callFrames[len(e.callFrames)-1], true
 }
 
-// enterGuest arms epoch interruption on the outermost guest Wasm entry and
-// returns a cleanup function that must be deferred.
-func (e *Env) enterGuest(ctx context.Context) (func(), error) {
+// guestEntry records what enterGuest armed so leaveGuest can undo it.
+type guestEntry struct {
+	outermost bool
+	stop      func() bool
+}
+
+// enterGuest arms epoch interruption on the outermost guest Wasm entry. Every
+// successful call must be paired with leaveGuest.
+func (e *Env) enterGuest(ctx context.Context) (guestEntry, error) {
 	if e.closed || e.store == nil {
-		return nil, ErrClosed
+		return guestEntry{}, ErrClosed
 	}
 
 	if !e.disableInterruption && ctx != nil && ctx.Err() != nil {
 		e.interrupted = true
 		e.signalHostInterrupt()
 
-		return nil, fmt.Errorf("%w: %w", qngg.ErrInterrupted, context.Cause(ctx))
+		return guestEntry{}, fmt.Errorf("%w: %w", qngg.ErrInterrupted, context.Cause(ctx))
 	}
 
-	var stop func() bool
-
-	outermost := e.guestCallDepth == 0
-	if outermost {
+	g := guestEntry{outermost: e.guestCallDepth == 0}
+	if g.outermost {
 		e.interrupted = false
 
 		if !e.disableInterruption && ctx != nil {
 			e.activeCtx = ctx
-			e.store.SetEpochDeadline(1)
-			stop = context.AfterFunc(ctx, e.engine.IncrementEpoch)
+
+			// A context without a Done channel can never be canceled, so
+			// there is nothing to arm. A stale deadline left by an earlier
+			// call only causes a spurious epoch callback, which resumes.
+			if ctx.Done() != nil {
+				e.store.SetEpochDeadline(1)
+				g.stop = context.AfterFunc(ctx, e.engine.IncrementEpoch)
+			}
 		}
 	}
 
 	e.guestCallDepth++
 
-	return func() {
-		e.guestCallDepth--
+	return g, nil
+}
 
-		if outermost {
-			if stop != nil {
-				stop()
-			}
+// leaveGuest undoes a successful enterGuest.
+func (e *Env) leaveGuest(g guestEntry) {
+	e.guestCallDepth--
 
-			e.activeCtx = nil
+	if g.outermost {
+		if g.stop != nil {
+			g.stop()
 		}
-	}, nil
+
+		e.activeCtx = nil
+	}
 }
 
 // signalHostInterrupt nudges the outer QuickJS engine epoch as well so that
