@@ -1,0 +1,20 @@
+{
+  "acorn": "[13725,70249,11452,7089,3242,5556,14401,55946]",
+  "babel-minify": "[code:str8997:387ed2b5]",
+  "babel": "[code:str200649:312c0e23]",
+  "babylon": "[ast36246/9907469279,ast5724/629347073,ast3308/66157719,ast1497/9045463,ast2853/71594333,ast695/3597399,ast238/343258,ast433/1303793,ast7425/385442200,ast28226/5597813707]",
+  "buble": "[code:str200773:b09e4077]",
+  "chai": "undefined",
+  "coffeescript": "str64645:4363d39f",
+  "espree": "[8636,44091,38429,9007]",
+  "esprima": "[8636,44091,38429,9007]",
+  "jshint": "undefined",
+  "lebab": "[code:str21316:ab58bc2a:warnings31]",
+  "postcss": "[str152317:baadecfb,str158177:45e795cf,str404996:fa227ce4]",
+  "prepack": "code:str27251:e03bc9ed",
+  "prettier": "[str20264:d4d8f786,str110425:76ecf053,str3820:750af42f,str1376:560583c9,str2919:ca485431]",
+  "source-map": "undefined",
+  "terser": "[code:str9021:8fb0d42e]",
+  "typescript": "[ts:str8837:dae61bad:diag0,ts:str8079:346ac744:diag0]",
+  "uglify-js": "[code:str12090:5c89ecfb]"
+}
