@@ -42,7 +42,7 @@ QNGG is built for **plugin systems, multi-tenant user scripts, rule/formula engi
 
 ## Quick Start
 
-Requires **Go 1.27+**. Wasmtime is embedded via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) — no C toolchain or external libraries needed.
+Requires **Go 1.27+**. Wasmtime is embedded via [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go) — no C toolchain or external libraries needed (or omit it with `-tags wasmtime_noembed`; see [docs/wasmtime-library.md](docs/wasmtime-library.md)).
 
 ```bash
 go get github.com/ironpark/qngg
@@ -350,7 +350,8 @@ Pass any combination of `qngg.Option` to `qngg.New(opts...)`, `snap.New(opts...)
 
 Each `Runtime` runs QuickJS-NG (`qjs.wasm`) in its own isolated Wasmtime instance with separate linear memory, no network access, no environment variables, no filesystem unless granted, and discarded stdio by default. The compiled `qjs.wasm` module is shared across runtimes and can be cached across restarts via `WithCacheDir`.
 
-- **Wasmtime library, musl / `-tags wasmtime_noembed`, reproducible `qjs.wasm`/`libm.wasm` verification, and building from source**: see [docs/building.md](docs/building.md).
+- **Using Wasmtime without the embedded library** (`-tags wasmtime_noembed`, `WASMTIME_PURE_GO_LIB`, musl/Alpine): see [docs/wasmtime-library.md](docs/wasmtime-library.md).
+- **Reproducible `qjs.wasm`/`libm.wasm` verification and building from source**: see [docs/building.md](docs/building.md).
 
 ## License & Acknowledgments
 

@@ -42,7 +42,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https:
 
 ## 빠른 시작
 
-**Go 1.27+** 가 필요합니다. Wasmtime은 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)에 내장되어 있어 별도 C 툴체인이나 외부 라이브러리 설치가 필요 없습니다.
+**Go 1.27+** 가 필요합니다. Wasmtime은 [wasmtime-pure-go](https://github.com/ironpark/wasmtime-pure-go)에 내장되어 있어 별도 C 툴체인이나 외부 라이브러리 설치가 필요 없습니다(`-tags wasmtime_noembed`로 제외하고 외부 라이브러리를 사용하는 방법은 [docs/wasmtime-library.ko.md](docs/wasmtime-library.ko.md) 참고).
 
 ```bash
 go get github.com/ironpark/qngg
@@ -350,7 +350,8 @@ defer binding.Close()
 
 각 `Runtime`은 독립된 Wasmtime 인스턴스와 선형 메모리 안에서 QuickJS-NG(`qjs.wasm`)를 실행합니다. 기본적으로 네트워크·환경 변수·파일시스템 접근이 모두 차단되고 stdio 출력도 버려집니다. 컴파일된 `qjs.wasm` 모듈은 런타임 간 공유되며 `WithCacheDir`로 프로세스 재시작 간 캐싱할 수 있습니다.
 
-- **Wasmtime 공유 라이브러리, musl / `-tags wasmtime_noembed`, 재현 가능한 `qjs.wasm`/`libm.wasm` 바이너리 검증, 소스 빌드 방법**: [docs/building.md](docs/building.md)(영문)를 참고하세요.
+- **내장 라이브러리 없이 Wasmtime 사용하기** (`-tags wasmtime_noembed`, `WASMTIME_PURE_GO_LIB`, musl/Alpine): [docs/wasmtime-library.ko.md](docs/wasmtime-library.ko.md)를 참고하세요.
+- **재현 가능한 `qjs.wasm`/`libm.wasm` 바이너리 검증 및 소스 빌드 방법**: [docs/building.md](docs/building.md)(영문)를 참고하세요.
 
 ## 라이선스 및 감사의 말
 

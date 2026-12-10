@@ -10,6 +10,8 @@ QNGG runs QuickJS-NG on [Wasmtime](https://wasmtime.dev/) via [wasmtime-pure-go]
 - **Smaller binaries**: build with `-tags wasmtime_noembed` to omit the embedded library (~6–7 MB per platform) and supply `WASMTIME_PURE_GO_LIB` at runtime.
 - **Linux libc**: the embedded Linux library requires glibc. On musl systems (such as Alpine), provide a musl build of Wasmtime via `WASMTIME_PURE_GO_LIB`.
 
+For step-by-step instructions and an Alpine Dockerfile example, see [wasmtime-library.md](wasmtime-library.md).
+
 ## Verifying the Binaries
 
 QNGG ships prebuilt artifacts that `go build` does not compile: `internal/qjswasm/qjs.wasm` (QuickJS-NG compiled to WebAssembly), `aot/internal/libm/libm.wasm` (the same `wasi-libc` libm, for the `aot` package), and the Wasmtime shared libraries. CI verifies all of them on every push, and you can verify them locally:
