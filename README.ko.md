@@ -31,6 +31,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https:
 | ES2023, ESM, `async`/`await`, TLA | ✅ | ✅ | ES5.1 / 일부 ES6 |
 | 통합 CJS + ESM 모듈 레지스트리 | ✅ (`registry`) | 직접 구현 | `goja_nodejs` (CJS) |
 | 내장 TypeScript 지원 | ✅ (`typescript`) | ❌ (외부 트랜스파일) | ❌ (외부 트랜스파일) |
+| `WebAssembly` JS API 및 `.wasm` 모듈 | ✅ (`webassembly`, 선택 WASI) | ✅ (V8 내장) | ❌ |
 | 런타임별 메모리·스택 상한 | ✅ (Wasm 격리) | ✅ | ❌ |
 | `context.Context`로 `for (;;) {}` 중단 | ✅ | 수동 `Terminate` | 수동 `Interrupt` |
 | 격리 힙 스냅샷 리셋 | ✅ (**~31 µs**) | ❌ | ❌ |
