@@ -1,0 +1,881 @@
+package aot
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"runtime"
+	"slices"
+
+	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/unit"
+	"github.com/ironpark/qngg/aot/internal/wasmgen"
+	"github.com/ironpark/qngg/internal/aotbridge"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
+)
+
+const (
+	tier2SharedCacheKeyDomain = "qngg-aot-tier2-shared-cache-v1"
+	tier2CompilerVersion      = "tier2-shared-v1"
+	tier2SharedArtifactMagic  = "QT21"
+
+	tier2FlagNeedPollInt byte = 1 << 0
+)
+
+type tier2AutoOptions struct {
+	detached          bool
+	disableInterrupts bool
+	disableStackCheck bool
+	fastMath          bool
+	skipPreorder      map[int]bool
+	limits            CompileLimits
+}
+
+type tier2CompiledFunc struct {
+	PreorderIndex int
+	ExportName    string
+	Name          string
+}
+
+type tier2CacheMeta struct {
+	TotalFuncs  uint32
+	NeedPollInt bool
+	LibmImports []string
+	Funcs       []tier2CompiledFunc
+}
+
+type tier2Compiled struct {
+	mod  *wasmtime.Module
+	meta tier2CacheMeta
+}
+
+type tier2Candidate struct {
+	preIdx   int
+	fn       *qjsbc.Func
+	bindAtom qjsbc.AtomID
+	bindName string
+	debug    string
+}
+
+// tryCompileTier2Shared attempts to compile Tier-2-eligible numeric/TypedArray
+// loop or FastMath functions from bcBytes into a single shared-memory Wasm
+// module using unit.Compile + wasmgen.EmitShared (SIMD128, 4x scalar unroll,
+// and opt-in FastMath). It returns (nil, false) when no function in bcBytes is
+// eligible or on any non-fatal decline so Tier 1 Baseline handles compilation.
+func tryCompileTier2Shared(
+	host aotbridge.Host,
+	cache Cache,
+	abiOffsets aotbridge.ABIOffsets,
+	engineProfile string,
+	bcBytes []byte,
+	opt tier2AutoOptions,
+) (*tier2Compiled, bool) {
+	if len(bcBytes) == 0 {
+		return nil, false
+	}
+
+	var key CacheKey
+
+	if cache != nil {
+		key = tier2SharedCacheKey(abiOffsets, engineProfile, bcBytes, opt)
+		if cached := tryLoadCachedTier2Shared(host.Engine(), cache, key); cached != nil {
+			return cached, true
+		}
+	}
+
+	file := decodeTier2Bytecode(bcBytes, opt.limits, opt.detached)
+	if file == nil {
+		return nil, false
+	}
+
+	cands := collectTier2Candidates(file, opt)
+	if len(cands) == 0 {
+		return nil, false
+	}
+
+	synth, byBindName := buildTier2SynthFile(file, cands)
+	if len(byBindName) == 0 {
+		return nil, false
+	}
+
+	res, err := unit.Compile(synth, unit.Options{})
+	if err != nil || res == nil || res.Module == nil || len(res.Funcs) == 0 {
+		return nil, false
+	}
+
+	specs, candByIdx := selectTier2Specs(res, byBindName, opt.fastMath)
+	if len(specs) == 0 {
+		return nil, false
+	}
+
+	out, err := wasmgen.EmitShared(res.Module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+		DisableInterrupts: opt.disableInterrupts,
+		DisableStackCheck: opt.disableStackCheck,
+		FastMath:          opt.fastMath,
+		Funcs:             specs,
+	})
+	if err != nil || out == nil || len(out.Wasm) == 0 || len(out.Funcs) == 0 {
+		return nil, false
+	}
+
+	meta := buildTier2CacheMeta(uint32(len(file.Funcs())), out, candByIdx)
+	if len(meta.Funcs) == 0 {
+		return nil, false
+	}
+
+	mod, err := host.CompileModule(out.Wasm)
+	if err != nil {
+		return nil, false
+	}
+
+	if err := checkTier2SharedModuleABI(mod, &meta); err != nil {
+		mod.Close()
+
+		return nil, false
+	}
+
+	if cache != nil {
+		if native, serr := mod.Serialize(); serr != nil {
+			reportCacheError(cache, fmt.Errorf("aot: tier2 cache: serialize: %w", serr))
+		} else {
+			cache.Put(key, encodeTier2Artifact(&meta, native))
+		}
+	}
+
+	return &tier2Compiled{mod: mod, meta: meta}, false
+}
+
+func decodeTier2Bytecode(bcBytes []byte, limits CompileLimits, detached bool) *qjsbc.File {
+	var (
+		file *qjsbc.File
+		err  error
+	)
+
+	if detached {
+		file, err = qjsbc.DecodeFunction(bcBytes, qjsbc.Limits(limits))
+	} else {
+		file, err = qjsbc.Decode(bcBytes, qjsbc.Limits(limits))
+	}
+
+	if err != nil {
+		return nil
+	}
+
+	return file
+}
+
+func collectTier2Candidates(file *qjsbc.File, opt tier2AutoOptions) []tier2Candidate {
+	funcs := file.Funcs()
+
+	startIdx := 1
+	if opt.detached {
+		startIdx = 0
+	}
+
+	if startIdx >= len(funcs) {
+		return nil
+	}
+
+	var cands []tier2Candidate
+
+	for preIdx := startIdx; preIdx < len(funcs); preIdx++ {
+		if opt.skipPreorder[preIdx] {
+			continue
+		}
+
+		fn := funcs[preIdx]
+		if !isTier2FuncPreCandidate(file, fn, opt.fastMath) {
+			continue
+		}
+
+		name := ""
+		if fn.Name != qjsbc.AtomNull {
+			name = file.AtomString(fn.Name)
+		}
+
+		cands = append(cands, tier2Candidate{
+			preIdx: preIdx,
+			fn:     fn,
+			debug:  name,
+		})
+	}
+
+	return cands
+}
+
+// isTier2FuncPreCandidate performs a fast bytecode pre-filter so functions
+// without loops (or FastMath transcendentals when enabled) or with closure
+// captures are rejected in nanoseconds without invoking unit.Compile.
+func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bool {
+	if fn == nil ||
+		fn.Kind != qjsbc.FuncNormal ||
+		fn.IsDerivedCtor ||
+		fn.NeedHomeObject ||
+		!fn.HasSimpleParams ||
+		len(fn.VarDefs) != fn.ArgCount+fn.VarCount ||
+		len(fn.ClosureVars) != 0 ||
+		len(fn.Insts) == 0 {
+		return false
+	}
+
+	for i := range fn.Insts {
+		in := &fn.Insts[i]
+		if in.Target >= 0 && in.Target <= i {
+			return true
+		}
+
+		if fastMath && isFastMathBytecodeOp(file, in) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isFastMathBytecodeOp(file *qjsbc.File, in *qjsbc.Inst) bool {
+	if in.Op == qjsbc.OpPow {
+		return true
+	}
+
+	if in.Op != qjsbc.OpGetField && in.Op != qjsbc.OpGetField2 {
+		return false
+	}
+
+	name, ok := file.AtomName(in.Atom)
+	if !ok {
+		return false
+	}
+
+	switch name {
+	case "sin", "cos", "tan", "exp", "log", "pow":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildTier2SynthFile wraps candidate functions in a synthetic script root
+// bound to fresh, unreferenced predefined atoms so unit.Compile can lower
+// individual standalone or nested functions (including detached tier-up
+// functions) without exposing any global-call dependencies.
+func buildTier2SynthFile(file *qjsbc.File, cands []tier2Candidate) (*qjsbc.File, map[string]tier2Candidate) {
+	used := collectUsedAtoms(file)
+	freeAtoms := findUnusedPredefinedAtoms(file, used, len(cands))
+
+	limit := min(len(cands), len(freeAtoms))
+	if limit == 0 {
+		return nil, nil
+	}
+
+	cpool := make([]qjsbc.Const, limit)
+	insts := make([]qjsbc.Inst, 0, limit*2+1)
+	byName := make(map[string]tier2Candidate, limit)
+
+	for i := range limit {
+		cand := cands[i]
+		cand.bindAtom = freeAtoms[i]
+		cand.bindName, _ = file.AtomName(freeAtoms[i])
+
+		cpool[i] = qjsbc.Const{Kind: qjsbc.ConstFunc, Func: cand.fn}
+		insts = append(insts,
+			qjsbc.Inst{Op: qjsbc.OpFclosure, A: int32(i), Target: -1},
+			qjsbc.Inst{Op: qjsbc.OpDefineFunc, Atom: cand.bindAtom, Target: -1},
+		)
+		byName[cand.bindName] = cand
+	}
+
+	insts = append(insts, qjsbc.Inst{Op: qjsbc.OpReturnUndef, Target: -1})
+
+	synth := *file
+	synth.IsModule = false
+	synth.Module = nil
+	synth.Root = &qjsbc.Func{
+		Kind:            qjsbc.FuncNormal,
+		HasSimpleParams: true,
+		StackSize:       2,
+		CPool:           cpool,
+		Insts:           insts,
+	}
+
+	return &synth, byName
+}
+
+func collectUsedAtoms(file *qjsbc.File) map[qjsbc.AtomID]bool {
+	used := make(map[qjsbc.AtomID]bool)
+
+	for _, fn := range file.Funcs() {
+		if fn.Name != qjsbc.AtomNull {
+			used[fn.Name] = true
+		}
+
+		for i := range fn.Insts {
+			if a := fn.Insts[i].Atom; a != qjsbc.AtomNull {
+				used[a] = true
+			}
+		}
+	}
+
+	return used
+}
+
+func findUnusedPredefinedAtoms(file *qjsbc.File, used map[qjsbc.AtomID]bool, want int) []qjsbc.AtomID {
+	atoms := make([]qjsbc.AtomID, 0, want)
+
+	for id := qjsbc.AtomID(1); id < qjsbc.FirstLocalAtom && len(atoms) < want; id++ {
+		if used[id] {
+			continue
+		}
+
+		name, ok := file.AtomName(id)
+		if !ok || isTier2ReservedBuiltin(name) {
+			continue
+		}
+
+		atoms = append(atoms, id)
+	}
+
+	return atoms
+}
+
+func isTier2ReservedBuiltin(name string) bool {
+	switch name {
+	case "undefined", "NaN", "Infinity", "Math", "Number",
+		"Int8Array", "Uint8Array", "Uint8ClampedArray",
+		"Int16Array", "Uint16Array",
+		"Int32Array", "Uint32Array",
+		"Float32Array", "Float64Array":
+		return true
+	default:
+		return false
+	}
+}
+
+func selectTier2Specs(
+	res *unit.Result,
+	byBindName map[string]tier2Candidate,
+	fastMath bool,
+) ([]wasmgen.SharedFuncSpec, map[int]tier2Candidate) {
+	specs := make([]wasmgen.SharedFuncSpec, 0, len(res.Funcs))
+	candByIdx := make(map[int]tier2Candidate, len(res.Funcs))
+
+	for i := range res.Funcs {
+		fm := &res.Funcs[i]
+
+		cand, ok := byBindName[fm.Name]
+		if !ok {
+			continue
+		}
+
+		irf := res.Module.Funcs[fm.Index]
+		if !isTier2Worthy(fm, irf, fastMath) {
+			continue
+		}
+
+		mut := make([]bool, len(fm.Params))
+		for j, p := range fm.Params {
+			mut[j] = p.Mutated
+		}
+
+		specs = append(specs, wasmgen.SharedFuncSpec{
+			FuncIndex: fm.Index,
+			Mutated:   mut,
+		})
+		candByIdx[fm.Index] = cand
+	}
+
+	return specs, candByIdx
+}
+
+func isTier2Worthy(fm *unit.FuncMeta, irf *ir.Func, fastMath bool) bool {
+	if irf == nil ||
+		len(fm.Deps.Funcs) > 0 ||
+		len(fm.Deps.Consts) > 0 ||
+		len(fm.Deps.NumberProps) > 0 {
+		return false
+	}
+
+	for _, g := range fm.Deps.Globals {
+		if g != globalMath {
+			return false
+		}
+	}
+
+	return hasIRLoop(irf) || (fastMath && hasFastMathIR(irf))
+}
+
+func hasIRLoop(f *ir.Func) bool {
+	for _, b := range f.Blocks {
+		for _, s := range b.Succs {
+			if s.ID <= b.ID {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func hasFastMathIR(f *ir.Func) bool {
+	for _, b := range f.Blocks {
+		for _, v := range b.Insts {
+			switch v.Op {
+			case ir.OpMath:
+				switch ir.MathFn(v.Aux) {
+				case ir.MathSin, ir.MathCos, ir.MathTan, ir.MathExp, ir.MathLog:
+					return true
+				}
+			case ir.OpPow:
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func buildTier2CacheMeta(
+	totalFuncs uint32,
+	out *wasmgen.SharedOutput,
+	candByIdx map[int]tier2Candidate,
+) tier2CacheMeta {
+	funcs := make([]tier2CompiledFunc, 0, len(out.Funcs))
+
+	for _, sf := range out.Funcs {
+		cand, ok := candByIdx[sf.FuncIndex]
+		if !ok {
+			continue
+		}
+
+		funcs = append(funcs, tier2CompiledFunc{
+			PreorderIndex: cand.preIdx,
+			ExportName:    sf.ExportName,
+			Name:          cand.debug,
+		})
+	}
+
+	slices.SortFunc(funcs, func(a, b tier2CompiledFunc) int {
+		return a.PreorderIndex - b.PreorderIndex
+	})
+
+	return tier2CacheMeta{
+		TotalFuncs:  totalFuncs,
+		NeedPollInt: out.NeedPollInt,
+		LibmImports: slices.Clone(out.LibmImports),
+		Funcs:       funcs,
+	}
+}
+
+func instantiateAndInstallTier2(
+	host aotbridge.Host,
+	t2 *tier2Compiled,
+	toBind []tier2CompiledFunc,
+) ([]uint32, uint64, error) {
+	if len(t2.meta.LibmImports) > 0 {
+		lm, err := libmForEngine(host.Engine())
+		if err != nil {
+			return nil, 0, err
+		}
+
+		if err := host.Loader().EnsureModule(wasmgen.SharedLibmModule, lm); err != nil {
+			return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+		}
+	}
+
+	inst, err := host.Instantiate(t2.mod)
+	if err != nil {
+		return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+	}
+
+	st := host.Store()
+
+	if t2.meta.NeedPollInt {
+		if setIntFn := inst.GetFunc(st, wasmgen.SharedExportSetIntFlag); setIntFn != nil {
+			if _, err := setIntFn.Call(st, int32(host.Loader().InterruptFlagAddr())); err != nil {
+				return nil, 0, &InternalError{Stage: instantiateStage, Cause: err}
+			}
+		}
+	}
+
+	wasmFuncs := make([]*wasmtime.Func, len(toBind))
+	for i, tf := range toBind {
+		fn := inst.GetFunc(st, tf.ExportName)
+		if fn == nil {
+			return nil, 0, &InternalError{
+				Func:  tf.Name,
+				Stage: instantiateStage,
+				Cause: fmt.Errorf("missing exported tier2 guard %q", tf.ExportName),
+			}
+		}
+
+		wasmFuncs[i] = fn
+	}
+
+	slots, gen, err := host.Table().InstallFuncs(wasmFuncs)
+	if err != nil {
+		return nil, 0, fmt.Errorf("aot: tier2 install table slots: %w", err)
+	}
+
+	return slots, gen, nil
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Shared-memory Tier 2 native-code caching
+// ─────────────────────────────────────────────────────────────────────────
+
+func tier2SharedCacheKey(
+	abiOffsets aotbridge.ABIOffsets,
+	engineProfile string,
+	bcBytes []byte,
+	opt tier2AutoOptions,
+) CacheKey {
+	bcHash := sha256.Sum256(bcBytes)
+
+	h := sha256.New()
+	h.Write([]byte(tier2SharedCacheKeyDomain))
+	hashField(h, []byte(wasmtime.Version))
+	hashField(h, []byte(runtime.GOOS))
+	hashField(h, []byte(runtime.GOARCH))
+	hashField(h, []byte(engineProfile))
+	hashUint(h, uint64(abiOffsets.Version))
+	hashUint(h, uint64(abiOffsets.FieldCount))
+	hashUint(h, abiOffsets.Hash)
+	hashField(h, []byte(tier2CompilerVersion))
+
+	var flags byte
+	if opt.detached {
+		flags |= 1 << 0
+	}
+
+	if opt.disableInterrupts {
+		flags |= 1 << 1
+	}
+
+	if opt.disableStackCheck {
+		flags |= 1 << 2
+	}
+
+	if opt.fastMath {
+		flags |= 1 << 3
+	}
+
+	h.Write([]byte{flags})
+
+	if len(opt.skipPreorder) > 0 {
+		skipIdx := make([]int, 0, len(opt.skipPreorder))
+		for idx, skip := range opt.skipPreorder {
+			if skip {
+				skipIdx = append(skipIdx, idx)
+			}
+		}
+
+		slices.Sort(skipIdx)
+		hashUint(h, uint64(len(skipIdx)))
+
+		for _, idx := range skipIdx {
+			hashUint(h, uint64(idx))
+		}
+	} else {
+		hashUint(h, 0)
+	}
+
+	hashUint(h, uint64(opt.limits.MaxBytecodeBytes))
+	hashUint(h, uint64(opt.limits.MaxAtoms))
+	hashUint(h, uint64(opt.limits.MaxObjects))
+	hashUint(h, uint64(opt.limits.MaxFunctions))
+	hashUint(h, uint64(opt.limits.MaxInstructions))
+	hashUint(h, uint64(opt.limits.MaxNesting))
+	hashField(h, bcHash[:])
+
+	var key CacheKey
+	h.Sum(key[:0])
+
+	return key
+}
+
+func encodeTier2Artifact(meta *tier2CacheMeta, native []byte) []byte {
+	var buf []byte
+
+	buf = append(buf, tier2SharedArtifactMagic...)
+
+	var flags byte
+	if meta.NeedPollInt {
+		flags |= tier2FlagNeedPollInt
+	}
+
+	buf = append(buf, flags)
+	buf = binary.LittleEndian.AppendUint32(buf, meta.TotalFuncs)
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(meta.LibmImports)))
+	for _, imp := range meta.LibmImports {
+		buf = appendLenStr(buf, imp)
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(meta.Funcs)))
+	for _, f := range meta.Funcs {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(f.PreorderIndex))
+		buf = appendLenStr(buf, f.ExportName)
+		buf = appendLenStr(buf, f.Name)
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(native)))
+	buf = append(buf, native...)
+
+	return buf
+}
+
+func decodeTier2Artifact(data []byte) (tier2CacheMeta, []byte, error) {
+	if len(data) < len(tier2SharedArtifactMagic)+1 ||
+		string(data[:len(tier2SharedArtifactMagic)]) != tier2SharedArtifactMagic {
+		return tier2CacheMeta{}, nil, fmt.Errorf("%w: bad tier2 artifact magic", errCacheArtifact)
+	}
+
+	r := baselineArtifactReader{data: data, pos: len(tier2SharedArtifactMagic)}
+
+	flags, err := r.readByte()
+	if err != nil {
+		return tier2CacheMeta{}, nil, err
+	}
+
+	if flags&^tier2FlagNeedPollInt != 0 {
+		return tier2CacheMeta{}, nil, fmt.Errorf("%w: unknown tier2 artifact flags %#02x", errCacheArtifact, flags)
+	}
+
+	totalFuncs, err := r.readU32()
+	if err != nil {
+		return tier2CacheMeta{}, nil, err
+	}
+
+	libmImports, err := decodeBaselineImports(&r)
+	if err != nil {
+		return tier2CacheMeta{}, nil, err
+	}
+
+	funcs, err := decodeTier2Funcs(&r, totalFuncs)
+	if err != nil {
+		return tier2CacheMeta{}, nil, err
+	}
+
+	nativeLen, err := r.readU32()
+	if err != nil {
+		return tier2CacheMeta{}, nil, err
+	}
+
+	if nativeLen == 0 || int(nativeLen) != r.rem() {
+		return tier2CacheMeta{}, nil, fmt.Errorf("%w: tier2 native length mismatch", errCacheArtifact)
+	}
+
+	meta := tier2CacheMeta{
+		TotalFuncs:  totalFuncs,
+		NeedPollInt: flags&tier2FlagNeedPollInt != 0,
+		LibmImports: libmImports,
+		Funcs:       funcs,
+	}
+
+	return meta, data[r.pos:], nil
+}
+
+func decodeTier2Funcs(r *baselineArtifactReader, totalFuncs uint32) ([]tier2CompiledFunc, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return nil, err
+	}
+
+	if int(n) > r.rem()/12 {
+		return nil, fmt.Errorf("%w: tier2 compiled func count %d exceeds payload", errCacheArtifact, n)
+	}
+
+	funcs := make([]tier2CompiledFunc, n)
+	for i := range n {
+		preIdx, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+
+		if preIdx >= totalFuncs {
+			return nil, fmt.Errorf("%w: tier2 preorder index %d >= %d", errCacheArtifact, preIdx, totalFuncs)
+		}
+
+		exportName, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		name, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+
+		funcs[i] = tier2CompiledFunc{
+			PreorderIndex: int(preIdx),
+			ExportName:    exportName,
+			Name:          name,
+		}
+	}
+
+	return funcs, nil
+}
+
+func tryLoadCachedTier2Shared(eng *wasmtime.Engine, cache Cache, key CacheKey) *tier2Compiled {
+	payload, ok := cache.Get(key)
+	if !ok {
+		return nil
+	}
+
+	meta, native, err := decodeTier2Artifact(payload)
+	if err != nil {
+		reportCacheError(cache, err)
+
+		return nil
+	}
+
+	mod, err := wasmtime.NewModuleDeserialize(eng, native)
+	if err != nil {
+		reportCacheError(cache, fmt.Errorf("%w: deserialize tier2: %w", errCacheArtifact, err))
+
+		return nil
+	}
+
+	if err := checkTier2SharedModuleABI(mod, &meta); err != nil {
+		mod.Close()
+		reportCacheError(cache, fmt.Errorf("%w: %w", errCacheArtifact, err))
+
+		return nil
+	}
+
+	return &tier2Compiled{mod: mod, meta: meta}
+}
+
+func checkTier2SharedModuleABI(mod *wasmtime.Module, meta *tier2CacheMeta) error {
+	if err := checkTier2SharedImports(mod.Imports(), meta); err != nil {
+		return err
+	}
+
+	return checkTier2SharedExports(mod.Exports(), meta.Funcs)
+}
+
+func checkTier2SharedImports(imports []*wasmtime.ImportType, meta *tier2CacheMeta) error {
+	wantTotal := 1 + len(meta.LibmImports)
+	if meta.NeedPollInt {
+		wantTotal++
+	}
+
+	if len(imports) != wantTotal {
+		return fmt.Errorf("%w: tier2 module has %d imports, want %d", errABIMismatch, len(imports), wantTotal)
+	}
+
+	wantLibm := make(map[string]bool, len(meta.LibmImports))
+	for _, name := range meta.LibmImports {
+		wantLibm[name] = false
+	}
+
+	seenMem := false
+	seenPollInt := false
+
+	for _, imp := range imports {
+		namePtr := imp.Name()
+		if namePtr == nil {
+			return fmt.Errorf("%w: unnamed tier2 import", errABIMismatch)
+		}
+
+		name := *namePtr
+
+		switch imp.Module() {
+		case wasmgen.SharedQJSModule:
+			switch name {
+			case wasmgen.SharedMemoryName:
+				mt := imp.Type().MemoryType()
+				if seenMem || mt == nil || mt.Is64() || mt.IsShared() {
+					return fmt.Errorf("%w: invalid tier2 memory import", errABIMismatch)
+				}
+
+				seenMem = true
+			case "qjs_rt_poll_interrupt":
+				ft := imp.Type().FuncType()
+				if !meta.NeedPollInt || seenPollInt || ft == nil ||
+					len(ft.Params()) != 1 || ft.Params()[0].Kind() != wasmtime.KindI32 ||
+					len(ft.Results()) != 1 || ft.Results()[0].Kind() != wasmtime.KindI32 {
+					return fmt.Errorf("%w: invalid tier2 poll_interrupt import", errABIMismatch)
+				}
+
+				seenPollInt = true
+			default:
+				return fmt.Errorf("%w: unexpected tier2 qjs import %q", errABIMismatch, name)
+			}
+		case wasmgen.SharedLibmModule:
+			seen, ok := wantLibm[name]
+			if !ok || seen || imp.Type().FuncType() == nil {
+				return fmt.Errorf("%w: invalid tier2 libm import %q", errABIMismatch, name)
+			}
+
+			wantLibm[name] = true
+		default:
+			return fmt.Errorf("%w: unexpected tier2 import module %q", errABIMismatch, imp.Module())
+		}
+	}
+
+	if !seenMem || (meta.NeedPollInt && !seenPollInt) {
+		return fmt.Errorf("%w: missing required tier2 qjs import", errABIMismatch)
+	}
+
+	return nil
+}
+
+func checkTier2SharedExports(exports []*wasmtime.ExportType, funcs []tier2CompiledFunc) error {
+	wantTotal := 4 + len(funcs)
+	if len(exports) != wantTotal {
+		return fmt.Errorf("%w: tier2 module has %d exports, want %d", errABIMismatch, len(exports), wantTotal)
+	}
+
+	wantGuards := make(map[string]bool, len(funcs))
+	for _, f := range funcs {
+		if _, dup := wantGuards[f.ExportName]; dup {
+			return fmt.Errorf("%w: duplicate tier2 export %q", errABIMismatch, f.ExportName)
+		}
+
+		wantGuards[f.ExportName] = false
+	}
+
+	seenGlobals := 0
+	seenSetInt := false
+
+	for _, exp := range exports {
+		name := exp.Name()
+
+		switch name {
+		case wasmgen.SharedExportNativeCalls, wasmgen.SharedExportGuardDeclines, wasmgen.SharedExportDeoptBailouts:
+			gt := exp.Type().GlobalType()
+			if gt == nil || gt.Content().Kind() != wasmtime.KindI64 || !gt.Mutable() {
+				return fmt.Errorf("%w: invalid tier2 counter global %q", errABIMismatch, name)
+			}
+
+			seenGlobals++
+		case wasmgen.SharedExportSetIntFlag:
+			ft := exp.Type().FuncType()
+			if seenSetInt || ft == nil || len(ft.Params()) != 1 ||
+				ft.Params()[0].Kind() != wasmtime.KindI32 || len(ft.Results()) != 0 {
+				return fmt.Errorf("%w: invalid tier2 %s export", errABIMismatch, name)
+			}
+
+			seenSetInt = true
+		default:
+			seen, ok := wantGuards[name]
+			if !ok || seen {
+				return fmt.Errorf("%w: unexpected tier2 export %q", errABIMismatch, name)
+			}
+
+			ft := exp.Type().FuncType()
+			if ft == nil || !isJSAOTFuncType(ft) {
+				return fmt.Errorf("%w: tier2 export %q has unexpected signature", errABIMismatch, name)
+			}
+
+			wantGuards[name] = true
+		}
+	}
+
+	if seenGlobals != 3 || !seenSetInt {
+		return fmt.Errorf("%w: missing required tier2 helper export", errABIMismatch)
+	}
+
+	return nil
+}

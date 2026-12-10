@@ -160,6 +160,7 @@ func (m *Module) bindShared(
 
 	out, err := wasmgen.EmitShared(irMod, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
 		DisableInterrupts: !m.interruptible || host.Loader().DisableInterruption(),
+		FastMath:          m.fastMath,
 		Funcs:             candidates,
 	})
 	if err != nil {

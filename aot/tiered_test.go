@@ -122,6 +122,7 @@ func TestTieredHotAutoCompilesAndMatchesInterpreter(t *testing.T) {
 	st := ctrl.Stats()
 	assert.GreaterOrEqual(t, st.TierUpEvents, 4, "expected inc, Point ctor, dist2, and sumTyped to tier up")
 	assert.GreaterOrEqual(t, st.CompiledFunctions, 4)
+	assert.GreaterOrEqual(t, st.Tier2Functions, 1, "expected sumTyped to auto-promote to Tier 2")
 	assert.Positive(t, st.ICSites)
 
 	host, err := aotbridge.HostFor(rt)
@@ -443,4 +444,47 @@ func TestTieredOctaneRichardsParity(t *testing.T) {
 
 	st := ctrl.Stats()
 	assert.GreaterOrEqual(t, st.CompiledFunctions, 10, "expected hot Richards methods to auto-tier-up")
+}
+
+func TestTieredAutoTier2PromotionWithLeakCheck(t *testing.T) {
+	ctx := context.Background()
+
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	ctrl, err := EnableTierUp(rt, TieredConfig{Threshold: 4, FastMath: true})
+	require.NoError(t, err)
+
+	got, err := rt.EvalAs[float64](ctx, `
+		function saxpy(k, x, y) {
+			const n = x.length < y.length ? x.length : y.length;
+			for (let i = 0; i < n; i++) y[i] = k * x[i] + y[i];
+		}
+		function trig(x) {
+			return Math.sin(x) + Math.cos(x);
+		}
+		const a = new Float64Array(64);
+		const b = new Float64Array(64);
+		for (let i = 0; i < 64; i++) { a[i] = i + 1; b[i] = 0.5; }
+		let total = 0;
+		for (let r = 0; r < 10; r++) {
+			saxpy(0.5, a, b);
+			total += b[63] + trig(r * 0.1);
+		}
+		total;
+	`, qngg.WithFilename("tiered_t2.js"))
+	require.NoError(t, err)
+	assert.Greater(t, got, 1500.0)
+
+	st := ctrl.Stats()
+	assert.Equal(t, 2, st.Tier2Functions, "expected saxpy and trig to auto-promote to Tier 2")
+	assert.Equal(t, 2, st.CompiledFunctions)
+
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+	assert.Equal(t, 2, host.Table().Allocated())
+
+	require.NoError(t, ctrl.Close())
+	assert.Equal(t, 0, host.Table().Allocated())
 }

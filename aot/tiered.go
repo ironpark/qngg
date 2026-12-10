@@ -104,6 +104,10 @@ type TieredStats struct {
 	// SpecUnboxedFields is the total number of pure-prefix numeric property
 	// loads speculatively unboxed across speculated functions.
 	SpecUnboxedFields int
+	// Tier2Functions is the number of hot numeric/TypedArray functions
+	// automatically promoted to shared-memory Tier 2 Wasm (SIMD128 / 4x unroll
+	// / FastMath).
+	Tier2Functions int
 }
 
 // TieredController manages automatic hot-function Baseline AOT tier-up on a
@@ -315,6 +319,27 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		return nil, nil
 	}
 
+	outSlots, outIC, t2Bound, t2Hit := c.tryTierUpTier2(bcBytes, existingSlots, &skipPreorder, avail)
+	if len(skipPreorder) == len(existingSlots) {
+		if t2Hit {
+			c.stats.CacheHits++
+		}
+
+		return outSlots, outIC
+	}
+
+	avail = c.host.Table().Available()
+	if avail == 0 {
+		c.stats.CapReached++
+		c.stats.SkippedFunctions += len(existingSlots) - len(skipPreorder)
+
+		if t2Hit {
+			c.stats.CacheHits++
+		}
+
+		return outSlots, outIC
+	}
+
 	opt := baseline.Options{
 		DisableInterrupts:   c.disableInts,
 		DisableStackCheck:   c.cfg.DisableStackCheck,
@@ -324,15 +349,22 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		SkipPreorder:        skipPreorder,
 	}
 
+	return c.compileBaselineTierUp(bcBytes, existingSlots, opt, avail, outSlots, outIC, t2Bound, t2Hit)
+}
+
+func (c *TieredController) compileBaselineTierUp(
+	bcBytes []byte,
+	existingSlots []uint32,
+	opt baseline.Options,
+	avail int,
+	outSlots, outIC []uint32,
+	t2Bound, t2Hit bool,
+) ([]uint32, []uint32) {
 	mod, meta, hit, err := loadOrCompileBaseline(
 		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true,
 	)
 	if err != nil {
-		return nil, nil
-	}
-
-	if hit {
-		c.stats.CacheHits++
+		return outSlots, outIC
 	}
 
 	if int(meta.TotalFuncs) != len(existingSlots) {
@@ -340,13 +372,17 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 			mod.Close()
 		}
 
-		return nil, nil
+		return outSlots, outIC
 	}
 
 	c.stats.SkippedFunctions += len(meta.Skipped)
 	if len(meta.Funcs) == 0 || mod == nil {
-		return nil, nil
+		c.recordTierUpCacheHit(t2Bound, t2Hit, hit, false)
+
+		return outSlots, outIC
 	}
+
+	c.recordTierUpCacheHit(t2Bound, t2Hit, hit, true)
 
 	toBind := meta.Funcs
 	if len(toBind) > avail {
@@ -355,11 +391,59 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		toBind = toBind[:avail]
 	}
 
+	slots, gen, ok := c.installBaselineTierUpMod(mod, toBind)
+	if !ok {
+		return outSlots, outIC
+	}
+
+	c.mods = append(c.mods, mod)
+	c.slots = append(c.slots, slots...)
+	c.gen = gen
+
+	if c.specMgr != nil {
+		syncSpec := shouldUseSyncSpeculate(c.cfg.SyncSpeculate, c.cfg.SpeculateThreshold)
+		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec)
+	}
+
+	if outSlots == nil {
+		outSlots = make([]uint32, len(existingSlots))
+		outIC = make([]uint32, len(existingSlots))
+	}
+
+	for i, cf := range toBind {
+		outSlots[cf.PreorderIndex] = slots[i]
+		outIC[cf.PreorderIndex] = cf.ICCount
+		c.stats.ICSites += int(cf.ICCount)
+	}
+
+	c.stats.CompiledFunctions += len(toBind)
+
+	return outSlots, outIC
+}
+
+func (c *TieredController) recordTierUpCacheHit(t2Bound, t2Hit, baseHit, hasBase bool) {
+	if t2Bound {
+		if t2Hit && (!hasBase || baseHit) {
+			c.stats.CacheHits++
+		}
+
+		return
+	}
+
+	if baseHit {
+		c.stats.CacheHits++
+	}
+}
+
+func (c *TieredController) installBaselineTierUpMod(
+	mod *wasmtime.Module,
+	toBind []baseline.CompiledFunc,
+) ([]uint32, uint64, bool) {
 	inst, err := c.host.Instantiate(mod)
 	if err != nil {
 		mod.Close()
 
-		return nil, nil
+		return nil, 0, false
 	}
 
 	st := c.host.Store()
@@ -370,7 +454,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		if fn == nil {
 			mod.Close()
 
-			return nil, nil
+			return nil, 0, false
 		}
 
 		wasmFuncs[i] = fn
@@ -384,30 +468,73 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 			c.stats.CapReached++
 		}
 
-		return nil, nil
+		return nil, 0, false
 	}
 
-	c.mods = append(c.mods, mod)
+	return slots, gen, true
+}
+
+func (c *TieredController) tryTierUpTier2(
+	bcBytes []byte,
+	existingSlots []uint32,
+	skipPreorder *map[int]bool,
+	avail int,
+) (outSlots, outIC []uint32, bound, hit bool) {
+	t2, t2Hit := tryCompileTier2Shared(c.host, c.cache, c.abiOffsets, c.engineProfile, bcBytes, tier2AutoOptions{
+		detached:          true,
+		disableInterrupts: c.disableInts,
+		disableStackCheck: c.cfg.DisableStackCheck,
+		fastMath:          c.cfg.FastMath,
+		skipPreorder:      *skipPreorder,
+		limits:            c.cfg.Limits,
+	})
+	if t2 == nil {
+		return nil, nil, false, false
+	}
+
+	if int(t2.meta.TotalFuncs) != len(existingSlots) || len(t2.meta.Funcs) == 0 {
+		t2.mod.Close()
+
+		return nil, nil, false, false
+	}
+
+	toBind := t2.meta.Funcs
+	if len(toBind) > avail {
+		c.stats.CapReached++
+		toBind = toBind[:avail]
+	}
+
+	slots, gen, err := instantiateAndInstallTier2(c.host, t2, toBind)
+	if err != nil {
+		t2.mod.Close()
+
+		if errors.Is(err, aotbridge.ErrTableCapReached) {
+			c.stats.CapReached++
+		}
+
+		return nil, nil, false, false
+	}
+
+	c.mods = append(c.mods, t2.mod)
 	c.slots = append(c.slots, slots...)
 	c.gen = gen
 
-	if c.specMgr != nil {
-		syncSpec := shouldUseSyncSpeculate(c.cfg.SyncSpeculate, c.cfg.SpeculateThreshold)
-		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec)
+	outSlots = make([]uint32, len(existingSlots))
+	outIC = make([]uint32, len(existingSlots))
+
+	if *skipPreorder == nil {
+		*skipPreorder = make(map[int]bool, len(toBind))
 	}
 
-	outSlots := make([]uint32, len(existingSlots))
-	outIC := make([]uint32, len(existingSlots))
-
-	for i, cf := range toBind {
-		outSlots[cf.PreorderIndex] = slots[i]
-		outIC[cf.PreorderIndex] = cf.ICCount
-		c.stats.ICSites += int(cf.ICCount)
+	for i, tf := range toBind {
+		outSlots[tf.PreorderIndex] = slots[i]
+		(*skipPreorder)[tf.PreorderIndex] = true
 	}
 
 	c.stats.CompiledFunctions += len(toBind)
+	c.stats.Tier2Functions += len(toBind)
 
-	return outSlots, outIC
+	return outSlots, outIC, true, t2Hit
 }
 
 func buildSkipPreorder(existingSlots []uint32) map[int]bool {

@@ -48,6 +48,12 @@ type BaselineConfig struct {
 	// compiled Wasm code.
 	DisableStackCheck bool
 
+	// FastMath opts into fast pure-Wasm approximations (within ~2-4 ULP,
+	// preserving ECMAScript NaN/±0/±Inf edge cases) for transcendental Math
+	// functions (sin, cos, tan, exp, log, pow) when compiling Tier 2 code.
+	// Leave false (the default) for 100% bit-identical 0-ULP QuickJS-NG results.
+	FastMath bool
+
 	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
 	// speculative recompilation (guarded small-method inlining and speculative
 	// numeric property unboxing).
@@ -122,6 +128,10 @@ type BaselineStats struct {
 	// SpecUnboxedFields is the total number of pure-prefix numeric property
 	// loads speculatively unboxed across speculated functions.
 	SpecUnboxedFields int
+	// Tier2Functions is the number of numeric/TypedArray functions
+	// automatically promoted to shared-memory Tier 2 Wasm (SIMD128 / 4x unroll
+	// / FastMath).
+	Tier2Functions int
 }
 
 // BaselineBinding owns the __indirect_function_table slots and QuickJS
@@ -134,17 +144,19 @@ type BaselineStats struct {
 // slots. Close is idempotent and safe after Runtime.Close, Runtime.Snapshot,
 // or Runtime.Restore.
 type BaselineBinding struct {
-	host      aotbridge.Host
-	mod       *wasmtime.Module
-	slots     []uint32
-	specMgr   *specManager
-	regexpMgr *regexpManager
-	specMods  []*wasmtime.Module
-	specSlots []uint32
-	gen       uint64
-	stats     BaselineStats
-	skips     []BaselineSkip
-	closed    bool
+	host       aotbridge.Host
+	mod        *wasmtime.Module
+	slots      []uint32
+	tier2Mod   *wasmtime.Module
+	tier2Slots []uint32
+	specMgr    *specManager
+	regexpMgr  *regexpManager
+	specMods   []*wasmtime.Module
+	specSlots  []uint32
+	gen        uint64
+	stats      BaselineStats
+	skips      []BaselineSkip
+	closed     bool
 }
 
 // EvalBaseline compiles src with QuickJS, translates all eligible functions in
@@ -321,8 +333,9 @@ func (b *BaselineBinding) Close() error {
 	}
 
 	if b.host != nil && b.host.Table().Generation() == b.gen {
-		allSlots := make([]uint32, 0, len(b.slots)+len(b.specSlots))
+		allSlots := make([]uint32, 0, len(b.slots)+len(b.tier2Slots)+len(b.specSlots))
 		allSlots = append(allSlots, b.slots...)
+		allSlots = append(allSlots, b.tier2Slots...)
 		allSlots = append(allSlots, b.specSlots...)
 
 		if len(allSlots) > 0 {
@@ -336,11 +349,17 @@ func (b *BaselineBinding) Close() error {
 		b.mod = nil
 	}
 
+	if b.tier2Mod != nil {
+		b.tier2Mod.Close()
+		b.tier2Mod = nil
+	}
+
 	for _, sm := range b.specMods {
 		sm.Close()
 	}
 
 	b.slots = nil
+	b.tier2Slots = nil
 	b.specSlots = nil
 	b.specMods = nil
 
@@ -439,19 +458,151 @@ func compileAndBindBaseline(
 		EnableSpeculate:     enableSpec,
 	}
 
+	engineProfile := host.Loader().EngineProfile()
+	t2, t2Bind, t2Hit := prepareBaselineTier2(host, cache, abiOffsets, engineProfile, bcBytes, cfg, &opt)
+
 	parsedABI, specMgr := initBaselineSpeculate(host, abiOffsets, cfg, &opt)
 	regexpMgr := initBaselineRegExp(host, cfg)
 
 	mod, meta, hit, err := loadOrCompileBaseline(
-		host, cache, abiOffsets, parsedABI, host.Loader().EngineProfile(), bcBytes, opt, cfg.Limits, false,
+		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false,
 	)
 	if err != nil {
+		closeBaselineCompileMods(nil, t2)
+
 		return nil, err
 	}
 
+	if t2 != nil && t2.meta.TotalFuncs != meta.TotalFuncs {
+		t2.mod.Close()
+		t2 = nil
+		t2Bind = nil
+		t2Hit = false
+	}
+
+	binding := newBaselineBinding(host, regexpMgr, &meta, hit, len(t2Bind) > 0, t2Hit, mod != nil)
+
+	avail := host.Table().Available()
+	if len(t2Bind) > avail {
+		t2Bind = t2Bind[:avail]
+	}
+
+	toBind := capBaselineFuncs(binding, meta.Funcs, max(0, avail-len(t2Bind)))
+	if (len(toBind) == 0 || mod == nil) && len(t2Bind) == 0 {
+		closeBaselineCompileMods(mod, t2)
+
+		return binding, nil
+	}
+
+	bcPtrs, err := resolveBaselineBytecodeTree(host, loaded, meta.TotalFuncs)
+	if err != nil {
+		closeBaselineCompileMods(mod, t2)
+
+		_ = binding.Close()
+
+		return nil, err
+	}
+
+	gen, err := bindTier2ToBinding(host, binding, t2, t2Bind, bcPtrs)
+	if err != nil {
+		closeBaselineCompileMods(mod, t2)
+
+		_ = binding.Close()
+
+		return nil, err
+	}
+
+	baseGen, icSites, err := bindBaselineToBinding(host, binding, mod, toBind, bcPtrs, specMgr)
+	if err != nil {
+		if mod != nil {
+			mod.Close()
+		}
+
+		_ = binding.Close()
+
+		return nil, err
+	}
+
+	if len(toBind) > 0 {
+		gen = baseGen
+	}
+
+	binding.gen = gen
+	binding.stats.CompiledFunctions = len(t2Bind) + len(toBind)
+	binding.stats.Tier2Functions = len(t2Bind)
+	binding.stats.ICSites = icSites
+
+	if specMgr != nil && len(toBind) > 0 {
+		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, binding.slots, syncSpec)
+	}
+
+	return binding, nil
+}
+
+func prepareBaselineTier2(
+	host aotbridge.Host,
+	cache Cache,
+	abiOffsets aotbridge.ABIOffsets,
+	engineProfile string,
+	bcBytes []byte,
+	cfg BaselineConfig,
+	opt *baseline.Options,
+) (*tier2Compiled, []tier2CompiledFunc, bool) {
+	avail := host.Table().Available()
+	if avail == 0 {
+		return nil, nil, false
+	}
+
+	t2, t2Hit := tryCompileTier2Shared(host, cache, abiOffsets, engineProfile, bcBytes, tier2AutoOptions{
+		detached:          false,
+		disableInterrupts: cfg.DisableInterrupts || host.Loader().DisableInterruption(),
+		disableStackCheck: cfg.DisableStackCheck,
+		fastMath:          cfg.FastMath,
+		limits:            cfg.Limits,
+	})
+	if t2 == nil {
+		return nil, nil, false
+	}
+
+	if len(t2.meta.Funcs) == 0 {
+		t2.mod.Close()
+
+		return nil, nil, false
+	}
+
+	t2Bind := t2.meta.Funcs
+	if len(t2Bind) > avail {
+		t2Bind = t2Bind[:avail]
+	}
+
+	opt.SkipPreorder = make(map[int]bool, len(t2Bind))
+	for _, tf := range t2Bind {
+		opt.SkipPreorder[tf.PreorderIndex] = true
+	}
+
+	return t2, t2Bind, t2Hit
+}
+
+func newBaselineBinding(
+	host aotbridge.Host,
+	regexpMgr *regexpManager,
+	meta *baselineCacheMeta,
+	baseHit, hasTier2, tier2Hit, hasBaseMod bool,
+) *BaselineBinding {
 	skips := make([]BaselineSkip, len(meta.Skipped))
 	for i, s := range meta.Skipped {
 		skips[i] = BaselineSkip{Name: s.Name, PC: s.PC, Reason: s.Reason}
+	}
+
+	cacheHit := baseHit
+
+	if hasTier2 {
+		if hasBaseMod && len(meta.Funcs) > 0 {
+			cacheHit = baseHit && tier2Hit
+		} else {
+			cacheHit = tier2Hit
+		}
 	}
 
 	binding := &BaselineBinding{
@@ -460,7 +611,7 @@ func compileAndBindBaseline(
 		skips:     skips,
 		stats: BaselineStats{
 			SkippedFunctions: len(skips),
-			CacheHit:         hit,
+			CacheHit:         cacheHit,
 		},
 	}
 
@@ -468,61 +619,99 @@ func compileAndBindBaseline(
 		regexpMgr.registerOwner(binding)
 	}
 
-	if len(meta.Funcs) == 0 || mod == nil {
-		return binding, nil
-	}
+	return binding
+}
 
-	toBind := capBaselineFuncs(binding, meta.Funcs, host.Table().Available())
-	if len(toBind) == 0 {
-		mod.Close()
-
-		return binding, nil
-	}
-
+func resolveBaselineBytecodeTree(
+	host aotbridge.Host,
+	loaded aotbridge.LoadedScript,
+	totalFuncs uint32,
+) ([]uint32, error) {
 	rootBC, err := loaded.RootBytecodePtr()
 	if err != nil {
-		mod.Close()
-		_ = binding.Close()
-
 		return nil, fmt.Errorf("aot: baseline root bytecode: %w", err)
 	}
 
 	bcPtrs, err := collectBytecodePreorder(host.Binder(), rootBC)
 	if err != nil {
-		mod.Close()
-		_ = binding.Close()
-
 		return nil, fmt.Errorf("aot: baseline walk bytecode tree: %w", err)
 	}
 
-	if len(bcPtrs) != int(meta.TotalFuncs) {
-		mod.Close()
-		_ = binding.Close()
-
+	if len(bcPtrs) != int(totalFuncs) {
 		return nil, &InternalError{
 			Stage: baselineStage,
-			Cause: fmt.Errorf("bytecode tree has %d functions, decoded image has %d", len(bcPtrs), meta.TotalFuncs),
+			Cause: fmt.Errorf("bytecode tree has %d functions, decoded image has %d", len(bcPtrs), totalFuncs),
 		}
 	}
 
-	slots, gen, err := instantiateAndInstallBaseline(host, mod, toBind)
-	if err != nil {
-		mod.Close()
-		_ = binding.Close()
+	return bcPtrs, nil
+}
 
-		return nil, err
+func bindTier2ToBinding(
+	host aotbridge.Host,
+	binding *BaselineBinding,
+	t2 *tier2Compiled,
+	t2Bind []tier2CompiledFunc,
+	bcPtrs []uint32,
+) (uint64, error) {
+	if len(t2Bind) == 0 {
+		if t2 != nil {
+			t2.mod.Close()
+		}
+
+		return 0, nil
+	}
+
+	t2Slots, t2Gen, err := instantiateAndInstallTier2(host, t2, t2Bind)
+	if err != nil {
+		return 0, err
+	}
+
+	for i, tf := range t2Bind {
+		if berr := host.Binder().BindBytecodePtr(bcPtrs[tf.PreorderIndex], t2Slots[i], 0); berr != nil {
+			_, _ = host.Binder().UnbindSlots(t2Slots[:i])
+			host.Table().FreeSlots(t2Slots, t2Gen)
+
+			return 0, fmt.Errorf("aot: tier2 bind %q (slot %d): %w", tf.Name, t2Slots[i], berr)
+		}
+	}
+
+	binding.tier2Mod = t2.mod
+	binding.tier2Slots = t2Slots
+	binding.gen = t2Gen
+
+	return t2Gen, nil
+}
+
+func bindBaselineToBinding(
+	host aotbridge.Host,
+	binding *BaselineBinding,
+	mod *wasmtime.Module,
+	toBind []baseline.CompiledFunc,
+	bcPtrs []uint32,
+	specMgr *specManager,
+) (uint64, int, error) {
+	if len(toBind) == 0 || mod == nil {
+		if mod != nil {
+			mod.Close()
+		}
+
+		return 0, 0, nil
+	}
+
+	slots, baseGen, err := instantiateAndInstallBaseline(host, mod, toBind)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	icSites := 0
 
 	for i, cf := range toBind {
-		if err := host.Binder().BindBytecodePtr(bcPtrs[cf.PreorderIndex], slots[i], cf.ICCount); err != nil {
+		if berr := host.Binder().BindBytecodePtr(bcPtrs[cf.PreorderIndex], slots[i], cf.ICCount); berr != nil {
 			_, _ = host.Binder().UnbindSlots(slots[:i])
-			host.Table().FreeSlots(slots, gen)
-			mod.Close()
-			_ = binding.Close()
+			host.Table().FreeSlots(slots, baseGen)
 
-			return nil, fmt.Errorf("aot: baseline bind %q (slot %d): %w", cf.Name, slots[i], err)
+			return 0, 0, fmt.Errorf("aot: baseline bind %q (slot %d): %w", cf.Name, slots[i], berr)
 		}
 
 		icSites += int(cf.ICCount)
@@ -531,16 +720,18 @@ func compileAndBindBaseline(
 	binding.mod = mod
 	binding.slots = slots
 	binding.specMgr = specMgr
-	binding.gen = gen
-	binding.stats.CompiledFunctions = len(toBind)
-	binding.stats.ICSites = icSites
 
-	if specMgr != nil {
-		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
-		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, slots, syncSpec)
+	return baseGen, icSites, nil
+}
+
+func closeBaselineCompileMods(mod *wasmtime.Module, t2 *tier2Compiled) {
+	if mod != nil {
+		mod.Close()
 	}
 
-	return binding, nil
+	if t2 != nil && t2.mod != nil {
+		t2.mod.Close()
+	}
 }
 
 func instantiateAndInstallBaseline(
