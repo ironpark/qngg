@@ -855,3 +855,53 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 		assert.Positive(t, tu.Stats().InlinedCallSites)
 	})
 }
+
+func TestSpeculateInlineGetLengthExtendedArray(t *testing.T) {
+	ctx := context.Background()
+
+	const script = `
+		function Holder(arr) { this.arr = arr; }
+		Holder.prototype.size = function () { return this.arr.length; };
+		function readSize(h) { return h.size(); }
+		function run() {
+			const a = [1];
+			a.length = 7;
+			const h = new Holder(a);
+			const out = [];
+			for (let i = 0; i < 32; i++) {
+				out.push(readSize(h));
+			}
+			const big = [1];
+			big.length = 0x80000001;
+			const hBig = new Holder(big);
+			out.push(readSize(hBig));
+			return out.join(",");
+		}
+	`
+
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		Filename:           "inline_len.js",
+		NonStrict:          true,
+		SpeculateThreshold: 8,
+		SyncSpeculate:      true,
+	})
+	require.NoError(t, err)
+	v.Free()
+	defer func() { require.NoError(t, binding.Close()) }()
+
+	got, err := rt.EvalAs[string](ctx, `run()`)
+	require.NoError(t, err)
+
+	var wantParts []string
+	for range 32 {
+		wantParts = append(wantParts, "7")
+	}
+
+	wantParts = append(wantParts, "2147483649")
+	assert.Equal(t, strings.Join(wantParts, ","), got)
+	assert.Positive(t, binding.Stats().InlinedCallSites)
+}

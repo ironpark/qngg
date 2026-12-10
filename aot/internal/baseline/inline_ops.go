@@ -703,18 +703,15 @@ func (em *inlineEmitter) emitInlineGetLength(ci *cfgInst) {
 	fc.c.brIf(abort)
 
 	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.i32Const(0)
-	fc.c.op(opI32LtS)
-	fc.c.brIf(abort) // >= 2^31 needs float64
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
+	fc.c.localSet(fc.tmpRes)
 
 	if !borrowed {
 		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
 	}
 
-	fc.c.localGet(fc.tmpI0)
-	fc.c.op(opI64ExtendI32U)
+	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(objSlot)
 }
 
