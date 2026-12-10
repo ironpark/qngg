@@ -49,8 +49,10 @@ type aotState struct {
 	cap           int
 	gen           uint64 // monotonic generation, bumped on Snapshot/Restore
 
-	abiLoaded bool
-	abi       aotbridge.ABIOffsets
+	abiLoaded      bool
+	abi            aotbridge.ABIOffsets
+	builtinsLoaded bool
+	builtins       []uint64
 }
 
 func (s *aotState) clearOnRelease() {
@@ -68,6 +70,8 @@ func (s *aotState) clearOnRelease() {
 	s.allocated = 0
 	s.abiLoaded = false
 	s.abi = aotbridge.ABIOffsets{}
+	s.builtinsLoaded = false
+	s.builtins = nil
 	s.gen++
 }
 
@@ -104,6 +108,8 @@ func (r *Runtime) resetAOTSlots() {
 	s.freeSlots = s.freeSlots[:0]
 	clear(s.live)
 	s.allocated = 0
+	s.builtinsLoaded = false
+	s.builtins = nil
 	s.gen++
 }
 
@@ -368,6 +374,72 @@ func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
 	r.aot.abiLoaded = true
 
 	return abi, nil
+}
+
+// BuiltinFuncs queries and caches QJS_GetBuiltinFuncs from qjs.wasm.
+// Safe to call inside synchronous host callbacks once pre-warmed by setHotHook.
+func (h aotHost) BuiltinFuncs() (res []uint64, ok bool) {
+	r := h.rt
+	if err := r.interruptErr(); err != nil {
+		return nil, false
+	}
+
+	if r.aot.builtinsLoaded {
+		return slices.Clone(r.aot.builtins), true
+	}
+
+	if r.aot.activeCaller != nil || r.instance == nil || r.store == nil {
+		return nil, false
+	}
+
+	if r.instance.GetFunc(r.store, "QJS_GetBuiltinFuncs") == nil {
+		return nil, false
+	}
+
+	defer func() {
+		var err error
+		recoverInterrupt(r, &err)
+
+		if err != nil {
+			res = nil
+			ok = false
+		}
+	}()
+
+	fn := r.lookup("QJS_GetBuiltinFuncs")
+
+	countU64, err := r.invoke(fn, r.jsCtx, 0, 0)
+	if err != nil {
+		return nil, false
+	}
+
+	count := int(uint32(countU64))
+	if count <= 0 || count > maxABIOffsetsFields {
+		return nil, false
+	}
+
+	byteLen := uint32(count) * 8
+
+	buf := r.alloc(byteLen)
+	defer r.drop(buf)
+
+	gotU64, err := r.invoke(fn, r.jsCtx, uint64(buf.ptr), uint64(count))
+	if err != nil {
+		return nil, false
+	}
+
+	got := min(int(uint32(gotU64)), count)
+	view := r.view(buf.ptr, uint32(got)*8)
+	out := make([]uint64, got)
+
+	for i := range got {
+		out[i] = binary.LittleEndian.Uint64(view[8*i:])
+	}
+
+	r.aot.builtins = out
+	r.aot.builtinsLoaded = true
+
+	return slices.Clone(out), true
 }
 
 // CompileModule compiles Wasm bytes on the runtime's shared engine.
@@ -1006,11 +1078,14 @@ func (l aotLoader) setHotHook(exp export, threshold uint64, enabled bool, apply 
 		return nil
 	}
 
-	// Ensure ABI offsets, table, and linker are initialized outside the host
-	// callback so jsHostTierUp / jsHostSpeculate never re-enter qjs.wasm.
+	// Ensure ABI offsets, builtin handles, table, and linker are initialized
+	// outside the host callback so jsHostTierUp / jsHostSpeculate never
+	// re-enter qjs.wasm.
 	if _, err := (aotHost(l)).ABIOffsets(); err != nil {
 		return err
 	}
+
+	_, _ = (aotHost(l)).BuiltinFuncs()
 
 	if _, err := r.ensureAOTTable(); err != nil {
 		return err

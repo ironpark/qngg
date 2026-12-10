@@ -125,12 +125,16 @@ const (
 	opI64ShrS byte = 0x87
 	opI64ShrU byte = 0x88
 
-	opF64Abs byte = 0x99
-	opF64Neg byte = 0x9a
-	opF64Add byte = 0xa0
-	opF64Sub byte = 0xa1
-	opF64Mul byte = 0xa2
-	opF64Div byte = 0xa3
+	opF64Abs   byte = 0x99
+	opF64Neg   byte = 0x9a
+	opF64Ceil  byte = 0x9b
+	opF64Floor byte = 0x9c
+	opF64Trunc byte = 0x9d
+	opF64Sqrt  byte = 0x9f
+	opF64Add   byte = 0xa0
+	opF64Sub   byte = 0xa1
+	opF64Mul   byte = 0xa2
+	opF64Div   byte = 0xa3
 
 	opI32WrapI64        byte = 0xa7
 	opI64ExtendI32S     byte = 0xac

@@ -89,6 +89,16 @@ func (fc *funcCompiler) matchUnaryOrBinConsumer(ck *cfgInst, delta int) (uint8, 
 		if delta == 1 {
 			return 3, true
 		}
+	case qjsbc.OpInstanceof:
+		if fc.icFastEnabled(ck) {
+			if delta == 2 {
+				return 2, true
+			}
+
+			if delta == 1 {
+				return 3, true
+			}
+		}
 	case qjsbc.OpGetArrayEl:
 		if delta == 1 && fc.opt.EnableArrayFastPath {
 			return 3, true

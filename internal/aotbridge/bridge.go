@@ -38,6 +38,24 @@ const (
 	minABIHeaderFields = 4
 )
 
+// Standard realm builtin function indices returned by Host.BuiltinFuncs and
+// QJS_GetBuiltinFuncs in internal/qjswasm/aot_rt.c.
+const (
+	BuiltinMathSqrt = iota
+	BuiltinMathAbs
+	BuiltinMathFloor
+	BuiltinMathCeil
+	BuiltinMathTrunc
+	BuiltinMathMin
+	BuiltinMathMax
+	BuiltinMathImul
+	BuiltinArrayPush
+	BuiltinArrayPop
+	BuiltinFuncCall
+	BuiltinStringCharCodeAt
+	BuiltinFuncCount
+)
+
 // Sentinel errors returned by the runtime bridge.
 var (
 	// ErrNotSupported is returned when the loaded qjs.wasm does not export
@@ -492,6 +510,13 @@ type Host interface {
 // automatically when no explicit aot Cache or CacheDir is set.
 type CacheProvider interface {
 	Cache() any
+}
+
+// BuiltinFuncsProvider is optionally implemented by a Host to expose the
+// realm's standard NaN-boxed JSValue handles for well-known builtins (indexed
+// by Builtin* constants) for Tier 1.5 builtin intrinsic guards.
+type BuiltinFuncsProvider interface {
+	BuiltinFuncs() ([]uint64, bool)
 }
 
 // ScriptFlags selects compilation and evaluation semantics for Loader methods.

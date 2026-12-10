@@ -146,6 +146,12 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 	case qjsbc.OpPushThis:
 		fc.emitPushThis(ci, dst)
 	case qjsbc.OpObject:
+		if len(ci.litFields) > 0 && fc.abi.OffObjProp != 0 {
+			fc.emitFusedObjLiteral(ci, dst)
+
+			return
+		}
+
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtNewObject)
 		fc.c.localGet(paramCtx)
@@ -176,6 +182,30 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	}
+}
+
+func (fc *funcCompiler) emitFusedObjLiteral(ci *cfgInst, dst uint32) {
+	k := len(ci.litFields)
+
+	fc.emitUpdateCurPC()
+	fc.emitAllocTempSP((k + 1) / 2)
+
+	for j, fIdx := range ci.litFields {
+		fc.c.localGet(fc.tmpPtr)
+		fc.emitLoadAtom(&fc.cfg.insts[fIdx])
+		fc.c.mem(opI32Store, 2, uint32(j)*4)
+	}
+
+	fc.mod.useRT(rtNewLitObj)
+	fc.c.localGet(paramCtx)
+	fc.emitICPtr(ci)
+	fc.c.i32Const(int32(k))
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.callRT(rtNewLitObj)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localSet(dst)
+	fc.emitRestoreTempSP()
+	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 }
 
 func (fc *funcCompiler) emitPushConst(idx int32, depth int) {
@@ -820,6 +850,17 @@ func (fc *funcCompiler) emitObjPropOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpDefineField:
+		if ci.litSlotIdx >= 0 && fc.abi.OffObjProp != 0 {
+			fc.mod.needMemory = true
+			fc.c.localGet(s[d-2])
+			fc.c.op(opI32WrapI64)
+			fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+			fc.c.localGet(s[d-1])
+			fc.c.mem(opI64Store, 3, uint32(ci.litSlotIdx)*fc.abi.SizeofJSProperty+fc.abi.OffPropValue)
+
+			return
+		}
+
 		fc.emitUpdateCurPC()
 		fc.mod.useRT(rtDefineField)
 		fc.c.localGet(paramCtx)

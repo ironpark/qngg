@@ -38,7 +38,9 @@ type cfgInst struct {
 	afterDepth int          // operand stack depth after normal completion
 	catches    []catchFrame // active catch/iterator frames before this instruction
 	nipSlot    int          // for OpNipCatch: target catchFrame.slot
-	icIndex    int          // for field IC ops: 0-based index, -1 otherwise
+	icIndex    int          // for IC ops: 0-based index, -1 otherwise
+	litFields  []int        // for fused OpObject: indices of its K OpDefineField insts
+	litSlotIdx int          // for fused OpDefineField: property slot index 0..K-1, -1 otherwise
 }
 
 // cfgBlock is one reachable basic block of a compiled function.
@@ -147,6 +149,7 @@ func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
 			afterDepth: -1,
 			nipSlot:    -1,
 			icIndex:    -1,
+			litSlotIdx: -1,
 		}
 	}
 
@@ -159,6 +162,7 @@ func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
 	}
 
 	cfg.splitAndOrderBlocks()
+	cfg.analyzeObjLiterals()
 	cfg.analyzeStructure()
 
 	return cfg, nil
@@ -516,7 +520,8 @@ func (c *funcCFG) scanReachableFeatures() {
 
 		switch ci.inst.Op {
 		case qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField, qjsbc.OpGetLength,
-			qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpPutVar:
+			qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpPutVar,
+			qjsbc.OpInstanceof:
 			ci.icIndex = c.icCount
 			c.icCount++
 		}
@@ -1181,4 +1186,84 @@ func (c *funcCFG) classifyEdges(idom []int) bool {
 	}
 
 	return reducible
+}
+
+// maxFusedObjLitProps matches QJS_INLINE_PROP_MAX in internal/qjswasm/patches/quickjs.patch.
+const maxFusedObjLitProps = 8
+
+// analyzeObjLiterals identifies same-block OpObject + OpDefineField sequences
+// whose object slot is never read, duplicated, or escaped between OpObject and
+// its static non-index distinct OpDefineField initializers. Each matched site
+// allocates one IC slot on OpObject and tags its fields with their final
+// property slot indices 0..K-1.
+func (c *funcCFG) analyzeObjLiterals() {
+	for _, b := range c.blocks {
+		for i := b.start; i < b.end; i++ {
+			if c.insts[i].inst.Op != qjsbc.OpObject {
+				continue
+			}
+
+			fields := c.matchFusedObjLiteral(b, i)
+			if len(fields) == 0 {
+				continue
+			}
+
+			c.insts[i].litFields = fields
+			c.insts[i].icIndex = c.icCount
+			c.icCount++
+			c.needSP = true
+
+			for slotIdx, fIdx := range fields {
+				c.insts[fIdx].litSlotIdx = slotIdx
+			}
+		}
+	}
+}
+
+func (c *funcCFG) matchFusedObjLiteral(b *cfgBlock, start int) []int {
+	objCI := &c.insts[start]
+	d := objCI.depth
+
+	var (
+		fields []int
+		seen   [maxFusedObjLitProps]qjsbc.AtomID
+	)
+
+	for j := start + 1; j < b.end; j++ {
+		cj := &c.insts[j]
+		op := cj.inst.Op
+
+		if cj.depth <= d || op == qjsbc.OpCopyDataProperties || op == qjsbc.OpNipCatch ||
+			op == qjsbc.OpGoto || op == qjsbc.OpIfFalse || op == qjsbc.OpIfTrue ||
+			isTerminatorOp(op) {
+			break
+		}
+
+		pop, _, err := opStackDelta(cj.inst, cj.depth, cj.catches)
+		if err != nil {
+			break
+		}
+
+		if cj.depth-pop > d {
+			continue
+		}
+
+		if cj.depth-pop < d || op != qjsbc.OpDefineField || len(fields) >= maxFusedObjLitProps {
+			break
+		}
+
+		atom := cj.inst.Atom
+		if atom == qjsbc.AtomNull || atom&qjsbc.AtomTagInt != 0 || !catchesEqual(cj.catches, objCI.catches) {
+			break
+		}
+
+		if slices.Contains(seen[:len(fields)], atom) {
+			break
+		}
+
+		seen[len(fields)] = atom
+		fields = append(fields, j)
+	}
+
+	return fields
 }

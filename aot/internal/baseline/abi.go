@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change.
-const CompilerVersion = "baseline-v2.4"
+const CompilerVersion = "baseline-v2.5"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -544,6 +544,7 @@ const (
 	rtUnary
 	rtPostInc
 	rtCmp
+	rtInstanceofIC
 	rtToBool
 	rtTypeof
 	rtTypeofIs
@@ -570,6 +571,7 @@ const (
 	rtMakeVarRef
 	rtMakeLocalRef
 	rtNewObject
+	rtNewLitObj
 	rtNewArray
 	rtArrayFrom
 	rtAtomToValue
@@ -665,6 +667,7 @@ var (
 	sigValILI    = FuncSig{Params: []ValType{I32, I64, I32}, Results: []ValType{I64}}
 	sigValILII   = FuncSig{Params: []ValType{I32, I64, I32, I32}, Results: []ValType{I64}}
 	sigValILL    = FuncSig{Params: []ValType{I32, I64, I64}, Results: []ValType{I64}}
+	sigValILLI   = FuncSig{Params: []ValType{I32, I64, I64, I32}, Results: []ValType{I64}}
 	sigValILLII  = FuncSig{Params: []ValType{I32, I64, I64, I32, I32}, Results: []ValType{I64}}
 	sigValILLL   = FuncSig{Params: []ValType{I32, I64, I64, I64}, Results: []ValType{I64}}
 	sigValILLLI  = FuncSig{Params: []ValType{I32, I64, I64, I64, I32}, Results: []ValType{I64}}
@@ -689,6 +692,7 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtUnary:                {name: "qjs_rt_unary", sig: sigValIIL},
 	rtPostInc:              {name: "qjs_rt_post_inc", sig: sigValIILI},
 	rtCmp:                  {name: "qjs_rt_cmp", sig: sigValIILL},
+	rtInstanceofIC:         {name: "qjs_rt_instanceof_ic", sig: sigValILLI},
 	rtToBool:               {name: "qjs_rt_to_bool", sig: sigIntIL},
 	rtTypeof:               {name: "qjs_rt_typeof", sig: sigValIL},
 	rtTypeofIs:             {name: "qjs_rt_typeof_is", sig: sigValILI},
@@ -713,6 +717,7 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtMakeVarRef:           {name: "qjs_rt_make_var_ref", sig: sigValIII},
 	rtMakeLocalRef:         {name: "qjs_rt_make_local_ref", sig: sigValIIIII},
 	rtNewObject:            {name: "qjs_rt_new_object", sig: sigValI},
+	rtNewLitObj:            {name: "qjs_rt_new_lit_obj", sig: sigValIIII},
 	rtNewArray:             {name: "qjs_rt_new_array", sig: sigValI},
 	rtArrayFrom:            {name: "qjs_rt_array_from", sig: sigValIII},
 	rtAtomToValue:          {name: "qjs_rt_atom_to_value", sig: sigValII},

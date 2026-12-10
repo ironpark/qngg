@@ -667,6 +667,132 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     return QJS_ABI_NUM_FIELDS;
 }
 
+/*
+ * Standard realm builtin function lookup for Tier 1.5 intrinsics.
+ * Index layout (aligned with internal/aotbridge):
+ *   [0]  Math.sqrt          [1]  Math.abs           [2]  Math.floor
+ *   [3]  Math.ceil          [4]  Math.trunc         [5]  Math.min
+ *   [6]  Math.max           [7]  Math.imul
+ *   [8]  Array.prototype.push
+ *   [9]  Array.prototype.pop
+ *   [10] Function.prototype.call
+ *   [11] String.prototype.charCodeAt
+ */
+#define QJS_BUILTIN_FUNC_COUNT 12u
+
+static JSValue qjs_get_own_data_prop_str(JSContext *ctx, JSValueConst obj,
+                                         const char *name)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return JS_UNDEFINED;
+    JSAtom atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL)
+        return JS_UNDEFINED;
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    JSProperty *pr = NULL;
+    JSShapeProperty *prs = find_own_property(&pr, p, atom);
+    JSValue val = JS_UNDEFINED;
+    if (prs && ((prs->flags & JS_PROP_TMASK) == 0 ||
+                (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT)) {
+        val = JS_GetProperty(ctx, obj, atom);
+        if (JS_IsException(val)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            val = JS_UNDEFINED;
+        }
+    }
+    JS_FreeAtom(ctx, atom);
+    return val;
+}
+
+static uint64_t qjs_take_cfunc_ff(JSContext *ctx, JSValue val,
+                                  double (*fn)(double))
+{
+    uint64_t res = 0;
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            p->u.cfunc.cproto == JS_CFUNC_f_f &&
+            p->u.cfunc.c_function.f_f == fn) {
+            res = (uint64_t)val;
+        }
+    }
+    JS_FreeValue(ctx, val);
+    return res;
+}
+
+static uint64_t qjs_take_cfunc_generic(JSContext *ctx, JSValue val,
+                                       JSCFunction *fn)
+{
+    uint64_t res = 0;
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            p->u.cfunc.cproto == JS_CFUNC_generic &&
+            p->u.cfunc.c_function.generic == fn) {
+            res = (uint64_t)val;
+        }
+    }
+    JS_FreeValue(ctx, val);
+    return res;
+}
+
+static uint64_t qjs_take_cfunc_magic(JSContext *ctx, JSValue val,
+                                     JSCFunctionMagic *fn, int16_t magic)
+{
+    uint64_t res = 0;
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            p->u.cfunc.cproto == JS_CFUNC_generic_magic &&
+            p->u.cfunc.c_function.generic_magic == fn &&
+            p->u.cfunc.magic == magic) {
+            res = (uint64_t)val;
+        }
+    }
+    JS_FreeValue(ctx, val);
+    return res;
+}
+
+QJS_AOT_EXPORT uint32_t QJS_GetBuiltinFuncs(JSContext *ctx, uint64_t *out,
+                                            uint32_t cap)
+{
+    if (!out || cap == 0)
+        return QJS_BUILTIN_FUNC_COUNT;
+
+    uint32_t n = cap < QJS_BUILTIN_FUNC_COUNT ? cap : QJS_BUILTIN_FUNC_COUNT;
+    memset(out, 0, n * sizeof(uint64_t));
+    if (!ctx)
+        return n;
+
+    uint64_t tmp[QJS_BUILTIN_FUNC_COUNT];
+    memset(tmp, 0, sizeof(tmp));
+
+    JSValue math_obj = qjs_get_own_data_prop_str(ctx, ctx->global_obj, "Math");
+    if (JS_VALUE_GET_TAG(math_obj) == JS_TAG_OBJECT) {
+        tmp[0] = qjs_take_cfunc_ff(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "sqrt"), js_math_sqrt);
+        tmp[1] = qjs_take_cfunc_ff(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "abs"), js_math_fabs);
+        tmp[2] = qjs_take_cfunc_ff(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "floor"), js_math_floor);
+        tmp[3] = qjs_take_cfunc_ff(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "ceil"), js_math_ceil);
+        tmp[4] = qjs_take_cfunc_ff(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "trunc"), js_math_trunc);
+        tmp[5] = qjs_take_cfunc_magic(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "min"), js_math_min_max, 0);
+        tmp[6] = qjs_take_cfunc_magic(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "max"), js_math_min_max, 1);
+        tmp[7] = qjs_take_cfunc_generic(ctx, qjs_get_own_data_prop_str(ctx, math_obj, "imul"), js_math_imul);
+    }
+    JS_FreeValue(ctx, math_obj);
+
+    JSValueConst arr_proto = ctx->class_proto[JS_CLASS_ARRAY];
+    tmp[8] = qjs_take_cfunc_magic(ctx, qjs_get_own_data_prop_str(ctx, arr_proto, "push"), js_array_push, 0);
+    tmp[9] = qjs_take_cfunc_magic(ctx, qjs_get_own_data_prop_str(ctx, arr_proto, "pop"), js_array_pop, 0);
+
+    tmp[10] = qjs_take_cfunc_generic(ctx, qjs_get_own_data_prop_str(ctx, ctx->function_proto, "call"), js_function_call);
+
+    JSValueConst str_proto = ctx->class_proto[JS_CLASS_STRING];
+    tmp[11] = qjs_take_cfunc_generic(ctx, qjs_get_own_data_prop_str(ctx, str_proto, "charCodeAt"), js_string_charCodeAt);
+
+    memcpy(out, tmp, n * sizeof(uint64_t));
+    return n;
+}
+
 /* --- AOT binding, bytecode tree inspection & snapshot cleanup --- */
 
 static JSFunctionBytecode *qjs_unwrap_bytecode_inner(JSValueConst val)
@@ -1443,6 +1569,89 @@ QJS_AOT_EXPORT JSValue qjs_rt_cmp(JSContext *ctx, int32_t op,
         JS_FreeValue(ctx, b);
         return JS_ThrowInternalError(ctx, "invalid cmp op %d", op);
     }
+}
+
+/*
+ * Consumes lhs and rhs. Runs JS_IsInstanceOf and populates a 4-way IC entry
+ * when rhs is a standard bytecode function with resolved own data `prototype`
+ * and an unoverridden non-writable/non-configurable Function.prototype[Symbol.hasInstance].
+ */
+QJS_AOT_EXPORT JSValue qjs_rt_instanceof_ic(JSContext *ctx,
+                                            JSValue lhs, JSValue rhs,
+                                            uint32_t ic)
+{
+    int ret = JS_IsInstanceOf(ctx, lhs, rhs);
+    if (ret >= 0 && ic && JS_VALUE_GET_TAG(rhs) == JS_TAG_OBJECT) {
+        JSObject *rhs_p = JS_VALUE_GET_OBJ(rhs);
+        uint32_t sid = rhs_p->shape->shape_id;
+        if (rhs_p->class_id == JS_CLASS_BYTECODE_FUNCTION &&
+            !rhs_p->is_exotic &&
+            sid != 0 && sid != QJS_AOT_IC_MEGAMORPHIC) {
+            bool has_std_has_instance = false;
+            JSProperty *pr = NULL;
+            JSShapeProperty *prs =
+                find_own_property(&pr, rhs_p, JS_ATOM_Symbol_hasInstance);
+            if (!prs) {
+                for (JSObject *cur = rhs_p->shape->proto; cur != NULL;
+                     cur = cur->shape->proto) {
+                    if (cur->is_exotic || !cur->is_prototype)
+                        break;
+                    prs = find_own_property(&pr, cur, JS_ATOM_Symbol_hasInstance);
+                    if (prs) {
+                        if ((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                           JS_PROP_CONFIGURABLE)) == 0 &&
+                            JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT) {
+                            JSObject *fn_p = JS_VALUE_GET_OBJ(pr->u.value);
+                            if (fn_p->class_id == JS_CLASS_C_FUNCTION &&
+                                fn_p->u.cfunc.cproto == JS_CFUNC_generic &&
+                                fn_p->u.cfunc.c_function.generic == js_function_hasInstance) {
+                                has_std_has_instance = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (has_std_has_instance) {
+                JSProperty *proto_pr = NULL;
+                JSShapeProperty *proto_prs =
+                    find_own_property(&proto_pr, rhs_p, JS_ATOM_prototype);
+                if (proto_prs && (proto_prs->flags & JS_PROP_TMASK) == 0) {
+                    uint32_t epoch = ctx->rt->proto_epoch;
+                    if (unlikely(epoch == 0)) {
+                        ctx->rt->proto_epoch = 1;
+                        epoch = 1;
+                    }
+                    uint32_t slot_off =
+                        (uint32_t)((uintptr_t)proto_pr - (uintptr_t)rhs_p->prop);
+                    QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+                    if (slot->e[0].shape_id != QJS_AOT_IC_MEGAMORPHIC) {
+                        bool filled = false;
+                        for (int i = 0; i < QJS_AOT_IC_WAYS; i++) {
+                            if (slot->e[i].shape_id == 0 ||
+                                slot->e[i].shape_id == sid) {
+                                slot->e[i].shape_id = sid;
+                                slot->e[i].slot_offset = slot_off;
+                                slot->e[i].proto_epoch = epoch;
+                                slot->e[i].holder_ptr = 0;
+                                filled = true;
+                                break;
+                            }
+                        }
+                        if (!filled) {
+                            for (int i = 0; i < QJS_AOT_IC_WAYS; i++)
+                                slot->e[i].shape_id = QJS_AOT_IC_MEGAMORPHIC;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    JS_FreeValue(ctx, lhs);
+    JS_FreeValue(ctx, rhs);
+    if (ret < 0)
+        return JS_EXCEPTION;
+    return js_bool(ret);
 }
 
 QJS_AOT_EXPORT int32_t qjs_rt_to_bool(JSContext *ctx, JSValue v)
@@ -2616,6 +2825,72 @@ QJS_AOT_EXPORT JSValue qjs_rt_new_shape_obj(JSContext *ctx,
                                             vals[i], JS_PROP_C_W_E | JS_PROP_THROW) < 0)) {
             for (int32_t j = i + 1; j < prop_count; j++)
                 JS_FreeValue(ctx, vals[j]);
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+    }
+    return obj;
+}
+
+/*
+ * Fused object literal allocator. Allocates a plain JS_CLASS_OBJECT with
+ * prototype Object.prototype and final hashed shape for distinct non-index
+ * own data properties atoms[0..prop_count-1], initialized to JS_UNDEFINED so
+ * subsequent inline Wasm OpDefineField stores populate prop[0..prop_count-1]
+ * directly without shape transitions or reallocations.
+ *
+ * Uses ic->e[0] (zero GC references) to cache the precomputed shape_hash
+ * keyed on Object.prototype pointer.
+ */
+QJS_AOT_EXPORT JSValue qjs_rt_new_lit_obj(JSContext *ctx,
+                                          uint32_t ic,
+                                          int32_t prop_count,
+                                          const uint32_t *atoms)
+{
+    if (unlikely(prop_count <= 0 || prop_count > QJS_INLINE_PROP_MAX || !atoms))
+        return JS_ThrowInternalError(ctx, "invalid object literal prop count %d", prop_count);
+
+    JSRuntime *rt = ctx->rt;
+    JSObject *proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]);
+    uint32_t proto_ptr = (uint32_t)(uintptr_t)proto;
+    QJSAOTPropIC *slot = (QJSAOTPropIC *)(uintptr_t)ic;
+    uint32_t h;
+
+    if (likely(slot != NULL && slot->e[0].shape_id == 1 &&
+               slot->e[0].holder_ptr == proto_ptr)) {
+        h = slot->e[0].slot_offset;
+    } else {
+        h = shape_initial_hash(proto);
+        for (int32_t i = 0; i < prop_count; i++)
+            h = shape_hash(rt, h, (JSAtom)atoms[i], JS_PROP_C_W_E);
+        if (slot != NULL) {
+            slot->e[0].shape_id = 1;
+            slot->e[0].slot_offset = h;
+            slot->e[0].proto_epoch = 0;
+            slot->e[0].holder_ptr = proto_ptr;
+        }
+    }
+
+    JSShape *sh = qjs_find_final_shape_hashed(rt, proto, h, prop_count, atoms);
+    if (likely(sh != NULL)) {
+        js_dup_shape(sh);
+        JSValue obj = qjs_new_plain_object_from_shape(ctx, sh);
+        if (unlikely(JS_IsException(obj)))
+            return JS_EXCEPTION;
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        for (int32_t i = 0; i < prop_count; i++)
+            p->prop[i].u.value = JS_UNDEFINED;
+        return obj;
+    }
+
+    JSValue obj = JS_NewObjectProtoClass(
+        ctx, JS_MKPTR(JS_TAG_OBJECT, proto), JS_CLASS_OBJECT);
+    if (unlikely(JS_IsException(obj)))
+        return JS_EXCEPTION;
+    for (int32_t i = 0; i < prop_count; i++) {
+        if (unlikely(JS_DefinePropertyValue(ctx, obj, (JSAtom)atoms[i],
+                                            JS_UNDEFINED,
+                                            JS_PROP_C_W_E | JS_PROP_THROW) < 0)) {
             JS_FreeValue(ctx, obj);
             return JS_EXCEPTION;
         }

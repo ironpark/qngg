@@ -45,9 +45,11 @@ func (fc *funcCompiler) emitArithOrCmpOp(ci *cfgInst) {
 		fc.emitRelCmp(ci)
 	case qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq:
 		fc.emitEqCmp(ci)
-	case qjsbc.OpIn, qjsbc.OpPrivateIn, qjsbc.OpInstanceof:
+	case qjsbc.OpIn, qjsbc.OpPrivateIn:
 		fc.emitEnsureRangeBoxed(ci.depth-2, ci.depth)
 		fc.emitBinarySlow(ci, rtCmp, int32(ci.inst.Op))
+	case qjsbc.OpInstanceof:
+		fc.emitInstanceof(ci)
 	case qjsbc.OpTypeof, qjsbc.OpTypeofIsUndefined, qjsbc.OpTypeofIsFunction,
 		qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull,
 		qjsbc.OpCheckObject, qjsbc.OpToObject, qjsbc.OpToPropkey, qjsbc.OpToPropkey2:
@@ -823,6 +825,220 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	fc.c.end() // $cmp_done
 	fc.popFrame()
 	fc.c.end()
+}
+
+// instanceofMaxInlineHops bounds the inline prototype chain walk before falling
+// back to C (which also handles arbitrarily deep chains and interrupt polling).
+const instanceofMaxInlineHops = 8
+
+// emitInstanceof lowers OpInstanceof with a 4-way inline IC on the constructor
+// shape, verifying ES2023 RHS invariants before short-circuiting primitive LHS
+// values and walking the prototype chain inline for objects.
+func (fc *funcCompiler) emitInstanceof(ci *cfgInst) {
+	aIdx := ci.depth - 2
+	bIdx := ci.depth - 1
+	aT, bT := fc.inType(aIdx), fc.inType(bIdx)
+	dst := fc.stackSlot[aIdx]
+	aReg, bReg, borrowA, borrowB := fc.binOperandRegs(aIdx, bIdx)
+
+	if !fc.icFastEnabled(ci) {
+		fc.emitMaterializeBinInputs(aIdx, bIdx, aT, bT, borrowA, borrowB)
+		fc.emitBinarySlow(ci, rtCmp, int32(qjsbc.OpInstanceof))
+
+		return
+	}
+
+	if !borrowA {
+		fc.emitEnsureStackBoxed(aIdx, aT)
+	}
+
+	if !borrowB {
+		fc.emitEnsureStackBoxed(bIdx, bT)
+	}
+
+	skipFreeA := borrowA || aT.isNonRC()
+	skipFreeB := borrowB || bT.isNonRC()
+
+	fc.mod.needMemory = true
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $slow
+	fc.pushFrame(ctrlBlock, -1)
+
+	fc.emitInstanceofRHSGuard(ci, bReg)
+
+	// Primitive LHS fast path (only after RHS guard confirmed standard function + object .prototype).
+	fc.c.localGet(aReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.ifOpen(tVoid)
+
+	if !skipFreeA {
+		fc.emitFreeIfRC(aReg)
+	}
+
+	if !skipFreeB {
+		fc.emitFreeKnownObj(bReg, fc.tmpPtr)
+	}
+
+	fc.c.u64Const(JSFalse)
+	fc.c.localSet(dst)
+	fc.c.br(2) // -> $done
+	fc.c.end()
+
+	// Object LHS: walk prototype chain inline up to instanceofMaxInlineHops.
+	fc.emitInstanceofProtoWalk(aReg)
+	fc.c.localSet(fc.tmpRes)
+
+	if !skipFreeA {
+		fc.emitFreeKnownRC(aReg, 0, false)
+	}
+
+	if !skipFreeB {
+		fc.emitFreeKnownRC(bReg, 0, false)
+	}
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(dst)
+	fc.c.br(1) // -> $done
+
+	fc.popFrame()
+	fc.c.end() // $slow
+
+	if borrowA {
+		fc.emitMaterializeBorrowedSlot(aIdx, aReg)
+	}
+
+	if borrowB {
+		fc.emitMaterializeBorrowedSlot(bIdx, bReg)
+	}
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtInstanceofIC)
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(fc.stackSlot[aIdx])
+	fc.c.localGet(fc.stackSlot[bIdx])
+	fc.emitICPtr(ci)
+	fc.c.callRT(rtInstanceofIC)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.localSet(dst)
+	fc.emitCheckException(fc.tmpRes, ci.depth-2, ci.catches)
+
+	fc.popFrame()
+	fc.c.end() // $done
+}
+
+// emitInstanceofRHSGuard validates the RHS constructor against the 4-way IC,
+// loads its current .prototype property dynamically, and leaves rhs_ptr in
+// tmpPtr and proto_ptr in tmpI1 (branching to label 0 = $slow on any miss).
+func (fc *funcCompiler) emitInstanceofRHSGuard(ci *cfgInst, bReg uint32) {
+	fc.c.localGet(paramICData)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0)
+
+	fc.c.localGet(bReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(0)
+
+	fc.c.localGet(bReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(0)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.localTee(fc.tmpI0)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0)
+
+	fc.c.localGet(paramICData)
+
+	if off := uint32(ci.icIndex) * fc.abi.SizeofPropIC; off != 0 {
+		fc.c.i32Const(int32(off))
+		fc.c.op(opI32Add)
+	}
+
+	fc.c.localSet(fc.tmpI1)
+	fc.emitIC4WayMatch()
+
+	fc.c.localGet(fc.fnRT)
+	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.mem(opI32Load, 2, offICProtoEpoch)
+	fc.c.op(opI32Ne)
+	fc.c.brIf(0)
+
+	// Always load rhs.prototype dynamically from the cached slot because .prototype is writable.
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.op(opI32Add)
+	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
+	fc.c.localTee(fc.tmpRes)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(0)
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpI1)
+}
+
+// emitInstanceofProtoWalk walks the prototype chain of JS_TAG_OBJECT aReg
+// looking for proto_ptr in tmpI1, pushing JSTrue or JSFalse on the Wasm stack
+// or branching to label 0 ($slow) if a Proxy/exotic null-proto or deep chain is hit.
+func (fc *funcCompiler) emitInstanceofProtoWalk(aReg uint32) {
+	fc.c.localGet(aReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpI0)
+	fc.c.i32Const(instanceofMaxInlineHops)
+	fc.c.localSet(fc.rcCnt)
+
+	fc.c.block(tI64) // $walk_done (label 0 = $walk_done, label 1 = $slow)
+	fc.c.loop(tVoid) // $walk_loop (label 0 = $walk_loop, label 1 = $walk_done, label 2 = $slow)
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeProto)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.op(opI32Eqz)
+	fc.c.ifOpen(tVoid)
+	// JS_CLASS_PROXY always has shape->proto == NULL and is_exotic != 0; defer to C.
+	fc.c.localGet(fc.tmpI0)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjIsExoticByte)
+	fc.c.i32Const(int32(fc.abi.MaskObjIsExotic))
+	fc.c.op(opI32And)
+	fc.c.brIf(3) // -> $slow
+	fc.c.u64Const(JSFalse)
+	fc.c.br(2) // -> $walk_done
+	fc.c.end()
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localGet(fc.tmpI1)
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	fc.c.u64Const(JSTrue)
+	fc.c.br(2) // -> $walk_done
+	fc.c.end()
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localSet(fc.tmpI0)
+	fc.c.localGet(fc.rcCnt)
+	fc.c.i32Const(1)
+	fc.c.op(opI32Sub)
+	fc.c.localTee(fc.rcCnt)
+	fc.c.brIf(0) // -> $walk_loop
+	fc.c.br(2)   // -> $slow
+
+	fc.c.end() // $walk_loop
+	fc.c.op(opUnreachable)
+	fc.c.end() // $walk_done
 }
 
 // emitEqObjAndNullishFast handles object-object pointer equality and
