@@ -1,9 +1,11 @@
 package aot
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
@@ -11,6 +13,70 @@ import (
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
+
+// EscapeStats reports cumulative Tier 1.5 escape-analysis and scalar-replacement
+// diagnostics across speculated functions.
+type EscapeStats struct {
+	// VirtualizedObjects is the total number of non-escaping constructor objects
+	// scalar-replaced into Wasm locals by Tier 1.5 escape analysis.
+	VirtualizedObjects int64
+	// ModulesWithoutCtorImport counts Tier 1.5 modules compiled with verified
+	// constructor templates whose emitted Wasm eliminated qjs_rt_call_ctor
+	// completely (zero heap-allocation import).
+	ModulesWithoutCtorImport int64
+}
+
+var specNoCtorImportCount atomic.Int64
+
+// SpecEscapeStats returns cumulative Tier 1.5 escape-analysis diagnostics.
+func SpecEscapeStats() EscapeStats {
+	return EscapeStats{
+		VirtualizedObjects:       baseline.VirtualizedObjectCount(),
+		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
+	}
+}
+
+func feedbackHasCtorTemplate(fb *baseline.SpecFeedback) bool {
+	if fb == nil {
+		return false
+	}
+
+	for _, ct := range fb.Ctors {
+		if ct.Template != nil || ct.CtorFn != nil {
+			return true
+		}
+	}
+
+	for _, arms := range fb.Inlines {
+		for i := range arms {
+			if feedbackHasCtorTemplate(arms[i].CalleeFeedback) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func recordBatchCtorElimination(items []baseline.SpecBatchItem, wasmBytes []byte) {
+	if len(wasmBytes) == 0 {
+		return
+	}
+
+	hasTpl := false
+
+	for i := range items {
+		if feedbackHasCtorTemplate(items[i].Feedback) {
+			hasTpl = true
+
+			break
+		}
+	}
+
+	if hasTpl && !bytes.Contains(wasmBytes, []byte("qjs_rt_call_ctor")) {
+		specNoCtorImportCount.Add(1)
+	}
+}
 
 // DefaultSpeculateThreshold is the default number of Tier 1 calls a function
 // with inline cache sites executes before triggering automatic Tier 1.5
@@ -169,6 +235,7 @@ const (
 	checkProtoMethod liveTargetCheckKind = iota + 1
 	checkGlobalFunc
 	checkGlobalChain
+	checkDelegatedInit
 )
 
 type liveTargetCheck struct {
@@ -182,6 +249,15 @@ type liveTargetCheck struct {
 	calleeBC       uint32
 	calleeEntry    *specEntry
 	isCtor         bool
+
+	// Optional constructor prototype / delegated initializer verification.
+	ctorShapeID     uint32
+	protoSlotOffset uint32
+	expectedProto   uint64
+	initShapeID     uint32
+	fnProto         uint32
+	applySlotOffset uint32
+	expectedApply   uint64
 }
 
 // specJob is an immutable compilation request sent from the JS goroutine to
@@ -584,6 +660,8 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		}
 	}
 
+	recordBatchCtorElimination(items, batchOut.Wasm)
+
 	mod, err := wasmtime.NewModule(m.engine, batchOut.Wasm)
 	if err != nil {
 		return &specBatchResult{
@@ -924,6 +1002,8 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 		return 0, nil
 	}
 
+	rctx.rootScript = entry.script
+
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
 	if fb == nil {
 		entry.state = specDone
@@ -979,13 +1059,15 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
-	batchOut, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{{
+	syncItems := []baseline.SpecBatchItem{{
 		BC:        bcPtr,
 		Tier1Slot: entry.tier1Slot,
 		Func:      fn,
 		Opt:       entry.opt,
 		Feedback:  fb,
-	}}, m.abi)
+	}}
+
+	batchOut, err := baseline.CompileSpeculativeBatch(syncItems, m.abi)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return 0, nil
 	}
@@ -994,6 +1076,8 @@ func (m *specManager) compileSync(
 	if item.InlinedSites == 0 && item.SpecUnboxedFields < 2 && item.DirectBatchCalls == 0 {
 		return 0, nil
 	}
+
+	recordBatchCtorElimination(syncItems, batchOut.Wasm)
 
 	mod, err := m.host.CompileModule(batchOut.Wasm)
 	if err != nil {
@@ -1112,6 +1196,8 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 		fnVal, ok = rc.verifyGlobalTarget(chk)
 	case checkGlobalChain:
 		fnVal, ok = rc.walkSavedChain(chk.chain)
+	case checkDelegatedInit:
+		fnVal, ok = rc.verifyDelegatedInitTarget(chk)
 	default:
 		return false
 	}
@@ -1132,6 +1218,18 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 		return false
 	}
 
+	if chk.ctorShapeID != 0 {
+		sid, ok := rc.readObjShapeID(fnObj)
+		if !ok || sid != chk.ctorShapeID {
+			return false
+		}
+
+		protoVal, ok := rc.readObjPropValue(fnObj, chk.protoSlotOffset)
+		if !ok || protoVal != chk.expectedProto {
+			return false
+		}
+	}
+
 	if chk.calleeEntry == nil {
 		return chk.isCtor
 	}
@@ -1142,6 +1240,27 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 	}
 
 	return calleeSlot == chk.calleeEntry.tier1Slot || calleeSlot == chk.calleeEntry.specSlot
+}
+
+func (rc *specReadCtx) verifyDelegatedInitTarget(chk liveTargetCheck) (uint64, bool) {
+	initVal, ok := rc.readObjPropValue(chk.holderPtr, chk.slotOffset)
+	if !ok || initVal != chk.expectedFunc || initVal < baseline.ObjectTagThreshold {
+		return 0, false
+	}
+
+	if chk.initShapeID != 0 {
+		sid, ok := rc.readObjShapeID(uint32(initVal))
+		if !ok || sid != chk.initShapeID {
+			return 0, false
+		}
+	}
+
+	applyVal, ok := rc.readObjPropValue(chk.fnProto, chk.applySlotOffset)
+	if !ok || applyVal != chk.expectedApply {
+		return 0, false
+	}
+
+	return initVal, true
 }
 
 func (rc *specReadCtx) verifyGlobalTarget(chk liveTargetCheck) (uint64, bool) {
@@ -1264,6 +1383,7 @@ type specReadCtx struct {
 	m               *specManager
 	ctxPtr          uint32
 	callerOwner     specOwner
+	rootScript      *specScript
 	curEpoch        uint32
 	globalObjPtr    uint32
 	globalVarObjPtr uint32

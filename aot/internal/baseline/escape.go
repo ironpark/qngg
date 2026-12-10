@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"slices"
+	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
@@ -11,12 +12,20 @@ const (
 	maxVirtualObjs   = 8
 )
 
+var escapeVirtualizedCount atomic.Int64
+
+// VirtualizedObjectCount returns the cumulative number of virtual objects
+// scalar-replaced by Tier 1.5 escape analysis across compiled functions.
+func VirtualizedObjectCount() int64 {
+	return escapeVirtualizedCount.Load()
+}
+
 // AnalyzeCtorTemplate statically verifies whether fn is a fixed-shape
 // constructor whose body only initializes distinct own properties on `this`
 // from constants or formal arguments (with optional falsy-default patterns)
 // and returns `this` (via OpReturnUndef or returning `this`).
 func AnalyzeCtorTemplate(fn *qjsbc.Func) (*CtorTemplate, bool) {
-	if fn == nil || fn.Kind != qjsbc.FuncNormal {
+	if fn == nil || fn.Kind != qjsbc.FuncNormal || fn.IsDerivedCtor {
 		return nil, false
 	}
 
@@ -45,7 +54,10 @@ func AnalyzeCtorTemplate(fn *qjsbc.Func) (*CtorTemplate, bool) {
 		return nil, false
 	}
 
-	var fields []CtorFieldSpec
+	var (
+		fields []CtorFieldSpec
+		putPCs []int
+	)
 
 	seenAtom := make(map[qjsbc.AtomID]bool, maxVirtualFields)
 
@@ -78,6 +90,7 @@ func AnalyzeCtorTemplate(fn *qjsbc.Func) (*CtorTemplate, bool) {
 
 		seenAtom[spec.Atom] = true
 		fields = append(fields, spec)
+		putPCs = append(putPCs, insts[nextIdx-1].PC)
 		idx = nextIdx
 	}
 
@@ -85,7 +98,7 @@ func AnalyzeCtorTemplate(fn *qjsbc.Func) (*CtorTemplate, bool) {
 		return nil, false
 	}
 
-	return &CtorTemplate{Fields: fields}, true
+	return &CtorTemplate{Fields: fields, PutPCs: putPCs}, true
 }
 
 func isCtorThisPush(in qjsbc.Inst, thisLoc int) bool {
@@ -311,13 +324,25 @@ func detectInlineFreshObj(prep *preparedInline, fb *SpecFeedback, depth int) *in
 	}
 
 	putLoc := cfg.insts[ctorIdx+1].inst
-	if putLoc.Op != qjsbc.OpPutLoc {
+	if putLoc.Op != qjsbc.OpPutLoc && putLoc.Op != qjsbc.OpSetLoc {
 		return nil
 	}
 
 	locIdx := int(putLoc.A)
 	if locIdx == prep.thisLoc {
 		return nil
+	}
+
+	// QuickJS-NG peephole-optimizes `var r = new Ctor(...); r.f = ...;` into
+	// `OpCallConstructor; OpSetLoc r`. Expand `OpSetLoc r` on this private CFG
+	// copy into the semantically equivalent `OpPutLoc r; OpGetLoc r` so borrow
+	// tracking and virtual-object scalar replacement see uniform OpGetLoc uses.
+	if putLoc.Op == qjsbc.OpSetLoc {
+		if len(cfg.insts) >= maxInlineInsts {
+			return nil
+		}
+
+		expandFreshSetLoc(prep, ctorIdx+1)
 	}
 
 	info := &inlineFreshObjInfo{
@@ -333,6 +358,103 @@ func detectInlineFreshObj(prep *preparedInline, fb *SpecFeedback, depth int) *in
 	}
 
 	return info
+}
+
+// expandFreshSetLoc rewrites `OpSetLoc k` at setIdx in prep's private CFG into
+// `OpPutLoc k; OpGetLoc k`, shifting subsequent instruction indices in blocks,
+// branch targets, blockAt, and nested inline maps by +1.
+func expandFreshSetLoc(prep *preparedInline, setIdx int) {
+	cfg := prep.cfg
+	orig := cfg.insts[setIdx]
+
+	putCI := cfgInst{
+		inst: qjsbc.Inst{
+			Op:     qjsbc.OpPutLoc,
+			PC:     orig.inst.PC,
+			A:      orig.inst.A,
+			Target: -1,
+		},
+		depth:      orig.depth,
+		afterDepth: orig.depth - 1,
+		icIndex:    -1,
+	}
+	getCI := cfgInst{
+		inst: qjsbc.Inst{
+			Op:     qjsbc.OpGetLoc,
+			PC:     orig.inst.PC,
+			A:      orig.inst.A,
+			Target: -1,
+		},
+		depth:      orig.depth - 1,
+		afterDepth: orig.afterDepth,
+		icIndex:    -1,
+	}
+
+	newInsts := make([]cfgInst, 0, len(cfg.insts)+1)
+	newInsts = append(newInsts, cfg.insts[:setIdx]...)
+	newInsts = append(newInsts, putCI, getCI)
+	newInsts = append(newInsts, cfg.insts[setIdx+1:]...)
+
+	for i := range newInsts {
+		if newInsts[i].inst.Target > setIdx {
+			newInsts[i].inst.Target++
+		}
+	}
+
+	cfg.insts = newInsts
+
+	if len(cfg.blockAt) > setIdx {
+		newBlockAt := make([]int, 0, len(cfg.blockAt)+1)
+		newBlockAt = append(newBlockAt, cfg.blockAt[:setIdx+1]...)
+		newBlockAt = append(newBlockAt, -1)
+		newBlockAt = append(newBlockAt, cfg.blockAt[setIdx+1:]...)
+		cfg.blockAt = newBlockAt
+	}
+
+	for _, b := range cfg.blocks {
+		if b.start > setIdx {
+			b.start++
+		}
+
+		if b.end > setIdx {
+			b.end++
+		}
+	}
+
+	if len(prep.nestedInlines) > 0 {
+		shifted := make(map[int]*preparedInline, len(prep.nestedInlines))
+		for k, nPrep := range prep.nestedInlines {
+			nk := k
+			if nk > setIdx {
+				nk++
+			}
+
+			if nPrep.target.CallInstIdx > setIdx {
+				nPrep.target.CallInstIdx++
+			}
+
+			if nPrep.target.LookupInstIdx > setIdx {
+				nPrep.target.LookupInstIdx++
+			}
+
+			shifted[nk] = nPrep
+		}
+
+		prep.nestedInlines = shifted
+	}
+
+	if len(prep.nestedSkipLkup) > 0 {
+		shifted := make(map[int]bool, len(prep.nestedSkipLkup))
+		for k, v := range prep.nestedSkipLkup {
+			if k > setIdx {
+				shifted[k+1] = v
+			} else {
+				shifted[k] = v
+			}
+		}
+
+		prep.nestedSkipLkup = shifted
+	}
 }
 
 func verifyFreshObjUses(prep *preparedInline, fb *SpecFeedback, info *inlineFreshObjInfo) bool {
@@ -873,7 +995,7 @@ func analyzeVirtualProducer(prep *preparedInline) *virtualProducer {
 			freshLoc:      prep.freshObj.locIdx,
 			putToField:    putToField,
 			getToField:    getToField,
-			allFieldsNum:  checkFreshPutsGuaranteedNumeric(cfg, tmpl, putToField),
+			allFieldsNum:  checkFreshPutsGuaranteedNumeric(cfg, ctorIdx, tmpl, putToField),
 		}
 	}
 
@@ -949,11 +1071,14 @@ func checkCtorArgsGuaranteedNumeric(cfg *funcCFG, ctorIdx int, tmpl *CtorTemplat
 	return true
 }
 
-func checkFreshPutsGuaranteedNumeric(cfg *funcCFG, tmpl *CtorTemplate, putToField map[int]int) bool {
-	for _, f := range tmpl.Fields {
-		if f.SrcKind != CtorFieldConst || f.ConstVal >= RefCountThreshold {
-			return false
-		}
+func checkFreshPutsGuaranteedNumeric(
+	cfg *funcCFG,
+	ctorIdx int,
+	tmpl *CtorTemplate,
+	putToField map[int]int,
+) bool {
+	if !checkCtorArgsGuaranteedNumeric(cfg, ctorIdx, tmpl) {
+		return false
 	}
 
 	for putIdx := range putToField {
@@ -1048,54 +1173,85 @@ func matchTemplateField(
 	hasFB bool,
 ) (int, bool) {
 	if hasFB {
-		if fb.HolderPtr != 0 || fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
-			return -1, false
+		fIdx, ok, reject := matchTemplateFieldByFB(tmpl, resultShapeID, atom, fb)
+		if ok {
+			return fIdx, true
 		}
 
-		if resultShapeID != 0 && fb.ShapeID != resultShapeID {
+		if reject {
 			return -1, false
-		}
-
-		if fb.SlotOffset%8 == 0 {
-			fIdx := int(fb.SlotOffset / 8)
-			if fIdx >= 0 && fIdx < len(tmpl.Fields) {
-				if atom == qjsbc.AtomNull || tmpl.Fields[fIdx].Atom == atom {
-					return fIdx, true
-				}
-			}
 		}
 	}
 
-	if atom != qjsbc.AtomNull {
-		for i, f := range tmpl.Fields {
-			if f.Atom == atom {
-				return i, true
-			}
+	if atom == qjsbc.AtomNull || (tmpl.CrossFile && atom >= qjsbc.FirstLocalAtom) {
+		return -1, false
+	}
+
+	for i, f := range tmpl.Fields {
+		if f.Atom == atom {
+			return i, true
 		}
 	}
 
 	return -1, false
 }
 
+func matchTemplateFieldByFB(
+	tmpl *CtorTemplate,
+	resultShapeID uint32,
+	atom qjsbc.AtomID,
+	fb SpecFieldFeedback,
+) (int, bool, bool) {
+	if fb.HolderPtr != 0 || fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		return -1, false, true
+	}
+
+	if resultShapeID != 0 && fb.ShapeID != resultShapeID {
+		return -1, false, true
+	}
+
+	if fb.SlotOffset%8 != 0 {
+		return -1, false, false
+	}
+
+	fIdx := int(fb.SlotOffset / 8)
+	if fIdx < 0 || fIdx >= len(tmpl.Fields) {
+		return -1, false, false
+	}
+
+	if !tmpl.CrossFile {
+		if atom == qjsbc.AtomNull || tmpl.Fields[fIdx].Atom == atom {
+			return fIdx, true, false
+		}
+
+		return -1, false, false
+	}
+
+	if resultShapeID != 0 || (atom != qjsbc.AtomNull && atom < qjsbc.FirstLocalAtom && tmpl.Fields[fIdx].Atom == atom) {
+		return fIdx, true, false
+	}
+
+	return -1, false, false
+}
+
 // checkCalleeParamVirtualSafe proves that consumer never lets parameter pSlot
 // (`-1` for `this`, `>= 0` for formal arg pSlot) escape and maps every property
 // access on it to its CtorTemplate field index.
 func checkCalleeParamVirtualSafe(
+	callerCfg *funcCFG,
 	consumer *preparedInline,
 	pSlot int,
-	tmpl *CtorTemplate,
-	resultShapeID uint32,
+	prod *virtualProducer,
 ) (*virtualArgBinding, bool) {
-	if consumer == nil || len(consumer.polyArms) > 0 || consumer.cfg == nil {
+	if consumer == nil || len(consumer.polyArms) > 0 || consumer.cfg == nil || prod == nil || prod.template == nil {
 		return nil, false
 	}
 
-	if pSlot == -1 {
-		if consumer.target.Kind != InlineProtoMethod {
-			return nil, false
-		}
+	tmpl := prod.template
+	resultShapeID := prod.resultShapeID
 
-		if resultShapeID != 0 && consumer.target.ShapeID != 0 && consumer.target.ShapeID != resultShapeID {
+	if pSlot == -1 {
+		if !verifyVirtualThisConsumer(callerCfg, consumer, prod) {
 			return nil, false
 		}
 	} else {
@@ -1123,12 +1279,58 @@ func checkCalleeParamVirtualSafe(
 	}
 
 	for _, b := range cfg.blocks {
+		// Cold throw leaf blocks emit `br $inline_abort` directly without
+		// executing their instructions, triggering materialization first.
+		if consumer.coldThrowBlocks[b.id] {
+			continue
+		}
+
 		if !scanBlockCalleeParamUses(consumer, b, pSlot, tmpl, resultShapeID, fb, bind) {
 			return nil, false
 		}
 	}
 
 	return bind, true
+}
+
+func verifyVirtualThisConsumer(callerCfg *funcCFG, consumer *preparedInline, prod *virtualProducer) bool {
+	if consumer.target.Kind != InlineProtoMethod || !consumer.deferLookup {
+		return false
+	}
+
+	if prod.resultShapeID != 0 {
+		return consumer.target.ShapeID == prod.resultShapeID
+	}
+
+	// Without an explicit ResultShapeID, prove directly that the method lives
+	// on the constructor's own ExpectedProto and is not shadowed by any own
+	// field written by the constructor template.
+	if prod.ctorTarget.ExpectedProto == 0 ||
+		uint32(prod.ctorTarget.ExpectedProto) != consumer.target.HolderPtr {
+		return false
+	}
+
+	if prod.template.CrossFile {
+		return false
+	}
+
+	lkIdx := consumer.target.LookupInstIdx
+	if callerCfg == nil || lkIdx < 0 || lkIdx >= len(callerCfg.insts) {
+		return false
+	}
+
+	methodAtom := callerCfg.insts[lkIdx].inst.Atom
+	if methodAtom == qjsbc.AtomNull {
+		return false
+	}
+
+	for _, f := range prod.template.Fields {
+		if f.Atom == methodAtom {
+			return false
+		}
+	}
+
+	return true
 }
 
 func scanBlockCalleeParamUses(
@@ -1343,6 +1545,10 @@ func analyzeCallerEscape(
 		}
 	}
 
+	if len(vobjs) > 0 {
+		escapeVirtualizedCount.Add(int64(len(vobjs)))
+	}
+
 	return vobjs
 }
 
@@ -1423,12 +1629,19 @@ func tryEliminateProducer(
 		}
 	}
 
-	// Case 3: Stored into a non-captured caller local (`OpPutLoc locIdx`).
-	if prodCallIdx+1 < b.end && cfg.insts[prodCallIdx+1].inst.Op == qjsbc.OpPutLoc &&
+	// Case 3: Stored into a non-captured caller local (`OpPutLoc locIdx` or
+	// peephole-optimized `OpSetLoc locIdx` which leaves the value on stack).
+	if prodCallIdx+1 < b.end &&
+		(cfg.insts[prodCallIdx+1].inst.Op == qjsbc.OpPutLoc ||
+			cfg.insts[prodCallIdx+1].inst.Op == qjsbc.OpSetLoc) &&
 		cfg.insts[prodCallIdx+1].depth-1 == prodSlot {
 		locIdx := int(cfg.insts[prodCallIdx+1].inst.A)
+		isSetLoc := cfg.insts[prodCallIdx+1].inst.Op == qjsbc.OpSetLoc
+
 		if !capturedLoc[locIdx] && !usedLocal[locIdx] {
-			if vobj := tryLocalVirtualObj(cfg, b, prodCallIdx, prodPrep, locIdx, byCall, skipLookup, fb, nextID); vobj != nil {
+			if vobj := tryLocalVirtualObj(
+				cfg, b, prodCallIdx, prodSlot, isSetLoc, prodPrep, locIdx, byCall, skipLookup, fb, nextID,
+			); vobj != nil {
 				usedLocal[locIdx] = true
 
 				return vobj
@@ -1442,7 +1655,7 @@ func tryEliminateProducer(
 	return tryStackChainVirtualObj(cfg, b, prodCallIdx, prodSlot, prodPrep, byCall, skipLookup, nextID)
 }
 
-func canMaterializeViaCtorArgs(prod *virtualProducer) bool {
+func canDirectCtorArgMaterialize(prod *virtualProducer) bool {
 	if prod == nil || prod.template == nil {
 		return false
 	}
@@ -1480,6 +1693,22 @@ func canMaterializeViaCtorArgs(prod *virtualProducer) bool {
 	return true
 }
 
+func canPatchShapeMaterialize(prod *virtualProducer) bool {
+	if prod == nil || prod.kind != vprodCtorWithPuts || prod.resultShapeID == 0 || prod.template == nil {
+		return false
+	}
+
+	if len(prod.template.LiveAtoms) != len(prod.template.Fields) {
+		return false
+	}
+
+	return !slices.Contains(prod.template.LiveAtoms, 0)
+}
+
+func canMaterializeViaCtorArgs(prod *virtualProducer) bool {
+	return canDirectCtorArgMaterialize(prod) || canPatchShapeMaterialize(prod)
+}
+
 func tryStackChainVirtualObj(
 	cfg *funcCFG,
 	b *cfgBlock,
@@ -1511,12 +1740,12 @@ func tryStackChainVirtualObj(
 			}
 
 			if pSlot >= -1 {
-				bind, safe := checkCalleeParamVirtualSafe(consPrep, pSlot, prodPrep.vprod.template, prodPrep.vprod.resultShapeID)
+				bind, safe := checkCalleeParamVirtualSafe(cfg, consPrep, pSlot, prodPrep.vprod)
 				if !safe {
 					return nil
 				}
 
-				if !rangeSafeForVirtualObj(cfg, prodCallIdx+1, k, prodPrep.vprod.allFieldsNum, byCall, skipLookup) {
+				if !rangeSafeForVirtualObj(cfg, prodCallIdx+1, k, prodPrep.vprod.allFieldsNum, skipLookup) {
 					return nil
 				}
 
@@ -1555,7 +1784,8 @@ func tryStackChainVirtualObj(
 func tryLocalVirtualObj(
 	cfg *funcCFG,
 	b *cfgBlock,
-	prodCallIdx int,
+	prodCallIdx, prodSlot int,
+	isSetLoc bool,
 	prodPrep *preparedInline,
 	locIdx int,
 	byCall map[int]*preparedInline,
@@ -1580,20 +1810,21 @@ func tryLocalVirtualObj(
 	// Scan forward in block b from prodCallIdx+2 until end of block or overwrite of locIdx.
 	// First attempt: all uses are non-escaping inlined calls (`dst.dot(dir); dst.dot(dst)`).
 	vobj := tryLocalInlinedCallsVirtualObj(
-		cfg, b, prodCallIdx, prodPrep, locIdx, byCall, skipLookup, nextID,
+		cfg, b, prodCallIdx, prodSlot, isSetLoc, prodPrep, locIdx, byCall, skipLookup, nextID,
 	)
 	if vobj != nil {
 		return vobj
 	}
 
 	// Second attempt: fused scalar return tail (`var d = sub(a, b); return d.x*d.x + d.y*d.y + d.z*d.z;`).
-	return tryFusedReturnTailVirtualObj(cfg, b, prodCallIdx, prodPrep, locIdx, fb, nextID)
+	return tryFusedReturnTailVirtualObj(cfg, b, prodCallIdx, isSetLoc, prodPrep, locIdx, fb, nextID)
 }
 
 func tryLocalInlinedCallsVirtualObj(
 	cfg *funcCFG,
 	b *cfgBlock,
-	prodCallIdx int,
+	prodCallIdx, prodSlot int,
+	isSetLoc bool,
 	prodPrep *preparedInline,
 	locIdx int,
 	byCall map[int]*preparedInline,
@@ -1626,6 +1857,30 @@ func tryLocalInlinedCallsVirtualObj(
 		}
 	}
 
+	// When prodCallIdx+1 is OpSetLoc, the value also remains on stack slot
+	// prodSlot and must be consumed by an inlined call before endScan.
+	if isSetLoc {
+		callIdx, pSlot, ok := findInlinedCallConsumer(cfg, b, prodCallIdx+1, prodSlot, byCall)
+		if !ok || callIdx >= endScan {
+			return nil
+		}
+
+		consPrep := byCall[callIdx]
+
+		bind, safe := checkCalleeParamVirtualSafe(cfg, consPrep, pSlot, prodPrep.vprod)
+		if !safe {
+			return nil
+		}
+
+		binds = append(binds, pendingBind{
+			callIdx:  callIdx,
+			consPrep: consPrep,
+			pSlot:    pSlot,
+			bind:     bind,
+		})
+		lastCallIdx = callIdx
+	}
+
 	// Verify locIdx is not read after endScan either (in case endScan overwrote it, that's fine).
 	for i := prodCallIdx + 2; i < endScan; i++ {
 		ci := &cfg.insts[i]
@@ -1646,7 +1901,7 @@ func tryLocalInlinedCallsVirtualObj(
 
 		consPrep := byCall[callIdx]
 
-		bind, safe := checkCalleeParamVirtualSafe(consPrep, pSlot, prodPrep.vprod.template, prodPrep.vprod.resultShapeID)
+		bind, safe := checkCalleeParamVirtualSafe(cfg, consPrep, pSlot, prodPrep.vprod)
 		if !safe {
 			return nil
 		}
@@ -1667,7 +1922,7 @@ func tryLocalInlinedCallsVirtualObj(
 		return nil
 	}
 
-	if !rangeSafeForVirtualObj(cfg, prodCallIdx+2, lastCallIdx, prodPrep.vprod.allFieldsNum, byCall, skipLookup) {
+	if !rangeSafeForVirtualObj(cfg, prodCallIdx+2, lastCallIdx, prodPrep.vprod.allFieldsNum, skipLookup) {
 		return nil
 	}
 
@@ -1732,6 +1987,7 @@ func tryFusedReturnTailVirtualObj(
 	cfg *funcCFG,
 	b *cfgBlock,
 	prodCallIdx int,
+	isSetLoc bool,
 	prodPrep *preparedInline,
 	locIdx int,
 	fb *SpecFeedback,
@@ -1746,8 +2002,14 @@ func tryFusedReturnTailVirtualObj(
 		return nil
 	}
 
-	// Only fuse when caller stack depth right after PutLoc is 0 and no catch handlers are active.
-	if cfg.insts[prodCallIdx+1].afterDepth != 0 || len(cfg.insts[retIdx].catches) > 0 {
+	// Only fuse when caller stack depth right after PutLoc is 0 (or 1 for
+	// SetLoc, where slot 0 holds the virtual object) and no catch handlers are active.
+	wantAfterDepth := 0
+	if isSetLoc {
+		wantAfterDepth = 1
+	}
+
+	if cfg.insts[prodCallIdx+1].afterDepth != wantAfterDepth || len(cfg.insts[retIdx].catches) > 0 {
 		return nil
 	}
 
@@ -1762,6 +2024,10 @@ func tryFusedReturnTailVirtualObj(
 
 	// Track which stack slots hold the virtual local reference.
 	slotIsVObj := make([]bool, cfg.maxStack+1)
+	if isSetLoc {
+		slotIsVObj[0] = true
+	}
+
 	anyVObjAccess := false
 
 	for i := prodCallIdx + 2; i < retIdx; i++ {
@@ -1907,7 +2173,6 @@ func rangeSafeForVirtualObj(
 	cfg *funcCFG,
 	startIdx, endIdx int,
 	allFieldsNum bool,
-	byCall map[int]*preparedInline,
 	skipLookup map[int]bool,
 ) bool {
 	if allFieldsNum {
@@ -1917,10 +2182,6 @@ func rangeSafeForVirtualObj(
 
 	for i := startIdx; i < endIdx; i++ {
 		if skipLookup[i] {
-			continue
-		}
-
-		if _, isInlined := byCall[i]; isInlined {
 			continue
 		}
 
@@ -2090,6 +2351,12 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
+	if !canDirectCtorArgMaterialize(vobj.prod) {
+		fc.emitMaterializeVirtualObjPatch(vobj, unwindDepth, catches)
+
+		return
+	}
+
 	ct := vobj.prod.ctorTarget
 	tmpl := vobj.prod.template
 	fields := fc.inlinePool.vobjFields[vobj.id]
@@ -2137,6 +2404,135 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
 
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+}
+
+// emitMaterializeVirtualObjPatch materializes a vprodCtorWithPuts virtual
+// object whose constructor applies falsy defaults (such as Color.initialize) by
+// allocating a fresh instance via zero-arg qjs_rt_call_ctor and writing the
+// exact field values directly into its own property slots (or via
+// qjs_rt_put_field_ic if the constructor's shape changed before bailout).
+func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
+	vobj *virtualObjSpec,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	ct := vobj.prod.ctorTarget
+	tmpl := vobj.prod.template
+	fields := fc.inlinePool.vobjFields[vobj.id]
+	nFields := len(tmpl.Fields)
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtCallCtor)
+	fc.mod.useRT(rtPutFieldIC)
+	fc.mod.needMemory = true
+
+	fc.c.u64Const(ct.ExpectedCtor)
+	fc.c.localSet(fc.tmpA)
+	fc.emitDupIfRC(fc.tmpA)
+	fc.emitDupIfRC(fc.tmpA)
+
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(fc.tmpA)
+	fc.c.localGet(fc.tmpA)
+	fc.c.i32Const(0)
+	fc.c.i32Const(0)
+	fc.c.callRT(rtCallCtor)
+	fc.c.localSet(fc.tmpRes)
+
+	// On OOM/exception from zero-arg ctor, free remaining virtual fields first.
+	fc.c.localGet(fc.tmpRes)
+	fc.c.u64Const(JSException)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitFreeVirtualObjFields(vobj)
+	fc.emitOnException(unwindDepth, catches)
+	fc.popFrame()
+	fc.c.end()
+
+	fc.c.i32Const(0)
+	fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
+
+	// Fast path: returned object has exact expected ResultShapeID -> overwrite
+	// prop[0..nFields-1] in place, preserving -0.0 / NaN / arbitrary values.
+	fc.c.localGet(fc.tmpRes)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tI32)
+	fc.c.localGet(fc.tmpRes)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.i32Const(int32(vobj.prod.resultShapeID))
+	fc.c.op(opI32Eq)
+	fc.c.elseOp()
+	fc.c.i32Const(0)
+	fc.c.end()
+
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.localSet(fc.tmpPtr)
+
+	for i := range nFields {
+		off := uint32(i)*8 + fc.abi.OffPropValue
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.mem(opI64Load, 3, off)
+		fc.c.localSet(fc.tmpOld)
+
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.localGet(fields[i])
+		fc.c.mem(opI64Store, 3, off)
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(fields[i])
+
+		fc.emitFreeIfRC(fc.tmpOld)
+	}
+
+	fc.c.elseOp()
+
+	// Cold fallback: shape differed (ctor/proto mutated between producer and
+	// bailout) -> assign each field through qjs_rt_put_field_ic with ic = 0.
+	for i := range nFields {
+		fc.emitDupIfRC(fc.tmpRes)
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(fc.tmpRes)
+		fc.c.i32Const(int32(tmpl.LiveAtoms[i]))
+		fc.c.localGet(fields[i])
+		fc.c.i32Const(0)
+		fc.c.callRT(rtPutFieldIC)
+		fc.c.localSet(fc.tmpI0)
+
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(fields[i])
+
+		fc.c.localGet(fc.tmpI0)
+		fc.c.i32Const(0)
+		fc.c.op(opI32LtS)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		if !vobj.prod.allFieldsNum {
+			for j := i + 1; j < nFields; j++ {
+				fc.emitFreeIfRC(fields[j])
+				fc.c.u64Const(JSUndefined)
+				fc.c.localSet(fields[j])
+			}
+		}
+
+		fc.emitFreeIfRC(fc.tmpRes)
+		fc.c.u64Const(JSException)
+		fc.c.localSet(fc.tmpRes)
+		fc.emitOnException(unwindDepth, catches)
+		fc.popFrame()
+		fc.c.end()
+	}
+
+	fc.popFrame()
+	fc.c.end()
 }
 
 // emitVirtualConsumerBailMaterialize materializes any live virtual objects

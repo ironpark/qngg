@@ -33,7 +33,10 @@ type CtorFieldSpec struct {
 // CtorTemplate describes a statically verified fixed-shape constructor whose
 // body only initializes own properties `this.<prop> = <expr>` and returns `this`.
 type CtorTemplate struct {
-	Fields []CtorFieldSpec
+	Fields    []CtorFieldSpec
+	PutPCs    []int    // optional bytecode PC of each field's OpPutField (parallel to Fields)
+	LiveAtoms []uint32 // optional live QuickJS runtime JSAtoms (parallel to Fields)
+	CrossFile bool     // true when CtorFn was decoded from a different qjsbc.File than caller/consumer
 }
 
 // SpecCtorTarget describes a monomorphic constructor observed at an
@@ -58,6 +61,7 @@ type SpecCtorTarget struct {
 
 	// Optional delegated constructor (Class.create / this.initialize.apply) guards.
 	Delegated       bool
+	InitBC          uint32 // live JSFunctionBytecode* of ExpectedInit (marked aot_inlined = 1 by C)
 	InitHolder      uint32
 	InitSlotOffset  uint32
 	ExpectedInit    uint64
@@ -65,6 +69,73 @@ type SpecCtorTarget struct {
 	FnProto         uint32
 	ApplySlotOffset uint32
 	ExpectedApply   uint64
+}
+
+const atomApply qjsbc.AtomID = 98 // QuickJS predefined JS_ATOM_apply
+
+// IsDelegatedApplyCtor reports whether fn matches the Prototype.js / ES5
+// Class.create() delegated constructor wrapper:
+//
+//	function() { this.<init>.apply(this, arguments); }
+//
+// Mirroring qjs_is_delegated_apply_ctor in internal/qjswasm/aot_rt.c, it
+// returns the property AtomID of <init> and the bytecode PC of the OpGetField
+// instruction so the caller can read the live QuickJS JSAtom from linear memory.
+func IsDelegatedApplyCtor(fn *qjsbc.Func) (qjsbc.AtomID, int, bool) {
+	if fn == nil || fn.Kind != qjsbc.FuncNormal || fn.IsDerivedCtor {
+		return qjsbc.AtomNull, 0, false
+	}
+
+	if fn.ArgCount != 0 || fn.VarCount != 2 || fn.VarRefCount != 0 || len(fn.ClosureVars) != 0 {
+		return qjsbc.AtomNull, 0, false
+	}
+
+	insts := fn.Insts
+	if !matchesDelegatedApplyPrologue(insts) || !matchesDelegatedApplyCallTail(insts) {
+		return qjsbc.AtomNull, 0, false
+	}
+
+	initAtom := insts[5].Atom
+	if initAtom == qjsbc.AtomNull || initAtom&qjsbc.AtomTagInt != 0 {
+		return qjsbc.AtomNull, 0, false
+	}
+
+	return initAtom, insts[5].PC, true
+}
+
+func matchesDelegatedApplyPrologue(insts []qjsbc.Inst) bool {
+	if len(insts) != 11 && len(insts) != 12 {
+		return false
+	}
+
+	return insts[0].Op == qjsbc.OpPushThis &&
+		insts[1].Op == qjsbc.OpPutLoc && insts[1].A == 0 &&
+		insts[2].Op == qjsbc.OpSpecialObject &&
+		(insts[2].A == SpecialObjectArguments || insts[2].A == SpecialObjectMappedArguments) &&
+		insts[3].Op == qjsbc.OpPutLoc && insts[3].A == 1 &&
+		insts[4].Op == qjsbc.OpGetLoc && insts[4].A == 0 &&
+		insts[5].Op == qjsbc.OpGetField
+}
+
+func matchesDelegatedApplyCallTail(insts []qjsbc.Inst) bool {
+	if insts[6].Op != qjsbc.OpGetField2 || insts[6].Atom != atomApply ||
+		insts[7].Op != qjsbc.OpGetLoc || insts[7].A != 0 ||
+		insts[8].Op != qjsbc.OpGetLoc || insts[8].A != 1 ||
+		insts[9].Op != qjsbc.OpCallMethod || insts[9].A != 2 {
+		return false
+	}
+
+	tail := 10
+
+	if len(insts) == 12 {
+		if insts[10].Op != qjsbc.OpDrop {
+			return false
+		}
+
+		tail = 11
+	}
+
+	return insts[tail].Op == qjsbc.OpReturnUndef
 }
 
 // InspectCtorChains scans fn's CFG and returns a map from OpCallConstructor
@@ -220,6 +291,10 @@ func checkInlineCallCtor(
 	prep.hasCtorCall = true
 	if !slices.Contains(prep.ctorBCs, ct.CtorBC) {
 		prep.ctorBCs = append(prep.ctorBCs, ct.CtorBC)
+	}
+
+	if ct.Delegated && ct.InitBC != 0 && !slices.Contains(prep.ctorBCs, ct.InitBC) {
+		prep.ctorBCs = append(prep.ctorBCs, ct.InitBC)
 	}
 
 	return true
