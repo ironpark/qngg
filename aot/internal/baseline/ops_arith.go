@@ -813,8 +813,8 @@ func (fc *funcCompiler) emitCmpBoolI32(ci *cfgInst) {
 	if isEqOp {
 		skipFreeA := borrowA || aT.isNonRC()
 		skipFreeB := borrowB || bT.isNonRC()
-		fc.emitEqObjAndNullishFast(aReg, bReg, skipFreeA, skipFreeB, op)
-		fc.emitEqStringFast(aReg, bReg, skipFreeA, skipFreeB, op)
+		fc.emitEqObjAndNullishFast(aReg, bReg, skipFreeA, skipFreeB, op, 1)
+		fc.emitEqStringFast(aReg, bReg, skipFreeA, skipFreeB, op, 0, 1)
 	}
 
 	fc.emitUnboxNumberToF64OrSlow(aReg, fc.tmpF0, 0)
@@ -905,7 +905,7 @@ func (fc *funcCompiler) emitInstanceof(ci *cfgInst) {
 	fc.c.end()
 
 	// Object LHS: walk prototype chain inline up to instanceofMaxInlineHops.
-	fc.emitInstanceofProtoWalk(aReg)
+	fc.emitInstanceofProtoWalk(aReg, 0)
 	fc.c.localSet(fc.tmpRes)
 
 	if !skipFreeA {
@@ -954,22 +954,7 @@ func (fc *funcCompiler) emitInstanceofRHSGuard(ci *cfgInst, bReg uint32) {
 	fc.c.op(opI32Eqz)
 	fc.c.brIf(0)
 
-	fc.c.localGet(bReg)
-	fc.c.u64Const(ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(0)
-
-	fc.c.localGet(bReg)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(0)
-
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.emitInstanceofRHSHeaderCheck(bReg, 0)
 	fc.c.localTee(fc.tmpI0)
 	fc.c.op(opI32Eqz)
 	fc.c.brIf(0)
@@ -1008,18 +993,43 @@ func (fc *funcCompiler) emitInstanceofRHSGuard(ci *cfgInst, bReg uint32) {
 	fc.c.localSet(fc.tmpI1)
 }
 
+// emitInstanceofRHSHeaderCheck validates that rhsReg is a JS_TAG_OBJECT of
+// class JS_CLASS_BYTECODE_FUNCTION, stores its JSObject* in tmpPtr, and leaves
+// its shape->shape_id (i32) on the Wasm stack, branching to missDepth on miss.
+// Shared by emitInstanceofRHSGuard and emitInlineInstanceof.
+func (fc *funcCompiler) emitInstanceofRHSHeaderCheck(rhsReg, missDepth uint32) {
+	fc.c.localGet(rhsReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.brIf(missDepth)
+
+	fc.c.localGet(rhsReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.i32Const(int32(fc.abi.ClassBytecodeFunction))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(missDepth)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+}
+
 // emitInstanceofProtoWalk walks the prototype chain of JS_TAG_OBJECT aReg
 // looking for proto_ptr in tmpI1, pushing JSTrue or JSFalse on the Wasm stack
-// or branching to label 0 ($slow) if a Proxy/exotic null-proto or deep chain is hit.
-func (fc *funcCompiler) emitInstanceofProtoWalk(aReg uint32) {
+// or branching to missDepth (measured outside $walk_done) if a Proxy/exotic
+// null-proto or deep chain is hit. Shared by emitInstanceof and
+// emitInlineInstanceof.
+func (fc *funcCompiler) emitInstanceofProtoWalk(aReg, missDepth uint32) {
 	fc.c.localGet(aReg)
 	fc.c.op(opI32WrapI64)
 	fc.c.localSet(fc.tmpI0)
 	fc.c.i32Const(instanceofMaxInlineHops)
 	fc.c.localSet(fc.rcCnt)
 
-	fc.c.block(tI64) // $walk_done (label 0 = $walk_done, label 1 = $slow)
-	fc.c.loop(tVoid) // $walk_loop (label 0 = $walk_loop, label 1 = $walk_done, label 2 = $slow)
+	fc.c.block(tI64) // $walk_done (label 0 = $walk_done, miss = missDepth+1)
+	fc.c.loop(tVoid) // $walk_loop (label 0 = $walk_loop, label 1 = $walk_done, miss = missDepth+2)
 
 	fc.c.localGet(fc.tmpI0)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
@@ -1032,7 +1042,7 @@ func (fc *funcCompiler) emitInstanceofProtoWalk(aReg uint32) {
 	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjIsExoticByte)
 	fc.c.i32Const(int32(fc.abi.MaskObjIsExotic))
 	fc.c.op(opI32And)
-	fc.c.brIf(3) // -> $slow
+	fc.c.brIf(missDepth + 3)
 	fc.c.u64Const(JSFalse)
 	fc.c.br(2) // -> $walk_done
 	fc.c.end()
@@ -1052,7 +1062,7 @@ func (fc *funcCompiler) emitInstanceofProtoWalk(aReg uint32) {
 	fc.c.op(opI32Sub)
 	fc.c.localTee(fc.rcCnt)
 	fc.c.brIf(0) // -> $walk_loop
-	fc.c.br(2)   // -> $slow
+	fc.c.br(missDepth + 2)
 
 	fc.c.end() // $walk_loop
 	fc.c.op(opUnreachable)
@@ -1060,9 +1070,15 @@ func (fc *funcCompiler) emitInstanceofProtoWalk(aReg uint32) {
 }
 
 // emitEqObjAndNullishFast handles object-object pointer equality and
-// null/undefined equality inline inside emitCmpBoolI32's $cmp_slow block
-// (branching to $cmp_done at label 2 inside each if with the i32 result).
-func (fc *funcCompiler) emitEqObjAndNullishFast(a, b uint32, skipFreeA, skipFreeB bool, op qjsbc.Op) {
+// null/undefined equality inline, branching to doneDepth (measured outside each
+// if) with the final i32 result (0 or 1). Shared by emitCmpBoolI32 and
+// emitInlineEqCmp.
+func (fc *funcCompiler) emitEqObjAndNullishFast(
+	a, b uint32,
+	skipFreeA, skipFreeB bool,
+	op qjsbc.Op,
+	doneDepth uint32,
+) {
 	// Both operands are JS_TAG_OBJECT iff (a & b) >= ObjectTagThreshold.
 	// Two objects are equal (== and ===) iff they share the same pointer.
 	fc.c.localGet(a)
@@ -1091,7 +1107,7 @@ func (fc *funcCompiler) emitEqObjAndNullishFast(a, b uint32, skipFreeA, skipFree
 	}
 
 	fc.c.localGet(fc.tmpI0)
-	fc.c.br(2) // -> $cmp_done with i32 result
+	fc.c.br(doneDepth + 1)
 	fc.c.end()
 
 	// Either operand is JSNull or JSUndefined (HTMLDDA is unused in qngg).
@@ -1144,21 +1160,25 @@ func (fc *funcCompiler) emitEqObjAndNullishFast(a, b uint32, skipFreeA, skipFree
 	}
 
 	fc.c.localGet(fc.tmpI0)
-	fc.c.br(2) // -> $cmp_done with i32 result
+	fc.c.br(doneDepth + 1)
 	fc.c.end()
 }
 
-// emitEqStringFast handles JS_TAG_STRING equality (===, !==, ==, !=) inline
-// inside emitCmpBoolI32's $cmp_slow block (branching to $cmp_done at label 3
-// inside each inner if with the i32 result):
+// emitEqStringFast handles JS_TAG_STRING equality (===, !==, ==, !=) inline:
 //   - identical JSString* pointer -> immediate true (=== / ==) or false (!== / !=),
 //   - unequal UTF-16 lengths -> immediate false / true,
 //   - distinct pointers where both are interned JS_ATOM_TYPE_STRING atoms ->
 //     immediate false / true.
 //
 // Ropes, equal-length non-atom strings, and symbol descriptions (atom_type !=
-// JS_ATOM_TYPE_STRING) fall through to C qjs_rt_cmp for full comparison.
-func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool, op qjsbc.Op) {
+// JS_ATOM_TYPE_STRING) branch to missDepth (measured outside the outer if).
+// Shared by emitCmpBoolI32 and emitInlineEqCmp.
+func (fc *funcCompiler) emitEqStringFast(
+	a, b uint32,
+	skipFreeA, skipFreeB bool,
+	op qjsbc.Op,
+	missDepth, doneDepth uint32,
+) {
 	eqRes := int32(0)
 	neqRes := int32(1)
 
@@ -1182,13 +1202,13 @@ func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool,
 	fc.c.op(opI32Xor)
 	fc.c.op(opI32Or)
 	fc.c.op(opI32Eqz)
-	fc.c.ifOpen(tVoid) // inside outer if: label 1 = $cmp_slow, label 2 = $cmp_done
+	fc.c.ifOpen(tVoid) // inside outer if: miss = missDepth+1, done = doneDepth+1
 
 	// Fast path 1: identical JSString* pointer -> always equal.
 	fc.c.localGet(a)
 	fc.c.localGet(b)
 	fc.c.op(opI64Eq)
-	fc.c.ifOpen(tVoid) // inside inner if: label 2 = $cmp_slow, label 3 = $cmp_done
+	fc.c.ifOpen(tVoid) // inside inner if: done = doneDepth+2
 
 	if !skipFreeA {
 		fc.emitFreeKnownRC(a, 0, false)
@@ -1199,7 +1219,7 @@ func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool,
 	}
 
 	fc.c.i32Const(eqRes)
-	fc.c.br(3) // -> $cmp_done
+	fc.c.br(doneDepth + 2)
 	fc.c.end()
 
 	// Fast path 2: unequal lengths or dual JS_ATOM_TYPE_STRING atoms -> unequal.
@@ -1256,7 +1276,7 @@ func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool,
 			fc.c.op(opI32Or)
 		}
 
-		fc.c.ifOpen(tVoid) // inside inner if: label 3 = $cmp_done
+		fc.c.ifOpen(tVoid) // inside inner if: done = doneDepth+2
 
 		if !skipFreeA {
 			fc.emitFreeKnownRC(a, fc.tmpPtr, true)
@@ -1267,12 +1287,12 @@ func (fc *funcCompiler) emitEqStringFast(a, b uint32, skipFreeA, skipFreeB bool,
 		}
 
 		fc.c.i32Const(neqRes)
-		fc.c.br(3) // -> $cmp_done
+		fc.c.br(doneDepth + 2)
 		fc.c.end()
 	}
 
-	// Both operands are strings (not numbers): jump directly to $cmp_slow.
-	fc.c.br(1) // -> $cmp_slow
+	// Both operands are strings (not numbers): branch to slow/abort path.
+	fc.c.br(missDepth + 1)
 	fc.c.end()
 }
 

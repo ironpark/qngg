@@ -419,46 +419,7 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	fc.c.block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.c.localGet(objReadSlot)
-	fc.c.u64Const(ObjectTagThreshold)
-	fc.c.op(opI64GeU)
-	fc.c.ifOpen(tVoid) // inside if/else: label 1 = $slow, label 2 = $done
-
-	fc.c.localGet(objReadSlot)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassArray))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(1) // -> $slow
-
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
-	fc.c.i32Const(int32(fc.abi.MaskObjFastArray))
-	fc.c.op(opI32And)
-	fc.c.op(opI32Eqz)
-	fc.c.brIf(1) // -> $slow
-
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
-	fc.c.localSet(fc.tmpRes)
-
-	if !borrowed {
-		fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
-	}
-
-	fc.c.localGet(fc.tmpRes)
-	fc.c.localSet(stackObjSlot)
-	fc.c.br(2) // -> $done
-
-	fc.c.elseOp()
-
-	if fc.abi.StrLenMask != 0 {
-		fc.emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSlot, borrowed)
-	}
-
-	fc.c.end()
+	fc.emitGetLengthFastPaths(objReadSlot, stackObjSlot, borrowed, 0, 1)
 
 	fc.popFrame()
 	fc.c.end() // $slow
@@ -477,10 +438,70 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	fc.c.end() // $done
 }
 
+// emitGetLengthFastPaths emits the shared inline fast paths for OpGetLength:
+// dense JS_CLASS_ARRAY (fast_array == 1, reading boxed logical length from
+// prop[0]) and primitive strings (JS_TAG_STRING / JS_TAG_STRING_ROPE).
+// On hit it frees dstSlot if !borrowed, stores the boxed length into dstSlot,
+// and branches to doneDepth; on miss it branches to missDepth (falling through
+// when missDepth == 0). Shared by emitGetLengthFast and emitInlineGetLength.
+func (fc *funcCompiler) emitGetLengthFastPaths(
+	objReadSlot, dstSlot uint32,
+	borrowed bool,
+	missDepth, doneDepth uint32,
+) {
+	fc.mod.needMemory = true
+	fc.c.localGet(objReadSlot)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64GeU)
+	fc.c.ifOpen(tVoid) // inside if/else: miss = missDepth+1, done = doneDepth+1
+
+	fc.c.localGet(objReadSlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.i32Const(int32(fc.abi.ClassArray))
+	fc.c.op(opI32Ne)
+	fc.c.brIf(missDepth + 1)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
+	fc.c.i32Const(int32(fc.abi.MaskObjFastArray))
+	fc.c.op(opI32And)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(missDepth + 1)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
+	fc.c.localSet(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(dstSlot, fc.tmpPtr)
+	}
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.localSet(dstSlot)
+	fc.c.br(doneDepth + 1)
+
+	fc.c.elseOp()
+
+	if fc.abi.StrLenMask != 0 {
+		fc.emitGetPrimitiveStringLengthFast(objReadSlot, dstSlot, borrowed, missDepth+1, doneDepth+1)
+	} else if missDepth != 0 {
+		fc.c.br(missDepth + 1)
+	}
+
+	fc.c.end()
+}
+
 // emitGetPrimitiveStringLengthFast emits the inline length load for primitive
-// JS_TAG_STRING and JS_TAG_STRING_ROPE inside emitGetLengthFast's non-object
-// else branch (label 1 = $slow, label 2 = $done).
-func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSlot uint32, borrowed bool) {
+// JS_TAG_STRING and JS_TAG_STRING_ROPE inside emitGetLengthFastPaths's
+// non-object else branch.
+func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(
+	objReadSlot, stackObjSlot uint32,
+	borrowed bool,
+	missLabel, doneLabel uint32,
+) {
 	// TagString (-7) and TagStringRope (-6) form a contiguous 2-tag range.
 	fc.c.localGet(objReadSlot)
 	fc.c.i64Const(32)
@@ -491,7 +512,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSl
 	fc.c.op(opI32Sub)
 	fc.c.i32Const(1)
 	fc.c.op(opI32GtU)
-	fc.c.brIf(1) // -> $slow
+	fc.c.brIf(missLabel)
 
 	fc.c.localGet(objReadSlot)
 	fc.c.op(opI32WrapI64)
@@ -537,7 +558,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(objReadSlot, stackObjSl
 
 	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(stackObjSlot)
-	fc.c.br(2) // -> $done
+	fc.c.br(doneLabel)
 }
 
 // buildTAGetHelper emits internal helper $ta_get(objPtr i32, idx i32, cid i32) -> i64.
