@@ -389,6 +389,8 @@ func installSharedModule(
 		return nil, &InternalError{Stage: wasmtimeStage, Cause: err}
 	}
 
+	dumpModule(out.Wasm, sharedMod)
+
 	describeModule(host, sharedMod, aotbridge.ModuleInfo{
 		Kind: profileKindShared,
 		Labels: exportLabels(len(sharedExports), func(i int) (string, string) {

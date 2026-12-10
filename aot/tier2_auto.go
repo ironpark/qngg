@@ -129,6 +129,8 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
+	dumpModule(out.Wasm, mod)
+
 	if err := checkTier2SharedModuleABI(mod, &meta); err != nil {
 		mod.Close()
 

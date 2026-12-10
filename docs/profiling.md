@@ -145,6 +145,30 @@ on their own; for macOS `sample`, package `profile` resolves the addresses.
 - qngg never removes the file. `profile-report` copies it into the output
   directory and deletes the original.
 
+## Dumping AOT modules
+
+Set `QNGG_AOT_DUMP` to an existing directory to keep every module the AOT
+pipeline compiles (baseline, shared, Tier 1.5 speculation and Tier 2). Each
+module is written as `<pid>-<seq>.wasm` (the emitted Wasm),
+`<pid>-<seq>.cwasm` (Wasmtime's compiled form) and `<pid>-<seq>.txt` (module
+kind, the number of imported functions, and one line per function with its
+`wasm[0]::function[N]` name, internal name and source label, such as
+`item1.fast	loopInline bench.js:18 [fast ABI]`). `seq` counts modules in
+compile order; the `.txt` file is written when the module is instantiated.
+
+```bash
+mkdir /tmp/aot
+QNGG_AOT_DUMP=/tmp/aot go run ./benchmarks/cmd/profile-report -h   # any qngg program
+wasm-tools print --print-offsets /tmp/aot/123-3.wasm > m.wat
+wasmtime objdump --addresses --addrmap --funcs all /tmp/aot/123-3.cwasm > m.s
+```
+
+`objdump --addrmap` tags each machine instruction with the Wasm offset it was
+compiled from, which matches the offsets `--print-offsets` prints. With a perf
+map (above), native samples then resolve to Wasm instructions. Dumping is a
+debugging aid: it is best effort, ignores write errors and costs one extra
+serialization per module.
+
 ## Using the APIs directly
 
 ```go
