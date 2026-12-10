@@ -23,11 +23,11 @@ func TestRegExpJITPersistentCacheAcrossProcesses(t *testing.T) {
 	)
 
 	openCache := func(dir string) Cache {
-		c, err := NewDirCache(dir, WithCacheErrorHandler(func(err error) {
+		c, err := NewDirCache(dir, append(cacheTestBaseOpts(), WithCacheErrorHandler(func(err error) {
 			mu.Lock()
 			cacheErrs = append(cacheErrs, err)
 			mu.Unlock()
-		}))
+		}))...)
 		require.NoError(t, err)
 
 		return c
@@ -149,7 +149,7 @@ function run2() { return run() + String(reBack.exec("aabaa_flush")) + String(reB
 	sharedRegExpModules.reset()
 
 	dir := t.TempDir()
-	cache1, err := NewDirCache(dir)
+	cache1, err := NewDirCache(dir, cacheTestBaseOpts()...)
 	require.NoError(t, err)
 
 	// "Process" 1 compiles in the background and flushes before exiting.
@@ -162,7 +162,7 @@ function run2() { return run() + String(reBack.exec("aabaa_flush")) + String(reB
 	// "Process" 2 loads every module and the decline without compiling.
 	sharedRegExpModules.reset()
 
-	cache2, err := NewDirCache(dir)
+	cache2, err := NewDirCache(dir, cacheTestBaseOpts()...)
 	require.NoError(t, err)
 
 	rt2, ctrl2 := newRegExpTestRuntime(t, RegExpConfig{Threshold: 1, Cache: cache2})
