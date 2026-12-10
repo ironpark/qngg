@@ -206,7 +206,7 @@ Tracking memories only per `Instance` fails when Instance A invokes Instance B v
 
 Because QuickJS-NG natively supports `WeakRef` (`quickjs.c:2958, 63471`):
 
-- Each `Env`'s JS bootstrap maintains `exposedMemories = new Set()` containing `WeakRef<Memory>` entries **only for memories whose `.buffer` getter has actually been accessed (`#buf !== null`)**.
+- Each `Env`'s JS bootstrap maintains `exposedBuffers = new Map()` (memory entity ID → `{ WeakRef<ArrayBuffer>, WeakRef<view>, byteLen }`) **only for memories whose `.buffer` getter has actually been accessed**. Entries track the shadow buffer itself, not the `Memory` wrapper: syncing continues as long as JS can reach the buffer (or any view over it), even after the `Memory` object and the instance exports are collected. The `Memory` wrapper keeps `#buf` and `#view` alive strongly; the registry holds neither strongly (syncs reuse the wrapper's `#view` while it lives, else create a fresh `Uint8Array`), so an entry is pruned once both are unreachable. A wrapper re-created for the same memory adopts a still-live exposed buffer.
 - **Zero-cost fast path**: Unexposed memories are never in `exposedMemories` → `0` bytes copied across calls.
 - **Full consistency**: Every JS↔Wasm boundary syncs every live entry in `exposedMemories` (pruning dereferenced `undefined` entries on the fly), guaranteeing sequential consistency across `call_indirect`, direct Wasm→Wasm imports, multi-memory modules, and arbitrary re-entrancy!
 
