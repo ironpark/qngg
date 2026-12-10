@@ -213,11 +213,14 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
 }
 
-// emitMaterializeVirtualObjPatch materializes a vprodCtorWithPuts virtual
-// object whose constructor applies falsy defaults (such as Color.initialize) by
-// allocating a fresh instance via zero-arg qjs_rt_call_ctor and writing the
-// exact field values directly into its own property slots (or via
-// qjs_rt_put_field_ic if the constructor's shape changed before bailout).
+// emitMaterializeVirtualObjPatch materializes a virtual object whose
+// constructor applies falsy defaults (such as Color.initialize or RayTrace's
+// Vector `x ? x : 0`) by allocating a fresh instance via zero-arg
+// qjs_rt_call_ctor and writing the exact current field values directly into
+// its own property slots when the instance has the expected resultShapeID, or
+// via qjs_rt_put_field_ic otherwise (no known result shape, or the
+// constructor's shape changed before bailout). This preserves values such as
+// NaN / -0 / false that a consumer stored and the constructor would coerce.
 func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 	vobj *virtualObjSpec,
 	unwindDepth int,
@@ -259,6 +262,12 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 
 	fc.c.i32Const(0)
 	fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
+
+	if vobj.prod.resultShapeID == 0 {
+		fc.emitMaterializePutFields(vobj, unwindDepth, catches)
+
+		return
+	}
 
 	// Fast path: returned object has exact expected ResultShapeID -> overwrite
 	// prop[0..nFields-1] in place, preserving -0.0 / NaN / arbitrary values.
@@ -302,7 +311,26 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 	fc.c.elseOp()
 
 	// Cold fallback: shape differed (ctor/proto mutated between producer and
-	// bailout) -> assign each field through qjs_rt_put_field_ic with ic = 0.
+	// bailout).
+	fc.emitMaterializePutFields(vobj, unwindDepth, catches)
+
+	fc.popFrame()
+	fc.c.end()
+}
+
+// emitMaterializePutFields assigns every virtual field of vobj to the freshly
+// constructed instance in fc.tmpRes through qjs_rt_put_field_ic (ic = 0),
+// consuming the field locals. On exception it frees the remaining fields and
+// the instance before unwinding.
+func (fc *funcCompiler) emitMaterializePutFields(
+	vobj *virtualObjSpec,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	tmpl := vobj.prod.template
+	fields := fc.inlinePool.vobjFields[vobj.id]
+	nFields := len(tmpl.Fields)
+
 	for i := range nFields {
 		fc.emitDupIfRC(fc.tmpRes)
 		fc.c.localGet(paramCtx)
@@ -337,9 +365,6 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 		fc.popFrame()
 		fc.c.end()
 	}
-
-	fc.popFrame()
-	fc.c.end()
 }
 
 // emitVirtualConsumerBailMaterialize materializes any live virtual objects
