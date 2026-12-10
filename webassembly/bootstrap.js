@@ -305,8 +305,10 @@
     }
   }
 
+  // Returns whether any memory is still exposed, so Go can skip this hook
+  // (and its round trips) until Memory.prototype.buffer exposes one again.
   function syncHook(mode) {
-    if (exposedMemories.size === 0) return;
+    if (exposedMemories.size === 0) return false;
     for (const ref of exposedMemories) {
       const mem = ref.deref();
       if (!mem) {
@@ -327,15 +329,16 @@
         continue;
       }
       if (mode === 0) {
-        bridge.memSyncToWasm(st.handle, st.view);
+        bridge.memSyncToWasm(st.id, st.view);
       } else {
-        const ok = bridge.memSyncFromWasm(st.handle, st.view, st.byteLen);
+        const ok = bridge.memSyncFromWasm(st.id, st.view, st.byteLen);
         if (!ok) {
           // Guest Wasm grew memory internally -> detach old buffer lazily.
           detachMemoryBuffer(st);
         }
       }
     }
+    return exposedMemories.size !== 0;
   }
 
   function importDispatch(importID, encodedArgs) {
@@ -381,7 +384,122 @@
     }
   }
 
+  // Single host hook handed to Go for each guest entry (fewer call arguments):
+  // modes 0/1 sync exposed memories, mode 2 dispatches a JS import.
+  function hostHook(mode, importID, encodedArgs) {
+    if (mode === 2) return importDispatch(importID, encodedArgs);
+    return syncHook(mode);
+  }
+
   // --- Exported Wasm Function wrapper (arrow function -> non-constructible) ---
+
+  const bridgeCallExport = bridge.callExport;
+  const bridgeCallExportDirect = bridge.callExportDirect;
+
+  const K_I32 = 0;
+  const K_I64 = 1;
+  const K_F32 = 2;
+  const K_F64 = 3;
+
+  function numKindCode(kind) {
+    switch (kind) {
+      case "i32":
+        return K_I32;
+      case "i64":
+        return K_I64;
+      case "f32":
+        return K_F32;
+      default:
+        return K_F64;
+    }
+  }
+
+  // Same coercions as toWasmEncoded for the numeric kinds.
+  function coerceNum(k, v) {
+    switch (k) {
+      case K_I32:
+        return v | 0;
+      case K_I64:
+        return BigIntAsIntN(64, v);
+      case K_F32:
+        return MathFround(NumberCtor(v));
+      default:
+        return NumberCtor(v);
+    }
+  }
+
+  // Fast wrappers for pure-numeric exports with up to 4 parameters: scalar
+  // arguments go straight to Go (no rest array, coerced array or closure), and
+  // the encoded result (undefined, a number/BigInt, or a fresh array of them
+  // for multi-value) is already the JS result.
+  //
+  // Coercion matches toWasmEncoded: i32 inline as `v | 0`, f64 numbers pass
+  // through unchanged (Number(v) === v), everything else via coerceNum.
+
+  function wrapNumericExport(fid, params) {
+    const n = params.length;
+    const k0 = n > 0 ? numKindCode(params[0]) : K_I32;
+    const k1 = n > 1 ? numKindCode(params[1]) : K_I32;
+    const k2 = n > 2 ? numKindCode(params[2]) : K_I32;
+    const k3 = n > 3 ? numKindCode(params[3]) : K_I32;
+    switch (n) {
+      case 0:
+        return () => {
+          if (externMap.size !== 0) drainExterns();
+          try {
+            return bridgeCallExportDirect(fid, hostHook);
+          } catch (e) {
+            throw mapBridgeError(e);
+          }
+        };
+      case 1:
+        return (a) => {
+          if (externMap.size !== 0) drainExterns();
+          const x0 = k0 === K_I32 ? a | 0 : k0 === K_F64 && typeof a === "number" ? a : coerceNum(k0, a);
+          try {
+            return bridgeCallExportDirect(fid, hostHook, x0);
+          } catch (e) {
+            throw mapBridgeError(e);
+          }
+        };
+      case 2:
+        return (a, b) => {
+          if (externMap.size !== 0) drainExterns();
+          const x0 = k0 === K_I32 ? a | 0 : k0 === K_F64 && typeof a === "number" ? a : coerceNum(k0, a);
+          const x1 = k1 === K_I32 ? b | 0 : k1 === K_F64 && typeof b === "number" ? b : coerceNum(k1, b);
+          try {
+            return bridgeCallExportDirect(fid, hostHook, x0, x1);
+          } catch (e) {
+            throw mapBridgeError(e);
+          }
+        };
+      case 3:
+        return (a, b, c) => {
+          if (externMap.size !== 0) drainExterns();
+          const x0 = k0 === K_I32 ? a | 0 : k0 === K_F64 && typeof a === "number" ? a : coerceNum(k0, a);
+          const x1 = k1 === K_I32 ? b | 0 : k1 === K_F64 && typeof b === "number" ? b : coerceNum(k1, b);
+          const x2 = k2 === K_I32 ? c | 0 : k2 === K_F64 && typeof c === "number" ? c : coerceNum(k2, c);
+          try {
+            return bridgeCallExportDirect(fid, hostHook, x0, x1, x2);
+          } catch (e) {
+            throw mapBridgeError(e);
+          }
+        };
+      default:
+        return (a, b, c, d) => {
+          if (externMap.size !== 0) drainExterns();
+          const x0 = k0 === K_I32 ? a | 0 : k0 === K_F64 && typeof a === "number" ? a : coerceNum(k0, a);
+          const x1 = k1 === K_I32 ? b | 0 : k1 === K_F64 && typeof b === "number" ? b : coerceNum(k1, b);
+          const x2 = k2 === K_I32 ? c | 0 : k2 === K_F64 && typeof c === "number" ? c : coerceNum(k2, c);
+          const x3 = k3 === K_I32 ? d | 0 : k3 === K_F64 && typeof d === "number" ? d : coerceNum(k3, d);
+          try {
+            return bridgeCallExportDirect(fid, hostHook, x0, x1, x2, x3);
+          } catch (e) {
+            throw mapBridgeError(e);
+          }
+        };
+    }
+  }
 
   function getOrWrapFunc(desc, instImports) {
     const existingRef = funcWrappers.get(desc.id);
@@ -401,25 +519,37 @@
     const results = desc.results;
     const handle = desc.handle;
     const hasV128 = desc.hasV128;
+    const fid = desc.id;
 
-    const fn = (...rawArgs) => {
-      if (hasV128) {
+    let fn;
+    if (hasV128) {
+      fn = () => {
         throw new TypeErrorCtor("cannot call WebAssembly function with v128 signature from JS");
-      }
-      drainExterns();
-      const coerced = new Array(params.length);
-      for (let i = 0; i < params.length; i++) {
-        coerced[i] = toWasmEncoded(params[i], rawArgs[i]);
-      }
-      const raw = callBridge(() => bridge.callExport(handle, coerced, syncHook, importDispatch));
-      if (results.length === 0) return undefined;
-      if (results.length === 1) return fromWasmEncoded(results[0], raw);
-      const out = new Array(results.length);
-      for (let i = 0; i < results.length; i++) {
-        out[i] = fromWasmEncoded(results[i], raw[i]);
-      }
-      return out;
-    };
+      };
+    } else if (desc.pureNumeric && params.length <= 4) {
+      fn = wrapNumericExport(fid, params);
+    } else {
+      fn = (...rawArgs) => {
+        if (externMap.size !== 0) drainExterns();
+        const coerced = new Array(params.length);
+        for (let i = 0; i < params.length; i++) {
+          coerced[i] = toWasmEncoded(params[i], rawArgs[i]);
+        }
+        let raw;
+        try {
+          raw = bridgeCallExport(fid, hostHook, coerced);
+        } catch (e) {
+          throw mapBridgeError(e);
+        }
+        if (results.length === 0) return undefined;
+        if (results.length === 1) return fromWasmEncoded(results[0], raw);
+        const out = new Array(results.length);
+        for (let i = 0; i < results.length; i++) {
+          out[i] = fromWasmEncoded(results[i], raw[i]);
+        }
+        return out;
+      };
+    }
 
     ObjectDefineProperty(fn, "length", { value: params.length, writable: false, enumerable: false, configurable: true });
     ObjectDefineProperty(fn, "name", { value: desc.name || "", writable: false, enumerable: false, configurable: true });
@@ -481,7 +611,7 @@
       if (!st) throw new TypeErrorCtor("WebAssembly.Memory.prototype.grow called on incompatible receiver");
       const pages = toEnforceRangeUint32(delta, "delta");
       if (st.buf && !isBufferDetached(st.buf)) {
-        callBridge(() => bridge.memSyncToWasm(st.handle, st.view));
+        callBridge(() => bridge.memSyncToWasm(st.id, st.view));
       }
       const oldPages = callBridge(() => bridge.memGrow(st.handle, pages));
       detachMemoryBuffer(st);
@@ -794,7 +924,7 @@
         }
       }
 
-      const instRes = callBridge(() => bridge.instantiate(mst.handle, importDescs, syncHook, importDispatch));
+      const instRes = callBridge(() => bridge.instantiate(mst.handle, importDescs, hostHook));
 
       const exportsObj = ObjectCreate(null);
       const rawExports = instRes.exports;
