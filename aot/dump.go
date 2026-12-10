@@ -46,10 +46,11 @@ func dumpModule(wasm []byte, mod *wasmtime.Module) {
 	prefix := filepath.Join(dir, fmt.Sprintf("%d-%d", os.Getpid(), dumpSeq.Add(1)))
 	dumpMods.Store(mod, prefix)
 
-	_ = os.WriteFile(prefix+".wasm", wasm, 0o600)
+	// The directory is the one the user named in DumpEnv.
+	_ = os.WriteFile(prefix+".wasm", wasm, 0o600) //nolint:gosec // G703: path chosen by the user via DumpEnv
 
 	if native, err := mod.Serialize(); err == nil {
-		_ = os.WriteFile(prefix+".cwasm", native, 0o600)
+		_ = os.WriteFile(prefix+".cwasm", native, 0o600) //nolint:gosec // G703: path chosen by the user via DumpEnv
 	}
 }
 
@@ -57,6 +58,11 @@ func dumpModule(wasm []byte, mod *wasmtime.Module) {
 // mod was dumped.
 func dumpDescription(mod *wasmtime.Module, info aotbridge.ModuleInfo) {
 	v, ok := dumpMods.LoadAndDelete(mod)
+	if !ok {
+		return
+	}
+
+	prefix, ok := v.(string)
 	if !ok {
 		return
 	}
@@ -100,5 +106,5 @@ func dumpDescription(mod *wasmtime.Module, info aotbridge.ModuleInfo) {
 		fmt.Fprintf(&b, "-\t-\t%s\t%s\n", name, labels[name])
 	}
 
-	_ = os.WriteFile(v.(string)+".txt", []byte(b.String()), 0o600)
+	_ = os.WriteFile(prefix+".txt", []byte(b.String()), 0o600)
 }
