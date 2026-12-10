@@ -1,9 +1,11 @@
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
+github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/ironpark/exits v0.2.0 h1:YxBnBKQdSbO6g+PfQehhNqiDyLi8OzXpo5h8ecuNrSk=
 github.com/ironpark/exits v0.2.0/go.mod h1:IMRqkeLEyvEwfihfeg3hZ/rNpTIscH1hp1nY1UxXPTA=
-github.com/ironpark/wasmtime-pure-go v0.51.3 h1:QkUhrrZ+BWf6gmr0ajFlisKzSa8UExjpNGgkX8/ME+k=
-github.com/ironpark/wasmtime-pure-go v0.51.3/go.mod h1:e7i2S33rAfysIZhFyN6ZdtdV7hPYz7p/uHG90GK8j1c=
+github.com/ironpark/wasmtime-pure-go v0.51.4 h1:A2al/4Ng2DYsS8JZl7mjNvc8NW+kYWa7R0995VlIvT0=
+github.com/ironpark/wasmtime-pure-go v0.51.4/go.mod h1:gsSF7d4WPiVSrbMcTiPTo0uyT1JJ1mkWM5bwZ5PWa+A=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/klauspost/cpuid/v2 v2.2.10 h1:tBs3QSyvjDyFTq3uoc/9xFpCuOsJQFNPiAhYdw2skhE=
