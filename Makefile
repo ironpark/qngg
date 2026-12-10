@@ -20,7 +20,9 @@ CMAKE_FLAGS := \
 # qjs.wasm it writes is the same with or without it. Its indices count the
 # imported functions too; qjs.symbols leaves those out, and numbers the
 # functions defined in the module like Wasmtime's guest profiler does in
-# "<wasm function N>".
+# "<wasm function N>". ThinLTO renames the static functions it promotes to
+# name.llvm.<hash>, a hash of the build directory's path, so the suffix is
+# dropped: the same sources give the same qjs.symbols wherever they are built.
 define build_wasm
 	@echo "Configuring and building qjs..."
 	rm -rf $(BUILD_DIR)
@@ -34,7 +36,7 @@ define build_wasm
 		echo "# Wasmtime trap backtraces count the $$imports imported functions too: their N is <index>+$$imports."; \
 		echo "# A function wasm-opt merged with identical ones has the name of one of them."; \
 		awk -F: -v imports=$$imports 'NR > imports { print $$1 - imports ":" substr($$0, length($$1) + 2) }' \
-			$(BUILD_DIR)/qjswasm.symbolmap; \
+			$(BUILD_DIR)/qjswasm.symbolmap | sed -E 's/\.llvm\.[0-9]+$$//'; \
 	} > $(QJSWASM)/qjs.symbols
 endef
 

@@ -1,7 +1,7 @@
-github.com/ebitengine/purego v0.11.2 h1:WWiTx8rD8zYdOwSj8O/NiNbsOvSAgJMTlyV1XlbUSeU=
-github.com/ebitengine/purego v0.11.2/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/ironpark/wasmtime-pure-go v0.51.0 h1:kaCVs6o/TZNMEs6Vf130lk0eMydoG18+CleXxkmD2E0=
-github.com/ironpark/wasmtime-pure-go v0.51.0/go.mod h1:6qG/IJkASxpYPMewmELATH1cZeFHcJfs/CfR38X4U5o=
+github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
+github.com/ironpark/wasmtime-pure-go v0.51.4 h1:A2al/4Ng2DYsS8JZl7mjNvc8NW+kYWa7R0995VlIvT0=
+github.com/ironpark/wasmtime-pure-go v0.51.4/go.mod h1:gsSF7d4WPiVSrbMcTiPTo0uyT1JJ1mkWM5bwZ5PWa+A=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/spf13/afero v1.15.0 h1:b/YBCLWAJdFWJTN9cLhiXXcD7mzKn9Dm86dNnfyQw1I=

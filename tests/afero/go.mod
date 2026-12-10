@@ -9,8 +9,8 @@ require (
 )
 
 require (
-	github.com/ebitengine/purego v0.11.2 // indirect
-	github.com/ironpark/wasmtime-pure-go v0.51.0 // indirect
+	github.com/ebitengine/purego v0.11.3 // indirect
+	github.com/ironpark/wasmtime-pure-go v0.51.4 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/text v0.44.0 // indirect
