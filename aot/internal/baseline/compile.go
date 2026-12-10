@@ -187,19 +187,9 @@ const (
 	ctrlIf
 )
 
-// funcCompiler lowers one verified funcCFG to a wasmFunc.
-type funcCompiler struct {
-	mod *wasmModule
-	cfg *funcCFG
-	fn  *qjsbc.Func
-	abi *ABI
-	opt Options
-	c   *wasmCode
-
-	locals     []byte
-	paramCount uint32
-
-	// Storage mapping for formal args, locals, operand stack, and captured var_refs.
+// storageState maps QuickJS formal args, locals, operand stack slots, and
+// captured var_refs onto Wasm locals plus per-instruction type snapshots.
+type storageState struct {
 	types          *funcTypeInfo
 	argLocal       []uint32
 	argReadOnly    []bool // true for non-captured formal args never written in the function
@@ -216,8 +206,11 @@ type funcCompiler struct {
 	curInTypes     []valType
 	curOutTypes    []valType
 	curUnwindTypes []valType
+}
 
-	// Cached prologue pointers.
+// prologueState tracks QuickJS frame/bytecode pointers materialized once in the
+// function prologue.
+type prologueState struct {
 	needBytecode      bool
 	needCPool         bool
 	needBCBuf         bool
@@ -233,8 +226,11 @@ type funcCompiler struct {
 	outerVarRefs      uint32
 	fnRT              uint32
 	fnStackFrame      uint32
+}
 
-	// Lightweight direct-ABI & lazy JSStackFrame state.
+// directABIState holds lightweight AOT-to-AOT direct-ABI and lazy JSStackFrame
+// materialization state.
+type directABIState struct {
 	curBC           uint32
 	fastABI         *fastABISpec
 	tier1SelfFast   *fastABISpec
@@ -243,20 +239,23 @@ type funcCompiler struct {
 	lazyReserveSP   bool
 	lazyBaseSP      uint32
 	lazyFrameHelper *lazyFrameHelperCache
+}
 
-	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
-	curPC int
-
-	// Active borrowed-object source for the instruction currently being emitted
-	// (eliminates redundant dup/free RMW bounces on non-captured locals/args/this).
+// borrowState tracks active borrowed-object sources for the instruction
+// currently being emitted (eliminating redundant dup/free RMW bounces on
+// non-captured locals/args/this).
+type borrowState struct {
 	hasBorrowedObj    bool
 	borrowedIsThis    bool
 	borrowedObj       uint32
 	activeCallBorrow  borrowedCallInfo
 	activeUnaryBorrow borrowedUnaryInfo
 	activeBinBorrow   borrowedBinaryInfo
+}
 
-	// Speculative Tier 1.5 feedback & guarded inlining state (nil in Tier 1).
+// specState holds Tier 1.5 feedback-guided unboxing, guarded inlining,
+// intrinsic specialization, and intra-batch direct call state (zero in Tier 1).
+type specState struct {
 	spec             *SpecFeedback
 	specFieldType    []valType
 	hasSpecDeopt     bool
@@ -266,22 +265,30 @@ type funcCompiler struct {
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
 	batchDirectCalls map[int][]resolvedBatchDirectCall
+}
 
-	// Loop versioning & loop-wide speculative unboxing state.
+// loopVerState holds loop versioning and loop-wide speculative unboxing state.
+type loopVerState struct {
 	versionedLoops   map[int]*versionedLoop
 	activeLoop       *versionedLoop
 	activeLoopKind   loopVerKind
 	emittingLoopBody []bool
 	versionedExit    []bool
+}
 
-	// Control and epilogue locals.
+// controlState tracks Wasm structured control frames, epilogue locals, and
+// coarsened interrupt countdown state.
+type controlState struct {
 	retVal           uint32
 	errDepth         uint32
 	dispPC           uint32
 	needIntCountdown bool
 	intCountdown     uint32
+	frames           []ctrlFrame
+}
 
-	// Scratch locals.
+// scratchLocals holds reusable temporary Wasm locals shared across emitters.
+type scratchLocals struct {
 	tmpA    uint32
 	tmpB    uint32
 	tmpOld  uint32
@@ -294,8 +301,31 @@ type funcCompiler struct {
 	rcCnt   uint32
 	tmpF0   uint32
 	tmpF1   uint32
+}
 
-	frames []ctrlFrame
+// funcCompiler lowers one verified funcCFG to a wasmFunc.
+type funcCompiler struct {
+	storageState
+	prologueState
+	directABIState
+	borrowState
+	specState
+	loopVerState
+	controlState
+	scratchLocals
+
+	mod *wasmModule
+	cfg *funcCFG
+	fn  *qjsbc.Func
+	abi *ABI
+	opt Options
+	c   *wasmCode
+
+	locals     []byte
+	paramCount uint32
+
+	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
+	curPC int
 }
 
 func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportName string) (wasmFunc, error) {
@@ -374,21 +404,21 @@ func compileFuncSpecWithBatch(
 	}
 
 	fc := &funcCompiler{
-		mod:             mod,
-		cfg:             cfg,
-		fn:              cfg.fn,
-		abi:             abi,
-		opt:             opt,
-		c:               &wasmCode{},
-		paramCount:      numParams,
-		argVarRef:       make(map[int]int),
-		locVarRef:       make(map[int]int),
-		spec:            spec,
-		batchCtx:        batchCtx,
-		curBC:           curBC,
-		tier1SelfFast:   tier1SelfFast,
-		lazyFrameHelper: lazyCache,
+		mod:        mod,
+		cfg:        cfg,
+		fn:         cfg.fn,
+		abi:        abi,
+		opt:        opt,
+		c:          &wasmCode{},
+		paramCount: numParams,
 	}
+	fc.argVarRef = make(map[int]int)
+	fc.locVarRef = make(map[int]int)
+	fc.curBC = curBC
+	fc.tier1SelfFast = tier1SelfFast
+	fc.lazyFrameHelper = lazyCache
+	fc.spec = spec
+	fc.batchCtx = batchCtx
 
 	var metrics specCompileMetrics
 

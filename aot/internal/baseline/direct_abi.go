@@ -1289,21 +1289,21 @@ func compileFuncFastABI(
 	disableSpecDeopt bool,
 ) (wasmFunc, error) {
 	fc := &funcCompiler{
-		mod:             mod,
-		cfg:             cfg,
-		fn:              cfg.fn,
-		abi:             abi,
-		opt:             opt,
-		c:               &wasmCode{},
-		paramCount:      fastSpec.paramCount,
-		argVarRef:       make(map[int]int),
-		locVarRef:       make(map[int]int),
-		spec:            spec,
-		batchCtx:        batchCtx,
-		curBC:           fastSpec.bcPtr,
-		fastABI:         &fastSpec,
-		lazyFrameHelper: lazyCache,
+		mod:        mod,
+		cfg:        cfg,
+		fn:         cfg.fn,
+		abi:        abi,
+		opt:        opt,
+		c:          &wasmCode{},
+		paramCount: fastSpec.paramCount,
 	}
+	fc.argVarRef = make(map[int]int)
+	fc.locVarRef = make(map[int]int)
+	fc.curBC = fastSpec.bcPtr
+	fc.fastABI = &fastSpec
+	fc.lazyFrameHelper = lazyCache
+	fc.spec = spec
+	fc.batchCtx = batchCtx
 
 	if batchCtx == nil && fastSpec.bcPtr == 0 {
 		// Tier 1 self-recursion fast-ABI entrypoint can call itself recursively.

@@ -34,16 +34,16 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 		require.NoError(t, err)
 
 		fc := &funcCompiler{
-			mod:       &wasmModule{},
-			cfg:       cfg,
-			fn:        cfg.fn,
-			abi:       new(DefaultABI()),
-			opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:         &wasmCode{},
-			argVarRef: make(map[int]int),
-			locVarRef: make(map[int]int),
-			spec:      spec,
+			mod: &wasmModule{},
+			cfg: cfg,
+			fn:  cfg.fn,
+			abi: new(DefaultABI()),
+			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
+			c:   &wasmCode{},
 		}
+		fc.argVarRef = make(map[int]int)
+		fc.locVarRef = make(map[int]int)
+		fc.spec = spec
 		fc.analyzePrologueNeeds()
 
 		return fc
@@ -208,15 +208,15 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 			}
 
 			fc := &funcCompiler{
-				mod:       &wasmModule{},
-				cfg:       cfg,
-				fn:        cfg.fn,
-				abi:       new(DefaultABI()),
-				opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
-				c:         &wasmCode{},
-				argVarRef: make(map[int]int),
-				locVarRef: make(map[int]int),
+				mod: &wasmModule{},
+				cfg: cfg,
+				fn:  cfg.fn,
+				abi: new(DefaultABI()),
+				opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
+				c:   &wasmCode{},
 			}
+			fc.argVarRef = make(map[int]int)
+			fc.locVarRef = make(map[int]int)
 			fc.analyzePrologueNeeds()
 
 			for _, lp := range fc.versionedLoops {
@@ -1466,16 +1466,16 @@ function loopWithMut(a, o) {
 		}
 
 		fc := &funcCompiler{
-			mod:       &wasmModule{},
-			cfg:       callerCFG,
-			fn:        callerCFG.fn,
-			abi:       new(DefaultABI()),
-			opt:       Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:         &wasmCode{},
-			argVarRef: make(map[int]int),
-			locVarRef: make(map[int]int),
-			spec:      spec,
+			mod: &wasmModule{},
+			cfg: callerCFG,
+			fn:  callerCFG.fn,
+			abi: new(DefaultABI()),
+			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
+			c:   &wasmCode{},
 		}
+		fc.argVarRef = make(map[int]int)
+		fc.locVarRef = make(map[int]int)
+		fc.spec = spec
 		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(callerCFG, spec, fc.abi)
 		fc.analyzePrologueNeeds()
 
