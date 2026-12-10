@@ -19,9 +19,13 @@ enum {
 /*
  * Zero-GC-reference cache for hot constructors (both direct JS constructors
  * and Prototype.js-style `this.<init>.apply(this, arguments)` wrappers).
- * Every cached entry marks its bytecode(s) aot_inlined = 1 so freeing any
- * cached constructor/init function or mutating/freeing any prototype bumps
- * rt->proto_epoch. No JSShape* or refcounted JSValue is ever retained.
+ * Every cached entry marks its bytecode(s) QJS_AOT_BC_CTOR so freeing one
+ * bumps rt->proto_epoch, and the prototypes it holds is_prototype so
+ * mutating or freeing one does. The constructor and init function are matched
+ * by address and then by bytecode, so a function allocated at the address of
+ * a freed one hits only if it runs the same code, which the entry was built
+ * from: freeing a function does not need to bump proto_epoch. No JSShape* or
+ * refcounted JSValue is ever retained.
  */
 typedef struct QJSCtorCacheEntry {
     uintptr_t rt;
@@ -144,6 +148,7 @@ static inline JSValue qjs_new_plain_object_from_shape(JSContext *ctx, JSShape *s
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->is_prototype = 0;
+    p->aot_pinned = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
@@ -686,6 +691,7 @@ static bool qjs_ctor_cache_hit(const QJSCtorCacheEntry *e, JSRuntime *rt,
                  e->rt != (uintptr_t)rt ||
                  e->fn_obj != (uintptr_t)fn_p ||
                  e->proto_epoch != epoch ||
+                 fn_p->u.func.function_bytecode != (JSFunctionBytecode *)e->orig_bc ||
                  fn_p->shape->shape_id != e->fn_shape_id)) {
         return false;
     }
@@ -698,7 +704,9 @@ static bool qjs_ctor_cache_hit(const QJSCtorCacheEntry *e, JSRuntime *rt,
         if (unlikely(cur_init != JS_MKPTR(JS_TAG_OBJECT, (JSObject *)e->init_fn)))
             return false;
         JSObject *ifp = (JSObject *)e->init_fn;
-        if (unlikely(ifp->shape->shape_id != e->init_shape_id))
+        if (unlikely(ifp->shape->shape_id != e->init_shape_id ||
+                     ifp->class_id != JS_CLASS_BYTECODE_FUNCTION ||
+                     ifp->u.func.function_bytecode != (JSFunctionBytecode *)e->init_bc))
             return false;
         JSObject *fp = (JSObject *)e->fn_proto;
         JSValue cur_apply = *(const JSValue *)((const uint8_t *)fp->prop + e->apply_slot_off);
@@ -766,11 +774,11 @@ static void qjs_ctor_cache_populate(JSContext *ctx, QJSCtorCacheEntry *e,
         e->apply_slot_off = apply_off;
         e->apply_fn = (uintptr_t)apply_fn;
         target_b = init_p->u.func.function_bytecode;
-        target_b->aot_inlined = 1;
+        target_b->aot_inlined |= QJS_AOT_BC_CTOR;
     }
 
     e->init_bc = (uintptr_t)target_b;
-    b->aot_inlined = 1;
+    b->aot_inlined |= QJS_AOT_BC_CTOR;
 
     if (qjs_bc_extract_direct_fill(target_b, proto, e)) {
         uint32_t h = shape_initial_hash(proto);
