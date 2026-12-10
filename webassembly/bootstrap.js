@@ -123,7 +123,7 @@
 
   const moduleState = new WeakMapCtor();   // Module -> { handle, imports, exports }
   const instanceState = new WeakMapCtor(); // Instance -> { handle, exports, imports }
-  const memoryState = new WeakMapCtor();   // Memory -> { id, handle, buf }
+  const memoryState = new WeakMapCtor();   // Memory -> { id, handle, buf, view }
   const tableState = new WeakMapCtor();    // Table -> { id, handle, elemKind }
   const globalState = new WeakMapCtor();   // Global -> { id, handle, valKind, mutable }
   const funcState = new WeakMapCtor();     // ExportedFunc -> { id, handle, params, results, hasV128, imports }
@@ -135,12 +135,13 @@
   const globalWrappers = new MapCtor();
 
   // Env-wide registry of exposed shadow ArrayBuffers, keyed by memory entity
-  // ID: id -> { id, ref: WeakRef<ArrayBuffer>, byteLen }. Entries track the
-  // buffer itself, not the Memory wrapper, so syncing continues as long as JS
-  // can reach the buffer (or any view over it), even after the Memory object
-  // and the instance exports are gone. A Memory wrapper keeps its buffer alive
-  // through its state's `buf`, and nothing here holds the buffer (or a view
-  // of it) strongly, so an entry is pruned once both are unreachable.
+  // ID: id -> { id, ref: WeakRef<ArrayBuffer>, viewRef: WeakRef<Uint8Array>,
+  // byteLen }. Entries track the buffer itself, not the Memory wrapper, so
+  // syncing continues as long as JS can reach the buffer (or any view over
+  // it), even after the Memory object and the instance exports are gone. A
+  // Memory wrapper keeps its buffer and sync view alive through its state's
+  // `buf` and `view`, and nothing here holds either strongly, so an entry is
+  // pruned once both are unreachable.
   const exposedBuffers = new MapCtor();
 
   // Externref handle map (slotID -> JS value; undefined gets a real slot, null -> null).
@@ -326,12 +327,16 @@
     }
   }
 
+  // Returns the Uint8Array over `buf` that syncs hand to Go: the one a live
+  // Memory wrapper keeps, or else (only JS's buffer is left) a fresh one,
+  // since caching it here would hold the buffer strongly.
+  function syncViewFor(ent, buf) {
+    const view = ent.viewRef.deref();
+    return view !== undefined ? view : new Uint8ArrayCtor(buf);
+  }
+
   // Returns whether any memory is still exposed, so Go can skip this hook
   // (and its round trips) until Memory.prototype.buffer exposes one again.
-  //
-  // The Uint8Array passed to Go is created per sync: caching it would hold
-  // the buffer strongly. That is one small allocation next to copying the
-  // whole memory.
   function syncHook(mode) {
     if (exposedBuffers.size === 0) return false;
     for (const ent of exposedBuffers.values()) {
@@ -340,7 +345,7 @@
         exposedBuffers.delete(ent.id);
         continue;
       }
-      const view = new Uint8ArrayCtor(buf);
+      const view = syncViewFor(ent, buf);
       if (mode === 0) {
         bridge.memSyncToWasm(ent.id, view);
       } else if (!bridge.memSyncFromWasm(ent.id, view, ent.byteLen)) {
@@ -587,7 +592,7 @@
         throw new TypeErrorCtor("Shared WebAssembly.Memory is not supported");
       }
       const created = callBridge(() => bridge.newMemory(initial, hasMax, maximum));
-      memoryState.set(this, { id: created.id, handle: created.handle, buf: null });
+      memoryState.set(this, { id: created.id, handle: created.handle, buf: null, view: null });
       memWrappers.set(created.id, new WeakRefCtor(this));
     }
 
@@ -600,9 +605,19 @@
       // Reuse a buffer still exposed for this memory through an earlier,
       // since collected wrapper: it is kept in sync, and JS may still hold it.
       let ab = exposedBufferFor(st.id);
-      if (!ab) {
+      if (ab) {
+        const ent = exposedBuffers.get(st.id);
+        st.view = syncViewFor(ent, ab);
+        ent.viewRef = new WeakRefCtor(st.view);
+      } else {
         ab = callBridge(() => bridge.memReadAll(st.handle));
-        exposedBuffers.set(st.id, { id: st.id, ref: new WeakRefCtor(ab), byteLen: abByteLength.call(ab) });
+        st.view = new Uint8ArrayCtor(ab);
+        exposedBuffers.set(st.id, {
+          id: st.id,
+          ref: new WeakRefCtor(ab),
+          viewRef: new WeakRefCtor(st.view),
+          byteLen: abByteLength.call(ab),
+        });
       }
       st.buf = ab;
       return ab;
@@ -614,11 +629,13 @@
       const pages = toEnforceRangeUint32(delta, "delta");
       const exposed = exposedBufferFor(st.id);
       if (exposed) {
-        callBridge(() => bridge.memSyncToWasm(st.id, new Uint8ArrayCtor(exposed)));
+        const view = syncViewFor(exposedBuffers.get(st.id), exposed);
+        callBridge(() => bridge.memSyncToWasm(st.id, view));
       }
       const oldPages = callBridge(() => bridge.memGrow(st.handle, pages));
       detachExposedBuffer(st.id);
       st.buf = null;
+      st.view = null;
       return oldPages;
     }
   }
@@ -632,7 +649,7 @@
       memWrappers.delete(id);
     }
     const mem = new Memory(internalToken);
-    memoryState.set(mem, { id, handle, buf: null });
+    memoryState.set(mem, { id, handle, buf: null, view: null });
     memWrappers.set(id, new WeakRefCtor(mem));
     return mem;
   }
