@@ -138,7 +138,19 @@ func analyzeFuncTypes(cfg *funcCFG, locVarRef map[int]int, specFieldType []valTy
 	varRep := chooseLocalReps(cfg, locVarRef, p1)
 
 	// Pass 2: compute finalized stack and local types using chosen varRep.
+	// Pass 1 types are representation-agnostic, but pass 2 types are what
+	// the emitter sees: reading a boxed (repNonRC/repAny) local yields at best
+	// vtNonRC (a numeric value loses its vtNum-ness), and reading a repF64
+	// local yields vtNum even where pass 1 proved vtInt32. A store into a
+	// repI32/repF64 local must find its value in the matching unboxed stack
+	// slot (emitPutOrSetLocTyped, emitAddLoc), so demote any local whose
+	// pass-2 stores do not fit its rep and re-run pass 2 until none does.
+	// Demotion only coarsens reads, so this terminates (each local demotes
+	// at most twice: repI32 -> repF64 -> repNonRC).
 	p2 := runTypeDataflow(cfg, locVarRef, varRep, specFieldType)
+	for demoteMismatchedStores(cfg, locVarRef, varRep, p1.obs, p2, specFieldType) {
+		p2 = runTypeDataflow(cfg, locVarRef, varRep, specFieldType)
+	}
 
 	info := &funcTypeInfo{
 		varRep:      varRep,
@@ -449,6 +461,98 @@ func chooseLocalReps(cfg *funcCFG, locVarRef map[int]int, res dataflowResult) []
 	}
 
 	return reps
+}
+
+// demoteMismatchedStores walks the converged pass-2 states of p2 and demotes
+// every non-captured repI32 local that some write (see localStoreType) stores
+// a value not typed vtInt32, and every repF64 local stored a value not typed
+// as a number. A demoted repI32 local becomes repF64 when all its pass-2
+// stores are numbers and pass 1 allows repF64 (see chooseLocalReps); anything
+// else becomes repNonRC, which pass 1 proved sound (its write join is
+// numeric). It reports whether any local was demoted.
+func demoteMismatchedStores(
+	cfg *funcCFG,
+	locVarRef map[int]int,
+	varRep []localRep,
+	p1Obs *localObservations,
+	p2 dataflowResult,
+	specFieldType []valType,
+) bool {
+	fn := cfg.fn
+	mismatch := make([]bool, fn.VarCount)
+	storeJoin := make([]valType, fn.VarCount)
+
+	for bIdx, b := range cfg.blocks {
+		st := p2.entry[bIdx]
+		if st == nil {
+			continue
+		}
+
+		cur := st.clone()
+
+		for i := b.start; i < b.end; i++ {
+			ci := &cfg.insts[i]
+			if idx, valT, ok := localStoreType(ci, &cur, locVarRef); ok {
+				storeJoin[idx] = joinValType(storeJoin[idx], valT)
+
+				switch varRep[idx] {
+				case repI32:
+					mismatch[idx] = mismatch[idx] || valT != vtInt32
+				case repF64:
+					mismatch[idx] = mismatch[idx] || !valT.isNum()
+				}
+			}
+
+			stepTypeInst(fn, i, ci, &cur, locVarRef, varRep, nil, specFieldType)
+		}
+	}
+
+	demoted := false
+
+	for idx, bad := range mismatch {
+		if !bad {
+			continue
+		}
+
+		demoted = true
+
+		if varRep[idx] == repI32 && storeJoin[idx].isNum() &&
+			!p1Obs.readNonNum[idx] && !p1Obs.usedAsArrayKey[idx] {
+			varRep[idx] = repF64
+		} else {
+			varRep[idx] = repNonRC
+		}
+	}
+
+	return demoted
+}
+
+// localStoreType reports the non-captured local ci writes and the pass-2 type
+// of the value the emitter stores there given state cur before ci: the stored
+// stack value for OpPutLoc/OpSetLoc, vtNum for OpIncLoc/OpDecLoc (whose only
+// unboxed form is the repF64 f64.add), and for OpAddLoc vtNum when the
+// right-hand side is a number (emitAddLoc's repF64 fast path) or vtAny when
+// it takes the boxed path.
+func localStoreType(ci *cfgInst, cur *typeState, locVarRef map[int]int) (int, valType, bool) {
+	idx := int(ci.inst.A)
+	if _, isCap := locVarRef[idx]; isCap || idx < 0 || idx >= len(cur.vars) {
+		return 0, vtBot, false
+	}
+
+	switch ci.inst.Op {
+	case qjsbc.OpPutLoc, qjsbc.OpSetLoc:
+		return idx, cur.stack[ci.depth-1], true
+	case qjsbc.OpIncLoc, qjsbc.OpDecLoc:
+		return idx, vtNum, true
+	case qjsbc.OpAddLoc:
+		if cur.stack[ci.depth-1].isNum() {
+			return idx, vtNum, true
+		}
+
+		return idx, vtAny, true
+	default:
+		return 0, vtBot, false
+	}
 }
 
 func localOpIndex(in qjsbc.Inst) int {
