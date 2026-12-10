@@ -57,7 +57,7 @@ var webToolingEngines = []webToolingEngine{
 			return aot.EvalBaseline(context.Background(), rt, src, aot.BaselineConfig{
 				Filename:  name + ".js",
 				NonStrict: true,
-				Limits:    webToolingAOTLimits,
+				Limits:    webtooling.AOTLimits,
 			})
 		}()
 		if err != nil {
@@ -83,25 +83,8 @@ var webToolingEngines = []webToolingEngine{
 	}},
 }
 
-// webToolingStackSize is the QuickJS stack limit for the Web Tooling
-// workloads: esprima's recursive-descent parser overflows the 96 KiB default
-// (RangeError: Maximum call stack size exceeded on jquery/mootools) and needs
-// more than 96 KiB; V8 and goja have far larger default stacks.
-const webToolingStackSize = 256 << 10
-
-// webToolingAOTLimits raises the aot decoding limits, which are sized for
-// untrusted bytecode, for the trusted multi-megabyte bundles: babel, prepack,
-// prettier and typescript compile to more than the default 16 MiB of
-// QuickJS bytecode.
-var webToolingAOTLimits = aot.CompileLimits{
-	MaxBytecodeBytes: 256 << 20,
-	MaxAtoms:         8_000_000,
-	MaxObjects:       1_000_000,
-	MaxInstructions:  32_000_000,
-}
-
 func newQNGGRuntime(tb testing.TB) *qngg.Runtime {
-	rt, err := qngg.New(qngg.WithMaxStackSize(webToolingStackSize))
+	rt, err := qngg.New(qngg.WithMaxStackSize(webtooling.StackSize))
 	if err != nil {
 		tb.Fatal(err)
 	}

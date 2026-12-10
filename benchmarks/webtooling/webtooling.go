@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+
+	"github.com/ironpark/qngg/aot"
 )
 
 // Version is the pinned upstream web-tooling-benchmark commit (v0.5.3 plus the
@@ -124,4 +126,20 @@ func Script(name string) (string, error) {
 		return "", err
 	}
 	return string(bundle) + "\n" + driver, nil
+}
+
+// StackSize is the QuickJS stack limit (qngg.WithMaxStackSize) the workloads
+// need: esprima's recursive-descent parser overflows the 96 KiB default
+// (RangeError: Maximum call stack size exceeded on jquery/mootools); V8 and
+// goja have far larger default stacks.
+const StackSize = 256 << 10
+
+// AOTLimits raises the aot decoding limits, which are sized for untrusted
+// bytecode, for the trusted multi-megabyte bundles: babel, prepack, prettier
+// and typescript compile to more than the default 16 MiB of QuickJS bytecode.
+var AOTLimits = aot.CompileLimits{
+	MaxBytecodeBytes: 256 << 20,
+	MaxAtoms:         8_000_000,
+	MaxObjects:       1_000_000,
+	MaxInstructions:  32_000_000,
 }

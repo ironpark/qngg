@@ -28,22 +28,28 @@ func Octane() []Workload {
 	return out
 }
 
-type octaneSession struct {
+func startOctane(ctx context.Context, s octane.Suite, opts []qngg.Option) (*scriptSession, error) {
+	return startScript(ctx, s.Source, aot.BaselineConfig{Filename: s.Name + ".js", NonStrict: true}, opts)
+}
+
+// scriptSession is a script evaluated under AOT that defines the global
+// functions run (one iteration) and tearDown (verification).
+type scriptSession struct {
 	rt       *qngg.Runtime
 	binding  *aot.BaselineBinding
 	run      *qngg.Value
 	tearDown *qngg.Value
 }
 
-func startOctane(ctx context.Context, s octane.Suite, opts []qngg.Option) (*octaneSession, error) {
+func startScript(ctx context.Context, src string, cfg aot.BaselineConfig, opts []qngg.Option) (*scriptSession, error) {
 	rt, err := qngg.New(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new runtime: %w", err)
 	}
 
-	sess := &octaneSession{rt: rt}
+	sess := &scriptSession{rt: rt}
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, s.Source, aot.BaselineConfig{Filename: s.Name + ".js", NonStrict: true})
+	v, binding, err := aot.EvalBaseline(ctx, rt, src, cfg)
 	if err != nil {
 		sess.Close()
 
@@ -69,9 +75,9 @@ func startOctane(ctx context.Context, s octane.Suite, opts []qngg.Option) (*octa
 	return sess, nil
 }
 
-func (s *octaneSession) Runtime() *qngg.Runtime { return s.rt }
+func (s *scriptSession) Runtime() *qngg.Runtime { return s.rt }
 
-func (s *octaneSession) Iterate(ctx context.Context) error {
+func (s *scriptSession) Iterate(ctx context.Context) error {
 	v, err := s.run.Call(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("run: %w", err)
@@ -82,7 +88,7 @@ func (s *octaneSession) Iterate(ctx context.Context) error {
 	return nil
 }
 
-func (s *octaneSession) Verify(ctx context.Context) error {
+func (s *scriptSession) Verify(ctx context.Context) error {
 	v, err := s.tearDown.Call(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("tearDown: %w", err)
@@ -93,7 +99,7 @@ func (s *octaneSession) Verify(ctx context.Context) error {
 	return nil
 }
 
-func (s *octaneSession) Stats() string {
+func (s *scriptSession) Stats() string {
 	if s.binding == nil {
 		return ""
 	}
@@ -101,7 +107,7 @@ func (s *octaneSession) Stats() string {
 	return fmt.Sprintf("%+v", s.binding.Stats())
 }
 
-func (s *octaneSession) Close() {
+func (s *scriptSession) Close() {
 	for _, v := range []*qngg.Value{s.run, s.tearDown} {
 		if v != nil {
 			v.Free()

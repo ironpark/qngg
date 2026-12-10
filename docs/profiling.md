@@ -11,6 +11,7 @@ measured, symbolized and categorized the same way.
 scripts/profile-report.sh                       # all 8 Octane suites, ~1 minute each
 scripts/profile-report.sh '^(Richards|Splay)$'  # a regexp selects workloads
 scripts/profile-report.sh -no-native DeltaBlue  # guest profile and overhead only
+scripts/profile-report.sh -set webtooling       # the 18 Web Tooling Benchmark workloads
 scripts/profile-report.sh -h                    # all flags
 ```
 
@@ -169,5 +170,7 @@ then `profile.ParsePerfMap`, `PerfMap.Bind(rt.ProfileModules())` and
 function returning `[]workload.Workload`. Each workload has a `Start` function
 that creates a runtime with the given options and returns a `Session`, which
 runs one iteration at a time (`Iterate`), checks its results (`Verify`) and
-cleans up (`Close`). See `octane.go` for the Octane suites. Workloads such as
-the Web Tooling Benchmark or scenario benchmarks plug in the same way.
+cleans up (`Close`). Two sets exist: `octane` (`octane.go`, the default) and
+`webtooling` (`webtooling.go`, the V8 Web Tooling Benchmark; build its bundles
+first with `scripts/fetch-web-tooling.sh`). Other workloads, such as the
+scenario benchmarks, plug in the same way.

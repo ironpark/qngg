@@ -38,7 +38,8 @@ type Session interface {
 
 // Sets lists the workload sets by name.
 var Sets = map[string]func() []Workload{
-	"octane": Octane,
+	"octane":     Octane,
+	"webtooling": WebTooling,
 }
 
 // SetNames returns the names of Sets, sorted.
