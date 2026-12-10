@@ -110,31 +110,31 @@ func makeVec3SubWithGuardCallee() *qjsbc.Func {
 		ArgCount: 2,
 		VarCount: 0,
 		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, A: 1, PC: 0},              // 0
-			{Op: qjsbc.OpIfFalse, Target: 4, PC: 1},        // 1
-			{Op: qjsbc.OpGetArg, A: 0, PC: 3},              // 2
-			{Op: qjsbc.OpIfTrue, Target: 6, PC: 4},         // 3
-			{Op: qjsbc.OpPushI32, A: 1, PC: 6},             // 4 (cold throw)
-			{Op: qjsbc.OpThrow, PC: 7},                     // 5
-			{Op: qjsbc.OpGetVar, Atom: testAtomVec, PC: 8}, // 6 (ic 0)
-			{Op: qjsbc.OpDup, PC: 13},                      // 7
-			{Op: qjsbc.OpGetArg, A: 0, PC: 14},             // 8
+			{Op: qjsbc.OpGetArg, A: 1, PC: 0},               // 0
+			{Op: qjsbc.OpIfFalse, Target: 4, PC: 1},         // 1
+			{Op: qjsbc.OpGetArg, A: 0, PC: 3},               // 2
+			{Op: qjsbc.OpIfTrue, Target: 6, PC: 4},          // 3
+			{Op: qjsbc.OpPushI32, A: 1, PC: 6},              // 4 (cold throw)
+			{Op: qjsbc.OpThrow, PC: 7},                      // 5
+			{Op: qjsbc.OpGetVar, Atom: testAtomVec, PC: 8},  // 6 (ic 0)
+			{Op: qjsbc.OpDup, PC: 13},                       // 7
+			{Op: qjsbc.OpGetArg, A: 0, PC: 14},              // 8
 			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 15}, // 9 (ic 1)
-			{Op: qjsbc.OpGetArg, A: 1, PC: 20},             // 10
+			{Op: qjsbc.OpGetArg, A: 1, PC: 20},              // 10
 			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 21}, // 11 (ic 2)
-			{Op: qjsbc.OpSub, PC: 26},                      // 12
-			{Op: qjsbc.OpGetArg, A: 0, PC: 27},             // 13
+			{Op: qjsbc.OpSub, PC: 26},                       // 12
+			{Op: qjsbc.OpGetArg, A: 0, PC: 27},              // 13
 			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 28}, // 14 (ic 3)
-			{Op: qjsbc.OpGetArg, A: 1, PC: 33},             // 15
+			{Op: qjsbc.OpGetArg, A: 1, PC: 33},              // 15
 			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 34}, // 16 (ic 4)
-			{Op: qjsbc.OpSub, PC: 39},                      // 17
-			{Op: qjsbc.OpGetArg, A: 0, PC: 40},             // 18
+			{Op: qjsbc.OpSub, PC: 39},                       // 17
+			{Op: qjsbc.OpGetArg, A: 0, PC: 40},              // 18
 			{Op: qjsbc.OpGetField, Atom: testAtomZ, PC: 41}, // 19 (ic 5)
-			{Op: qjsbc.OpGetArg, A: 1, PC: 46},             // 20
+			{Op: qjsbc.OpGetArg, A: 1, PC: 46},              // 20
 			{Op: qjsbc.OpGetField, Atom: testAtomZ, PC: 47}, // 21 (ic 6)
-			{Op: qjsbc.OpSub, PC: 52},                      // 22
-			{Op: qjsbc.OpCallConstructor, A: 3, PC: 53},    // 23
-			{Op: qjsbc.OpReturn, PC: 56},                   // 24
+			{Op: qjsbc.OpSub, PC: 52},                       // 22
+			{Op: qjsbc.OpCallConstructor, A: 3, PC: 53},     // 23
+			{Op: qjsbc.OpReturn, PC: 56},                    // 24
 		},
 	}
 }
@@ -322,14 +322,14 @@ func TestEscapeChainedAddDotEliminatesCtorAlloc(t *testing.T) {
 		Kind:     qjsbc.FuncNormal,
 		ArgCount: 3,
 		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, A: 0, PC: 0},                // 0: a
-			{Op: qjsbc.OpGetField2, Atom: testAtomAdd, PC: 1}, // 1: a.add
-			{Op: qjsbc.OpGetArg, A: 1, PC: 6},                // 2: b
-			{Op: qjsbc.OpCallMethod, A: 1, PC: 7},            // 3: a.add(b)
+			{Op: qjsbc.OpGetArg, A: 0, PC: 0},                  // 0: a
+			{Op: qjsbc.OpGetField2, Atom: testAtomAdd, PC: 1},  // 1: a.add
+			{Op: qjsbc.OpGetArg, A: 1, PC: 6},                  // 2: b
+			{Op: qjsbc.OpCallMethod, A: 1, PC: 7},              // 3: a.add(b)
 			{Op: qjsbc.OpGetField2, Atom: testAtomDot, PC: 10}, // 4: .dot
-			{Op: qjsbc.OpGetArg, A: 2, PC: 15},               // 5: c
-			{Op: qjsbc.OpCallMethod, A: 1, PC: 16},           // 6: .dot(c)
-			{Op: qjsbc.OpReturn, PC: 19},                     // 7
+			{Op: qjsbc.OpGetArg, A: 2, PC: 15},                 // 5: c
+			{Op: qjsbc.OpCallMethod, A: 1, PC: 16},             // 6: .dot(c)
+			{Op: qjsbc.OpReturn, PC: 19},                       // 7
 		},
 	}
 
@@ -585,26 +585,26 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 		ArgCount: 4, // 0=proto, 1=a, 2=b, 3=dir
 		VarCount: 3, // 0=dst, 1=B, 2=C
 		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, A: 0, PC: 0},                 // 0: proto
-			{Op: qjsbc.OpGetField2, Atom: testAtomSub, PC: 1}, // 1: .subtract
-			{Op: qjsbc.OpGetArg, A: 1, PC: 6},                 // 2: a
-			{Op: qjsbc.OpGetArg, A: 2, PC: 7},                 // 3: b
-			{Op: qjsbc.OpCallMethod, A: 2, PC: 8},             // 4: subtract(a, b)
-			{Op: qjsbc.OpPutLoc, A: 0, PC: 11},                // 5: dst = ...
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 12},                // 6: dst
+			{Op: qjsbc.OpGetArg, A: 0, PC: 0},                  // 0: proto
+			{Op: qjsbc.OpGetField2, Atom: testAtomSub, PC: 1},  // 1: .subtract
+			{Op: qjsbc.OpGetArg, A: 1, PC: 6},                  // 2: a
+			{Op: qjsbc.OpGetArg, A: 2, PC: 7},                  // 3: b
+			{Op: qjsbc.OpCallMethod, A: 2, PC: 8},              // 4: subtract(a, b)
+			{Op: qjsbc.OpPutLoc, A: 0, PC: 11},                 // 5: dst = ...
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 12},                 // 6: dst
 			{Op: qjsbc.OpGetField2, Atom: testAtomDot, PC: 13}, // 7: .dot
-			{Op: qjsbc.OpGetArg, A: 3, PC: 18},                // 8: dir
-			{Op: qjsbc.OpCallMethod, A: 1, PC: 19},            // 9: dst.dot(dir)
-			{Op: qjsbc.OpPutLoc, A: 1, PC: 22},                // 10: B = ...
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 23},                // 11: dst
+			{Op: qjsbc.OpGetArg, A: 3, PC: 18},                 // 8: dir
+			{Op: qjsbc.OpCallMethod, A: 1, PC: 19},             // 9: dst.dot(dir)
+			{Op: qjsbc.OpPutLoc, A: 1, PC: 22},                 // 10: B = ...
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 23},                 // 11: dst
 			{Op: qjsbc.OpGetField2, Atom: testAtomDot, PC: 24}, // 12: .dot
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 29},                // 13: dst
-			{Op: qjsbc.OpCallMethod, A: 1, PC: 30},            // 14: dst.dot(dst)
-			{Op: qjsbc.OpPutLoc, A: 2, PC: 33},                // 15: C = ...
-			{Op: qjsbc.OpGetLoc, A: 1, PC: 34},                // 16: B
-			{Op: qjsbc.OpGetLoc, A: 2, PC: 35},                // 17: C
-			{Op: qjsbc.OpAdd, PC: 36},                         // 18
-			{Op: qjsbc.OpReturn, PC: 37},                      // 19
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 29},                 // 13: dst
+			{Op: qjsbc.OpCallMethod, A: 1, PC: 30},             // 14: dst.dot(dst)
+			{Op: qjsbc.OpPutLoc, A: 2, PC: 33},                 // 15: C = ...
+			{Op: qjsbc.OpGetLoc, A: 1, PC: 34},                 // 16: B
+			{Op: qjsbc.OpGetLoc, A: 2, PC: 35},                 // 17: C
+			{Op: qjsbc.OpAdd, PC: 36},                          // 18
+			{Op: qjsbc.OpReturn, PC: 37},                       // 19
 		},
 	}
 
@@ -830,38 +830,38 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 			{Kind: qjsbc.ConstFloat64, Num: 1.0},
 		},
 		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpPushThis, PC: 0},                  // 0
-			{Op: qjsbc.OpPutLoc, A: 0, PC: 1},              // 1
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 2},              // 2: receiver for put x
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 3},              // 3
-			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 4}, // 4 (ic 0)
-			{Op: qjsbc.OpPushConst, A: 0, PC: 9},           // 5: 0.0
-			{Op: qjsbc.OpGt, PC: 14},                       // 6
-			{Op: qjsbc.OpIfFalse, Target: 16, PC: 15},      // 7
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 17},             // 8
+			{Op: qjsbc.OpPushThis, PC: 0},                   // 0
+			{Op: qjsbc.OpPutLoc, A: 0, PC: 1},               // 1
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 2},               // 2: receiver for put x
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 3},               // 3
+			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 4},  // 4 (ic 0)
+			{Op: qjsbc.OpPushConst, A: 0, PC: 9},            // 5: 0.0
+			{Op: qjsbc.OpGt, PC: 14},                        // 6
+			{Op: qjsbc.OpIfFalse, Target: 16, PC: 15},       // 7
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 17},              // 8
 			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 18}, // 9 (ic 1)
-			{Op: qjsbc.OpPushConst, A: 1, PC: 23},          // 10: 1.0
-			{Op: qjsbc.OpGt, PC: 28},                       // 11
-			{Op: qjsbc.OpIfFalse, Target: 14, PC: 29},      // 12
-			{Op: qjsbc.OpPushConst, A: 1, PC: 31},          // 13
-			{Op: qjsbc.OpGoto, Target: 17, PC: 36},         // 14 -> wait fix targets below!
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 38},             // 15
+			{Op: qjsbc.OpPushConst, A: 1, PC: 23},           // 10: 1.0
+			{Op: qjsbc.OpGt, PC: 28},                        // 11
+			{Op: qjsbc.OpIfFalse, Target: 14, PC: 29},       // 12
+			{Op: qjsbc.OpPushConst, A: 1, PC: 31},           // 13
+			{Op: qjsbc.OpGoto, Target: 17, PC: 36},          // 14 -> wait fix targets below!
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 38},              // 15
 			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 39}, // 16 (ic 2)
-			{Op: qjsbc.OpGoto, Target: 19, PC: 44},         // 17
-			{Op: qjsbc.OpPushConst, A: 0, PC: 46},          // 18
+			{Op: qjsbc.OpGoto, Target: 19, PC: 44},          // 17
+			{Op: qjsbc.OpPushConst, A: 0, PC: 46},           // 18
 			{Op: qjsbc.OpPutField, Atom: testAtomX, PC: 51}, // 19 (ic 3)
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 56},             // 20: receiver for put y
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 57},             // 21
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 56},              // 20: receiver for put y
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 57},              // 21
 			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 58}, // 22 (ic 4)
-			{Op: qjsbc.OpPushConst, A: 0, PC: 63},          // 23
-			{Op: qjsbc.OpGt, PC: 68},                       // 24
-			{Op: qjsbc.OpIfFalse, Target: 28, PC: 69},      // 25
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 71},             // 26
+			{Op: qjsbc.OpPushConst, A: 0, PC: 63},           // 23
+			{Op: qjsbc.OpGt, PC: 68},                        // 24
+			{Op: qjsbc.OpIfFalse, Target: 28, PC: 69},       // 25
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 71},              // 26
 			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 72}, // 27 (ic 5)
-			{Op: qjsbc.OpGoto, Target: 29, PC: 77},         // 28
-			{Op: qjsbc.OpPushConst, A: 0, PC: 79},          // 29
+			{Op: qjsbc.OpGoto, Target: 29, PC: 77},          // 28
+			{Op: qjsbc.OpPushConst, A: 0, PC: 79},           // 29
 			{Op: qjsbc.OpPutField, Atom: testAtomY, PC: 84}, // 30 (ic 6)
-			{Op: qjsbc.OpReturnUndef, PC: 89},              // 31
+			{Op: qjsbc.OpReturnUndef, PC: 89},               // 31
 		},
 	}
 
@@ -912,30 +912,30 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 		ArgCount: 2,
 		VarCount: 1,
 		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetVar, Atom: testAtomVec, PC: 0},  // 0 (ic 0)
-			{Op: qjsbc.OpDup, PC: 5},                        // 1
-			{Op: qjsbc.OpPushI32, A: 0, PC: 6},              // 2
-			{Op: qjsbc.OpPushI32, A: 0, PC: 7},              // 3
-			{Op: qjsbc.OpCallConstructor, A: 2, PC: 8},      // 4
-			{Op: qjsbc.OpPutLoc, A: 0, PC: 11},              // 5: r = new Color(0, 0)
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 12},              // 6
-			{Op: qjsbc.OpGetArg, A: 0, PC: 13},              // 7
-			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 14}, // 8 (ic 1)
-			{Op: qjsbc.OpGetArg, A: 1, PC: 19},              // 9
-			{Op: qjsbc.OpAdd, PC: 20},                       // 10
-			{Op: qjsbc.OpPutField, Atom: testAtomX, PC: 21}, // 11 (ic 2)
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 26},              // 12
-			{Op: qjsbc.OpGetArg, A: 0, PC: 27},              // 13
-			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 28}, // 14 (ic 3)
-			{Op: qjsbc.OpGetArg, A: 1, PC: 33},              // 15
-			{Op: qjsbc.OpAdd, PC: 34},                       // 16
-			{Op: qjsbc.OpPutField, Atom: testAtomY, PC: 35}, // 17 (ic 4)
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 40},              // 18
+			{Op: qjsbc.OpGetVar, Atom: testAtomVec, PC: 0},     // 0 (ic 0)
+			{Op: qjsbc.OpDup, PC: 5},                           // 1
+			{Op: qjsbc.OpPushI32, A: 0, PC: 6},                 // 2
+			{Op: qjsbc.OpPushI32, A: 0, PC: 7},                 // 3
+			{Op: qjsbc.OpCallConstructor, A: 2, PC: 8},         // 4
+			{Op: qjsbc.OpPutLoc, A: 0, PC: 11},                 // 5: r = new Color(0, 0)
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 12},                 // 6
+			{Op: qjsbc.OpGetArg, A: 0, PC: 13},                 // 7
+			{Op: qjsbc.OpGetField, Atom: testAtomX, PC: 14},    // 8 (ic 1)
+			{Op: qjsbc.OpGetArg, A: 1, PC: 19},                 // 9
+			{Op: qjsbc.OpAdd, PC: 20},                          // 10
+			{Op: qjsbc.OpPutField, Atom: testAtomX, PC: 21},    // 11 (ic 2)
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 26},                 // 12
+			{Op: qjsbc.OpGetArg, A: 0, PC: 27},                 // 13
+			{Op: qjsbc.OpGetField, Atom: testAtomY, PC: 28},    // 14 (ic 3)
+			{Op: qjsbc.OpGetArg, A: 1, PC: 33},                 // 15
+			{Op: qjsbc.OpAdd, PC: 34},                          // 16
+			{Op: qjsbc.OpPutField, Atom: testAtomY, PC: 35},    // 17 (ic 4)
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 40},                 // 18
 			{Op: qjsbc.OpGetField2, Atom: testAtomLim, PC: 41}, // 19 (ic 5)
-			{Op: qjsbc.OpCallMethod, A: 0, PC: 46},          // 20: r.limit()
-			{Op: qjsbc.OpDrop, PC: 49},                      // 21
-			{Op: qjsbc.OpGetLoc, A: 0, PC: 50},              // 22
-			{Op: qjsbc.OpReturn, PC: 51},                    // 23
+			{Op: qjsbc.OpCallMethod, A: 0, PC: 46},             // 20: r.limit()
+			{Op: qjsbc.OpDrop, PC: 49},                         // 21
+			{Op: qjsbc.OpGetLoc, A: 0, PC: 50},                 // 22
+			{Op: qjsbc.OpReturn, PC: 51},                       // 23
 		},
 	}
 
