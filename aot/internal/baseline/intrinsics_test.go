@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -176,5 +177,76 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, prep.hasMutation)
 	assert.True(t, prep.hasArrayMutIntr)
+	assert.False(t, prep.mutatesOnlyThis)
+}
+
+func TestCheckInlinePutArrayElFirstMutationOnly(t *testing.T) {
+	// `Store.prototype.set = function(i, v) { this.arr[i] = v; }`
+	setInsts := []qjsbc.Inst{
+		{Op: qjsbc.OpPushThis, PC: 0},
+		{Op: qjsbc.OpGetField, PC: 1, Atom: 100},
+		{Op: qjsbc.OpGetArg, PC: 6, A: 0},
+		{Op: qjsbc.OpGetArg, PC: 7, A: 1},
+		{Op: qjsbc.OpPutArrayEl, PC: 8},
+		{Op: qjsbc.OpReturnUndef, PC: 9},
+	}
+
+	newTarget := func(insts []qjsbc.Inst) *SpecInlineTarget {
+		return &SpecInlineTarget{
+			Kind:         InlineProtoMethod,
+			ShapeID:      42,
+			ProtoEpoch:   1,
+			HolderPtr:    0x2000,
+			ExpectedFunc: ObjectTagThreshold | 0x3000,
+			CalleeBC:     0x4000,
+			Callee:       &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 2, Insts: insts},
+			CalleeFeedback: &SpecFeedback{
+				Fields: map[int]SpecFieldFeedback{
+					0: {ShapeID: 42, SlotOffset: 0},
+					1: {ShapeID: 42, SlotOffset: 8},
+				},
+			},
+		}
+	}
+
+	prep, ok := validateInlineTarget(newTarget(setInsts), 0, 2)
+	require.True(t, ok, "a single indexed store should inline")
+	assert.True(t, prep.hasMutation)
+	assert.False(t, prep.mutatesOnlyThis, "an indexed store mutates the array, not only `this`")
+
+	abi := DefaultABI()
+	_, ok = validateInlineTargetWithABI(newTarget(setInsts), 0, 2, &abi)
+	assert.True(t, ok)
+
+	abi.OffObjArrayValues = 0
+	_, ok = validateInlineTargetWithABI(newTarget(setInsts), 0, 2, &abi)
+	assert.False(t, ok, "no inlining without the fast-array ABI")
+
+	// `function(i, v) { this.n = v; this.arr[i] = v; }`: the store would be a
+	// second mutation whose guards could abort after the PutField.
+	afterPut := []qjsbc.Inst{
+		{Op: qjsbc.OpPushThis, PC: 0},
+		{Op: qjsbc.OpGetArg, PC: 1, A: 1},
+		{Op: qjsbc.OpPutField, PC: 2, Atom: 101},
+		{Op: qjsbc.OpPushThis, PC: 7},
+		{Op: qjsbc.OpGetField, PC: 8, Atom: 100},
+		{Op: qjsbc.OpGetArg, PC: 13, A: 0},
+		{Op: qjsbc.OpGetArg, PC: 14, A: 1},
+		{Op: qjsbc.OpPutArrayEl, PC: 15},
+		{Op: qjsbc.OpReturnUndef, PC: 16},
+	}
+	_, ok = validateInlineTarget(newTarget(afterPut), 0, 2)
+	assert.False(t, ok, "PutArrayEl after another mutation must be rejected")
+
+	// `function(i, v) { this.arr[i] = v; this.n = v; }`: a PutField after the
+	// store on the already-guarded receiver cannot abort and stays allowed.
+	beforePut := append(slices.Clone(setInsts[:5]),
+		qjsbc.Inst{Op: qjsbc.OpPushThis, PC: 9},
+		qjsbc.Inst{Op: qjsbc.OpGetArg, PC: 10, A: 1},
+		qjsbc.Inst{Op: qjsbc.OpPutField, PC: 11, Atom: 101},
+		qjsbc.Inst{Op: qjsbc.OpReturnUndef, PC: 16},
+	)
+	prep, ok = validateInlineTarget(newTarget(beforePut), 0, 2)
+	require.True(t, ok)
 	assert.False(t, prep.mutatesOnlyThis)
 }

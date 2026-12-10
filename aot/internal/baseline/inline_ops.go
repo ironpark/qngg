@@ -15,7 +15,7 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 		qjsbc.OpDrop, qjsbc.OpNip, qjsbc.OpDup, qjsbc.OpDup1, qjsbc.OpSwap, qjsbc.OpInsert2:
 		em.emitStackAndLocalOp(ci)
 	case qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField, qjsbc.OpGetLength, qjsbc.OpGetArrayEl,
-		qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck:
+		qjsbc.OpPutArrayEl, qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck:
 		em.emitMemOp(ci)
 	case qjsbc.OpAdd, qjsbc.OpSub, qjsbc.OpMul, qjsbc.OpDiv, qjsbc.OpMod:
 		em.emitBinaryArithOp(ci)
@@ -266,11 +266,12 @@ func (em *inlineEmitter) inlineSlotFeedsFloatOp(slotD int) bool {
 		ck := &cfg.insts[k]
 
 		if pIntr := em.prep.intrinsics[k]; pIntr != nil {
-			if pIntr.target.Kind.isMathUnary() && ck.depth-1 == slotD {
+			kind := pIntr.target.Kind
+			if (kind.isMathUnary() || kind == IntrinsicCFuncFF) && ck.depth-1 == slotD {
 				return true
 			}
 
-			return false
+			return kind == IntrinsicCFuncFFF && (ck.depth-1 == slotD || ck.depth-2 == slotD)
 		}
 
 		switch ck.inst.Op {
@@ -449,6 +450,8 @@ func (em *inlineEmitter) emitMemOp(ci *cfgInst) {
 		em.emitInlineGetLength(ci)
 	case qjsbc.OpGetArrayEl:
 		em.emitInlineGetArrayEl(ci)
+	case qjsbc.OpPutArrayEl:
+		em.emitInlinePutArrayEl(ci)
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
 		em.emitInlineGetVar(ci)
 	case qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck:
@@ -786,6 +789,132 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	fc.c.localGet(fc.tmpRes)
 	fc.c.localSet(objSlot)
 	em.clearSlot(keySlot)
+}
+
+// emitInlinePutArrayEl lowers OpPutArrayEl (obj, idx, val ->) inside an
+// inlined callee with the Tier 1 fast paths of emitPutArrayEl: in-bounds dense
+// JS_CLASS_ARRAY overwrite, $arr_append (idx == count with spare capacity on an
+// extensible array whose prototype is the standard Array.prototype) and
+// $ta_put (numeric TypedArray stores). Every other case (holes, growth past
+// count, frozen or non-fast arrays, Array.prototype index setters, non-int32
+// keys, non-numeric TypedArray values) branches to $inline_abort before
+// anything is written, so the whole call re-runs on the Tier 1 path where
+// qjs_rt_put_array_el applies full semantics, exceptions included.
+// checkInlineInst admits it only as the callee's first mutation.
+func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
+	fc := em.fc
+	d := ci.depth
+	s := em.stack
+	borrowed := em.curBorrow.kind != inlineBorrowNone
+
+	if !borrowed {
+		em.ensureSlotBoxed(d - 3)
+	}
+
+	em.ensureSlotBoxed(d - 2)
+	em.ensureSlotBoxed(d - 1)
+
+	objSlot := s[d-3]
+	keySlot := s[d-2]
+	valSlot := s[d-1]
+	readReg := em.borrowReadReg(objSlot)
+
+	fc.mod.needMemory = true
+
+	fc.c.localGet(readReg)
+	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.op(opI64LtU)
+	fc.c.localGet(keySlot)
+	fc.c.u64Const(1 << 32)
+	fc.c.op(opI64GeU)
+	fc.c.op(opI32Or)
+	fc.c.brIf(em.frameDepth(ctrlInlineAbort, -1))
+
+	fc.c.localGet(readReg)
+	fc.c.op(opI32WrapI64)
+	fc.c.localTee(fc.tmpPtr)
+	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.localSet(fc.tmpI1)
+
+	fc.c.localGet(keySlot)
+	fc.c.op(opI32WrapI64)
+	fc.c.localSet(fc.tmpI0)
+
+	fc.c.block(tVoid) // $put_done
+	em.pushFrame(ctrlBlock, -1)
+
+	// Dense JS_CLASS_ARRAY: in-bounds overwrite inline, append via helper.
+	fc.c.localGet(fc.tmpI1)
+	fc.c.i32Const(int32(fc.abi.ClassArray))
+	fc.c.op(opI32Eq)
+	fc.c.ifOpen(tVoid)
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.c.localGet(fc.tmpI0)
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
+	fc.c.op(opI32LtU)
+	fc.c.ifOpen(tVoid)
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayValues)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.i32Const(3)
+	fc.c.op(opI32Shl)
+	fc.c.op(opI32Add)
+	fc.c.localTee(fc.tmpI1)
+	fc.c.mem(opI64Load, 3, 0)
+	fc.c.localSet(fc.tmpOld)
+
+	fc.c.localGet(fc.tmpI1)
+	fc.c.localGet(valSlot)
+	fc.c.mem(opI64Store, 3, 0)
+
+	fc.emitFreeIfRC(fc.tmpOld)
+	fc.c.br(2) // -> $put_done
+
+	em.popFrame()
+	fc.c.end()
+
+	fc.mod.useHelper(helperArrAppend, func() wasmFunc { return buildArrAppendHelper(fc.abi) })
+	fc.c.localGet(paramCtx)
+	fc.c.localGet(fc.tmpPtr)
+	fc.c.localGet(fc.tmpI0)
+	fc.c.localGet(valSlot)
+	fc.c.callHelper(helperArrAppend)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(em.frameDepth(ctrlInlineAbort, -1))
+	fc.c.br(1) // -> $put_done
+
+	em.popFrame()
+	fc.c.end()
+
+	if fc.abi.hasContiguousTypedArrays() {
+		// $ta_put stores only numeric (non-RC) values and leaves the
+		// TypedArray untouched when it returns 0.
+		fc.mod.useHelper(helperTAPut, func() wasmFunc { return buildTAPutHelper(fc.abi) })
+		fc.c.localGet(fc.tmpPtr)
+		fc.c.localGet(fc.tmpI0)
+		fc.c.localGet(fc.tmpI1)
+		fc.c.localGet(valSlot)
+		fc.c.callHelper(helperTAPut)
+		fc.c.brIf(0) // -> $put_done
+	}
+
+	fc.c.br(em.frameDepth(ctrlInlineAbort, -1))
+
+	em.popFrame()
+	fc.c.end() // $put_done
+
+	// The array now owns the value (TypedArray stores only take numbers).
+	if !borrowed {
+		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
+		em.clearSlot(objSlot)
+	}
+
+	em.clearSlot(keySlot)
+	em.clearSlot(valSlot)
 }
 
 func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {

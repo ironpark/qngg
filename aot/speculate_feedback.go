@@ -867,13 +867,13 @@ func selectFieldEntry(entries []rawICEntry, receiverShapeID uint32) (rawICEntry,
 }
 
 func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (baseline.SpecIntrinsicKind, uint64, bool) {
-	if len(rc.m.builtins) == 0 || fnVal < baseline.ObjectTagThreshold {
+	if fnVal < baseline.ObjectTagThreshold {
 		return baseline.IntrinsicNone, 0, false
 	}
 
 	kind, ok := rc.m.builtins[fnVal]
 	if !ok || kind == baseline.IntrinsicNone {
-		return baseline.IntrinsicNone, 0, false
+		return rc.matchCFuncF64Intrinsic(fnVal)
 	}
 
 	if kind == baseline.IntrinsicFuncCall && depth > 0 {
@@ -886,6 +886,29 @@ func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (baseline.
 	}
 
 	return kind, sig, true
+}
+
+// matchCFuncF64Intrinsic recognizes any C function of cproto JS_CFUNC_f_f or
+// JS_CFUNC_f_f_f (Math.pow, Math.atan2, Math.sin, Math.exp, ...). Such a call
+// with numeric arguments is exactly js_number(c_function(d1[, d2])) in
+// js_call_c_function, so compiled code calls the very same C function through
+// __indirect_function_table once the callee identity and its whole u.cfunc
+// signature (c_function included) are guarded, which keeps results
+// bit-identical and makes a reassigned Math.pow fall back to a normal call.
+func (rc *specReadCtx) matchCFuncF64Intrinsic(fnVal uint64) (baseline.SpecIntrinsicKind, uint64, bool) {
+	sig, ok := rc.readCFuncSig(uint32(fnVal))
+	if !ok {
+		return baseline.IntrinsicNone, 0, false
+	}
+
+	switch baseline.CFuncSigProto(sig) {
+	case baseline.CProtoFF:
+		return baseline.IntrinsicCFuncFF, sig, true
+	case baseline.CProtoFFF:
+		return baseline.IntrinsicCFuncFFF, sig, true
+	default:
+		return baseline.IntrinsicNone, 0, false
+	}
 }
 
 func (rc *specReadCtx) readCFuncSig(objPtr uint32) (uint64, bool) {
@@ -915,7 +938,7 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 	entries []rawICEntry,
 	depth int,
 ) ([]liveTargetCheck, bool) {
-	if len(rc.m.builtins) == 0 || len(entries) == 0 {
+	if len(entries) == 0 {
 		return nil, false
 	}
 

@@ -11,9 +11,25 @@ import (
 // 6-bit flags field at bits 26..31) inside JSShapeProperty word 0.
 const jsPropWritableMask int32 = 2 << 26
 
-// IsMath reports whether k is one of the pure numeric Math.* intrinsics.
+// IsMath reports whether k is one of the pure numeric Math.* intrinsics
+// (including direct f_f / f_f_f C function calls such as Math.pow).
 func (k SpecIntrinsicKind) IsMath() bool {
-	return k.isMathUnary() || k.isMathBinary()
+	return k.isMathUnary() || k.isMathBinary() || k.isCFuncF64()
+}
+
+// isCFuncF64 reports whether k calls a JS_CFUNC_f_f / JS_CFUNC_f_f_f C
+// function directly through __indirect_function_table.
+func (k SpecIntrinsicKind) isCFuncF64() bool {
+	return k == IntrinsicCFuncFF || k == IntrinsicCFuncFFF
+}
+
+// cfuncF64Arity returns the number of float64 arguments of a direct C call.
+func (k SpecIntrinsicKind) cfuncF64Arity() int {
+	if k == IntrinsicCFuncFFF {
+		return 2
+	}
+
+	return 1
 }
 
 func (k SpecIntrinsicKind) isMathUnary() bool {
@@ -44,6 +60,10 @@ func (k SpecIntrinsicKind) validArity(argc int) bool {
 		return argc == 0
 	case k == IntrinsicFuncCall:
 		return argc >= 0
+	case k.isCFuncF64():
+		// js_call_c_function pads missing arguments with undefined (NaN);
+		// only exact-arity calls take the direct path.
+		return argc == k.cfuncF64Arity()
 	default:
 		return false
 	}
@@ -84,6 +104,16 @@ type preparedIntrinsic struct {
 
 func (p *preparedIntrinsic) isSupportedByABI(abi *ABI) bool {
 	switch {
+	case p.target.Kind.isCFuncF64():
+		// call_indirect's (f64[, f64]) -> f64 type must match the guarded cproto.
+		want := CProtoFF
+		if p.target.Kind == IntrinsicCFuncFFF {
+			want = CProtoFFF
+		}
+
+		return abi.hasIntrinsicGuards() &&
+			CFuncSigProto(p.target.ExpectedCFunc) == want &&
+			CFuncSigFunc(p.target.ExpectedCFunc) != 0
 	case p.target.Kind.IsMath():
 		return abi.hasIntrinsicGuards()
 	case p.target.Kind.isArrayMut():
@@ -200,6 +230,8 @@ func (fc *funcCompiler) emitGuardedIntrinsicCall(
 		fc.emitOuterMathUnaryIntrinsic(prep, funcSlot, thisSlot, hasThis, argStackBase, argSlots, &info)
 	case prep.target.Kind.isMathBinary():
 		fc.emitOuterMathBinaryIntrinsic(prep, funcSlot, thisSlot, hasThis, argStackBase, argSlots, &info)
+	case prep.target.Kind.isCFuncF64():
+		fc.emitOuterCFuncF64Intrinsic(prep, funcSlot, thisSlot, hasThis, argStackBase, argSlots, &info)
 	case prep.target.Kind == IntrinsicArrayPush:
 		fc.emitOuterArrayPushIntrinsic(prep, funcSlot, thisSlot, hasThis, argStackBase, argSlots, &info)
 	case prep.target.Kind == IntrinsicArrayPop:
@@ -456,6 +488,60 @@ func (fc *funcCompiler) emitOuterMathBinaryIntrinsic(
 		fc.emitMathMinMaxValue(arg0, arg1, prep.target.Kind == IntrinsicMathMax, 0)
 		fc.c.localSet(fc.tmpRes)
 	}
+
+	fc.emitOuterIntrinsicFuncAndThisCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argStackBase, info)
+	fc.c.br(1) // -> $intr_done
+}
+
+// emitCallCFuncF64 calls the guarded JS_CFUNC_f_f / JS_CFUNC_f_f_f C function
+// of t directly through __indirect_function_table, consuming its float64
+// arguments from the Wasm stack and leaving the float64 result. The caller
+// has verified the callee object and its u.cfunc signature, so the table
+// index is a compile-time constant. This is what js_call_c_function does for
+// numeric arguments (no ToNumber side effects, cannot throw) minus the
+// JS_CallInternal frame setup.
+func (fc *funcCompiler) emitCallCFuncF64(t *SpecIntrinsicTarget) {
+	fc.mod.needTable = true
+	fc.mod.needCFuncTypes = true
+
+	typeIdx := uint32(cfuncTypeFF)
+	if t.Kind == IntrinsicCFuncFFF {
+		typeIdx = cfuncTypeFFF
+	}
+
+	fc.c.i32Const(int32(CFuncSigFunc(t.ExpectedCFunc)))
+	fc.c.callIndirect(typeIdx, 0)
+}
+
+// emitOuterCFuncF64Intrinsic lowers Math.pow(a, b), Math.sin(x), ... at
+// depth 0: numeric (int32 / float64) arguments call the C function directly,
+// anything else bails to the regular call so ToNumber runs exactly once.
+func (fc *funcCompiler) emitOuterCFuncF64Intrinsic(
+	prep *preparedIntrinsic,
+	funcSlot, thisSlot uint32,
+	hasThis bool,
+	argStackBase int,
+	argSlots []uint32,
+	info *borrowedCallInfo,
+) {
+	arg0 := fc.callArgReg(0, argSlots, info)
+	fc.emitUnboxNumberToF64OrSlow(arg0, fc.tmpF0, 0)
+
+	if prep.target.Kind == IntrinsicCFuncFFF {
+		arg1 := fc.callArgReg(1, argSlots, info)
+		fc.emitUnboxNumberToF64OrSlow(arg1, fc.tmpF1, 0)
+	}
+
+	fc.c.localGet(fc.tmpF0)
+
+	if prep.target.Kind == IntrinsicCFuncFFF {
+		fc.c.localGet(fc.tmpF1)
+	}
+
+	fc.emitCallCFuncF64(&prep.target)
+	fc.c.localSet(fc.tmpF0)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.localSet(fc.tmpRes)
 
 	fc.emitOuterIntrinsicFuncAndThisCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argStackBase, info)
 	fc.c.br(1) // -> $intr_done
@@ -1051,6 +1137,8 @@ func (em *inlineEmitter) emitInlineIntrinsic(ci *cfgInst, pIntr *preparedIntrins
 		em.emitInlineMathUnaryIntrinsic(ci, t, base, argBase, d)
 	case t.Kind.isMathBinary():
 		em.emitInlineMathBinaryIntrinsic(ci, t, base, argBase, d, abort)
+	case t.Kind.isCFuncF64():
+		em.emitInlineCFuncF64Intrinsic(ci, t, base, argBase, d)
 	case t.Kind == IntrinsicArrayPush:
 		em.emitInlineArrayPushIntrinsic(ci, base, argBase, d, abort)
 	case t.Kind == IntrinsicArrayPop:
@@ -1160,6 +1248,57 @@ func (em *inlineEmitter) emitInlineMathUnaryIntrinsic(
 
 	em.emitPushSlotAsF64(argBase)
 	fc.emitMathUnaryF64Op(t.Kind)
+	fc.c.localSet(fc.tmpF0)
+
+	isTail := ci.inst.Op == qjsbc.OpTailCall || ci.inst.Op == qjsbc.OpTailCallMethod
+	if !isTail && len(em.stackF64) > base && em.inlineSlotFeedsFloatOp(base) {
+		for k := base; k < d; k++ {
+			if k < len(em.slotIsF64) {
+				em.slotIsF64[k] = false
+			}
+
+			fc.emitFreeIfRC(s[k])
+			em.clearSlot(s[k])
+		}
+
+		fc.c.localGet(fc.tmpF0)
+		fc.c.localSet(em.stackF64[base])
+		em.slotIsF64[base] = true
+
+		return
+	}
+
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.localSet(fc.tmpRes)
+	em.emitFinishInlineIntrinsicCall(ci, base, d)
+}
+
+// emitInlineCFuncF64Intrinsic lowers a guarded f_f / f_f_f C function call
+// (Math.pow, Math.sin, ...) inside an inlined callee; non-numeric arguments
+// abort before any side effect.
+func (em *inlineEmitter) emitInlineCFuncF64Intrinsic(
+	ci *cfgInst,
+	t *SpecIntrinsicTarget,
+	base, argBase, d int,
+) {
+	fc := em.fc
+	s := em.stack
+
+	em.emitPushSlotAsF64(argBase)
+	fc.c.localSet(fc.tmpF0)
+
+	if t.Kind == IntrinsicCFuncFFF {
+		em.emitPushSlotAsF64(argBase + 1)
+		fc.c.localSet(fc.tmpF1)
+	}
+
+	fc.c.localGet(fc.tmpF0)
+
+	if t.Kind == IntrinsicCFuncFFF {
+		fc.c.localGet(fc.tmpF1)
+	}
+
+	fc.emitCallCFuncF64(t)
 	fc.c.localSet(fc.tmpF0)
 
 	isTail := ci.inst.Op == qjsbc.OpTailCall || ci.inst.Op == qjsbc.OpTailCallMethod

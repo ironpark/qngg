@@ -321,16 +321,25 @@ type wasmFunc struct {
 	body   *wasmCode
 }
 
+// Type indices of the C function signatures called through
+// __indirect_function_table by emitCallCFuncF64. encode interns them right
+// after AOTFuncSig (index 0) whenever wasmModule.needCFuncTypes is set.
+const (
+	cfuncTypeFF  = 1 // (f64) -> f64, JS_CFUNC_f_f
+	cfuncTypeFFF = 2 // (f64, f64) -> f64, JS_CFUNC_f_f_f
+)
+
 // wasmModule assembles a complete shared-memory baseline Wasm binary.
 type wasmModule struct {
-	needMemory   bool
-	needSP       bool
-	needTable    bool
-	rtUsed       [rtImportCount]bool
-	helperUsed   [helperCount]bool
-	helperFuncs  [helperCount]wasmFunc
-	extraHelpers []wasmFunc
-	funcs        []wasmFunc
+	needMemory     bool
+	needSP         bool
+	needTable      bool
+	needCFuncTypes bool
+	rtUsed         [rtImportCount]bool
+	helperUsed     [helperCount]bool
+	helperFuncs    [helperCount]wasmFunc
+	extraHelpers   []wasmFunc
+	funcs          []wasmFunc
 }
 
 func (m *wasmModule) useRT(rt rtImport) {
@@ -376,6 +385,12 @@ func (m *wasmModule) encode() ([]byte, []string) {
 	}
 
 	aotTypeIdx := internType(AOTFuncSig())
+
+	if m.needCFuncTypes {
+		// Fixed indices referenced by call_indirect in emitCallCFuncF64.
+		_ = internType(FuncSig{Params: []ValType{F64}, Results: []ValType{F64}})
+		_ = internType(FuncSig{Params: []ValType{F64, F64}, Results: []ValType{F64}})
+	}
 
 	var (
 		importTypes []uint32

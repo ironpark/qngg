@@ -641,6 +641,10 @@ func computeMutatesOnlyThis(prep *preparedInline, target *SpecInlineTarget) bool
 	cfg := prep.cfg
 	for _, b := range cfg.blocks {
 		for i := b.start; i < b.end; i++ {
+			if cfg.insts[i].inst.Op == qjsbc.OpPutArrayEl {
+				return false
+			}
+
 			if cfg.insts[i].inst.Op != qjsbc.OpPutField {
 				continue
 			}
@@ -869,6 +873,12 @@ func checkInlineInst(
 		qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq,
 		qjsbc.OpGetLength, qjsbc.OpGetArrayEl:
 		return !mutated, false
+
+	case qjsbc.OpPutArrayEl:
+		// An indexed store may only be the callee's first mutation: all of
+		// its guards (object tag, int32 key, class, bounds, append capacity)
+		// run before the store and abort to the Tier 1 call on a miss.
+		return !mutated && (abi == nil || abi.hasFastArrayIntrinsic()), true
 
 	case qjsbc.OpGetField, qjsbc.OpGetField2:
 		return checkInlineGetField(prep, b, instIdx, ci, fb, target, mutated), false
