@@ -90,6 +90,27 @@
 // rtabi's, plus SiteGetLength and SiteObjectLiteral, which rtabi does not
 // classify.
 //
+// Ownership (M2b-1). OpInfo.Own and ResOwn mirror the runtime helper an op
+// lowers to, on every exit (see Own). M2a's entries defaulted to Borrow;
+// checked against aot_rt_ops.c and aot_rt_ctor.c, these became Consume:
+// binary, compare, stricteq, unary, postincdec, typeof, topropkey,
+// toobject, in, instanceof, delete, privatein, getsuper, regexp,
+// forinstart, forofstart, apply, call, callmethod and construct (every
+// operand: callee, this or new_target, arguments; qjs_rt_call*,
+// qjs_rt_call_ctor, qjs_rt_apply free them all), getprivatefield and
+// putprivatefield (all operands), addbrand (both), putfield's and
+// putelem's receiver and key (qjs_rt_put_field_ic and qjs_rt_put_array_el
+// free them), getelem's key, topropkey2's key, append's iterable (its
+// position is an int the helper overwrites), setproto's prototype,
+// definemethodcomputed's key, defineprivatefield's symbol and defineclass's
+// parent (js_op_define_class frees it on both paths). The constants are
+// ResBorrowFrame instead of ResOwned: a constant pool entry lives as long
+// as the function object and an atom's string as long as the runtime, so
+// a constant is never freed and only a consuming use dups it. The Pure
+// ops that cannot throw (tobool, lnot, typetest) keep Borrow; their
+// lowering dups on a path that reaches a consuming helper. Package
+// mir/rc inserts Dup and Free from this table and checks the result.
+//
 // Rejections. As baseline: generators, async functions, with, eval and
 // the other opcodes baseline does not lower, its size limits, and the
 // stack uses its CFG analysis rejects (reason "cfg", for example an
