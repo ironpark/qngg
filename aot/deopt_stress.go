@@ -121,6 +121,8 @@ var deoptStressBaseStats = [...]string{
 	"entry_state",
 	"inlined",
 	"inlined_nested",
+	"virtual",
+	"virtual_objects",
 }
 
 const deoptStressNumStats = len(deoptStressBaseStats)
@@ -144,7 +146,10 @@ var deoptStressStatNames = func() []string {
 const (
 	deoptStressKnobEntryInterrupt = 1 << 0
 	deoptStressKnobNested         = 1 << 1
-	deoptStressKnobEnabled        = 1 << 31
+	// Mutations of virtual object materialization (M4d tests).
+	deoptStressKnobVirtNoDup   = 1 << 2
+	deoptStressKnobVirtReorder = 1 << 3
+	deoptStressKnobEnabled     = 1 << 31
 )
 
 // deoptStressStateAddr returns the address of host's QJSDeoptStress, 0 if

@@ -187,7 +187,7 @@ func tier15Only(fb *baseline.SpecFeedback) string {
 		return ""
 	case o2IntrinsicKinds(fb) < len(fb.Intrinsics):
 		return "tier 1.5 intrinsics"
-	case len(fb.Ctors) > 0:
+	case len(fb.Ctors) > 0 && !o2TemplatesCtors(fb):
 		return "tier 1.5 constructors"
 	}
 
@@ -258,6 +258,8 @@ func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]
 		if cfb == nil {
 			continue
 		}
+
+		cfb.Ctors = rc.o2Ctors(t.CalleeFeedback)
 
 		if out == nil {
 			out = map[int]*o2Callee{}
@@ -353,6 +355,7 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 			})
 		}},
 		types,
+		mir.Pass{Name: "ctors", Run: func(f *mir.Func) error { return p.ctorTemplates(f, c.fb, in, depth) }},
 		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error {
 			return p.intrinsicsIn(f, c.intr, in, depth)
 		}},

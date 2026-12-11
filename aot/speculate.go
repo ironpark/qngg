@@ -15,8 +15,10 @@ import (
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
-// EscapeStats reports cumulative Tier 1.5 escape-analysis and scalar-replacement
-// diagnostics across speculated functions (exposed only in tests via export_test.go).
+// EscapeStats reports cumulative escape-analysis and scalar-replacement
+// diagnostics across speculated functions, Tier 1.5's and MIR O2's (M4d:
+// its objects scalar-replaced, and those of them no frame state names as
+// dead constructors), exposed only in tests via export_test.go.
 type escapeStats struct {
 	VirtualizedObjects       int64
 	DeadCtorsElided          int64
@@ -27,8 +29,8 @@ var specNoCtorImportCount atomic.Int64
 
 func specEscapeStats() escapeStats {
 	return escapeStats{
-		VirtualizedObjects:       baseline.VirtualizedObjectCount(),
-		DeadCtorsElided:          baseline.DeadCtorElidedCount(),
+		VirtualizedObjects:       baseline.VirtualizedObjectCount() + o2VirtualObjects.Load(),
+		DeadCtorsElided:          baseline.DeadCtorElidedCount() + o2DeadAllocs.Load(),
 		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
 	}
 }

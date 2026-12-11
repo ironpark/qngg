@@ -131,6 +131,10 @@ type o2Stats struct {
 	// Intrinsics counts the intrinsic calls of O2 code (inlined bodies'
 	// included).
 	Intrinsics int
+	// Ctors counts the new expressions O2 code allocates the objects of
+	// (inlined bodies' included); Escape what escape analysis did.
+	Ctors  int
+	Escape opt.EscapeStats
 	// M4aCallDefers counts the functions M4a's policy would have left to
 	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
 	M4aCallDefers int
@@ -172,15 +176,20 @@ type o2Prepared struct {
 	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
 	// the inlined bodies too.
 	topInlined, topIntrinsics, intrinsicSites int
-	in                                        *o2Input
-	bfb                                       *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	f                                         *mir.Func
-	res                                       *rc.Result
-	spec                                      opt.SpecStats
-	gvn                                       opt.GVNStats
-	loops                                     opt.LoopStats
-	build                                     time.Duration
-	pass                                      time.Duration
+	// ctorSites counts the new expressions allocated (inlined bodies'
+	// included), topCtors the function's own; esc what escape analysis
+	// did.
+	ctorSites, topCtors int
+	esc                 opt.EscapeStats
+	in                  *o2Input
+	bfb                 *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	f                   *mir.Func
+	res                 *rc.Result
+	spec                opt.SpecStats
+	gvn                 opt.GVNStats
+	loops               opt.LoopStats
+	build               time.Duration
+	pass                time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -242,6 +251,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 	// Not for its versioned loops: Tier 1.5 versions them as well, and as
 	// fast (Crypto's am3 taken for its loop ran 1.06-1.15x Tier 1.5).
 	return max(p.shapeReuse, p.gvn.Values) >= o2MinRemoved || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 ||
+		p.esc.Virtual > 0 ||
 		o2PrunedAlone && st.Pruned > 0
 }
 
@@ -357,6 +367,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
+		mir.Pass{Name: "ctors", Run: func(f *mir.Func) error { return p.ctorTemplates(f, in.fb, in, 0) }},
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error { return p.inline(f, in) }},
 		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error { return p.intrinsics(f, in) }},
 		mir.Pass{Name: "gvn", Run: func(f *mir.Func) error {
@@ -389,6 +400,12 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 			types,
 		)
 	}
+
+	passes = append(passes,
+		mir.Pass{Name: "escape", Run: func(f *mir.Func) error { return p.escape(f, in) }},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
+		types,
+	)
 
 	if o2StressGuards {
 		// Deopt stress (tests): a stress guard at every state O2 code
@@ -470,6 +487,10 @@ func (p *o2Prepared) alt(
 		s.Inlined += p.inl.Sites
 		s.InlinedValues += p.inl.Values
 		s.Intrinsics += p.intrinsicSites
+		s.Ctors += p.ctorSites
+		s.Escape.Add(p.esc)
+		o2VirtualObjects.Add(int64(p.esc.Virtual))
+		o2DeadAllocs.Add(int64(p.esc.Dead))
 		s.Build += p.build
 		s.Passes += p.pass
 		s.Spec.Add(p.spec)
@@ -515,6 +536,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 	if o2Poison != nil {
 		o2Poison(fb)
 	}
+
+	fb.Ctors = rc.o2Ctors(tfb)
 
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
