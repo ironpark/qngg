@@ -16,7 +16,7 @@ const (
 	resSpecial resClass = iota // checked by op-specific code (phi, math, call, param)
 	resNumber
 	resBool
-	resArray // any array type
+	resArray // any array type but a plain Array (ElemValue)
 	resNoValue
 	resUndef
 	resUninit
@@ -117,7 +117,7 @@ func numericUse(user *Value, i int) bool {
 	}
 }
 
-func validElem(e Elem) bool { return e >= ElemInt8 && e <= ElemFloat64 }
+func validElem(e Elem) bool { return e >= ElemInt8 && e <= ElemValue }
 
 // validValueType reports whether t may be the type of an operand: Number,
 // Bool or a well-formed array type.
@@ -199,7 +199,8 @@ func (r resClass) accepts(t Type) bool {
 	case resBool:
 		return t == Bool
 	case resArray:
-		return t.Kind == KindArray && validElem(t.Elem)
+		// Only OpNewArray produces resArray: plain Arrays are never allocated.
+		return t.Kind == KindArray && validElem(t.Elem) && t.Elem != ElemValue
 	case resNoValue:
 		return t == NoValue
 	case resUndef:

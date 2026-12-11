@@ -755,6 +755,7 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     uint32_t str_atom_type_off = 0, str_atom_type_mask = 0, str_atom_type_string = 0;
     uint32_t str_is_wide_off = 0, str_is_wide_mask = 0;
     uint32_t str_kind_off = 0, str_kind_mask = 0;
+    uint32_t num_elems_off = 0, num_elems_mask = 0;
 
     if (!out || cap == 0)
         return QJS_ABI_NUM_FIELDS;
@@ -762,6 +763,10 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     memset(&obj_probe, 0, sizeof(obj_probe));
     obj_probe.fast_array = 1;
     qjs_find_set_bit(&obj_probe, sizeof(obj_probe), &fast_array_off, &fast_array_mask);
+
+    memset(&obj_probe, 0, sizeof(obj_probe));
+    obj_probe.aot_num_elems = 1;
+    qjs_find_set_bit(&obj_probe, sizeof(obj_probe), &num_elems_off, &num_elems_mask);
 
     memset(&obj_probe, 0, sizeof(obj_probe));
     obj_probe.extensible = 1;
@@ -958,6 +963,9 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_STR_KIND_MASK]          = str_kind_mask;
     f[QJS_ABI_STR_OFF_BUF8]           = (uint32_t)sizeof(JSString);
     f[QJS_ABI_RT_OFF_AOT_GCONST]      = (uint32_t)offsetof(JSRuntime, aot_gconst);
+    f[QJS_ABI_OBJ_NUM_ELEMS_OFF]      = num_elems_off;
+    f[QJS_ABI_OBJ_NUM_ELEMS_MASK]     = num_elems_mask;
+    f[QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT] = (uint32_t)offsetof(JSFunctionBytecode, aot_fallback_slot);
 
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;

@@ -908,6 +908,11 @@ func (b aotBinder) BytecodeCpool(bcPtr uint32, idx int) (_ uint64, err error) {
 	return r.call(xGetBytecodeCpool, uint64(bcPtr), uint64(uint32(idx))), nil
 }
 
+// ValueBits returns the raw JSValue held by a *qngg.Value (borrowed).
+func (b aotBinder) ValueBits(val any) (uint64, error) {
+	return b.unwrapValue(val)
+}
+
 func (b aotBinder) unwrapValue(val any) (uint64, error) {
 	v, ok := val.(*Value)
 	if !ok || v == nil {

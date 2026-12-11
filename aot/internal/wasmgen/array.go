@@ -36,6 +36,8 @@ var elemSpecs = [...]elemSpec{
 	ir.ElemUint32:       {load: opI32Load, loadCvt: opF64ConvertI32U, store: opI32Store, conv: convInt},
 	ir.ElemFloat32:      {load: opF32Load, loadCvt: opF64PromoteF32, store: opF32Store, conv: convFloat32},
 	ir.ElemFloat64:      {load: opF64Load, store: opF64Store, conv: convFloat64},
+	// Plain Array elements are JSValues: decodeValue / encodeValue convert.
+	ir.ElemValue: {load: opI64Load, store: opI64Store},
 }
 
 // newArray lowers OpNewArray: $alloc checks the length and returns the
@@ -130,6 +132,14 @@ func (e *funcEmitter) address(a, i *ir.Value, kind indexKind) {
 func (e *funcEmitter) load(v *ir.Value) {
 	a, i := v.Args[0], v.Args[1]
 
+	if a.Type.Elem == ir.ElemValue {
+		e.valueAddress(a, i)
+		e.c.mem(opI64Load, 3)
+		e.decodeValue()
+
+		return
+	}
+
 	switch kind := e.index(a, i); kind {
 	case indexNaN:
 		e.emitBail(int32(ir.BailOutOfBounds))
@@ -195,6 +205,15 @@ func (e *funcEmitter) bailIfNaN(i *ir.Value) {
 // validLoad).
 func (e *funcEmitter) store(v *ir.Value) {
 	a, i, x := v.Args[0], v.Args[1], v.Args[2]
+
+	if a.Type.Elem == ir.ElemValue {
+		e.valueAddress(a, i)
+		e.encodeValue(x)
+		e.c.mem(opI64Store, 3)
+
+		return
+	}
+
 	kind := e.index(a, i)
 
 	switch kind {
@@ -346,4 +365,71 @@ func align8(c *code) {
 	c.op(opI64Add)
 	c.i64Const(-8)
 	c.op(opI64And)
+}
+
+// QuickJS-NG NaN-boxing of a plain Array's number elements (ir.ElemValue).
+const (
+	valueFloat64Addend uint64 = sharedFloat64TagAddend << 32
+	valueIntLimit      uint64 = 1 << 32 // JSValues below it are JS_TAG_INT
+)
+
+// usesValueElems reports whether f loads or stores a plain Array element.
+func usesValueElems(f *ir.Func) bool {
+	for _, b := range f.Blocks {
+		for _, v := range b.Insts {
+			if (v.Op == ir.OpArrayLoad || v.Op == ir.OpArrayStore) && v.Args[0].Type.Elem == ir.ElemValue {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// valueAddress pushes the address of element i of the plain Array a. The
+// shared entry guard proved i an integer in [0, len) (see erg.go), so there
+// is no check.
+func (e *funcEmitter) valueAddress(a, i *ir.Value) {
+	e.ptr(a)
+
+	if i.Op == ir.OpConstNum {
+		e.c.i32Const(int32(uint32(i.Num) << 3))
+	} else {
+		e.get(i)
+		e.c.fc(fcI32TruncSatF64U)
+		e.c.i32Const(3)
+		e.c.op(opI32Shl)
+	}
+
+	e.c.op(opI32Add)
+}
+
+// decodeValue converts the number JSValue (i64) on the stack to an f64:
+// JS_TAG_INT or a NaN-boxed float64 (the array holds only numbers).
+func (e *funcEmitter) decodeValue() {
+	c := e.c
+	// Branchless: arrays mix int and float64 elements (a store makes an
+	// int element float64).
+	c.localTee(e.scratchV)
+	c.op(opI32WrapI64, opF64ConvertI32S)
+	c.localGet(e.scratchV)
+	c.u64Const(valueFloat64Addend)
+	c.op(opI64Add, opF64ReinterpretI64)
+	c.localGet(e.scratchV)
+	c.u64Const(valueIntLimit)
+	c.op(opI64LtU, opSelect)
+}
+
+// encodeValue pushes x as a float64 JSValue, NaN as the canonical JS_NAN.
+// Integral values stay float64: the element is the same JS number.
+func (e *funcEmitter) encodeValue(x *ir.Value) {
+	c := e.c
+	e.get(x)
+	c.op(opI64ReinterpretF64)
+	c.u64Const(valueFloat64Addend)
+	c.op(opI64Sub)
+	c.u64Const(sharedJSNaN)
+	e.get(x)
+	e.get(x)
+	c.op(opF64Eq, opSelect)
 }

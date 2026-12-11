@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change (enforced by TestCompilerVersionMatchesCodegenFingerprint).
-const CompilerVersion = "baseline-v2.13"
+const CompilerVersion = "baseline-v2.14"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -147,6 +147,8 @@ func DefaultABI() ABI {
 		OffObjProp:                16,
 		OffObjFastArrayByte:       8,
 		MaskObjFastArray:          1 << 4,
+		OffObjNumElemsByte:        9,
+		MaskObjNumElems:           1 << 2,
 		OffObjExtensibleByte:      8,
 		MaskObjExtensible:         1 << 1,
 		OffObjIsExoticByte:        8,
@@ -176,6 +178,7 @@ func DefaultABI() ABI {
 		OffFuncBCIsStrictByte:     8,
 		MaskFuncBCIsStrict:        1 << 0,
 		OffFuncBCAOTSlot:          76,
+		OffFuncBCAOTFallbackSlot:  88,
 		OffFuncBCAOTIC:            80,
 		OffFuncBCAOTSpecBudget:    84,
 		OffCtxRuntime:             8,

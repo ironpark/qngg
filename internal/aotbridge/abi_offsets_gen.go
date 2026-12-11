@@ -149,6 +149,11 @@ type ABIOffsets struct {
 
 	// Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst).
 	RuntimeAOTGConst uint32
+
+	// Fast array element kind (JSObject.aot_num_elems) and JSFunctionBytecode.aot_fallback_slot.
+	ObjNumElemsOff          uint32
+	ObjNumElemsMask         uint32
+	BytecodeAOTFallbackSlot uint32
 }
 
 const (
@@ -271,6 +276,9 @@ const (
 	abiStrKindMask             = 118
 	abiStrBuf8                 = 119
 	abiRuntimeAOTGConst        = 120
+	abiObjNumElemsOff          = 121
+	abiObjNumElemsMask         = 122
+	abiBytecodeAOTFallbackSlot = 123
 )
 
 func populateABIOffsets(out *ABIOffsets, raw []uint32) {
@@ -414,5 +422,11 @@ func populateABIOffsets(out *ABIOffsets, raw []uint32) {
 
 	if len(raw) > 120 {
 		out.RuntimeAOTGConst = raw[abiRuntimeAOTGConst]
+	}
+
+	if len(raw) > 123 {
+		out.ObjNumElemsOff = raw[abiObjNumElemsOff]
+		out.ObjNumElemsMask = raw[abiObjNumElemsMask]
+		out.BytecodeAOTFallbackSlot = raw[abiBytecodeAOTFallbackSlot]
 	}
 }

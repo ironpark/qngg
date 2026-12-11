@@ -3,7 +3,6 @@ package unit
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -61,6 +60,11 @@ type symbol struct {
 	kind symKind
 	aux  int64
 	str  string
+
+	// closure marks a symFunc read from closure variable closureVar
+	// (Options.StaticClosures) rather than through a name.
+	closure    bool
+	closureVar int
 }
 
 // bblock is one basic block of the bytecode with its SSA construction state.
@@ -826,11 +830,17 @@ func (b *builder) param(i int) *ir.Value {
 // is not a number, so a number is all the body ever observes. Compiled code
 // cannot run JavaScript, so the variable cannot change during the call.
 func (b *builder) capture(idx int) *ir.Value {
-	k := slices.Index(b.c.captures, idx)
+	k := b.c.captureIndex([]int{idx}, 0)
 	if k < 0 {
 		return b.internal("closure variable %d is not a capture", idx)
 	}
 
+	return b.captureParam(k)
+}
+
+// captureParam returns capture k of the function: an OpParam in the entry
+// block.
+func (b *builder) captureParam(k int) *ir.Value {
 	if p := b.captures[k]; p != nil {
 		return p
 	}

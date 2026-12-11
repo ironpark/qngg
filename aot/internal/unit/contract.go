@@ -25,9 +25,25 @@ type Options struct {
 	// is not a statically resolved module binding becomes an extra trailing
 	// number parameter of the ir.Func (see FuncMeta.Captures); the caller
 	// must load it from the closure's var_refs on every entry and decline
-	// when it is not a number. Functions with captures are never callees of
-	// other compiled functions.
+	// when it is not a number. A compiled caller of a function with captures
+	// passes them as extra trailing arguments (see StaticClosures).
 	CaptureReads bool
+
+	// StaticClosures, under CaptureReads, lists closure variables that are
+	// known to hold one fixed function for the whole life of every closure
+	// that can read them: StaticClosures[fn][idx] is the function held by
+	// closure variable idx of fn. When that function is a candidate, a call
+	// through the variable is a direct call; the caller then also passes
+	// the callee's captures, reading each from its own closure variable of
+	// the same variable (CaptureKeys) or else through the callee closure's
+	// var_refs (FuncMeta.CapturePaths).
+	StaticClosures map[*qjsbc.Func]map[int]*qjsbc.Func
+
+	// CaptureKeys identifies the variables behind closure variables:
+	// CaptureKeys[fn][idx] != 0 is the identity of the variable closure
+	// variable idx of fn refers to. Two closure variables with the same
+	// non-zero key are the same variable.
+	CaptureKeys map[*qjsbc.Func][]uint64
 }
 
 // SkipCode says why a function was not compiled. The values equal the
@@ -133,6 +149,12 @@ type FuncMeta struct {
 	// len(Params)+len(Captures) entries, and parameter len(Params)+k is the
 	// number held by var_refs[Captures[k]] (ir.KindNumber).
 	Captures []int
+	// CapturePaths has one entry per capture: the chain of var_refs indexes
+	// leading to the variable. A one-element path is Captures[k] itself. A
+	// longer path [f, j...] first reads closure variable f (a static
+	// closure, see Options.StaticClosures) and continues from the var_refs
+	// of the function object it holds; Captures[k] is then f.
+	CapturePaths [][]int
 }
 
 // Result is the output of Compile.

@@ -908,6 +908,12 @@ func usesAnyRedPhi(b *Block, reds []VecReduction, isRedPhi, skipInst map[int]boo
 
 // selectVecKind chooses the widest strictly 0-ULP bit-identical VecKind for plan.
 func selectVecKind(plan *VecPlan, b *Block, inLoop func(*Value) bool) bool {
+	for _, ab := range plan.Arrays {
+		if ab.Array.Type.Elem == ElemValue {
+			return false // JSValue elements: no lane layout
+		}
+	}
+
 	if len(plan.Reductions) > 0 {
 		return tryVecInt(plan, b, inLoop, VecI32x4)
 	}

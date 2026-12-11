@@ -25,7 +25,7 @@ func (b *builder) call(in *qjsbc.Inst, method, tail bool) {
 
 	switch s := b.symOf[fn]; s.kind {
 	case symFunc:
-		result = b.callFunc(b.r.cands[s.aux], args, tail)
+		result = b.callFunc(b.r.cands[s.aux], s, args, tail)
 		if result == nil {
 			return
 		}
@@ -51,16 +51,16 @@ func (b *builder) call(in *qjsbc.Inst, method, tail bool) {
 // callFunc emits a call to a candidate and returns its result. It returns
 // nil when it ended the block itself: a tail call, a call that does not
 // return in the current approximation, or an error.
-func (b *builder) callFunc(callee *candidate, actuals []*ir.Value, tail bool) *ir.Value {
+func (b *builder) callFunc(callee *candidate, s symbol, actuals []*ir.Value, tail bool) *ir.Value {
 	if callee.skip != nil {
 		b.skip(SkipCalleeSkipped, "calls %s, which is not compiled", callee.debug)
 
 		return nil
 	}
 
-	if len(callee.captures) > 0 {
+	if len(callee.captures) > 0 && !s.closure {
 		// The captured values live in the callee closure's var_refs, which
-		// a direct call cannot supply.
+		// a call through a name cannot reach.
 		b.skip(SkipClosureCapture, "calls %s, which reads captured variables", callee.debug)
 
 		return nil
@@ -68,9 +68,26 @@ func (b *builder) callFunc(callee *candidate, actuals []*ir.Value, tail bool) *i
 
 	b.facts.calls[callee.id] = true
 
+	if !s.closure {
+		b.facts.namedCalls[callee.id] = true
+	}
+
 	args := b.matchArgs(callee, actuals)
 	if b.err != nil {
 		return nil
+	}
+
+	// The callee's captures follow its parameters: the caller reads the
+	// same variables (resolver.closeCaptures).
+	for _, cp := range callee.captures {
+		k := b.c.captureIndex(append([]int{s.closureVar}, cp.path...), cp.key)
+		if k < 0 {
+			b.skip(SkipClosureCapture, "cannot pass the captured variables of %s", callee.debug)
+
+			return nil
+		}
+
+		args = append(args, b.captureParam(k))
 	}
 
 	var t ir.Type

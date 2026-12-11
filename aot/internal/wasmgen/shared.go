@@ -19,6 +19,9 @@ const (
 	SharedLibmModule = "libm"
 	// SharedMemoryName is the imported linear memory name on SharedQJSModule.
 	SharedMemoryName = "memory"
+	// SharedTableName is the imported function table on SharedQJSModule,
+	// used by guards with SharedFuncSpec.Fallback.
+	SharedTableName = "__indirect_function_table"
 
 	// SharedExportNativeCalls, SharedExportGuardDeclines, and
 	// SharedExportDeoptBailouts name the exported mutable i64 counters.
@@ -56,6 +59,19 @@ type SharedABI struct {
 	// (JSVarRef.pvalue) are required only by specs with Captures.
 	OffObjFuncVarRefs uint32
 	OffVarRefPValue   uint32
+	// ClassArray, OffObjProp (JSObject.prop) and the aot_num_elems bit are
+	// required only by specs with a plain Array variant (HasPlain).
+	ClassArray         uint32
+	OffObjProp         uint32
+	OffObjNumElemsByte uint32
+	MaskObjNumElems    uint32
+	// OffObjFuncBytecode (JSObject.u.func.function_bytecode) and
+	// OffFuncBCAOTFallbackSlot are required only by specs with Fallback.
+	OffObjFuncBytecode       uint32
+	OffFuncBCAOTFallbackSlot uint32
+	// ClassBytecodeFunction is checked on every intermediate object of a
+	// CapturePaths chain.
+	ClassBytecodeFunction uint32
 }
 
 // SharedFuncSpec names one public ir.Func to expose via a JSAOTFunc guard.
@@ -68,6 +84,26 @@ type SharedFuncSpec struct {
 	// funcObj->u.func.var_refs[Captures[k]]->pvalue and must be a number
 	// (the guard declines otherwise). Those parameters must be KindNumber.
 	Captures []int
+	// CapturePaths, if non-nil, replaces Captures with var_refs chains (see
+	// unit.FuncMeta.CapturePaths): every element but the last loads a
+	// function object whose var_refs the next one indexes.
+	CapturePaths [][]int
+
+	// HasPlain adds a variant of the function for plain number-only Arrays:
+	// Module.Funcs[PlainIndex] has the same parameters with ir.ElemValue
+	// arrays. The guard calls it when every array argument is a fast,
+	// number-only JS Array whose length is its element count, and the
+	// entry range guard of the variant (erg.go) holds. FuncIndex is then the
+	// Float64Array variant.
+	HasPlain   bool
+	PlainIndex int
+
+	// Fallback makes the guard call the function's Tier 1 code
+	// (JSFunctionBytecode.aot_fallback_slot, when non-zero) through
+	// "qjs"."__indirect_function_table" instead of returning
+	// JS_UNINITIALIZED when it declines or the Tier 2 code bails before any
+	// side effect.
+	Fallback bool
 }
 
 // SharedConfig configures EmitShared.
@@ -95,6 +131,7 @@ type SharedOutput struct {
 	Skipped     []int        // FuncIndex values ineligible for shared-memory dispatch
 	LibmImports []string     // ordered function names imported from SharedLibmModule
 	NeedPollInt bool         // true if "qjs"."qjs_rt_poll_interrupt" is imported
+	NeedTable   bool         // true if "qjs"."__indirect_function_table" is imported
 }
 
 // QuickJS-NG wasm32 NaN-boxing constants (64-bit, JS_NAN_BOXING = 1).
@@ -166,16 +203,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 
 	out := &SharedOutput{}
 
-	var eligible []SharedFuncSpec
-
-	for _, spec := range cfg.Funcs {
-		if an.eligible[spec.FuncIndex] {
-			eligible = append(eligible, spec)
-		} else {
-			out.Skipped = append(out.Skipped, spec.FuncIndex)
-		}
-	}
-
+	eligible := selectEligible(an, cfg.Funcs, out)
 	if len(eligible) == 0 {
 		return out, nil
 	}
@@ -207,8 +235,14 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 		return nil, err
 	}
 
+	internalFuncs, ergIdx := appendERGFuncs(mod, an, eligible, internalFuncs)
+
 	sw := &sharedModuleWriter{
 		needPollInt: m.needPollInt,
+	}
+
+	for _, spec := range eligible {
+		sw.needTable = sw.needTable || spec.Fallback
 	}
 
 	hostIndex := make([]uint32, len(Hosts))
@@ -222,6 +256,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 	}
 
 	out.NeedPollInt = m.needPollInt
+	out.NeedTable = sw.needTable
 
 	sw.funcs = append(sw.funcs, internalFuncs...)
 
@@ -237,14 +272,30 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 	sw.funcs = append(sw.funcs, sharedSetIntFlagFunc())
 
 	for _, spec := range eligible {
-		f := mod.Funcs[spec.FuncIndex]
-		mut := effectiveMutated(f, spec.Mutated, an.funcStores[spec.FuncIndex])
-		mayBail := m.funcCanBail[spec.FuncIndex]
+		g := guardPlan{abi: abi, spec: spec, needPollInt: m.needPollInt, needRecDepth: m.needRecDepth}
+
+		key := spec.FuncIndex
+		if key < 0 {
+			key = spec.PlainIndex
+		}
+
+		if spec.FuncIndex >= 0 {
+			g.f64 = mod.Funcs[spec.FuncIndex]
+			g.f64MayBail = m.funcCanBail[spec.FuncIndex]
+			g.mutated = effectiveMutated(g.f64, spec.Mutated, an.funcStores[spec.FuncIndex])
+		}
+
+		if spec.HasPlain {
+			g.plain = mod.Funcs[spec.PlainIndex]
+			g.plainMayBail = m.funcCanBail[spec.PlainIndex]
+			g.plainERG = an.needsERG[spec.PlainIndex]
+		}
+
 		guardLocalIdx := uint32(len(sw.funcs))
-		sw.funcs = append(sw.funcs, buildSharedGuard(f, abi, mut, spec.Captures, mayBail, m.needPollInt, m.needRecDepth))
-		name := SharedFuncExportName(spec.FuncIndex)
+		sw.funcs = append(sw.funcs, buildSharedGuard(&g))
+		name := SharedFuncExportName(key)
 		sw.guardExports = append(sw.guardExports, sharedExport{name: name, localFuncIdx: guardLocalIdx})
-		out.Funcs = append(out.Funcs, SharedFunc{FuncIndex: spec.FuncIndex, ExportName: name})
+		out.Funcs = append(out.Funcs, SharedFunc{FuncIndex: key, ExportName: name})
 	}
 
 	nFuncImports := uint32(len(sw.libmImports))
@@ -267,6 +318,11 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 			return hostIndex[r.index]
 		case refFastMath:
 			return nFuncImports + fastMathLocalIdx[r.index]
+		case refERG:
+			return nFuncImports + ergIdx[r.index]
+		case refTypeAOTFunc:
+			// Already in the type section: it is every guard's type.
+			return sw.typeIndex(sigJSAOTFunc)
 		default: // refFunc
 			return nFuncImports + funcMap[r.index]
 		}
@@ -306,14 +362,64 @@ func validateSharedInputs(mod *ir.Module, cfg SharedConfig) error {
 
 		seen[spec.FuncIndex] = true
 
-		f := mod.Funcs[spec.FuncIndex]
-		if len(spec.Mutated) > 0 && len(spec.Mutated) != len(f.Params) {
-			return fmt.Errorf("wasmgen: f%d Mutated length %d != param count %d",
-				spec.FuncIndex, len(spec.Mutated), len(f.Params))
+		if spec.HasPlain {
+			if spec.PlainIndex < 0 || spec.PlainIndex >= len(mod.Funcs) || seen[spec.PlainIndex] {
+				return fmt.Errorf("wasmgen: f%d plain variant index %d out of range or duplicate",
+					spec.FuncIndex, spec.PlainIndex)
+			}
+
+			seen[spec.PlainIndex] = true
 		}
 
-		if err := validateSharedCaptures(f, spec.Captures); err != nil {
+		if err := validateSharedSpec(mod, &spec); err != nil {
 			return err
+		}
+	}
+
+	return nil
+}
+
+func validateSharedSpec(mod *ir.Module, spec *SharedFuncSpec) error {
+	f := mod.Funcs[spec.FuncIndex]
+	if len(spec.Mutated) > 0 && len(spec.Mutated) != len(f.Params) {
+		return fmt.Errorf("wasmgen: f%d Mutated length %d != param count %d",
+			spec.FuncIndex, len(spec.Mutated), len(f.Params))
+	}
+
+	if err := validateSharedCaptures(f, spec.Captures); err != nil {
+		return err
+	}
+
+	if spec.CapturePaths != nil && len(spec.CapturePaths) != len(spec.Captures) {
+		return fmt.Errorf("wasmgen: f%d has %d capture paths for %d captures",
+			spec.FuncIndex, len(spec.CapturePaths), len(spec.Captures))
+	}
+
+	for k, path := range spec.CapturePaths {
+		if len(path) == 0 || path[0] != spec.Captures[k] || slices.ContainsFunc(path, func(i int) bool {
+			return i < 0 || i > math.MaxUint16
+		}) {
+			return fmt.Errorf("wasmgen: f%d capture %d has an invalid path %v", spec.FuncIndex, k, path)
+		}
+	}
+
+	if spec.HasPlain {
+		return samePlainParams(f, mod.Funcs[spec.PlainIndex])
+	}
+
+	return nil
+}
+
+// samePlainParams checks that plain is f with plain Array parameters.
+func samePlainParams(f, plain *ir.Func) error {
+	if len(f.Params) != len(plain.Params) || f.Result != plain.Result {
+		return fmt.Errorf("wasmgen: f%d and its plain variant f%d differ", f.Index, plain.Index)
+	}
+
+	for i, p := range f.Params {
+		q := plain.Params[i]
+		if p.Kind != q.Kind || (p.Kind == ir.KindArray && (p.Elem != ir.ElemFloat64 || q.Elem != ir.ElemValue)) {
+			return fmt.Errorf("wasmgen: f%d parameter %d: plain variant f%d has %v", f.Index, i, plain.Index, q)
 		}
 	}
 
@@ -346,6 +452,19 @@ func validateSharedArrayABI(mod *ir.Module, abi SharedABI, eligible []SharedFunc
 	needArrays := false
 
 	for _, spec := range eligible {
+		if spec.HasPlain && (abi.ClassArray == 0 || abi.OffObjProp == 0 || abi.MaskObjNumElems == 0 ||
+			abi.OffObjArrayPtr == 0 || abi.OffObjArrayCount == 0 || abi.MaskObjFastArray == 0) {
+			return errors.New("wasmgen: SharedABI missing required plain Array offsets")
+		}
+
+		if spec.Fallback && (abi.OffObjFuncBytecode == 0 || abi.OffFuncBCAOTFallbackSlot == 0) {
+			return errors.New("wasmgen: SharedABI missing required fallback offsets")
+		}
+
+		if spec.FuncIndex < 0 {
+			continue
+		}
+
 		for _, p := range mod.Funcs[spec.FuncIndex].Params {
 			if p.Kind == ir.KindArray {
 				needArrays = true
@@ -374,6 +493,12 @@ func validateSharedCaptureABI(abi SharedABI, eligible []SharedFuncSpec) error {
 		if len(spec.Captures) > 0 && (abi.OffObjFuncVarRefs == 0 || abi.OffVarRefPValue == 0) {
 			return errors.New("wasmgen: SharedABI missing required closure var_ref offsets")
 		}
+
+		for _, path := range spec.CapturePaths {
+			if len(path) > 1 && abi.ClassBytecodeFunction == 0 {
+				return errors.New("wasmgen: SharedABI missing ClassBytecodeFunction for capture paths")
+			}
+		}
 	}
 
 	return nil
@@ -397,9 +522,14 @@ func reachableFuncs(mod *ir.Module, specs []SharedFuncSpec) []int {
 	queue := make([]int, 0, len(specs))
 
 	for _, s := range specs {
-		if !visited[s.FuncIndex] {
+		if s.FuncIndex >= 0 && !visited[s.FuncIndex] {
 			visited[s.FuncIndex] = true
 			queue = append(queue, s.FuncIndex)
+		}
+
+		if s.HasPlain && !visited[s.PlainIndex] {
+			visited[s.PlainIndex] = true
+			queue = append(queue, s.PlainIndex)
 		}
 	}
 
@@ -544,6 +674,8 @@ type sharedAnalysis struct {
 	funcCanDeopt []bool // recoverable JS deopt (must not follow an OpArrayStore)
 	funcCanBail  []bool // funcCanDeopt || fast interrupt check (sets $bail != 0)
 	eligible     []bool
+	needsERG     []bool     // accesses plain Arrays, directly or through callees
+	ergs         []*ergFunc // for needsERG functions
 }
 
 func analyzeSharedModule(mod *ir.Module, cfg SharedConfig) *sharedAnalysis {
@@ -586,11 +718,129 @@ func analyzeSharedModule(mod *ir.Module, cfg SharedConfig) *sharedAnalysis {
 
 	propagateFlag(facts, canDeoptAfterStore)
 
+	an.analyzeERGs(mod, facts)
+
 	for i := range mod.Funcs {
-		an.eligible[i] = !an.allocs[i] && !canDeoptAfterStore[i]
+		an.eligible[i] = !an.allocs[i] && !canDeoptAfterStore[i] &&
+			(!an.needsERG[i] || (an.ergs[i] != nil && an.ergs[i].ok))
 	}
 
 	return an
+}
+
+// selectEligible returns the specs with at least one eligible variant,
+// FuncIndex -1 when only the plain variant is, recording the others in
+// out.Skipped.
+func selectEligible(an *sharedAnalysis, specs []SharedFuncSpec, out *SharedOutput) []SharedFuncSpec {
+	var eligible []SharedFuncSpec
+
+	for _, spec := range specs {
+		f64OK := an.eligible[spec.FuncIndex]
+		plainOK := spec.HasPlain && an.eligible[spec.PlainIndex]
+
+		if !f64OK && !plainOK {
+			out.Skipped = append(out.Skipped, spec.FuncIndex)
+
+			continue
+		}
+
+		if !f64OK {
+			spec.FuncIndex = -1
+		}
+
+		spec.HasPlain = plainOK
+		eligible = append(eligible, spec)
+	}
+
+	return eligible
+}
+
+// appendERGFuncs appends the $erg functions the plain variants of eligible
+// need to funcs, returning their local indexes by ir.Func index.
+func appendERGFuncs(
+	mod *ir.Module, an *sharedAnalysis, eligible []SharedFuncSpec, funcs []moduleFunc,
+) ([]moduleFunc, map[int]uint32) {
+	ergIdx := make(map[int]uint32)
+
+	for _, spec := range eligible {
+		if spec.HasPlain {
+			collectERGFuncs(an, spec.PlainIndex, func(i int) {
+				if _, ok := ergIdx[i]; !ok {
+					ergIdx[i] = uint32(len(funcs))
+					funcs = append(funcs, buildERGFunc(mod, mod.Funcs[i], an.ergs[i]))
+				}
+			})
+		}
+	}
+
+	return funcs, ergIdx
+}
+
+// analyzeERGs computes the entry range guards of the functions that access
+// plain Arrays (directly or through callees), callees first. Recursive ones
+// have none.
+func (an *sharedAnalysis) analyzeERGs(mod *ir.Module, facts []*funcSafetyFacts) {
+	n := len(mod.Funcs)
+	an.needsERG = make([]bool, n)
+	an.ergs = make([]*ergFunc, n)
+
+	for i, f := range mod.Funcs {
+		an.needsERG[i] = usesValueElems(f)
+	}
+
+	propagateFlag(facts, an.needsERG)
+
+	state := make([]uint8, n) // 0 new, 1 visiting, 2 done
+
+	var visit func(i int)
+
+	visit = func(i int) {
+		if state[i] != 0 {
+			return
+		}
+
+		state[i] = 1
+
+		for _, c := range facts[i].callees {
+			visit(c)
+		}
+
+		if an.needsERG[i] && !an.recursive[i] {
+			an.ergs[i] = analyzeERG(mod.Funcs[i], an.ergs, an.needsERG)
+		}
+
+		state[i] = 2
+	}
+
+	for i := range n {
+		if an.needsERG[i] {
+			visit(i)
+		}
+	}
+}
+
+// collectERGFuncs calls add for root and every function whose ERG the ERG
+// of root calls.
+func collectERGFuncs(an *sharedAnalysis, root int, add func(int)) {
+	seen := map[int]bool{}
+
+	var walk func(i int)
+
+	walk = func(i int) {
+		if seen[i] || !an.needsERG[i] {
+			return
+		}
+
+		seen[i] = true
+
+		add(i)
+
+		for _, c := range an.ergs[i].calls {
+			walk(c.callee)
+		}
+	}
+
+	walk(root)
 }
 
 func propagateFlag(facts []*funcSafetyFacts, flag []bool) {
@@ -746,6 +996,10 @@ func analyzeFuncSafety(f *ir.Func) *funcSafetyFacts {
 
 func arrayLoadCanBail(v *ir.Value, bp blockProofs) bool {
 	arr, idx := v.Args[0], v.Args[1]
+	if arr.Type.Elem == ir.ElemValue {
+		return false // in bounds by the entry range guard
+	}
+
 	if idx.Op == ir.OpConstNum {
 		if idx.Num != idx.Num {
 			return true
@@ -767,6 +1021,10 @@ func arrayLoadCanBail(v *ir.Value, bp blockProofs) bool {
 
 func arrayStoreCanBail(v *ir.Value, bp blockProofs) bool {
 	idx := v.Args[1]
+	if v.Args[0].Type.Elem == ir.ElemValue {
+		return false
+	}
+
 	if idx.Op == ir.OpConstNum {
 		return idx.Num != idx.Num
 	}
@@ -1083,15 +1341,33 @@ func allocGuardLocals(f *ir.Func) guardLocals {
 	return gl
 }
 
-func buildSharedGuard(
-	f *ir.Func,
-	abi SharedABI,
-	mutated []bool,
-	captures []int,
-	mayBail, needPollInt, needRecDepth bool,
-) moduleFunc {
+// guardPlan describes one JSAOTFunc guard: a Float64Array variant, a plain
+// Array variant, or both (the class of the first array argument picks).
+type guardPlan struct {
+	abi                      SharedABI
+	spec                     SharedFuncSpec
+	f64, plain               *ir.Func
+	mutated                  []bool
+	f64MayBail, plainMayBail bool
+	plainERG                 bool
+	needPollInt              bool
+	needRecDepth             bool
+}
+
+func (g *guardPlan) fn() *ir.Func {
+	if g.f64 != nil {
+		return g.f64
+	}
+
+	return g.plain
+}
+
+func buildSharedGuard(g *guardPlan) moduleFunc {
+	f := g.fn()
+	abi := g.abi
 	gl := allocGuardLocals(f)
 	c := &code{}
+	captures := g.spec.Captures
 	numArgs := len(f.Params) - len(captures)
 
 	c.structured(opBlock, tVoid) // $decline (depth 0)
@@ -1123,13 +1399,17 @@ func buildSharedGuard(
 		c.brIf(0) // -> $decline
 	}
 
-	// 3. Guard and unbox each non-ignored parameter in-place.
+	// 3. Guard and unbox each number parameter in-place.
+	firstArray := -1
+
 	for i, p := range f.Params[:numArgs] {
 		switch p.Kind {
 		case ir.KindNumber:
-			emitGuardUnboxNumber(c, uint32(i)*8, gl.argLocal[i], gl.tmpVal)
+			emitGuardUnboxNumber(c, uint32(i)*8, gl.argLocal[i], gl.tmpVal, 0)
 		case ir.KindArray:
-			emitGuardUnboxFloat64Array(c, abi, uint32(i)*8, mutated[i], gl.argLocal[i], gl.tmpVal, gl.tmpPtr, gl.tmpI0)
+			if firstArray < 0 {
+				firstArray = i
+			}
 		}
 	}
 
@@ -1137,60 +1417,42 @@ func buildSharedGuard(
 	// var_refs: compiled code cannot run JavaScript, so the values are
 	// invariant for the whole call and are reloaded on every entry.
 	if len(captures) > 0 {
-		c.localGet(guardParamFuncObj)
-		c.op(opI32WrapI64)
-		c.memOff(opI32Load, 2, abi.OffObjFuncVarRefs)
-		c.localSet(gl.tmpPtr)
+		paths := g.spec.CapturePaths
 
 		for k, idx := range captures {
-			c.localGet(gl.tmpPtr)
-			c.memOff(opI32Load, 2, uint32(idx)*4)
-			c.memOff(opI32Load, 2, abi.OffVarRefPValue)
-			c.memOff(opI64Load, 3, 0)
-			emitGuardUnboxNumberTOS(c, gl.argLocal[numArgs+k], gl.tmpVal)
+			path := []int{idx}
+			if paths != nil {
+				path = paths[k]
+			}
+
+			emitGuardLoadCapture(c, abi, path, gl.tmpVal)
+			emitGuardUnboxNumberTOS(c, gl.argLocal[numArgs+k], gl.tmpVal, 0)
 		}
 	}
 
-	// 4. Reset per-call state and call the unboxed Tier 2 function directly.
-	if mayBail {
-		c.i32Const(0)
-		c.globalSet(sharedGlobalBail)
+	switch {
+	case g.plain != nil && g.f64 != nil && firstArray >= 0:
+		c.structured(opBlock, tVoid) // $notPlain (depth 0, $decline 1)
+		c.localGet(guardParamArgv)
+		c.memOff(opI64Load, 3, uint32(firstArray)*8)
+		c.localTee(gl.tmpVal)
+		c.u64Const(sharedObjectTagThreshold)
+		c.op(opI64LtU)
+		c.brIf(1)
+		c.localGet(gl.tmpVal)
+		c.op(opI32WrapI64)
+		c.memOff(opI32Load16U, 1, abi.OffObjClassID)
+		c.i32Const(int32(abi.ClassArray))
+		c.op(opI32Ne)
+		c.brIf(0)
+		g.emitVariant(c, &gl, g.plain, true, 1)
+		c.end() // $notPlain
+		g.emitVariant(c, &gl, g.f64, false, 0)
+	case g.plain != nil:
+		g.emitVariant(c, &gl, g.plain, true, 0)
+	default:
+		g.emitVariant(c, &gl, g.f64, false, 0)
 	}
-
-	if needRecDepth {
-		c.i32Const(0)
-		c.globalSet(sharedGlobalRecDepth)
-	}
-
-	for i, p := range f.Params {
-		switch p.Kind {
-		case ir.KindNumber:
-			c.localGet(gl.argLocal[i])
-		case ir.KindArray:
-			c.localGet(gl.argLocal[i])
-			c.localGet(gl.argLocal[i] + 1)
-		}
-	}
-
-	c.call(opCall, funcRef{kind: refFunc, index: f.Index})
-
-	if f.Result.Kind == ir.KindNumber || f.Result.Kind == ir.KindBool {
-		c.localSet(gl.resLocal)
-	}
-
-	// 5. Handle deopt bail or fast interruption without trapping.
-	if mayBail {
-		emitGuardBailCheck(c, needPollInt)
-	}
-
-	// 6. Success: increment $native_calls and return NaN-boxed JSValue.
-	c.globalGet(sharedGlobalNativeCalls)
-	c.i64Const(1)
-	c.op(opI64Add)
-	c.globalSet(sharedGlobalNativeCalls)
-
-	emitGuardBoxResult(c, f.Result.Kind, gl.resLocal, gl.tmpI0)
-	c.op(opReturn)
 
 	c.end() // $decline
 
@@ -1198,21 +1460,212 @@ func buildSharedGuard(
 	c.i64Const(1)
 	c.op(opI64Add)
 	c.globalSet(sharedGlobalGuardDeclines)
+
+	if g.spec.Fallback {
+		// Tier 1 code installed under this guard, if any.
+		c.localGet(guardParamFuncObj)
+		c.op(opI32WrapI64)
+		c.memOff(opI32Load, 2, abi.OffObjFuncBytecode)
+		c.memOff(opI32Load, 2, abi.OffFuncBCAOTFallbackSlot)
+		c.localTee(gl.tmpI0)
+		c.structured(opIf, tI64)
+		c.localGet(guardParamCtx)
+		c.localGet(guardParamFuncObj)
+		c.localGet(guardParamThisVal)
+		c.localGet(guardParamArgc)
+		c.localGet(guardParamArgv)
+		c.localGet(guardParamICData)
+		c.localGet(gl.tmpI0)
+		c.call(opCallIndirect, funcRef{kind: refTypeAOTFunc})
+		c.op(0) // table 0
+		c.op(opElse)
+		c.u64Const(sharedJSUninitialized)
+		c.end()
+
+		return moduleFunc{sig: sigJSAOTFunc, locals: gl.locals, body: c}
+	}
+
 	c.u64Const(sharedJSUninitialized)
 
 	return moduleFunc{sig: sigJSAOTFunc, locals: gl.locals, body: c}
 }
 
-func emitGuardUnboxNumber(c *code, argvOff, dstF64, tmpVal uint32) {
+// emitVariant unboxes the array arguments for f (plain Arrays or
+// Float64Arrays), calls it and returns its boxed result. decline is the
+// depth of $decline.
+func (g *guardPlan) emitVariant(c *code, gl *guardLocals, f *ir.Func, plain bool, decline uint32) {
+	abi := g.abi
+	numArgs := len(f.Params) - len(g.spec.Captures)
+
+	for i, p := range f.Params[:numArgs] {
+		if p.Kind != ir.KindArray {
+			continue
+		}
+
+		if plain {
+			emitGuardUnboxPlainArray(c, abi, uint32(i)*8, gl.argLocal[i], gl.tmpVal, gl.tmpPtr, decline)
+		} else {
+			emitGuardUnboxFloat64Array(c, abi, uint32(i)*8, g.mutated[i],
+				gl.argLocal[i], gl.tmpVal, gl.tmpPtr, gl.tmpI0, decline)
+		}
+	}
+
+	pushArgs := func() {
+		for i, p := range f.Params {
+			switch p.Kind {
+			case ir.KindNumber:
+				c.localGet(gl.argLocal[i])
+			case ir.KindArray:
+				c.localGet(gl.argLocal[i])
+				c.localGet(gl.argLocal[i] + 1)
+			}
+		}
+	}
+
+	// The entry range guard: every plain Array access in bounds.
+	if plain && g.plainERG {
+		pushArgs()
+		c.call(opCall, funcRef{kind: refERG, index: f.Index})
+		c.op(opI32Eqz)
+		c.brIf(decline)
+	}
+
+	mayBail := g.f64MayBail
+	if plain {
+		mayBail = g.plainMayBail
+	}
+
+	// Reset per-call state and call the unboxed Tier 2 function directly.
+	if mayBail {
+		c.i32Const(0)
+		c.globalSet(sharedGlobalBail)
+	}
+
+	if g.needRecDepth {
+		c.i32Const(0)
+		c.globalSet(sharedGlobalRecDepth)
+	}
+
+	pushArgs()
+	c.call(opCall, funcRef{kind: refFunc, index: f.Index})
+
+	if f.Result.Kind == ir.KindNumber || f.Result.Kind == ir.KindBool {
+		c.localSet(gl.resLocal)
+	}
+
+	// Handle deopt bail or fast interruption without trapping.
+	if mayBail {
+		emitGuardBailCheck(c, g.needPollInt, g.spec.Fallback, decline)
+	}
+
+	// Success: increment $native_calls and return NaN-boxed JSValue.
+	c.globalGet(sharedGlobalNativeCalls)
+	c.i64Const(1)
+	c.op(opI64Add)
+	c.globalSet(sharedGlobalNativeCalls)
+
+	emitGuardBoxResult(c, f.Result.Kind, gl.resLocal, gl.tmpI0)
+	c.op(opReturn)
+}
+
+// emitGuardLoadCapture pushes the JSValue of the closure variable at the
+// end of path (see SharedFuncSpec.CapturePaths), declining (depth 0) when
+// an intermediate value is not an object.
+func emitGuardLoadCapture(c *code, abi SharedABI, path []int, tmpVal uint32) {
+	c.localGet(guardParamFuncObj)
+
+	for k, idx := range path {
+		if k > 0 {
+			// The previous variable holds a static closure: a function object.
+			c.localTee(tmpVal)
+			c.u64Const(sharedObjectTagThreshold)
+			c.op(opI64LtU)
+			c.brIf(0)
+			c.localGet(tmpVal)
+			c.op(opI32WrapI64)
+			c.memOff(opI32Load16U, 1, abi.OffObjClassID)
+			c.i32Const(int32(abi.ClassBytecodeFunction))
+			c.op(opI32Ne)
+			c.brIf(0)
+			c.localGet(tmpVal)
+		}
+
+		c.op(opI32WrapI64)
+		c.memOff(opI32Load, 2, abi.OffObjFuncVarRefs)
+		c.memOff(opI32Load, 2, uint32(idx)*4)
+		c.memOff(opI32Load, 2, abi.OffVarRefPValue)
+		c.memOff(opI64Load, 3, 0)
+	}
+}
+
+// emitGuardUnboxPlainArray checks that argument argvOff is a fast JS Array
+// holding only numbers (aot_num_elems) whose length is its element count,
+// and loads its (values, count), branching to depth decline otherwise.
+func emitGuardUnboxPlainArray(c *code, abi SharedABI, argvOff, dstPtr, tmpVal, tmpPtr, decline uint32) {
+	dstLen := dstPtr + 1
+
 	c.localGet(guardParamArgv)
 	c.memOff(opI64Load, 3, argvOff)
-	emitGuardUnboxNumberTOS(c, dstF64, tmpVal)
+	c.localTee(tmpVal)
+	c.u64Const(sharedObjectTagThreshold)
+	c.op(opI64LtU)
+	c.brIf(decline)
+
+	c.localGet(tmpVal)
+	c.op(opI32WrapI64)
+	c.localTee(tmpPtr)
+	c.memOff(opI32Load16U, 1, abi.OffObjClassID)
+	c.i32Const(int32(abi.ClassArray))
+	c.op(opI32Ne)
+	c.brIf(decline)
+
+	c.localGet(tmpPtr)
+	c.memOff(opI32Load8U, 0, abi.OffObjFastArrayByte)
+	c.i32Const(int32(abi.MaskObjFastArray))
+	c.op(opI32And, opI32Eqz)
+	c.brIf(decline)
+
+	c.localGet(tmpPtr)
+	c.memOff(opI32Load8U, 0, abi.OffObjNumElemsByte)
+	c.i32Const(int32(abi.MaskObjNumElems))
+	c.op(opI32And, opI32Eqz)
+	c.brIf(decline)
+
+	c.localGet(tmpPtr)
+	c.memOff(opI32Load, 2, abi.OffObjArrayPtr)
+	c.localTee(dstPtr)
+	c.i32Const(7)
+	c.op(opI32And)
+	c.brIf(decline)
+
+	c.localGet(tmpPtr)
+	c.memOff(opI32Load, 2, abi.OffObjArrayCount)
+	c.localTee(dstLen)
+	c.i32Const(0)
+	c.op(opI32Ne)
+	c.localGet(dstPtr)
+	c.op(opI32Eqz, opI32And)
+	c.brIf(decline)
+
+	// length (prop[0], a JS_TAG_INT) == count: no holes past the end.
+	c.localGet(tmpPtr)
+	c.memOff(opI32Load, 2, abi.OffObjProp)
+	c.memOff(opI64Load, 3, 0)
+	c.localGet(dstLen)
+	c.op(opI64ExtendI32U)
+	c.op(opI64Ne)
+	c.brIf(decline)
+}
+
+func emitGuardUnboxNumber(c *code, argvOff, dstF64, tmpVal, decline uint32) {
+	c.localGet(guardParamArgv)
+	c.memOff(opI64Load, 3, argvOff)
+	emitGuardUnboxNumberTOS(c, dstF64, tmpVal, decline)
 }
 
 // emitGuardUnboxNumberTOS unboxes the JSValue (i64) on top of the Wasm stack
-// into dstF64, branching to $decline (which must be the innermost enclosing
-// label) on any non-number.
-func emitGuardUnboxNumberTOS(c *code, dstF64, tmpVal uint32) {
+// into dstF64, branching to $decline (at depth decline) on any non-number.
+func emitGuardUnboxNumberTOS(c *code, dstF64, tmpVal, decline uint32) {
 	c.localTee(tmpVal)
 	c.u64Const(1 << 32)
 	c.op(opI64LtU)
@@ -1227,7 +1680,7 @@ func emitGuardUnboxNumberTOS(c *code, dstF64, tmpVal uint32) {
 	c.op(opI64Add)
 	c.u64Const(sharedFloat64Threshold)
 	c.op(opI64LtU)
-	c.brIf(1) // inside else -> label 1 is $decline
+	c.brIf(decline + 1) // inside else
 	c.localGet(tmpVal)
 	c.u64Const(sharedFloat64TagAddend << 32)
 	c.op(opI64Add, opF64ReinterpretI64)
@@ -1240,7 +1693,7 @@ func emitGuardUnboxFloat64Array(
 	abi SharedABI,
 	argvOff uint32,
 	mutated bool,
-	dstPtr, tmpVal, tmpPtr, tmpI0 uint32,
+	dstPtr, tmpVal, tmpPtr, tmpI0, decline uint32,
 ) {
 	dstLen := dstPtr + 1
 
@@ -1250,7 +1703,7 @@ func emitGuardUnboxFloat64Array(
 	c.localTee(tmpVal)
 	c.u64Const(sharedObjectTagThreshold)
 	c.op(opI64LtU)
-	c.brIf(0) // -> $decline
+	c.brIf(decline) // -> $decline
 
 	// Check class_id == JS_CLASS_FLOAT64_ARRAY and fast_array == 1.
 	c.localGet(tmpVal)
@@ -1259,13 +1712,13 @@ func emitGuardUnboxFloat64Array(
 	c.memOff(opI32Load16U, 1, abi.OffObjClassID)
 	c.i32Const(int32(abi.ClassFloat64Array))
 	c.op(opI32Ne)
-	c.brIf(0)
+	c.brIf(decline)
 
 	c.localGet(tmpPtr)
 	c.memOff(opI32Load8U, 0, abi.OffObjFastArrayByte)
 	c.i32Const(int32(abi.MaskObjFastArray))
 	c.op(opI32And, opI32Eqz)
-	c.brIf(0)
+	c.brIf(decline)
 
 	// Load JSArrayBuffer* via ta->buffer (JSObject*) -> u.array_buffer (JSArrayBuffer*):
 	// check detached == 0, non-resizable (max_byte_length < 0), and if mutated, immutable == 0.
@@ -1275,20 +1728,20 @@ func emitGuardUnboxFloat64Array(
 	c.memOff(opI32Load, 2, abi.OffObjArrayBuffer)
 	c.localTee(tmpI0)
 	c.memOff(opI32Load8U, 0, abi.OffArrayBufferDetached)
-	c.brIf(0)
+	c.brIf(decline)
 
 	if abi.OffArrayBufferMaxByteLen != 0 {
 		c.localGet(tmpI0)
 		c.memOff(opI32Load, 2, abi.OffArrayBufferMaxByteLen)
 		c.i32Const(0)
 		c.op(opI32GeS)
-		c.brIf(0) // resizable buffer -> decline to QuickJS
+		c.brIf(decline) // resizable buffer -> decline to QuickJS
 	}
 
 	if mutated {
 		c.localGet(tmpI0)
 		c.memOff(opI32Load8U, 0, abi.OffArrayBufferImmutable)
-		c.brIf(0)
+		c.brIf(decline)
 	}
 
 	// Read (ptr, count) directly in shared linear memory (zero copy).
@@ -1297,7 +1750,7 @@ func emitGuardUnboxFloat64Array(
 	c.localTee(dstPtr)
 	c.i32Const(7)
 	c.op(opI32And)
-	c.brIf(0) // defensive 8-byte alignment check
+	c.brIf(decline) // defensive 8-byte alignment check
 
 	c.localGet(tmpPtr)
 	c.memOff(opI32Load, 2, abi.OffObjArrayCount)
@@ -1306,10 +1759,10 @@ func emitGuardUnboxFloat64Array(
 	c.op(opI32Ne)
 	c.localGet(dstPtr)
 	c.op(opI32Eqz, opI32And)
-	c.brIf(0) // non-empty array with null backing pointer -> decline
+	c.brIf(decline) // non-empty array with null backing pointer -> decline
 }
 
-func emitGuardBailCheck(c *code, needPollInt bool) {
+func emitGuardBailCheck(c *code, needPollInt, fallback bool, decline uint32) {
 	c.globalGet(sharedGlobalBail)
 	c.structured(opIf, tVoid)
 
@@ -1333,8 +1786,15 @@ func emitGuardBailCheck(c *code, needPollInt bool) {
 	c.i64Const(1)
 	c.op(opI64Add)
 	c.globalSet(sharedGlobalDeoptBailouts)
-	c.u64Const(sharedJSUninitialized)
-	c.op(opReturn)
+
+	if fallback {
+		// A deopt bail comes before any side effect: run Tier 1 instead.
+		c.br(decline + 1)
+	} else {
+		c.u64Const(sharedJSUninitialized)
+		c.op(opReturn)
+	}
+
 	c.end()
 }
 
@@ -1387,6 +1847,7 @@ type sharedExport struct {
 type sharedModuleWriter struct {
 	types        []FuncSig
 	needPollInt  bool
+	needTable    bool // "qjs"."__indirect_function_table" (SharedFuncSpec.Fallback)
 	libmImports  []Import
 	funcs        []moduleFunc
 	guardExports []sharedExport
@@ -1439,6 +1900,10 @@ func (w *sharedModuleWriter) importSection(pollIntType uint32, libmTypes []uint3
 		total++
 	}
 
+	if w.needTable {
+		total++
+	}
+
 	sec := wasmenc.AppendULEB(nil, uint64(total))
 
 	// Import 0 (memory 0): "qjs"."memory" {min: 1} (unbounded max to match qjs.wasm).
@@ -1446,6 +1911,13 @@ func (w *sharedModuleWriter) importSection(pollIntType uint32, libmTypes []uint3
 	sec = wasmenc.AppendName(sec, SharedMemoryName)
 	sec = append(sec, externMemory, 0x00)
 	sec = wasmenc.AppendULEB(sec, 1)
+
+	if w.needTable {
+		// Table 0: funcref, min 0, no max (qjs.wasm's function table).
+		sec = wasmenc.AppendName(sec, SharedQJSModule)
+		sec = wasmenc.AppendName(sec, SharedTableName)
+		sec = append(sec, wasmenc.ExternTable, wasmenc.TypeFuncRef, 0x00, 0x00)
+	}
 
 	if w.needPollInt {
 		sec = wasmenc.AppendName(sec, SharedQJSModule)

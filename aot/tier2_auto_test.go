@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -537,7 +538,7 @@ func TestTier2AutoClosureReads(t *testing.T) {
 		require.NoError(t, err)
 
 		selected := func(evidence bool) map[string][]int {
-			specs, candByIdx := selectTier2Specs(res, byBindName, false, evidence)
+			specs, candByIdx := selectTier2Specs(res, byBindName, tier2SelectOptions{typedArrayEvidence: evidence})
 			got := make(map[string][]int, len(specs))
 
 			for _, s := range specs {
@@ -1153,10 +1154,16 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	res, err := unit.Compile(synth, unit.Options{})
 	require.NoError(t, err)
 
-	specs, _ := selectTier2Specs(res, byBindName, opt.fastMath, true)
+	// The EvalBaseline configuration: plain Array variants and Tier 1
+	// fallback.
+	module, plainIdx := addPlainArrayVariants(res.Module)
+	specs, _ := selectTier2Specs(res, byBindName, tier2SelectOptions{
+		fastMath: opt.fastMath, typedArrayEvidence: true, plainIdx: plainIdx,
+	})
 	require.NotEmpty(t, specs)
+	require.True(t, slices.ContainsFunc(specs, func(s wasmgen.SharedFuncSpec) bool { return s.HasPlain }))
 
-	out, err := wasmgen.EmitShared(res.Module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+	out, err := wasmgen.EmitShared(module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
 		FastMath: true,
 		Funcs:    specs,
 	})
@@ -1167,8 +1174,8 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	gotDigest := hex.EncodeToString(sum[:])
 
 	const (
-		wantVersion = "tier2-shared-v2"
-		wantDigest  = "c3581e6e64edeb9f58f1f5ce77702cf1de5c6c909b6d87a85c62d1e259a8d71b"
+		wantVersion = "tier2-shared-v3"
+		wantDigest  = "a15dade12d396a57d301e8feba4a9efa7515353bfc4c8959e3bada5ab7deac58"
 	)
 
 	assert.Equal(t, wantVersion, tier2CompilerVersion,

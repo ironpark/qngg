@@ -867,6 +867,8 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	fc.c.mem(opI64Load, 3, 0)
 	fc.c.localSet(fc.tmpOld)
 
+	emitClearNumElemsUnlessNumber(fc.c, fc.abi, fc.tmpPtr, valSlot)
+
 	fc.c.localGet(fc.tmpI1)
 	fc.c.localGet(valSlot)
 	fc.c.mem(opI64Store, 3, 0)

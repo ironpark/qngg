@@ -606,6 +606,7 @@ static inline int qjs_fast_array_push(JSContext *ctx, JSObject *ap,
             return -1;
         }
     }
+    qjs_array_note_store(ap, val);
     ap->u.array.u.values[n] = val;
     ap->u.array.count = n + 1;
     *plen = n + 1;

@@ -205,6 +205,14 @@ var abiFields = []abiField{
 		c: "QJS_ABI_RT_OFF_AOT_GCONST", br: "RuntimeAOTGConst", bl: "OffRTAOTGConst", grp: 8,
 		sec: "Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst)",
 	},
+
+	// Group 9: element kind of fast arrays and the Tier 1 slot behind a Tier 2 guard (indices 121..123).
+	{
+		c: "QJS_ABI_OBJ_NUM_ELEMS_OFF", br: "ObjNumElemsOff", bl: "OffObjNumElemsByte", grp: 9,
+		sec: "Fast array element kind (JSObject.aot_num_elems) and JSFunctionBytecode.aot_fallback_slot",
+	},
+	{c: "QJS_ABI_OBJ_NUM_ELEMS_MASK", br: "ObjNumElemsMask", bl: "MaskObjNumElems", grp: 9},
+	{c: "QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT", br: "BytecodeAOTFallbackSlot", bl: "OffFuncBCAOTFallbackSlot", grp: 9},
 }
 
 func main() {

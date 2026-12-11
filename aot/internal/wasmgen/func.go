@@ -36,6 +36,10 @@ type funcEmitter struct {
 	scratchL1 uint32
 	scratchL2 uint32
 
+	// i64 scratch local decoding plain Array (ir.ElemValue) elements,
+	// declared only when the function accesses one.
+	scratchV uint32
+
 	// Reusable SIMD128 locals shared across innermost vectorized loops.
 	vecStart     uint32
 	vecI         uint32
@@ -108,6 +112,9 @@ func effectful(v *ir.Value) bool {
 		return true
 	case ir.OpArrayLoad:
 		i := v.Args[1]
+		if v.Args[0].Type.Elem == ir.ElemValue {
+			return false // proven in bounds at entry: never bails
+		}
 
 		return v.OOB == ir.OOBBail || i.Op != ir.OpConstNum || i.Num != i.Num
 	default:
@@ -243,6 +250,11 @@ func (e *funcEmitter) assignLocals() error {
 	if hasMod {
 		e.scratchL0, e.scratchL1, e.scratchL2 = nextI, nextI+1, nextI+2
 		nextI += 3
+	}
+
+	if usesValueElems(f) {
+		e.scratchV = nextI
+		nextI++
 	}
 
 	firstV := nextI
