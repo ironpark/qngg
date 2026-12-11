@@ -82,11 +82,12 @@ r.join()`,
 	"nested": `
 function P(x, y) { this.x = x; this.y = y; }
 function L(a, b) { this.a = a; this.b = b; }
+function g(v) { return v + 1; }
 function t(n) {
 	var s = 0;
 	for (var i = 0; i < n; i++) {
 		var l = new L(new P(i, 1), new P(2, i));
-		s += l.a.x * l.b.y + l.a.y;
+		s += g(l.a.x) * l.b.y + g(l.a.y);
 	}
 	return s;
 }
@@ -152,6 +153,55 @@ function u(n, j) {
 var r = [];
 for (var k = 0; k < 30; k++) r[0] = t(20, "1") + u(20, "1");
 r.join()`,
+
+	// Identity: one object in two slots and in a field of another, and
+	// as an inlined method's this; written through one, read through the
+	// others after any deopt.
+	"identity": `
+function P(x, y) { this.x = x; this.y = y; }
+function L(a, b) { this.a = a; this.b = b; }
+P.prototype.bump = function (d) { this.x = this.x + d; return this.y; };
+function g(v) { return v * 3; }
+function t(n) {
+	var s = 0;
+	for (var i = 0; i < n; i++) {
+		var p = new P(i, 1);
+		var q = p;
+		var l = new L(p, new P(2, i));
+		s += g(i);
+		q.x = q.x + 10;
+		s += p.x + l.a.x;
+		l.a.y = 7;
+		s += q.y + p.bump(5) + l.a.x + l.b.y;
+		s += g(q.x) + p.y;
+	}
+	return s;
+}
+var r = [];
+for (var k = 0; k < 30; k++) r[0] = t(20);
+r.join()`,
+
+	// The prototype changes while an object is virtual, in calls neither
+	// tier inlines (polymorphic): reassigned, a setter defined for a
+	// field, the old one dropped. Objects made before keep their
+	// prototype and own fields.
+	"proto": `
+function Pt(x, y) { this.x = x; this.y = y; }
+Pt.prototype.probe = function (o) { return o.w + this.x * 10 + this.y * 1000; };
+var NEWP = { probe: function (o) { return -5; } };
+var hooks = [function () { return 0; }, function () { return 1; }];
+function t(n, o) {
+	var s = 0;
+	for (var i = 0; i < n; i++) {
+		var p = new Pt(i, 2);
+		s += hooks[i & 1]();
+		s += p.probe(o);
+	}
+	return s;
+}
+var r = [];
+for (var k = 0; k < 30; k++) r[0] = t(20, { w: 1 });
+r.join()`,
 }
 
 var o2EscapeReruns = map[string]string{
@@ -161,8 +211,27 @@ var o2EscapeReruns = map[string]string{
 	"nested":    "for (var k = 0; k < 40; k++) r[k] = t(k % 7); r.join()",
 	"refs":      "for (var k = 0; k < 40; k++) r[k] = t(k % 7); r.join()",
 	"live":      "for (var k = 0; k < 40; k++) r[k] = t(k % 7); r.join()",
+	"identity":  "for (var k = 0; k < 40; k++) r[k] = t(k % 7); r.join()",
+	"proto": "for (var k = 0; k < 20; k++) r[k] = t(k % 7, { w: k }); " +
+		"hooks = [function () { Object.defineProperty(Pt.prototype, 'x', " +
+		"{ set: function (v) { r.push('set'); }, get: function () { return 99; }, configurable: true }); return 2; }, " +
+		"function () { Pt.prototype = NEWP; return 3; }]; " +
+		"for (var k = 0; k < 20; k++) r.push(t(k % 5, { w: k })); r.push(new Pt(1, 2).x); r.join()",
 	"throws": "for (var k = 0; k < 40; k++) r[k] = t(k % 7, '1') + u(k % 5, k % 2 ? '?' : '2'); " +
 		"r.join() + (function () { try { return t(5, '?'); } catch (e) { return e.name; } })()",
+}
+
+// o2EscapeStressNeeds are the deopt counters each case's stress runs
+// (all seeds) must count.
+var o2EscapeStressNeeds = map[string][]string{
+	"method":    {"mir_virtual", "mir_inlined"},
+	"delegated": {"mir_virtual"},
+	"nested":    {"mir_virtual"},
+	"refs":      {"mir_virtual"},
+	"live":      {"mir_virtual"},
+	"throws":    {"mir_virtual"},
+	"identity":  {"mir_virtual", "mir_inlined"},
+	"proto":     {"mir_virtual"},
 }
 
 func o2EscapeStats() (virtual, ctors int) {
@@ -287,15 +356,28 @@ func TestMIRO2EscapeDeoptStress(t *testing.T) {
 
 		for _, name := range slices.Sorted(maps.Keys(o2EscapeCases)) {
 			want := interpCase(t, warmOnly(t, o2EscapeCases[name])+";\n"+o2EscapeReruns[name])
+			sum := map[string]uint64{}
 
-			for seed := range uint64(3) {
+			for seed := range uint64(4) {
 				got, st, err := runEscapeStress(t, name, seed, 0, 0, true)
 				require.NoError(t, err, "%s seed %d", name, seed)
 				assert.Equal(t, want, got, "%s seed %d", name, seed)
 
 				for k, n := range st {
+					sum[k] += n
 					total[k] += n
 				}
+			}
+
+			for _, k := range o2EscapeStressNeeds[name] {
+				assert.Positive(t, sum[k], "%s: %s", name, k)
+			}
+
+			t.Logf("%-9s virtual %d objects %d inlined %d", name, sum["mir_virtual"], sum["mir_virtual_objects"], sum["mir_inlined"])
+
+			if name == "nested" || name == "identity" {
+				// Containers with their nested objects.
+				assert.Greater(t, sum["mir_virtual_objects"], sum["mir_virtual"], "%s: one object at a time", name)
 			}
 		}
 

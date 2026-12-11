@@ -366,6 +366,16 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 
 			return p.inlineInto(f, c.callees, in, depth)
 		}},
+		mir.Pass{Name: "throws", Run: func(f *mir.Func) error {
+			if !o2DeoptThrows {
+				return nil
+			}
+
+			n, err := opt.DeoptThrows(f, opt.ThrowOptions{DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1)})
+			p.throwDeopts += n
+
+			return err //nolint:wrapcheck // the pipeline names the pass
+		}},
 		mir.Pass{Name: "numeric", Run: func(f *mir.Func) error {
 			opt.InlineNumericGuards(f, c.fn)
 
@@ -387,6 +397,10 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 
 	return cf
 }
+
+// o2DeoptThrows makes the throws of inlined bodies deopts
+// (opt.DeoptThrows, M4d; tests switch it off).
+var o2DeoptThrows = true
 
 // pinInlined pins the bytecodes of the callees p inlined; false if the
 // function cannot pin them all.

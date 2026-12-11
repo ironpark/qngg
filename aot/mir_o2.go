@@ -135,6 +135,8 @@ type o2Stats struct {
 	// (inlined bodies' included); Escape what escape analysis did.
 	Ctors  int
 	Escape opt.EscapeStats
+	// ThrowDeopts counts the throws of inlined bodies made deopts.
+	ThrowDeopts int
 	// M4aCallDefers counts the functions M4a's policy would have left to
 	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
 	M4aCallDefers int
@@ -181,15 +183,17 @@ type o2Prepared struct {
 	// did.
 	ctorSites, topCtors int
 	esc                 opt.EscapeStats
-	in                  *o2Input
-	bfb                 *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	f                   *mir.Func
-	res                 *rc.Result
-	spec                opt.SpecStats
-	gvn                 opt.GVNStats
-	loops               opt.LoopStats
-	build               time.Duration
-	pass                time.Duration
+	// throwDeopts counts the throws of inlined bodies made deopts.
+	throwDeopts int
+	in          *o2Input
+	bfb         *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	f           *mir.Func
+	res         *rc.Result
+	spec        opt.SpecStats
+	gvn         opt.GVNStats
+	loops       opt.LoopStats
+	build       time.Duration
+	pass        time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -500,6 +504,7 @@ func (p *o2Prepared) alt(
 		s.InlinedValues += p.inl.Values
 		s.Intrinsics += p.intrinsicSites
 		s.Ctors += p.ctorSites
+		s.ThrowDeopts += p.throwDeopts
 		s.Escape.Add(p.esc)
 		o2VirtualObjects.Add(int64(p.esc.Virtual))
 		o2DeadAllocs.Add(int64(p.esc.Dead))
