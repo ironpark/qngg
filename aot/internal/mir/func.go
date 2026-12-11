@@ -332,6 +332,9 @@ type Func struct {
 	// finally-specialized instruction stream (baseline's cfg index, which
 	// keys Tier 1.5's call feedback).
 	CallInst map[*Value]int
+	// TailCallInst maps the blocks ending in a TermTailCall, as built, to
+	// the call's instruction index (opt.Untail makes calls of them).
+	TailCallInst map[*Block]int
 
 	nextBlock int
 }

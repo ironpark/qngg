@@ -7,6 +7,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Deopt exits of inlined callees (M4b, opt.Inline).
@@ -209,4 +210,71 @@ func (g *gen) deoptSpillInlined(b *mir.Block, d rc.DeoptExit) {
 	c.I32Const(flags)
 	c.LocalSet(g.dx.flags)
 	c.Br(g.mustDepth(frameDeopt, 0))
+}
+
+// Intrinsic calls (M4b, opt.Intrinsics).
+
+// callSpecInst lowers OpCFuncNe and OpMathF64.
+func (g *gen) callSpecInst(v *mir.Value) {
+	c := g.c
+	abi := g.abi
+	a := v.Args
+
+	switch v.Op {
+	case mir.OpCFuncNe:
+		// baseline's emitVerifyCFuncIdentity: the class, then the 8
+		// bytes of u.cfunc.
+		g.needMemory = true
+
+		g.get(a[0])
+		g.op(wasmenc.OpI32WrapI64)
+		c.LocalTee(g.tmpPtr)
+		g.mem(wasmenc.OpI32Load16U, 1, abi.OffObjClassID)
+		c.I32Const(int32(abi.ClassBytecodeFunction - 1)) // JS_CLASS_C_FUNCTION
+		g.op(wasmenc.OpI32Ne)
+		c.LocalGet(g.tmpPtr)
+		g.mem(wasmenc.OpI64Load, 2, abi.OffObjFuncBytecode+4)
+		c.U64Const(uint64(v.Aux))
+		g.op(wasmenc.OpI64Ne, wasmenc.OpI32Or)
+		g.set(v)
+	case mir.OpMathF64:
+		for _, x := range a {
+			g.get(x)
+		}
+
+		op := mir.MathOp(v.Aux)
+
+		switch op.Kind() {
+		case mir.MathSqrt:
+			g.op(wasmenc.OpF64Sqrt)
+		case mir.MathAbs:
+			g.op(wasmenc.OpF64Abs)
+		case mir.MathFloor:
+			g.op(wasmenc.OpF64Floor)
+		case mir.MathCeil:
+			g.op(wasmenc.OpF64Ceil)
+		case mir.MathTrunc:
+			g.op(wasmenc.OpF64Trunc)
+		case mir.MathMin:
+			g.op(wasmenc.OpF64Min)
+		case mir.MathMax:
+			g.op(wasmenc.OpF64Max)
+		case mir.MathCFunc:
+			// The guarded C function, through the indirect function
+			// table (baseline's emitCallCFuncF64).
+			g.in.Module.NeedTable = true
+			g.in.Module.NeedCFuncTypes = true
+
+			typ := uint32(wasmmod.CFuncTypeFF)
+			if len(a) == 2 {
+				typ = wasmmod.CFuncTypeFFF
+			}
+
+			c.I32Const(int32(op.Table()))
+			c.CallIndirect(typ, 0)
+		}
+
+		g.set(v)
+	default:
+	}
 }

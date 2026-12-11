@@ -124,6 +124,9 @@ type o2Stats struct {
 	// Inlined counts the calls O2 code inlined, InlinedValues the values
 	// of their bodies.
 	Inlined, InlinedValues int
+	// Intrinsics counts the intrinsic calls of O2 code (inlined bodies'
+	// included).
+	Intrinsics int
 	// Installed counts O2 code installed; Unverified O2 code dropped
 	// because a callee it pinned failed its live check.
 	Installed, Unverified int
@@ -157,16 +160,18 @@ type o2Prepared struct {
 	// which the code pins (baseline.BatchCalls.Pin).
 	inlined []uint32
 	inl     opt.InlineStats
-	// topInlined counts the calls of the function itself inlined.
-	topInlined int
-	in         *o2Input
-	bfb        *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	f          *mir.Func
-	res        *rc.Result
-	spec       opt.SpecStats
-	gvn        opt.GVNStats
-	build      time.Duration
-	pass       time.Duration
+	// topInlined counts the calls of the function itself inlined,
+	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
+	// the inlined bodies too.
+	topInlined, topIntrinsics, intrinsicSites int
+	in                                        *o2Input
+	bfb                                       *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	f                                         *mir.Func
+	res                                       *rc.Result
+	spec                                      opt.SpecStats
+	gvn                                       opt.GVNStats
+	build                                     time.Duration
+	pass                                      time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -200,13 +205,9 @@ var (
 // removed value or for pruned calls alone were about a third of O2's
 // bytes.
 func (p *o2Prepared) o2Profitable(in *o2Input) bool {
-	// As Tier 1.5's isBatchItemProfitable, unless Tier 1.5 would inline
-	// at its call sites (O2 does not yet).
-	if hasDirectTargets(p.bfb) && tier15Only(p.bfb) == "" {
-		return true
-	}
-
-	if p.inl.Sites > 0 {
+	// As Tier 1.5's isBatchItemProfitable, when O2 does at the call
+	// sites what Tier 1.5 would.
+	if p.coversCalls() && (hasDirectTargets(p.bfb) || p.inl.Sites > 0 || p.topIntrinsics > 0) {
 		return true
 	}
 
@@ -325,6 +326,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 			})
 		}},
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error { return p.inline(f, in) }},
+		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error { return p.intrinsics(f, in) }},
 		mir.Pass{Name: "gvn", Run: func(f *mir.Func) error {
 			o := o2GVN
 			o.Stats = &p.gvn
@@ -414,6 +416,7 @@ func (p *o2Prepared) alt(
 		s.DirectCalls += calls.Sites()
 		s.Inlined += p.inl.Sites
 		s.InlinedValues += p.inl.Values
+		s.Intrinsics += p.intrinsicSites
 		s.Build += p.build
 		s.Passes += p.pass
 		s.Spec.Add(p.spec)
@@ -432,13 +435,14 @@ func (p *o2Prepared) alt(
 type o2Input struct {
 	fb      *opt.Feedback
 	siteMap *baseline.FuncSiteMap
-	slowPCs map[int32]bool    // bytecode positions whose guards take the slow path
-	noPrune bool              // a recompile: no call pruning
-	rearm   uint32            // the speculation budget invalidation re-arms
-	genCell uint32            // the generation cell of the code compiled from this input, 0 if none
-	callees map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
-	mode    opt.GuardMode     // the guard mode (o2Mode when the manager was made)
-	all     bool              // O2 takes every function it can (o2DeferToTier15 was off)
+	slowPCs map[int32]bool             // bytecode positions whose guards take the slow path
+	noPrune bool                       // a recompile: no call pruning
+	rearm   uint32                     // the speculation budget invalidation re-arms
+	genCell uint32                     // the generation cell of the code compiled from this input, 0 if none
+	callees map[int]*o2Callee          // the callees to inline, by call instruction (mir_o2_inline.go)
+	intr    map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
+	mode    opt.GuardMode              // the guard mode (o2Mode when the manager was made)
+	all     bool                       // O2 takes every function it can (o2DeferToTier15 was off)
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -462,6 +466,7 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
 		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr),
 		callees: rc.o2Callees(tfb, 0),
+		intr:    o2Intrinsics(tfb, &rc.m.abi),
 	}
 }
 
@@ -508,7 +513,7 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 func (m *specManager) o2Prepare(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
-	if in == nil || fn == nil || !o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 {
+	if in == nil || fn == nil || !o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
 		return nil
 	}
 
@@ -525,9 +530,10 @@ func (m *specManager) o2Prepare(
 
 	p.bfb = fb
 
-	// Tier 1.5 would inline calls O2 did not (rejected bodies).
-	if !in.all && p.topInlined < len(fb.Inlines) {
-		o2Counters.reject("deferred: tier 1.5 inlines more")
+	// Tier 1.5 would inline calls O2 did not (rejected bodies), or make
+	// intrinsic calls O2 did not.
+	if !in.all && !p.coversCalls() {
+		o2Counters.reject("deferred: tier 1.5 does more at calls")
 
 		return nil
 	}

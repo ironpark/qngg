@@ -70,8 +70,8 @@ function C0() { this.x = 1; this.y = 2; }
 function move(o) { delete o.x; o.z = 3; o.x = 4; }
 function rd(o, g) { const a = o.x; g(o); return a + o.x + o.y; }
 function t() {
-  const r = []; const n = () => {};
-  for (let i = 0; i < 40; i++) r.push(rd(new C0(), n));
+  const r = []; const n = [() => {}, () => 0]; // two callees: rd's call is not inlined
+  for (let i = 0; i < 40; i++) r.push(rd(new C0(), n[i & 1]));
   for (let i = 0; i < 3; i++) r.push(rd(new C0(), move));
   return r.join();
 }
@@ -199,7 +199,7 @@ for (let i = 0; i < 40; i++) { g(new V(i)); k(new V(i)); m(new V(i)); }
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 
 		after, sAfter := rejects(), o2Snapshot()
-		for _, why := range []string{"versioned loop", "tier 1.5 inlines more", "tier 1.5 intrinsics"} {
+		for _, why := range []string{"versioned loop", "tier 1.5 does more at calls"} {
 			assert.Positive(t, after["deferred: "+why]-before["deferred: "+why], why)
 		}
 
@@ -300,7 +300,7 @@ func o2Snapshot() o2Stats {
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
-		Inlined: s.Inlined, InlinedValues: s.InlinedValues,
+		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 	}
 }

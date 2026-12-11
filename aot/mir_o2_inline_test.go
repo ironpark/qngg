@@ -322,3 +322,61 @@ func TestMIRO2InlineRejects(t *testing.T) {
 		}
 	})
 }
+
+// o2IntrinsicCases call numeric builtins O2 makes intrinsic calls of,
+// then break the speculation: a non-number operand, a replaced builtin.
+var o2IntrinsicCases = map[string]string{
+	"math": `
+function t(a, b) {
+  return Math.sqrt(a) + Math.abs(b) + Math.floor(a / 3) + Math.ceil(b / 7) + Math.trunc(-a / 5) +
+    Math.min(a, b) + Math.max(a, -b);
+}
+const r = [];
+let s = 0;
+for (let k = 0; k < 200; k++) s += t(k, k - 50.5);
+r.push(s);
+r.push(t(-0, NaN), 1 / Math.min(0, -0), 1 / Math.max(-0, 0), t("9", 4), t({ valueOf() { return 16; } }, -2));
+r.join()`,
+
+	"cfunc": `
+function t(x, y) { return Math.pow(x, y) + Math.sin(x) + Math.atan2(y, x) + Math.log(x + 1); }
+const r = [];
+let s = 0;
+for (let k = 0; k < 200; k++) s += t(k / 10, 2);
+r.push(s.toFixed(6));
+const pow = Math.pow;
+Math.pow = (a, b) => a * 1000 + b;
+r.push(t(1, 2).toFixed(6));
+Math.pow = pow;
+r.push(t(2, "3").toFixed(6));
+r.join()`,
+
+	// The callee reads Math, a global: an IC site, which an inlined body
+	// cannot have yet. The results must match all the same.
+	"callee": `
+function len(x, y) { return Math.sqrt(x * x + y * y); }
+function t(n) { let s = 0; for (let i = 0; i < n; i++) s += len(i, i + 1); return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20).toFixed(6);
+r.push(len("3", 4), t(5).toFixed(6));
+r.join()`,
+}
+
+func TestMIRO2Intrinsics(t *testing.T) {
+	withO2(func() {
+		for _, name := range slices.Sorted(maps.Keys(o2IntrinsicCases)) {
+			src := o2IntrinsicCases[name]
+			t.Run(name, func(t *testing.T) {
+				before := o2Snapshot()
+				assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+				after := o2Snapshot()
+				if name != "callee" {
+					assert.Positive(t, after.Intrinsics-before.Intrinsics, "no intrinsic call")
+				}
+
+				t.Logf("compiled %d, inlined %d, intrinsics %d, rejects %v", after.Compiled-before.Compiled,
+					after.Inlined-before.Inlined, after.Intrinsics-before.Intrinsics, o2Counters.Rejects)
+			})
+		}
+	})
+}

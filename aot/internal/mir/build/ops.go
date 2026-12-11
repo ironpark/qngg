@@ -652,5 +652,11 @@ func (b *builder) tailCall(in qjsbc.Inst) {
 	b.cur.SetTerm(mir.Term{
 		Kind: mir.TermTailCall, Args: callee, Aux: aux, Site: site, PC: b.pc(), State: b.stateAt(b.idx),
 	})
+
+	if b.f.TailCallInst == nil {
+		b.f.TailCallInst = map[*mir.Block]int{}
+	}
+
+	b.f.TailCallInst[b.cur] = b.idx
 	b.cur = nil
 }

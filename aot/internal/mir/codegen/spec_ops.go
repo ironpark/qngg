@@ -15,7 +15,8 @@ import (
 func isSpecOp(op mir.Op) bool {
 	switch op {
 	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
-		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount, mir.OpBitsNe:
+		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount, mir.OpBitsNe,
+		mir.OpCFuncNe, mir.OpMathF64:
 		return true
 	default:
 		return false
@@ -114,6 +115,7 @@ func (g *gen) specInst(v *mir.Value) {
 		g.op(wasmenc.OpI64Ne)
 		g.set(v)
 	default:
+		g.callSpecInst(v)
 	}
 }
 

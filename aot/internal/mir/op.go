@@ -356,6 +356,11 @@ const (
 	// Inlining (M4b).
 
 	OpBitsNe // whether Args[0]'s bits differ from uint64(Aux) (an inlined callee's function object)
+	// OpCFuncNe: whether Args[0], whose bits a dominating OpBitsNe proved
+	// a C function's, is no longer it: its class or its u.cfunc signature
+	// (uint64(Aux)) differs (the address was reused).
+	OpCFuncNe
+	OpMathF64 // Aux MathOp: Math.sqrt, ... of Args, or a JS_CFUNC_f_f[_f] (see MathOp)
 
 	NumOps
 )
@@ -709,7 +714,12 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpDup:  {Name: "dup", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResOwned},
 	OpFree: {Name: "free", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRelease},
 
-	OpBitsNe: {Name: "bitsne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpBitsNe:  {Name: "bitsne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpCFuncNe: {Name: "cfuncne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpMathF64: {
+		Name: "mathf64", Args: Variadic, MinArgs: 1, ArgRep: RepFloat64, Result: RepFloat64, Type: TNumber,
+		Aux: AuxInt, Pure: true,
+	},
 })
 
 // constant is a constant op: borrowed from the function (see

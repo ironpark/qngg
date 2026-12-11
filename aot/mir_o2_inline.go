@@ -184,7 +184,7 @@ func tier15Only(fb *baseline.SpecFeedback) string {
 	switch {
 	case fb == nil:
 		return ""
-	case len(fb.Intrinsics) > 0:
+	case o2IntrinsicKinds(fb) < len(fb.Intrinsics):
 		return "tier 1.5 intrinsics"
 	case len(fb.Ctors) > 0:
 		return "tier 1.5 constructors"
@@ -215,6 +215,7 @@ type o2Callee struct {
 	fb       *opt.Feedback
 	siteMap  *baseline.FuncSiteMap
 	callees  map[int]*o2Callee // its own, by call instruction
+	intr     map[int]*opt.IntrinsicCall
 }
 
 // o2Callees returns the callees of Tier 1.5's inline targets of tfb, by
@@ -264,6 +265,7 @@ func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]
 		out[idx] = &o2Callee{
 			fn: t.Callee, bc: t.CalleeBC, expected: t.ExpectedFunc, cell: t.EpochCell,
 			fb: cfb, siteMap: entry.siteMap, callees: rc.o2Callees(t.CalleeFeedback, depth+1),
+			intr: o2Intrinsics(t.CalleeFeedback, &rc.m.abi),
 		}
 	}
 
@@ -330,6 +332,7 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 	var st opt.SpecStats
 
 	err := mir.NewPipeline(
+		mir.Pass{Name: "untail", Run: func(f *mir.Func) error { opt.Untail(f); return nil }},
 		mir.Pass{Name: "dce", Run: opt.DCE},
 		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
@@ -339,6 +342,9 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 			})
 		}},
 		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
+		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error {
+			return p.intrinsicsIn(f, c.intr, in, depth)
+		}},
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error {
 			if len(c.callees) == 0 {
 				return nil
@@ -374,4 +380,125 @@ func (p *o2Prepared) pinInlined(calls *baseline.BatchCalls) bool {
 	}
 
 	return true
+}
+
+// Intrinsics (opt.Intrinsics): Tier 1.5's numeric Math.* and C function
+// intrinsic targets.
+
+// o2Intrinsics returns the intrinsic calls O2 makes of Tier 1.5's
+// intrinsic targets of tfb, by call instruction.
+func o2Intrinsics(tfb *baseline.SpecFeedback, abi *rtabi.ABI) map[int]*opt.IntrinsicCall {
+	if tfb == nil || len(tfb.Intrinsics) == 0 || !abi.HasIntrinsicGuards() {
+		return nil
+	}
+
+	var out map[int]*opt.IntrinsicCall
+
+	for idx, t := range tfb.Intrinsics {
+		ic := o2Intrinsic(&t)
+		if ic == nil || t.ExpectedFunc < rtabi.ObjectTagThreshold {
+			continue
+		}
+
+		if out == nil {
+			out = map[int]*opt.IntrinsicCall{}
+		}
+
+		out[idx] = ic
+	}
+
+	return out
+}
+
+// o2Intrinsic returns the intrinsic call O2 makes of t, nil if none.
+func o2Intrinsic(t *baseline.SpecIntrinsicTarget) *opt.IntrinsicCall {
+	ops := map[baseline.SpecIntrinsicKind]mir.MathOp{
+		baseline.IntrinsicMathSqrt: mir.MathSqrt, baseline.IntrinsicMathAbs: mir.MathAbs,
+		baseline.IntrinsicMathFloor: mir.MathFloor, baseline.IntrinsicMathCeil: mir.MathCeil,
+		baseline.IntrinsicMathTrunc: mir.MathTrunc, baseline.IntrinsicMathMin: mir.MathMin,
+		baseline.IntrinsicMathMax: mir.MathMax,
+	}
+
+	ic := &opt.IntrinsicCall{Expected: t.ExpectedFunc, CFunc: t.ExpectedCFunc}
+
+	switch {
+	case ops[t.Kind] != 0:
+		ic.Op = ops[t.Kind]
+		ic.Arity = ic.Op.Arity()
+	case t.Kind == baseline.IntrinsicCFuncFF || t.Kind == baseline.IntrinsicCFuncFFF:
+		// The call_indirect type must be the C function's.
+		proto, arity := baseline.CProtoFF, 1
+		if t.Kind == baseline.IntrinsicCFuncFFF {
+			proto, arity = baseline.CProtoFFF, 2
+		}
+
+		if baseline.CFuncSigProto(t.ExpectedCFunc) != proto || baseline.CFuncSigFunc(t.ExpectedCFunc) == 0 {
+			return nil
+		}
+
+		ic.Op, ic.Arity = mir.MathCFuncOp(baseline.CFuncSigFunc(t.ExpectedCFunc)), arity
+	default:
+		return nil
+	}
+
+	return ic
+}
+
+// o2IntrinsicKinds counts Tier 1.5's intrinsic targets of fb O2 makes too.
+func o2IntrinsicKinds(fb *baseline.SpecFeedback) int {
+	n := 0
+
+	for _, t := range fb.Intrinsics {
+		if o2Intrinsic(&t) != nil {
+			n++
+		}
+	}
+
+	return n
+}
+
+// intrinsics is the O2 pipeline's intrinsics pass.
+func (p *o2Prepared) intrinsics(f *mir.Func, in *o2Input) error {
+	if in.mode != opt.GuardDeopt {
+		return nil
+	}
+
+	return p.intrinsicsIn(f, in.intr, in, 0)
+}
+
+// intrinsicsIn makes the intrinsic calls of intr (by call instruction) in f.
+func (p *o2Prepared) intrinsicsIn(f *mir.Func, intr map[int]*opt.IntrinsicCall, in *o2Input, depth int) error {
+	if len(intr) == 0 {
+		return nil
+	}
+
+	var n int
+
+	err := opt.Intrinsics(f, opt.IntrinsicOptions{
+		Call: func(v *mir.Value) *opt.IntrinsicCall {
+			idx, ok := f.CallInst[v]
+			if !ok || depth == 0 && in.slowPCs[v.PC] {
+				return nil
+			}
+
+			return intr[idx]
+		},
+		DeoptLimit: o2DeoptLimit, Rearm: max(int(in.rearm), 1), Sites: &n,
+	})
+
+	p.intrinsicSites += n
+	if depth == 0 {
+		p.topIntrinsics += n
+	}
+
+	return err //nolint:wrapcheck // the pipeline names the pass
+}
+
+// coversCalls reports whether p does at its call sites what Tier 1.5
+// would: the same inlining and intrinsic calls, and nothing Tier 1.5 does
+// that O2 cannot.
+func (p *o2Prepared) coversCalls() bool {
+	fb := p.bfb
+
+	return fb == nil || tier15Only(fb) == "" && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
 }
