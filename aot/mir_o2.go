@@ -37,14 +37,15 @@ import (
 // baseline's (the feedback is baseline's), is compiled by baseline's Tier
 // 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
 
-// o2Mode is the guard mode O2 compiles with (tests switch it).
+// o2Mode is the guard mode O2 compiles with (tests switch it; a
+// specManager captures it when it is made).
 var o2Mode = opt.GuardDeopt
 
 // Invalidation policy (plan §6.4): the o2DeoptLimit-th deopt of a
 // function's O2 code reverts it to Tier 1 and re-arms its speculation
 // budget; the next compile gives the instructions that deopted slow-path
-// guards. After o2MaxRecompiles invalidations the function stays in Tier
-// 1. Sites with o2SlowWays ways or more get slow-path guards from the
+// guards. After o2MaxRecompiles invalidations O2 gives the function up:
+// it speculates once more, with baseline's Tier 1.5. Sites with o2SlowWays ways or more get slow-path guards from the
 // start: a site that saw that many shapes is likely to see another.
 const (
 	o2DeoptLimit    = 8
@@ -57,6 +58,11 @@ type o2EntryState struct {
 	live       bool // the installed speculative code is O2's
 	ready      bool // the compiled, not yet installed code is O2's
 	recompiles int  // invalidations so far
+	off        bool // O2 gave the function up (o2MaxRecompiles): Tier 1.5 compiles it
+	// genCell and readyGen are the generation cells of the live and of
+	// the compiled, not yet installed O2 code (baseline.SpecBatchItem.
+	// AltGenCell), 0 if none.
+	genCell, readyGen uint32
 	// slow holds the pcs of the instructions that deopted.
 	slow map[int32]bool
 }
@@ -112,8 +118,23 @@ type o2Stats struct {
 	// deopts, Recompiles those compiled again, NoSpec the instructions
 	// recompiles gave slow-path guards.
 	Invalidations, Recompiles, NoSpec int
-	// Capped counts functions left in Tier 1 after o2MaxRecompiles
-	// invalidations.
+	// DirectCalls counts the call sites of O2 code calling functions of
+	// their batch directly (baseline.BatchCalls).
+	DirectCalls int
+	// Inlined counts the calls O2 code inlined, InlinedValues the values
+	// of their bodies.
+	Inlined, InlinedValues int
+	// Intrinsics counts the intrinsic calls of O2 code (inlined bodies'
+	// included).
+	Intrinsics int
+	// M4aCallDefers counts the functions M4a's policy would have left to
+	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
+	M4aCallDefers int
+	// Installed counts O2 code installed; Unverified O2 code dropped
+	// because a callee it pinned failed its live check.
+	Installed, Unverified int
+	// Capped counts functions O2 gave up to Tier 1.5 after
+	// o2MaxRecompiles invalidations.
 	Capped  int
 	Rejects map[string]int
 	Spec    opt.SpecStats
@@ -137,13 +158,23 @@ func (s *o2Stats) reject(key string) {
 // o2Prepared is a function O2 has built and optimized, ready for code
 // generation in a batch module.
 type o2Prepared struct {
-	fn    *qjsbc.Func
-	f     *mir.Func
-	res   *rc.Result
-	spec  opt.SpecStats
-	gvn   opt.GVNStats
-	build time.Duration
-	pass  time.Duration
+	fn *qjsbc.Func
+	// inlined are the bytecodes of the callees inlined (at any depth),
+	// which the code pins (baseline.BatchCalls.Pin).
+	inlined []uint32
+	inl     opt.InlineStats
+	// topInlined counts the calls of the function itself inlined,
+	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
+	// the inlined bodies too.
+	topInlined, topIntrinsics, intrinsicSites int
+	in                                        *o2Input
+	bfb                                       *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	f                                         *mir.Func
+	res                                       *rc.Result
+	spec                                      opt.SpecStats
+	gvn                                       opt.GVNStats
+	build                                     time.Duration
+	pass                                      time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -154,7 +185,10 @@ type o2Prepared struct {
 // checks, tag-checked numeric gets its unboxed fields. O2 inlines nothing
 // yet (M4b).
 func (p *o2Prepared) funcStats() specFuncStats {
-	return specFuncStats{constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed}
+	return specFuncStats{
+		constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed,
+		inlined: p.inl.Sites,
+	}
 }
 
 // o2MinRemoved is the number of loads and guards GVN must remove for a
@@ -176,8 +210,24 @@ var (
 // Cranelift compile: on Web Tooling the functions admitted for one
 // removed value or for pruned calls alone were about a third of O2's
 // bytes.
-func (p *o2Prepared) o2Profitable() bool {
-	if !o2DeferToTier15 {
+func (p *o2Prepared) o2Profitable(in *o2Input) bool {
+	// As Tier 1.5's isBatchItemProfitable, when O2 does at the call
+	// sites what Tier 1.5 would. Not by policy: a function taken for its
+	// calls alone was 2-7% slower than Tier 1.5's (chai, babylon).
+	if in.all && p.coversCalls() && (hasDirectTargets(p.bfb) || p.inl.Sites > 0 || p.topIntrinsics > 0) {
+		return true
+	}
+
+	if in.all {
+		// Every function O2 speculates in, but not at the price of
+		// calls Tier 1.5 would inline (step 0: inlining is most of the
+		// gap; intrinsics and constructors little).
+		if !p.coversInlines() {
+			o2Counters.reject("all: tier 1.5 inlines more")
+
+			return false
+		}
+
 		return p.spec.Sites() > 0
 	}
 
@@ -202,7 +252,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 	// Mapped arguments alias the frame's arguments, which a resumed
 	// interpreter frame could not (build.Options.MappedArguments): only
 	// code without deopt exits takes them.
-	f, rej := build.Build(fn, build.Options{MappedArguments: o2Mode != opt.GuardDeopt})
+	f, rej := build.Build(fn, build.Options{MappedArguments: in.mode != opt.GuardDeopt})
 	if rej != nil {
 		s.reject("build: " + rej.Key())
 
@@ -219,7 +269,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, f: f, build: t1.Sub(t0)}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -269,28 +319,38 @@ func sitesMatch(f *mir.Func, sm *baseline.FuncSiteMap) bool {
 func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	f, fn := p.f, p.fn
 
-	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
+	types := mir.Pass{Name: passTypes, Run: func(f *mir.Func) error {
 		opt.InferTypes(f, fn)
 
 		return nil
 	}}
 
-	var passes []mir.Pass
+	// Tail calls O2 makes intrinsic become calls. Not ones it would
+	// inline: a deopt in the body would resume this frame after its tail
+	// call, which the interpreter cannot (an inlined caller's can, see
+	// qjs_deopt_resume_inlined).
+	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
+		opt.Untail(f, func(idx int) bool { return in.intr[idx] != nil && in.callees[idx] == nil })
 
-	if o2Mode != opt.GuardDeopt {
+		return nil
+	}}}
+
+	if in.mode != opt.GuardDeopt {
 		// Without deopt exits no state is resumed at.
 		passes = append(passes, opt.DropStateValuesPass)
 	}
 
 	passes = append(passes,
-		mir.Pass{Name: "dce", Run: opt.DCE},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
 		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
-				Mode: o2Mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
+				Mode: in.mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
+		mir.Pass{Name: "inline", Run: func(f *mir.Func) error { return p.inline(f, in) }},
+		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error { return p.intrinsics(f, in) }},
 		mir.Pass{Name: "gvn", Run: func(f *mir.Func) error {
 			o := o2GVN
 			o.Stats = &p.gvn
@@ -306,7 +366,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	if o2StressGuards {
 		// Deopt stress (tests): a stress guard at every state O2 code
 		// can resume at.
-		passes = append(passes, mir.DeoptStressPass(mir.DeoptStressOptions{Terminators: true}))
+		passes = append(passes, mir.DeoptStressPass(mir.DeoptStressOptions{Terminators: true, Inlined: true}))
 	}
 
 	if err := mir.NewPipeline(passes...).Run(f); err != nil {
@@ -332,7 +392,9 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 }
 
 // alt returns the baseline.SpecBatchItem.Alt hook generating p's code.
-func (p *o2Prepared) alt(abi *rtabi.ABI, bo baseline.Options) func(*wasmmod.Module, string) (wasmmod.Func, bool) {
+func (p *o2Prepared) alt(
+	abi *rtabi.ABI, bo baseline.Options,
+) func(*wasmmod.Module, string, *baseline.BatchCalls) (wasmmod.Func, bool) {
 	cgOpt := codegen.Options{
 		DisableInterrupts:   bo.DisableInterrupts,
 		DisableStackCheck:   bo.DisableStackCheck,
@@ -340,11 +402,20 @@ func (p *o2Prepared) alt(abi *rtabi.ABI, bo baseline.Options) func(*wasmmod.Modu
 		EnableArrayFastPath: bo.EnableArrayFastPath,
 	}
 
-	return func(m *wasmmod.Module, exportName string) (wasmmod.Func, bool) {
+	return func(m *wasmmod.Module, exportName string, calls *baseline.BatchCalls) (wasmmod.Func, bool) {
 		t0 := time.Now()
+
+		if !p.pinInlined(calls) {
+			o2Counters.reject("codegen: too many pinned callees")
+
+			return wasmmod.Func{}, false
+		}
+
+		calls.NoteSpecialized(p.inl.Sites, p.intrinsicSites)
 
 		wf, err := codegen.Compile(codegen.Input{
 			Module: m, ABI: abi, Fn: p.fn, F: p.f, Unwind: p.res, Options: cgOpt, Name: exportName,
+			DirectCall: p.directCall(calls),
 		})
 
 		s := o2Counters
@@ -368,6 +439,10 @@ func (p *o2Prepared) alt(abi *rtabi.ABI, bo baseline.Options) func(*wasmmod.Modu
 		}
 
 		s.Compiled++
+		s.DirectCalls += calls.Sites()
+		s.Inlined += p.inl.Sites
+		s.InlinedValues += p.inl.Values
+		s.Intrinsics += p.intrinsicSites
 		s.Build += p.build
 		s.Passes += p.pass
 		s.Spec.Add(p.spec)
@@ -386,15 +461,20 @@ func (p *o2Prepared) alt(abi *rtabi.ABI, bo baseline.Options) func(*wasmmod.Modu
 type o2Input struct {
 	fb      *opt.Feedback
 	siteMap *baseline.FuncSiteMap
-	slowPCs map[int32]bool // bytecode positions whose guards take the slow path
-	noPrune bool           // a recompile: no call pruning
-	rearm   uint32         // the speculation budget invalidation re-arms
+	slowPCs map[int32]bool             // bytecode positions whose guards take the slow path
+	noPrune bool                       // a recompile: no call pruning
+	rearm   uint32                     // the speculation budget invalidation re-arms
+	genCell uint32                     // the generation cell of the code compiled from this input, 0 if none
+	callees map[int]*o2Callee          // the callees to inline, by call instruction (mir_o2_inline.go)
+	intr    map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
+	mode    opt.GuardMode              // the guard mode (o2Mode when the manager was made)
+	all     bool                       // O2 takes every function it can (o2DeferToTier15 was off)
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
-func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
-	if !rc.m.o2 || entry == nil {
+func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.SpecFeedback) *o2Input {
+	if !rc.m.o2 || entry == nil || entry.o2.off {
 		return nil
 	}
 
@@ -410,6 +490,9 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow,
 		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
+		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr),
+		callees: rc.o2Callees(tfb, 0),
+		intr:    o2Intrinsics(tfb, &rc.m.abi),
 	}
 }
 
@@ -420,18 +503,21 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 var o2DeferToTier15 = os.Getenv("QNGG_MIR_O2_ALL") != "1"
 
 // o2Defer returns why baseline should compile fn instead of O2, or "":
-// Tier 1.5 inlines, calls directly or uses intrinsics at its sites (O2
-// inlines nothing before M4b), or baseline versions a loop of it (O2 has
+// Tier 1.5 inlines or uses intrinsics at its sites (O2 calls the functions
+// of its batch directly as Tier 1.5 does, see baseline.BatchCalls), or baseline versions a loop of it (O2 has
 // no loop versioning before M4c, and such a loop runs several times
 // slower without it).
-func o2Defer(fn *qjsbc.Func, fb *baseline.SpecFeedback, abi *rtabi.ABI, bo baseline.Options) string {
-	if !o2DeferToTier15 {
+func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI, bo baseline.Options) string {
+	if in.all {
 		return ""
 	}
 
-	if fb != nil && (len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 || len(fb.DirectCalls) > 0 ||
-		len(fb.PolyDirectCalls) > 0 || len(fb.Ctors) > 0) {
-		return "tier 1.5 inlines"
+	if why := tier15Only(fb); why != "" {
+		return why
+	}
+
+	if o2CallsLeft(fb) {
+		return "tier 1.5 inlines and direct calls"
 	}
 
 	if baseline.HasVersionedLoops(fn, abi, bo) {
@@ -457,18 +543,35 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 func (m *specManager) o2Prepare(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
-	if in == nil || fn == nil || !o2Speculative(in.fb) {
+	if in == nil || fn == nil ||
+		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
 		return nil
 	}
 
-	if why := o2Defer(fn, fb, &m.abi, bo); why != "" {
+	o2CountM4aCallDefer(in, fb)
+
+	if why := o2Defer(fn, in, fb, &m.abi, bo); why != "" {
 		o2Counters.reject("deferred: " + why)
 
 		return nil
 	}
 
 	p := mirO2Prepare(fn, in)
-	if p == nil || !p.o2Profitable() {
+	if p == nil {
+		return nil
+	}
+
+	p.bfb = fb
+
+	// Tier 1.5 would inline calls O2 did not (rejected bodies), or make
+	// intrinsic calls O2 did not.
+	if !in.all && !p.coversCalls() {
+		o2Counters.reject("deferred: tier 1.5 does more at calls")
+
+		return nil
+	}
+
+	if !p.o2Profitable(in) {
 		return nil
 	}
 
@@ -489,6 +592,7 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 
 			preps[i] = p
 			items[i].Alt = p.alt(&m.abi, job.opt)
+			items[i].AltGenCell = p.in.genCell
 		}
 	}
 
@@ -536,7 +640,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 	fmt.Fprintf(w, "MIR O2: %d/%d functions (%d site mismatches), %d wasm bytes; build %v, passes %v, codegen %v\n",
 		s.Compiled, s.Funcs, s.SiteMismatch, s.WasmBytes, s.Build, s.Passes, s.Codegen)
 	fmt.Fprintf(w, "  speculation %+v, gvn %+v\n", s.Spec, s.GVN)
-	fmt.Fprintf(w, "  invalidations %d, recompiles %d, left in Tier 1 %d, instructions with slow guards %d\n",
+	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
@@ -557,9 +661,11 @@ func (s *o2Stats) report(w io.Writer) bool {
 // o2Invalidated handles a function whose O2 code reverted it to Tier 1:
 // unless it was recompiled o2MaxRecompiles times already, the instructions
 // that deopted (by the runtime's per-site counts) get slow-path guards and
-// the function may speculate again.
+// the function may speculate again; after that, it may speculate once
+// more with baseline's Tier 1.5 (O2 gives it up).
 func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.o2.live = false
+	m.retireGenCell(entry)
 
 	s := o2Counters
 	s.mu.Lock()
@@ -570,6 +676,9 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 		s.mu.Lock()
 		s.Capped++
 		s.mu.Unlock()
+
+		entry.o2.off = true
+		entry.state = specIdle
 
 		return
 	}

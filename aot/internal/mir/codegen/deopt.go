@@ -146,8 +146,12 @@ func checkDeoptState(s *mir.FrameState, what string) error {
 		return fmt.Errorf("codegen: %s without a frame state", what)
 	}
 
-	if s.Mode != mir.ResumeAt || s.Outer != nil {
-		return fmt.Errorf("%w: %s resuming %v or in an inlined frame", ErrUnsupported, what, s.Mode)
+	if s.Mode != mir.ResumeAt {
+		return fmt.Errorf("%w: %s resuming %v", ErrUnsupported, what, s.Mode)
+	}
+
+	if s.Outer != nil {
+		return checkInlinedDeoptState(s, what)
 	}
 
 	for i := range s.NumSlots() {
@@ -214,9 +218,11 @@ func (g *gen) deoptUses(m map[usePos][]*mir.Value) {
 	}
 
 	add := func(p usePos, d rc.DeoptExit) {
-		for i := range d.State.NumSlots() {
-			if x := d.State.Slot(i).V; x != nil {
-				m[p] = append(m[p], x)
+		for st := d.State; st != nil; st = st.Outer {
+			for i := range st.NumSlots() {
+				if x := st.Slot(i).V; x != nil {
+					m[p] = append(m[p], x)
+				}
 			}
 		}
 
@@ -325,6 +331,13 @@ func (g *gen) tagIn(x *mir.Value, ts mir.TypeSet) {
 func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	c := g.c
 	d := g.deoptExit(b, v)
+
+	if d.State.Outer != nil {
+		g.deoptSpillInlined(b, d)
+
+		return
+	}
+
 	s := d.State
 	n := len(s.Args) + len(s.Vars) + len(s.Stack)
 	dupSlots, frees, unwritten := g.packDeopt(d, n)

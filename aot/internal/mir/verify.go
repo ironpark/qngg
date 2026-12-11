@@ -572,6 +572,12 @@ func (vf *verifier) verifyStates() {
 func (vf *verifier) checkState(s *FrameState) {
 	fr := &vf.f.Frame
 
+	if s.Callee != nil {
+		vf.checkInlinedState(s)
+
+		return
+	}
+
 	if len(s.Args) != fr.NumArgs || len(s.Vars) != fr.NumVars {
 		vf.errorf("s%d: %d args and %d vars, frame has %d and %d", s.ID, len(s.Args), len(s.Vars), fr.NumArgs, fr.NumVars)
 
@@ -586,10 +592,6 @@ func (vf *verifier) checkState(s *FrameState) {
 		if d, ok := vf.f.PCDepth[s.PC]; ok && d >= 0 && int(d) != len(s.Stack) {
 			vf.errorf("s%d: stack depth %d at pc %d, static depth is %d", s.ID, len(s.Stack), s.PC, d)
 		}
-	}
-
-	if s.Callee != nil {
-		vf.errorf("s%d: inlined callee states are not supported yet", s.ID)
 	}
 
 	for i := range s.NumSlots() {
@@ -1051,4 +1053,26 @@ func (vf *verifier) writeBefore(b *Block, i int, pc int32) *Value {
 	}
 
 	return walk(b, i)
+}
+
+// checkInlinedState checks the state of an inlined callee's frame (M4b):
+// its caller's state is at the call (ResumeAfter), and its slots are
+// values, constants or dead (an inlined callee has no captured variables
+// and no try).
+func (vf *verifier) checkInlinedState(s *FrameState) {
+	if s.Outer == nil || s.Outer.Mode != ResumeAfter {
+		vf.errorf("s%d: inlined frame without its caller's state at the call", s.ID)
+	}
+
+	for i := range s.NumSlots() {
+		switch sl := s.slotAt(i); sl.Kind {
+		case SlotValue, SlotConst:
+			if sl.V == nil {
+				vf.errorf("s%d slot %d: %v slot without a value", s.ID, i, sl.Kind)
+			}
+		case SlotDead:
+		default:
+			vf.errorf("s%d slot %d: %v slot in an inlined frame", s.ID, i, sl.Kind)
+		}
+	}
 }

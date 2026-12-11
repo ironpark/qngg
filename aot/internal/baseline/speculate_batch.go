@@ -48,8 +48,15 @@ type SpecBatchItem struct {
 	// Alt, if non-nil, is offered the function before baseline compiles
 	// it: when it reports ok it has compiled it into m with export name
 	// exportName (the IC layout of baseline's), and the batch uses that.
-	// (MIR O2, see aot/mir_o2.go.)
-	Alt func(m *wasmmod.Module, exportName string) (wasmmod.Func, bool)
+	// calls gives it direct calls to the batch's functions. (MIR O2, see
+	// aot/mir_o2.go.)
+	Alt func(m *wasmmod.Module, exportName string, calls *BatchCalls) (wasmmod.Func, bool)
+	// AltGenCell is the address of the generation cell of the code Alt
+	// compiles: a word that is non-zero while that code may be called
+	// directly (its compile may be replaced by another of the same
+	// function, whose code is the one to call). 0: none (only Tier 1.5
+	// calls the function directly).
+	AltGenCell uint32
 }
 
 // SpecBatchFuncOutput reports per-function compilation metrics within a
@@ -100,6 +107,7 @@ type resolvedBatchDirectCall struct {
 	tier1Slot     uint32
 	strict        bool
 	isCompanion   bool
+	genCell       uint32 // the target's generation cell (Alt), or 0
 }
 
 type batchCompileCtx struct {
@@ -111,6 +119,9 @@ type batchCompileCtx struct {
 	companionExtraBCs map[uint32][]uint32
 	helperCache       map[batchDirectCallKey]uint32
 	lazyFrameHelper   lazyFrameHelperCache
+	// bcToGenCell maps the functions Alt compiles to their generation
+	// cells (SpecBatchItem.AltGenCell).
+	bcToGenCell map[uint32]uint32
 }
 
 type preparedFastTarget struct {
@@ -206,7 +217,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 	targetedBCs := make(map[uint32]bool, len(prepared))
 
 	for _, p := range prepared {
-		if p.item.CompanionOnly || p.item.Feedback == nil || p.item.Alt != nil {
+		if p.item.CompanionOnly || p.item.Feedback == nil {
 			continue
 		}
 
@@ -215,6 +226,8 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 			continue
 		}
 
+		// Alt's direct calls (BatchCalls) are fast-ABI calls too, except
+		// at the sites Tier 1.5 would inline.
 		var inlinedSites map[int]*preparedInline
 		if len(fb.Inlines) > 0 {
 			inlinedSites, _ = prepareSpecInlinesWithABI(p.cfg, fb, abi)
@@ -265,14 +278,21 @@ func registerBatchFastTargets(
 			continue
 		}
 
-		// Another item's direct calls do not target code Alt compiles.
-		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 && p.item.Alt == nil {
+		// Code Alt compiles is a direct call target with a generation
+		// cell, and without a fast-ABI entry (baseline would compile
+		// that).
+		alt := p.item.Alt != nil
+		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 && (!alt || p.item.AltGenCell != 0) {
 			if _, exists := bctx.bcToFuncIdx[p.item.BC]; !exists {
 				bctx.bcToFuncIdx[p.item.BC] = modFuncIdx
 				bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 				bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
 
-				if targetedBCs[p.item.BC] {
+				if alt {
+					bctx.bcToGenCell[p.item.BC] = p.item.AltGenCell
+				}
+
+				if targetedBCs[p.item.BC] && !p.item.Opt.DisableFastABI && !alt {
 					spec := analyzeFastABI(p.cfg, abi, p.item.BC)
 					if spec.eligible {
 						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
@@ -309,7 +329,7 @@ func registerCompanionFastTarget(
 		return preparedFastTarget{}, false
 	}
 
-	if !targetedBCs[p.item.BC] {
+	if !targetedBCs[p.item.BC] || p.item.Opt.DisableFastABI {
 		return preparedFastTarget{}, false
 	}
 
@@ -351,6 +371,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		bcIsCompanion:     make(map[uint32]bool),
 		companionExtraBCs: make(map[uint32][]uint32),
 		helperCache:       make(map[batchDirectCallKey]uint32),
+		bcToGenCell:       make(map[uint32]uint32),
 	}
 
 	targetedBCs := collectNonInlinedDirectCallBCs(prepared, abi)
@@ -372,7 +393,8 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
 		if p.item.Alt != nil {
-			if wf, ok := p.item.Alt(&mod.Module, exportName); ok {
+			calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
+			if wf, ok := p.item.Alt(&mod.Module, exportName, calls); ok {
 				mod.Funcs = append(mod.Funcs, wf)
 				out.Funcs = append(out.Funcs, CompiledFunc{
 					PreorderIndex: p.itemIdx, ExportName: exportName, Name: specFuncName,
@@ -380,6 +402,8 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 				})
 				out.Items = append(out.Items, SpecBatchFuncOutput{
 					ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount), Alt: true,
+					DirectBatchCalls: calls.Sites(), InlinedCalleeBCs: calls.Pinned(),
+					InlinedSites: calls.inlined, IntrinsicSites: calls.intrinsics,
 				})
 
 				continue
@@ -594,6 +618,7 @@ func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolved
 		tier1Slot:     tier1Slot,
 		strict:        fc.batchCtx.bcToStrict[dt.CalleeBC],
 		isCompanion:   isComp,
+		genCell:       fc.batchCtx.bcToGenCell[dt.CalleeBC],
 	}, true
 }
 

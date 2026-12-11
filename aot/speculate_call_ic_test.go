@@ -186,7 +186,7 @@ func TestSpeculateStandaloneCallSiteIC(t *testing.T) {
 	got, st := evalAOTSpecString(t, "standalone_call_ic.js", script)
 	assert.Equal(t, want, got)
 	assert.Positive(t, st.SpeculatedFunctions, "expected standalone call-site callers to speculate")
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected standalone callback sites to inline")
+	assert.Positive(t, st.InlinedCallSites, "expected standalone callback sites to inline")
 }
 
 func TestSpeculateInlineTypeofPredicate(t *testing.T) {
@@ -244,5 +244,5 @@ func TestSpeculateInlineTypeofPredicate(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "inline_typeof.js", script)
 	assert.Equal(t, want, got)
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected typeof helper functions to inline")
+	assert.Positive(t, st.InlinedCallSites, "expected typeof helper functions to inline")
 }

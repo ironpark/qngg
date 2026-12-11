@@ -289,6 +289,15 @@ type EpochGuard struct {
 	Holder  uint32
 	SlotOff uint32
 	PC      int32
+	// BC, if not 0, is the bytecode of the lookup at PC: an inlined
+	// callee's (M4b); 0 is the function's own.
+	BC uint32
+	// Expected and CalleeBC, if not 0, make the guard a function identity
+	// guard (an inlined callee): the cell holds while the function object
+	// Expected, of bytecode CalleeBC, lives; Holder is 0 and Args[0] is
+	// not read.
+	Expected uint64
+	CalleeBC uint32
 }
 
 // Func is one function in MIR form.
@@ -318,6 +327,14 @@ type Func struct {
 	AtomName func(atom uint32) string
 	// EpochGuards are the immediates of the OpEpochOK values (O2).
 	EpochGuards []EpochGuard
+	// CallInst maps the call values (OpCall, OpCallMethod, OpConstruct)
+	// the builder made to the index of their instruction in the
+	// finally-specialized instruction stream (baseline's cfg index, which
+	// keys Tier 1.5's call feedback).
+	CallInst map[*Value]int
+	// TailCallInst maps the blocks ending in a TermTailCall, as built, to
+	// the call's instruction index (opt.Untail makes calls of them).
+	TailCallInst map[*Block]int
 
 	nextBlock int
 }
@@ -488,8 +505,10 @@ type FrameState struct {
 	This      Slot
 	NewTarget Slot
 	Outer     *FrameState
-	// Callee is the inlined function object (M4b; not in use lists yet,
-	// and Verify requires it to be nil until inlining exists).
+	// Callee is the inlined function object of an inlined callee's frame
+	// (M4b, opt.Inline; not in use lists: the caller's state, Outer, holds
+	// it on its operand stack). Such a state's Args and Vars are the
+	// callee's, and Outer is its caller's state at the call, ResumeAfter.
 	Callee *Value
 }
 

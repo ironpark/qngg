@@ -199,7 +199,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	owner := group[0].owner
 
-	items := buildBatchItems(group)
+	items := m.buildBatchItems(group)
 	preps := m.attachO2(items, group)
 
 	batchOut, err := baseline.CompileSpeculativeBatch(items, m.abi)
@@ -214,7 +214,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	if len(keptJobs) < len(group) {
 		group = keptJobs
-		items = buildBatchItems(group)
+		items = m.buildBatchItems(group)
 		preps = m.attachO2(items, group)
 
 		batchOut, err = baseline.CompileSpeculativeBatch(items, m.abi)
@@ -267,7 +267,8 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		job := group[outItem.ItemIndex]
 		compiled[outItem.ItemIndex] = true
 
-		keepIntr := outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0
+		// (O2 code guards its inlined and intrinsic callees itself.)
+		keepIntr := !outItem.Alt && (outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0)
 
 		results = append(results, specBatchItemResult{
 			entry:            job.entry,
@@ -280,6 +281,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
 			protoEpoch:       job.protoEpoch,
 			alt:              outItem.Alt,
+			genCell:          itemGenCell(outItem, job),
 		})
 	}
 
@@ -603,6 +605,7 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		entry.readyChecks = it.checks
 		entry.readyProtoEpoch = it.protoEpoch
 		entry.o2.ready = it.alt
+		entry.o2.readyGen = it.genCell
 		entry.state = specReady
 		m.bySlot[slot] = entry
 	}

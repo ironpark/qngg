@@ -369,7 +369,9 @@ func (s *speculator) globalConst(v *mir.Value, sf *SiteFeedback) {
 
 	op, aux, ok := constOf(gc.Value)
 	if !ok {
-		return
+		if op, aux, ok = objConstOf(gc.Value); !ok {
+			return
+		}
 	}
 
 	s.o.Stats.GConsts++

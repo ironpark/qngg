@@ -71,7 +71,7 @@ func TestSpeculateGuardedProtoInliningAndNested(t *testing.T) {
 
 	st := binding.Stats()
 	assert.Positive(t, st.SpeculatedFunctions, "expected hot functions to upgrade to Tier 1.5")
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected small prototype methods to be inlined")
+	assert.Positive(t, st.InlinedCallSites, "expected small prototype methods to be inlined")
 }
 
 func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
@@ -124,7 +124,7 @@ func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
 
 	st := binding.Stats()
 	assert.Positive(t, st.SpeculatedFunctions)
-	pendingO2(t, o2Inlining).GreaterOrEqual(st.InlinedCallSites, 2, "expected both Strength.stronger and addPair inlined")
+	assert.GreaterOrEqual(t, st.InlinedCallSites, 2, "expected both Strength.stronger and addPair inlined")
 }
 
 func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
@@ -186,7 +186,7 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 	r.Free()
 
 	st := binding.Stats()
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "callSum must inline Vec.prototype.sum")
+	assert.Positive(t, st.InlinedCallSites, "callSum must inline Vec.prototype.sum")
 	pendingO2(t, o2Unboxing).GreaterOrEqual(st.SpecUnboxedFields, 4, "addXY and sideEffectDeopt must unbox x, y")
 
 	// 1. Shape change on receiver.
@@ -297,7 +297,7 @@ func TestSpeculateErrorStackParity(t *testing.T) {
 	assert.Equal(t, want, got)
 	assert.True(t, strings.Contains(got, "boom") && strings.Contains(got, "callerFn"),
 		"stack trace must include both inlined callee and caller frames: %s", got)
-	pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites)
+	assert.Positive(t, binding.Stats().InlinedCallSites)
 }
 
 func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
@@ -444,7 +444,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 		st := tu.Stats()
 		assert.Positive(t, st.CompiledFunctions)
 		assert.Positive(t, st.SpeculatedFunctions)
-		pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+		assert.Positive(t, st.InlinedCallSites)
 	})
 
 	// 3. Snapshot/Restore safety + zero leaked slots on Close.
@@ -590,7 +590,7 @@ func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
 
 	st := binding.Stats()
 	assert.GreaterOrEqual(t, st.SpeculatedFunctions, 2, "expected async batch to upgrade multiple hot functions")
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected loopAdd to inline pairSum")
+	assert.Positive(t, st.InlinedCallSites, "expected loopAdd to inline pairSum")
 
 	// Execute more iterations directly on the installed Tier 1.5 batch with
 	// intra-batch direct Wasm calls active.
@@ -829,7 +829,7 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 		r.Free()
 
 		assert.Positive(t, binding.Stats().SpeculatedFunctions)
-		pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites)
+		assert.Positive(t, binding.Stats().InlinedCallSites)
 	})
 
 	t.Run("Tiered", func(t *testing.T) {
@@ -859,7 +859,7 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 		r.Free()
 
 		assert.Positive(t, tu.Stats().SpeculatedFunctions)
-		pendingO2(t, o2Inlining).Positive(tu.Stats().InlinedCallSites)
+		assert.Positive(t, tu.Stats().InlinedCallSites)
 	})
 }
 
@@ -910,7 +910,7 @@ func TestSpeculateInlineGetLengthExtendedArray(t *testing.T) {
 
 	wantParts = append(wantParts, "2147483649")
 	assert.Equal(t, strings.Join(wantParts, ","), got)
-	pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites)
+	assert.Positive(t, binding.Stats().InlinedCallSites)
 }
 
 func TestSpeculateInlineStringLengthAndEquality(t *testing.T) {

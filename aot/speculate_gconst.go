@@ -40,6 +40,14 @@ var specGlobalConstSites atomic.Int64
 // recordGlobalConst adds the constant feedback of the global variable read
 // site icIndex whose monomorphic IC entry is e0.
 func (rc *specReadCtx) recordGlobalConst(fb *baseline.SpecFeedback, icIndex int, e0 rawICEntry) {
+	rc.recordGlobalConstOf(fb, icIndex, e0, isEmbeddableGlobalConst)
+}
+
+// recordGlobalConstOf is recordGlobalConst for the values embeddable
+// accepts.
+func (rc *specReadCtx) recordGlobalConstOf(
+	fb *baseline.SpecFeedback, icIndex int, e0 rawICEntry, embeddable func(uint64) bool,
+) {
 	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
 	if !ok || gvShape != e0.shapeID {
 		return
@@ -66,7 +74,7 @@ func (rc *specReadCtx) recordGlobalConst(fb *baseline.SpecFeedback, icIndex int,
 	}
 
 	val, ok := rc.readObjPropValue(holder, e0.slotOffset)
-	if !ok || !isEmbeddableGlobalConst(val) {
+	if !ok || !embeddable(val) {
 		return
 	}
 

@@ -41,6 +41,10 @@ type Options struct {
 	// DeoptStress compiles a deopt stress site at each instruction boundary
 	// (deopt_stress.go). Test only; it turns EnableSpeculate off.
 	DeoptStress bool
+	// DisableFastABI keeps speculative batches from giving direct call
+	// targets a fast-ABI entry (measurements: their callers make
+	// standard-ABI direct calls).
+	DisableFastABI bool
 	// Alt, if non-nil, is offered each function baseline supports (fn of
 	// file, with debug name name) before baseline compiles it. When it
 	// reports ok, it has compiled the function into m with export name

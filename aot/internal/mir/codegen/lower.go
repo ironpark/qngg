@@ -799,12 +799,12 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		}
 
 		g.prep(v, consAll)
-		g.callN(a[0], nil, a[1:])
+		g.callN(v, a[0], nil, a[1:])
 		g.set(v)
 		g.checkVal(v)
 	case mir.OpCallMethod:
 		g.prep(v, consAll)
-		g.callN(a[0], a[1], a[2:])
+		g.callN(v, a[0], a[1], a[2:])
 		g.set(v)
 		g.checkVal(v)
 	case mir.OpConstruct:
@@ -1014,8 +1014,8 @@ func (g *gen) recordCallIC(site int32, fn *mir.Value) {
 }
 
 // callN calls fn with this (undefined if nil) and args, all consumed,
-// leaving the result on the stack.
-func (g *gen) callN(fn, this *mir.Value, args []*mir.Value) {
+// leaving the result on the stack (the call v's).
+func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 	if !g.abi.HasDirectCall() {
 		g.slowCallN(fn, this, args)
 
@@ -1049,6 +1049,14 @@ func (g *gen) callN(fn, this *mir.Value, args []*mir.Value) {
 		}
 	}
 
+	invoke := func() { c.CallHelper(wasmmod.DirectCallHelperID(n)) }
+
+	if g.in.DirectCall != nil && v != nil {
+		if idx, ok := g.in.DirectCall(v, n); ok {
+			invoke = func() { c.CallExtraHelper(idx) }
+		}
+	}
+
 	if n <= 3 {
 		pushHead()
 
@@ -1056,7 +1064,7 @@ func (g *gen) callN(fn, this *mir.Value, args []*mir.Value) {
 			g.get(x)
 		}
 
-		c.CallHelper(wasmmod.DirectCallHelperID(n))
+		invoke()
 		c.LocalSet(g.tmpL1)
 	} else {
 		g.tempSP(n)
@@ -1064,7 +1072,7 @@ func (g *gen) callN(fn, this *mir.Value, args []*mir.Value) {
 		pushHead()
 		c.I32Const(int32(n))
 		c.LocalGet(g.tmpPtr)
-		c.CallHelper(wasmmod.HelperCallN)
+		invoke()
 		c.LocalSet(g.tmpL1)
 		g.restoreSP()
 	}
@@ -1446,9 +1454,9 @@ func (g *gen) tailCall(b *mir.Block) {
 	g.curPC(t.PC)
 
 	if method {
-		g.callN(t.Args[0], t.Args[1], t.Args[2:])
+		g.callN(nil, t.Args[0], t.Args[1], t.Args[2:])
 	} else {
-		g.callN(t.Args[0], nil, t.Args[1:])
+		g.callN(nil, t.Args[0], nil, t.Args[1:])
 	}
 
 	c.LocalTee(g.tmpL0)

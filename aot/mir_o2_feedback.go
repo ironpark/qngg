@@ -135,7 +135,10 @@ func (rc *specReadCtx) o2GlobalSite(sf *opt.SiteFeedback, icBytes []byte, icIdx 
 	}
 
 	tmp := &baseline.SpecFeedback{}
-	rc.recordGlobalConst(tmp, icIdx, e0)
+	// O2 takes objects too (opt's OpConstObj, a dup of the value).
+	rc.recordGlobalConstOf(tmp, icIdx, e0, func(v uint64) bool {
+		return isEmbeddableGlobalConst(v) || v >= rtabi.ObjectTagThreshold
+	})
 
 	if gc, ok := tmp.GlobalConsts[icIdx]; ok {
 		sf.GConst = &opt.GConst{Value: gc.Value, Cell: gc.CellAddr}

@@ -54,6 +54,8 @@ enum {
     QJS_DEOPT_STAT_STACK_OVERFLOW,   /* stack overflow before entering */
     QJS_DEOPT_STAT_DIRECT,           /* resumed by the calling JS_CallInternal */
     QJS_DEOPT_STAT_ENTRY_STATE,      /* at function entry: captured values in the buffer */
+    QJS_DEOPT_STAT_INLINED,          /* in an inlined body (MIR O2): inlined frames resumed */
+    QJS_DEOPT_STAT_INLINED_NESTED,   /* ... two or more of them */
     QJS_DEOPT_STAT_COUNT,
 };
 
@@ -74,6 +76,12 @@ enum {
    list of the slots it borrows and the references to free after the
    slots. */
 #define QJS_DEOPT_F_PACKED        (1u << 8)
+/* The buffer holds the frames of inlined calls after the function's own
+   (MIR O2, see qjs_deopt_resume_inlined); bits 16..23 of the flags count
+   them. */
+#define QJS_DEOPT_F_INLINED       (1u << 9)
+#define QJS_DEOPT_DEPTH_SHIFT     16
+#define QJS_DEOPT_MAX_INLINED     8
 
 /* QJSDeoptStress.flags: test knobs. */
 #define QJS_DEOPT_KNOB_ENTRY_INTERRUPT (1u << 0) /* next resume polls an interrupt at entry (nested) */
@@ -479,7 +487,7 @@ static JSValue qjs_deopt_resume_nested(JSContext *ctx, JSValueConst func_obj,
                                        int32_t argc, JSValueConst *argv,
                                        JSValue *buf, uint32_t pc,
                                        uint32_t nstack, JSStackFrame *aot_sf,
-                                       uint32_t flags)
+                                       uint32_t flags, bool throw_flag)
 {
     JSRuntime *rt = ctx->rt;
     QJSDeoptStress *st = &qjs_deopt_stress;
@@ -528,7 +536,7 @@ static JSValue qjs_deopt_resume_nested(JSContext *ctx, JSValueConst func_obj,
                                 buf, nstack, aot_sf ? aot_sf->var_refs : NULL, flags);
     s.this_val = JS_UNDEFINED; /* JS_CallInternal reads its this_obj argument */
     s.argc = argc;
-    s.throw_flag = false;
+    s.throw_flag = throw_flag;
 
     top = rt->current_stack_frame;
     if (aot_sf && top == aot_sf) {
@@ -678,6 +686,21 @@ static void qjs_deopt_unpack(JSContext *ctx, JSValue *buf, uint32_t n)
         JS_FreeValue(ctx, buf[n + 1 + nd + i]);
 }
 
+static JSValue qjs_deopt_resume_frame(JSContext *ctx, JSValueConst func_obj,
+                                      JSValueConst this_val,
+                                      JSValueConst new_target,
+                                      int32_t argc, JSValueConst *argv,
+                                      JSValue *buf, uint32_t pc,
+                                      uint32_t nstack, JSStackFrame *aot_sf,
+                                      uint32_t flags);
+static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
+                                        JSValueConst this_val,
+                                        JSValueConst new_target,
+                                        int32_t argc, JSValueConst *argv,
+                                        JSValue *buf, uint32_t pc,
+                                        uint32_t nstack, JSStackFrame *aot_sf,
+                                        uint32_t flags);
+
 QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj,
                                            JSValueConst this_val,
                                            JSValueConst new_target,
@@ -686,13 +709,33 @@ QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj
                                            uint32_t nstack, JSStackFrame *aot_sf,
                                            uint32_t flags)
 {
+    QJSDeoptStress *st = &qjs_deopt_stress;
+    JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
+
+    if (flags & QJS_DEOPT_F_INLINED)
+        return qjs_deopt_resume_inlined(ctx, func_obj, this_val, new_target, argc, argv,
+                                        buf, pc, nstack, aot_sf, flags);
+    if (flags & QJS_DEOPT_F_PACKED)
+        qjs_deopt_unpack(ctx, buf, b->arg_count + b->var_count + nstack);
+    qjs_deopt_count_site(st, b, pc);
+    return qjs_deopt_resume_frame(ctx, func_obj, this_val, new_target, argc, argv,
+                                  buf, pc, nstack, aot_sf, flags);
+}
+
+/* Resumes the compiled function's own frame (an unpacked buffer, the site
+   counted): directly or nested. */
+static JSValue qjs_deopt_resume_frame(JSContext *ctx, JSValueConst func_obj,
+                                      JSValueConst this_val,
+                                      JSValueConst new_target,
+                                      int32_t argc, JSValueConst *argv,
+                                      JSValue *buf, uint32_t pc,
+                                      uint32_t nstack, JSStackFrame *aot_sf,
+                                      uint32_t flags)
+{
     JSRuntime *rt = ctx->rt;
     QJSDeoptStress *st = &qjs_deopt_stress;
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
 
-    if (flags & QJS_DEOPT_F_PACKED)
-        qjs_deopt_unpack(ctx, buf, b->arg_count + b->var_count + nstack);
-    qjs_deopt_count_site(st, b, pc);
     if (aot_sf && aot_sf == qjs_aot_dispatch_frame && rt->current_stack_frame == aot_sf &&
         !(flags & QJS_DEOPT_F_FAST_ABI) &&
         !(st->flags & (QJS_DEOPT_KNOB_NESTED | QJS_DEOPT_KNOB_ENTRY_INTERRUPT)) &&
@@ -700,7 +743,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj
         qjs_deopt_stash(b, buf, pc, nstack, aot_sf, flags))
         return QJS_AOT_DEOPT_SENTINEL;
     return qjs_deopt_resume_nested(ctx, func_obj, this_val, new_target, argc, argv,
-                                   buf, pc, nstack, aot_sf, flags);
+                                   buf, pc, nstack, aot_sf, flags, false);
 }
 
 /*
@@ -750,4 +793,214 @@ static void qjs_aot_deopt_discard(JSRuntime *rt, JSFunctionBytecode *b)
         if (pd->var_refs[i])
             free_var_ref(rt, pd->var_refs[i]);
     }
+}
+
+/*
+ * Inlined frames (MIR O2, M4b). The compiled function inlined calls, and a
+ * guard of an inlined body failed: the buffer holds a frame per call, the
+ * compiled function's own first (at the call, its operand stack holding
+ * the call's function, this and arguments) and the innermost last:
+ *
+ *   - buf[0 .. depth - 1]: a word per inlined frame (outermost first), its
+ *     resume pc in the low 32 bits, its operand stack depth in the high 32;
+ *   - from buf[depth], the slots of every frame (each frame's arguments,
+ *     variables and operand stack: b->arg_count + b->var_count + nstack
+ *     values), packed as one buffer (QJS_DEOPT_F_PACKED).
+ *
+ * pc and nstack are the compiled function's: the pc of its call. An
+ * inlined frame's function, this and arguments are the operands of its
+ * caller's call (OP_call*, OP_call_method), which the frame borrows.
+ *
+ * The innermost frame resumes nested, the frames of its callers linked for
+ * backtraces; each caller then resumes after its call with the result on
+ * its operand stack (or with the exception thrown at the call), the
+ * compiled function's own frame last, as qjs_rt_deopt_resume would. An
+ * inlined caller at a tail call (OP_tail_call*, which MIR inlines as a
+ * call and a return) is not resumed: its values are freed and the inner
+ * result is its own. The compiled function's frame is never at one. The
+ * deopt is counted at the compiled function's call, so that a recompile
+ * leaves the call to the interpreter (mir-m0 E6).
+ */
+typedef struct QJSDeoptFrame {
+    JSValue func, this_val; /* borrowed: the caller's operands (frame 0: the call's) */
+    JSFunctionBytecode *b;
+    JSValue *buf;           /* arg_count arguments, var_count variables, nstack operands */
+    JSValueConst *argv;
+    int argc;
+    uint32_t pc, nstack;
+    int call_argc;          /* the call at pc (frames that have an inner one) */
+    uint32_t call_size;
+    bool method;
+    bool tail;              /* the call at pc is a tail call */
+} QJSDeoptFrame;
+
+/* Decodes the call instruction at pc of b; false if it is not one. */
+static bool qjs_deopt_decode_call(JSFunctionBytecode *b, uint32_t pc, QJSDeoptFrame *f)
+{
+    const uint8_t *ip = b->byte_code_buf + pc;
+
+    if (pc >= (uint32_t)b->byte_code_len)
+        return false;
+    f->tail = false;
+    switch (*ip) {
+    case OP_tail_call:
+    case OP_tail_call_method:
+        f->tail = true;
+        f->call_argc = get_u16(ip + 1);
+        f->call_size = 3;
+        f->method = *ip == OP_tail_call_method;
+        return true;
+    case OP_call:
+    case OP_call_method:
+        f->call_argc = get_u16(ip + 1);
+        f->call_size = 3;
+        f->method = *ip == OP_call_method;
+        return true;
+    case OP_call0:
+    case OP_call1:
+    case OP_call2:
+    case OP_call3:
+        f->call_argc = *ip - OP_call0;
+        f->call_size = 1;
+        f->method = false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
+                                        JSValueConst this_val,
+                                        JSValueConst new_target,
+                                        int32_t argc, JSValueConst *argv,
+                                        JSValue *buf, uint32_t pc,
+                                        uint32_t nstack, JSStackFrame *aot_sf,
+                                        uint32_t flags)
+{
+    JSRuntime *rt = ctx->rt;
+    QJSDeoptStress *st = &qjs_deopt_stress;
+    QJSDeoptFrame fr[QJS_DEOPT_MAX_INLINED + 1];
+    JSStackFrame links[QJS_DEOPT_MAX_INLINED];
+    uint32_t depth = (flags >> QJS_DEOPT_DEPTH_SHIFT) & 0xff;
+    JSValue *slots = buf + depth, ret = JS_UNDEFINED;
+    uint32_t i, n = 0;
+    bool throw_flag = false;
+    int k;
+
+    flags &= ~(QJS_DEOPT_F_INLINED | (0xffu << QJS_DEOPT_DEPTH_SHIFT));
+    assert(depth >= 1 && depth <= QJS_DEOPT_MAX_INLINED && (flags & QJS_DEOPT_F_PACKED));
+
+    /* Lay the frames out. An inlined frame's function is an operand of its
+       caller's call, which the code always writes: a valid value before
+       unpacking, borrowed or owned. */
+    fr[0].func = func_obj;
+    fr[0].this_val = this_val;
+    fr[0].b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
+    fr[0].argv = argv;
+    fr[0].argc = argc;
+    fr[0].pc = pc;
+    fr[0].nstack = nstack;
+    for (i = 0;; i++) {
+        QJSDeoptFrame *f = &fr[i], *g;
+        JSValue *stk;
+        uint32_t at;
+        uint64_t meta;
+
+        f->buf = slots + n;
+        n += f->b->arg_count + f->b->var_count + f->nstack;
+        if (i == depth)
+            break;
+        if (!qjs_deopt_decode_call(f->b, f->pc, f) ||
+            f->nstack < (uint32_t)f->call_argc + 1 + f->method) {
+            assert(!"deopt: an inlined frame's caller is not at a call");
+            abort();
+        }
+        if (i == 0 && f->tail) {
+            assert(!"deopt: the compiled function is at a tail call");
+            abort();
+        }
+        stk = f->buf + f->b->arg_count + f->b->var_count;
+        at = f->nstack - f->call_argc;
+        g = &fr[i + 1];
+        g->func = stk[at - 1];
+        g->this_val = f->method ? stk[at - 2] : JS_UNDEFINED;
+        g->argv = stk + at;
+        g->argc = f->call_argc;
+        if (JS_VALUE_GET_TAG(g->func) != JS_TAG_OBJECT ||
+            !js_class_has_bytecode(JS_VALUE_GET_OBJ(g->func)->class_id)) {
+            assert(!"deopt: an inlined frame's function is not a bytecode function");
+            abort();
+        }
+        g->b = JS_VALUE_GET_OBJ(g->func)->u.func.function_bytecode;
+        memcpy(&meta, &buf[i], sizeof(meta));
+        g->pc = (uint32_t)meta;
+        g->nstack = (uint32_t)(meta >> 32);
+    }
+
+    qjs_deopt_unpack(ctx, slots, n);
+    qjs_deopt_count_site(st, fr[0].b, fr[0].pc);
+    qjs_deopt_count(st, flags, QJS_DEOPT_STAT_INLINED);
+    if (depth >= 2)
+        qjs_deopt_count(st, flags, QJS_DEOPT_STAT_INLINED_NESTED);
+    flags &= ~QJS_DEOPT_F_PACKED;
+
+    /* The callers' frames, for backtraces while the inner ones run: the
+       compiled function's frame is linked (at its call), the inlined
+       callers get a frame each. */
+    if (aot_sf)
+        aot_sf->cur_pc = fr[0].b->byte_code_buf + fr[0].pc + 1;
+    for (i = 1; i < depth; i++) {
+        JSStackFrame *l = &links[i];
+        QJSDeoptFrame *f = &fr[i];
+
+        memset(l, 0, sizeof(*l));
+        l->prev_frame = rt->current_stack_frame;
+        l->cur_func = f->func;
+        l->arg_buf = f->buf;
+        l->var_buf = f->buf + f->b->arg_count;
+        l->arg_count = f->b->arg_count;
+        l->is_strict_mode = f->b->is_strict_mode;
+        l->cur_pc = f->b->byte_code_buf + f->pc + 1;
+        rt->current_stack_frame = l;
+    }
+
+    /* Innermost first; each caller resumes after its call. */
+    for (k = depth; k >= 0; k--) {
+        QJSDeoptFrame *f = &fr[k];
+
+        if (k < (int)depth) {
+            JSValue *stk = f->buf + f->b->arg_count + f->b->var_count;
+            uint32_t npop = f->call_argc + 1 + f->method, j;
+
+            if (k >= 1)
+                rt->current_stack_frame = links[k].prev_frame;
+            for (j = f->nstack - npop; j < f->nstack; j++)
+                JS_FreeValue(ctx, stk[j]);
+            f->nstack -= npop;
+            if (f->tail) {
+                /* Its tail call's result is its own (k >= 1). */
+                uint32_t nb = f->b->arg_count + f->b->var_count + f->nstack;
+
+                for (j = 0; j < nb; j++)
+                    JS_FreeValue(ctx, f->buf[j]);
+                continue;
+            }
+            if (JS_IsException(ret)) {
+                throw_flag = true;
+            } else {
+                throw_flag = false;
+                stk[f->nstack++] = ret;
+            }
+            f->pc += f->call_size;
+        }
+        if (k == 0)
+            break;
+        ret = qjs_deopt_resume_nested(ctx, f->func, f->this_val, JS_UNDEFINED, f->argc, f->argv,
+                                      f->buf, f->pc, f->nstack, NULL, flags, throw_flag);
+    }
+    if (throw_flag)
+        return qjs_deopt_resume_nested(ctx, func_obj, this_val, new_target, argc, argv,
+                                       fr[0].buf, fr[0].pc, fr[0].nstack, aot_sf, flags, true);
+    return qjs_deopt_resume_frame(ctx, func_obj, this_val, new_target, argc, argv,
+                                  fr[0].buf, fr[0].pc, fr[0].nstack, aot_sf, flags);
 }

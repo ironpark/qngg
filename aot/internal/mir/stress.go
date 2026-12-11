@@ -25,6 +25,9 @@ type DeoptStressOptions struct {
 	Terminators bool
 	// Stats, if set, accumulates what the pass did.
 	Stats *DeoptStressStats
+	// Inlined also guards the states of inlined bodies (whose exits
+	// rebuild the inlined frames).
+	Inlined bool
 }
 
 // DeoptStressStats counts the frame states DeoptStressPass saw, by
@@ -153,7 +156,7 @@ func (p *stressPlacer) try(b *Block, i int, v *Value, s *FrameState, initRef boo
 	switch {
 	case s == nil || p.guarded[s.ID]:
 		return stressPos{}, false
-	case !guardable(s):
+	case !guardable(s) && (!p.opt.Inlined || !guardableInlined(s)):
 		p.miss(s, &p.st.NotResumable)
 	case s.Entry && initRef:
 		p.miss(s, &p.st.EntryAfterInit)
@@ -312,4 +315,27 @@ func CheckpointClear(f *Func, b *Block, i int, s *FrameState) bool {
 	vf := &verifier{f: f}
 
 	return vf.writeBefore(b, i, s.PC) == nil
+}
+
+// guardableInlined reports whether a guard can resume at s, the state of
+// an inlined body: s resumes at its pc and each caller after its call,
+// none with virtual slots.
+func guardableInlined(s *FrameState) bool {
+	if s.Mode != ResumeAt || s.Outer == nil {
+		return false
+	}
+
+	for o := s; o != nil; o = o.Outer {
+		if o != s && o.Mode != ResumeAfter {
+			return false
+		}
+
+		for i := range o.NumSlots() {
+			if o.Slot(i).Kind == SlotVirtual {
+				return false
+			}
+		}
+	}
+
+	return true
 }
