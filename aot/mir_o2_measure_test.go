@@ -1,0 +1,210 @@
+package aot
+
+import (
+	"context"
+	"math"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/internal/aotbridge"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMIRO2Measure measures MIR O2 against Tier 1.5 (and both against
+// Tier 1, speculation off) on Octane and Web Tooling: interleaved run
+// times, the speculative modules' bytes and Cranelift time, O2's own
+// compile time, and the deopts and invalidations of O2 code. It only runs
+// with QNGG_MIR_O2_MEASURE=1 (QNGG_MIR_MEASURE_ROUNDS sets the rounds,
+// QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads).
+func TestMIRO2Measure(t *testing.T) {
+	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_O2_MEASURE=1")
+	}
+
+	rounds := 7
+	if n, err := strconv.Atoi(os.Getenv("QNGG_MIR_MEASURE_ROUNDS")); err == nil {
+		rounds = n
+	}
+
+	only := map[string]bool{}
+
+	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
+		if w != "" {
+			only[w] = true
+		}
+	}
+
+	defer mirOverride.Store(0)
+
+	var logO2, logT1 []float64
+
+	t.Logf("%-14s %8s %8s | %9s %9s %7s %7s | %8s %8s | %6s %6s %6s %6s %5s",
+		"workload", "O2/T1.5", "T1.5/T1", "bytes1.5", "bytesO2", "cl1.5", "clO2", "o2funcs", "go-O2",
+		"deopts", "inval", "recomp", "capped", "guards")
+
+	for _, w := range mirMeasureWorkloads(t) {
+		if len(only) > 0 && !only[w.name] {
+			continue
+		}
+
+		t1 := o2MeasureLoad(t, w, -1, false)
+		t15 := o2MeasureLoad(t, w, -1, true)
+		o2 := o2MeasureLoad(t, w, mirO2, true)
+
+		reps := max(1, int(150*time.Millisecond/max(t1.once, time.Microsecond)))
+		ratiosO2, ratios15 := make([]float64, 0, rounds), make([]float64, 0, rounds)
+
+		for i := range rounds {
+			// Rotate the order between rounds.
+			loads := []*o2Load{t1, t15, o2}
+			loads = append(loads[i%3:], loads[:i%3]...)
+
+			d := map[*o2Load]time.Duration{}
+
+			for _, l := range loads {
+				t0 := time.Now()
+				for range reps {
+					l.run()
+				}
+
+				d[l] = time.Since(t0)
+			}
+
+			ratiosO2 = append(ratiosO2, float64(d[o2])/float64(d[t15]))
+			ratios15 = append(ratios15, float64(d[t15])/float64(d[t1]))
+		}
+
+		slices.Sort(ratiosO2)
+		slices.Sort(ratios15)
+
+		rO2, r15 := ratiosO2[len(ratiosO2)/2], ratios15[len(ratios15)/2]
+		logO2 = append(logO2, math.Log(rO2))
+		logT1 = append(logT1, math.Log(r15))
+
+		deopts := o2.deopts()
+
+		t.Logf("%-14s %8.3f %8.3f | %9d %9d %7v %7v | %4d/%-3d %8v | %6d %6d %6d %6d %5d",
+			w.name, rO2, r15, t15.spec.WasmBytes, o2.spec.WasmBytes,
+			t15.spec.Cranelift.Round(time.Millisecond), o2.spec.Cranelift.Round(time.Millisecond),
+			o2.spec.AltFuncs, o2.spec.Funcs, (o2.o2.Build + o2.o2.Passes + o2.o2.Codegen).Round(time.Millisecond),
+			deopts, o2.o2.Invalidations, o2.o2.Recompiles, o2.o2.Capped, o2.o2.Spec.Deopting)
+	}
+
+	if len(logO2) > 0 {
+		geo := func(xs []float64) float64 {
+			s := 0.0
+			for _, x := range xs {
+				s += x
+			}
+
+			return math.Exp(s / float64(len(xs)))
+		}
+
+		t.Logf("geomean O2/T1.5 %.3f, T1.5/T1 %.3f", geo(logO2), geo(logT1))
+	}
+}
+
+// o2Load is a workload loaded in one mode and warmed up.
+type o2Load struct {
+	rt   *qngg.Runtime
+	run  func()
+	once time.Duration // one run, after warm-up
+	spec specCompileStats
+	o2   o2Stats
+}
+
+// o2MeasureLoad loads w with MIR mode mode (-1 off) and speculation on or
+// off, runs it until its speculation settles, and returns it with what
+// its speculative compiles cost.
+func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
+	t.Helper()
+
+	mirOverride.Store(mode)
+
+	sBefore, oBefore := specCompiles.snapshot(), o2Snapshot()
+
+	var opts []qngg.Option
+	if w.stack > 0 {
+		opts = append(opts, qngg.WithMaxStackSize(w.stack))
+	}
+
+	rt, err := qngg.New(opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	v, b, err := EvalBaseline(context.Background(), rt, w.src, BaselineConfig{
+		Filename: w.file, NonStrict: true, DisableSpeculate: !spec, Limits: w.limits,
+	})
+	require.NoError(t, err)
+	v.Free()
+	t.Cleanup(func() { _ = b.Close() })
+
+	runFn, err := rt.Get("run")
+	require.NoError(t, err)
+	t.Cleanup(runFn.Free)
+
+	run := func() {
+		v, err := runFn.Call(context.Background(), nil)
+		require.NoError(t, err)
+		v.Free()
+	}
+
+	l := &o2Load{rt: rt, run: run}
+
+	// Warm up: until a second without a new speculative module, at most
+	// 20 s.
+	deadline := time.Now().Add(20 * time.Second)
+	last, quiet := specCompiles.snapshot().Modules, time.Now()
+
+	for time.Now().Before(deadline) && time.Since(quiet) < time.Second {
+		t0 := time.Now()
+		run()
+		l.once = time.Since(t0)
+
+		if n := specCompiles.snapshot().Modules; n != last {
+			last, quiet = n, time.Now()
+		}
+	}
+
+	sAfter, oAfter := specCompiles.snapshot(), o2Snapshot()
+	l.spec = specCompileStats{
+		Modules: sAfter.Modules - sBefore.Modules, Funcs: sAfter.Funcs - sBefore.Funcs,
+		AltFuncs: sAfter.AltFuncs - sBefore.AltFuncs, WasmBytes: sAfter.WasmBytes - sBefore.WasmBytes,
+		Cranelift: sAfter.Cranelift - sBefore.Cranelift,
+	}
+	l.o2 = o2Stats{
+		Build: oAfter.Build - oBefore.Build, Passes: oAfter.Passes - oBefore.Passes, Codegen: oAfter.Codegen - oBefore.Codegen,
+		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
+		Capped: oAfter.Capped - oBefore.Capped,
+	}
+	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
+
+	mirOverride.Store(0)
+
+	return l
+}
+
+// deopts returns the deopts l's runtime counted.
+func (l *o2Load) deopts() uint64 {
+	host, err := aotbridge.HostFor(l.rt)
+	if err != nil {
+		return 0
+	}
+
+	counts, err := deoptSiteCounts(host, deoptStressStateAddr(host))
+	if err != nil {
+		return 0
+	}
+
+	var n uint64
+	for _, c := range counts {
+		n += uint64(c.Count)
+	}
+
+	return n
+}

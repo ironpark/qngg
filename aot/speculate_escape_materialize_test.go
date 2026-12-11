@@ -94,6 +94,6 @@ func TestSpeculateEscapeMaterializeFalsyDefaultParity(t *testing.T) {
 	virt := aot.SpecEscapeStats().VirtualizedObjects - before.VirtualizedObjects
 	t.Logf("MaterializeFalsy: Speculated=%d Inlined=%d Virtualized=%d", st.SpeculatedFunctions, st.InlinedCallSites, virt)
 	assert.Positive(t, st.SpeculatedFunctions)
-	assert.GreaterOrEqual(t, virt, int64(3),
+	pendingO2(t, o2Escape).GreaterOrEqual(virt, int64(3),
 		"scaled/assigned/ptAssigned producers must be scalar-replaced before the forced bailouts")
 }

@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v3"
+const Version = "mir-v4"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -404,6 +404,8 @@ func (g *gen) scanNeeds() {
 			if auxIsAtom(v.Op) && atomNeedsLoad(uint32(v.Aux)) {
 				n.bcBuf = true
 			}
+
+			g.scanSpecNeeds(v)
 		}
 
 		if b.Term.Kind == mir.TermThrow || b.Term.Kind == mir.TermTailCall {

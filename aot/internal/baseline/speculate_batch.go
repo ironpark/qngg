@@ -45,6 +45,11 @@ type SpecBatchItem struct {
 	Opt           Options       // baseline options (EnableSpeculate is forced false)
 	Feedback      *SpecFeedback // live IC feedback
 	CompanionOnly bool          // internal fn_fast helper only (not exported, no spec deopt)
+	// Alt, if non-nil, is offered the function before baseline compiles
+	// it: when it reports ok it has compiled it into m with export name
+	// exportName (the IC layout of baseline's), and the batch uses that.
+	// (MIR O2, see aot/mir_o2.go.)
+	Alt func(m *wasmmod.Module, exportName string) (wasmmod.Func, bool)
 }
 
 // SpecBatchFuncOutput reports per-function compilation metrics within a
@@ -62,6 +67,7 @@ type SpecBatchFuncOutput struct {
 	GlobalConstSites  int      // global variable reads compiled as constants
 	DirectBatchCalls  int      // call sites lowered to intra-batch direct Wasm `call`
 	InlinedCalleeBCs  []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
+	Alt               bool     // compiled by SpecBatchItem.Alt (no baseline metrics)
 }
 
 // SpecBatchOutput is the compiled single-module result for a batch of hot
@@ -200,7 +206,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 	targetedBCs := make(map[uint32]bool, len(prepared))
 
 	for _, p := range prepared {
-		if p.item.CompanionOnly || p.item.Feedback == nil {
+		if p.item.CompanionOnly || p.item.Feedback == nil || p.item.Alt != nil {
 			continue
 		}
 
@@ -259,7 +265,8 @@ func registerBatchFastTargets(
 			continue
 		}
 
-		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 {
+		// Another item's direct calls do not target code Alt compiles.
+		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 && p.item.Alt == nil {
 			if _, exists := bctx.bcToFuncIdx[p.item.BC]; !exists {
 				bctx.bcToFuncIdx[p.item.BC] = modFuncIdx
 				bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
@@ -364,6 +371,21 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		opt.EnableSpeculate = false
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
+		if p.item.Alt != nil {
+			if wf, ok := p.item.Alt(&mod.Module, exportName); ok {
+				mod.Funcs = append(mod.Funcs, wf)
+				out.Funcs = append(out.Funcs, CompiledFunc{
+					PreorderIndex: p.itemIdx, ExportName: exportName, Name: specFuncName,
+					ICCount: uint32(p.cfg.icCount), Reducible: true,
+				})
+				out.Items = append(out.Items, SpecBatchFuncOutput{
+					ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount), Alt: true,
+				})
+
+				continue
+			}
+		}
+
 		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)
 		if err != nil {
 			return nil, idx
@@ -373,7 +395,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		out.Funcs = append(out.Funcs, CompiledFunc{
 			PreorderIndex: p.itemIdx,
 			ExportName:    exportName,
-			Name:          "<spec>",
+			Name:          specFuncName,
 			ICCount:       uint32(p.cfg.icCount),
 			Reducible:     p.cfg.reducible,
 		})

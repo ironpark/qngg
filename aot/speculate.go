@@ -10,6 +10,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -210,6 +211,8 @@ type specEntry struct {
 	readyInlinedBCs []uint32
 	readyChecks     []liveTargetCheck
 	readyProtoEpoch uint32
+
+	o2 o2EntryState // MIR O2's state of the function
 }
 
 func (e *specEntry) fn() *qjsbc.Func {
@@ -305,6 +308,7 @@ type specJob struct {
 	checks     []liveTargetCheck
 	companions []specDirectCompanion
 	protoEpoch uint32
+	o2         *o2Input // MIR O2's input, nil unless QNGG_AOT_MIR=o2
 }
 
 type specBatchItemResult struct {
@@ -317,6 +321,7 @@ type specBatchItemResult struct {
 	inlinedCalleeBCs []uint32
 	checks           []liveTargetCheck
 	protoEpoch       uint32
+	alt              bool // compiled by MIR O2
 }
 
 type specBatchResult struct {
@@ -343,6 +348,8 @@ type specManager struct {
 	builtinsLoaded bool
 	builtins       map[uint64]baseline.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
+	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
+	o2             bool                      // MIR O2 compiles (QNGG_AOT_MIR=o2 when the manager was made)
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -396,6 +403,11 @@ func getOrCreateSpecManager(
 			readyCh:   make(chan *specBatchResult, specReadyQueueCap),
 			stopCh:    make(chan struct{}),
 		}
+		if mirO2Enabled() {
+			mgr.o2 = true
+			mgr.deoptState = deoptStressStateAddr(host)
+		}
+
 		specManagers[tbl] = mgr
 	} else if threshold < mgr.threshold {
 		mgr.threshold = threshold
@@ -500,6 +512,12 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 		return 0, nil
 	}
 
+	if entry.state == specDone && entry.o2.live {
+		// O2 code deopted too often and reverted the function to Tier 1,
+		// re-arming its budget (OpDeoptCount).
+		m.o2Invalidated(bcPtr, entry)
+	}
+
 	switch entry.state {
 	case specDone:
 		return 0, nil
@@ -527,6 +545,7 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 	}
 
 	entry.owner.recordSpecFunc(entry.readyStats)
+	entry.o2.live = entry.o2.ready
 
 	return entry.specSlot, inlinedBCs
 }
@@ -568,6 +587,9 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	rctx.syncMode = entry.syncMode
 
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
+	o2 := rctx.o2Input(bcPtr, entry)
+
+	fb = withO2Feedback(fb, o2)
 	if fb == nil {
 		entry.state = specDone
 
@@ -575,16 +597,16 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	}
 
 	if entry.syncMode {
-		return m.compileSync(bcPtr, entry, fn, fb, rctx.companions)
+		return m.compileSync(bcPtr, entry, fn, fb, rctx.companions, o2)
 	}
 
-	if !isAsyncCandidate(fb) {
+	if !isAsyncCandidate(fb) && (o2 == nil || !o2Speculative(o2.fb)) {
 		entry.state = specDone
 
 		return 0, nil
 	}
 
-	if !m.enqueueSpecJob(bcPtr, entry, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+	if !m.enqueueSpecJob(bcPtr, entry, fn, fb, checks, rctx.companions, rctx.curEpoch, o2) {
 		return 0, nil
 	}
 
@@ -610,6 +632,7 @@ func (m *specManager) enqueueSpecJob(
 	checks []liveTargetCheck,
 	companions []specDirectCompanion,
 	protoEpoch uint32,
+	o2 *o2Input,
 ) bool {
 	job := specJob{
 		owner:      entry.owner,
@@ -622,6 +645,7 @@ func (m *specManager) enqueueSpecJob(
 		checks:     checks,
 		companions: companions,
 		protoEpoch: protoEpoch,
+		o2:         o2,
 	}
 
 	select {
@@ -692,7 +716,9 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 		rctx.collectCompanions = true
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
-		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+		o2 := rctx.o2Input(cur.ref.bcPtr, e)
+
+		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, withO2Feedback(fb, o2), checks, rctx.companions, rctx.curEpoch, o2) {
 			return
 		}
 
@@ -715,10 +741,20 @@ func (m *specManager) compileSync(
 	fn *qjsbc.Func,
 	fb *baseline.SpecFeedback,
 	companions []specDirectCompanion,
+	o2 *o2Input,
 ) (uint32, []uint32) {
 	entry.state = specDone
 
-	if !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
+	var (
+		alt   func(*wasmmod.Module, string) (wasmmod.Func, bool)
+		preps []*o2Prepared
+	)
+
+	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
+		alt, preps = p.alt(&m.abi, entry.opt), []*o2Prepared{p}
+	}
+
+	if alt == nil && !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
 		return 0, nil
 	}
 
@@ -729,6 +765,7 @@ func (m *specManager) compileSync(
 		Func:      fn,
 		Opt:       entry.opt,
 		Feedback:  fb,
+		Alt:       alt,
 	})
 
 	for _, comp := range companions {
@@ -752,15 +789,19 @@ func (m *specManager) compileSync(
 	}
 
 	item := batchOut.Items[0]
-	if !isBatchItemProfitable(item) {
+	if !item.Alt && !isBatchItemProfitable(item) {
 		return 0, nil
 	}
 
-	specGlobalConstSites.Add(int64(item.GlobalConstSites))
+	specGlobalConstSites.Add(int64(itemGlobalConsts(item, preps)))
 
 	recordBatchCtorElimination(syncItems, batchOut.Wasm)
 
+	t0 := time.Now()
 	mod, err := m.host.CompileModule(batchOut.Wasm)
+
+	specCompiles.add(batchOut, time.Since(t0))
+
 	if err != nil {
 		return 0, nil
 	}
@@ -797,9 +838,10 @@ func (m *specManager) compileSync(
 
 	newSlot := slots[0]
 	entry.specSlot = newSlot
+	entry.o2.live = item.Alt
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
-	entry.owner.recordSpecFunc(specStatsOf(item))
+	entry.owner.recordSpecFunc(itemStats(item, preps))
 
 	return newSlot, item.InlinedCalleeBCs
 }

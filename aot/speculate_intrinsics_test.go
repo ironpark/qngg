@@ -448,7 +448,7 @@ func TestSpeculateInlinedInstanceof(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "inline_instanceof.js", script)
 	assert.Equal(t, want, got)
-	assert.Positive(t, st.InlinedCallSites, "expected isPair (OpInstanceof) to be inlined into countPairs")
+	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected isPair (OpInstanceof) to be inlined into countPairs")
 }
 
 func TestSpeculateInlinedIntrinsicsPatterns(t *testing.T) {
@@ -550,7 +550,7 @@ func TestSpeculateInlinedIntrinsicsPatterns(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "inlined_intrinsics.js", script)
 	assert.Equal(t, want, got)
-	assert.GreaterOrEqual(t, st.InlinedCallSites, 4,
+	pendingO2(t, o2Inlining).GreaterOrEqual(st.InlinedCallSites, 4,
 		"expected OrderedCollection.{add,removeFirst}, Vector.normalize/magnitude, and Color.brightness to inline")
 }
 
@@ -589,5 +589,5 @@ func TestSpeculateColdICUncommonTrap(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "cold_ic_trap.js", script)
 	assert.Equal(t, want, got)
-	assert.Positive(t, st.InlinedCallSites, "expected Binary.output with cold branch IC to be inlined")
+	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected Binary.output with cold branch IC to be inlined")
 }

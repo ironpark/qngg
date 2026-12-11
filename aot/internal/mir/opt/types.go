@@ -109,6 +109,8 @@ func transfer(v *mir.Value, fn *qjsbc.Func) mir.TypeSet {
 		return cpoolType(v, fn)
 	case mir.OpCheckInit:
 		return a(0) &^ mir.TUninit
+	case mir.OpAssume, mir.OpCheckTag:
+		return a(0) & mir.TypeSet(v.Aux)
 	case mir.OpDup:
 		return a(0)
 	case mir.OpBox:

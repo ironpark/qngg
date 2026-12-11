@@ -62,6 +62,10 @@ func TestMain(m *testing.M) {
 			code = 1
 		}
 		s.mu.Unlock()
+
+		if o2Report() && code == 0 {
+			code = 1
+		}
 	}
 
 	os.Exit(code)
@@ -247,7 +251,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	sum := sha256.Sum256(out.Wasm)
 
 	const (
-		wantVersion = "mir-v3"
+		wantVersion = "mir-v4"
 		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
 	)
 
@@ -389,4 +393,14 @@ function run(xs) {
 		require.NoError(t, b.Close())
 		require.NoError(t, rt.Close(), "mir=%d", on)
 	}
+}
+
+// o2Report reports what MIR O2 compiled, if it is on, and returns whether
+// it met errors.
+func o2Report() bool {
+	if !mirO2Enabled() {
+		return false
+	}
+
+	return o2Counters.report(os.Stderr)
 }

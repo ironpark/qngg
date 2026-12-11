@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Loop Versioning (LICM + Guard Hoisting) and Loop-Wide Speculative i32/f64
@@ -1115,4 +1116,42 @@ func stepStackPerm[T any](op qjsbc.Op, d int, s []T) bool {
 
 func stepStackPermOrigin(op qjsbc.Op, d int, s []slotOrigin) bool {
 	return stepStackPerm(op, d, s)
+}
+
+// HasVersionedLoops reports whether baseline compiles a loop of fn with
+// loop versioning under opt (MIR O2 does not version loops yet, so aot
+// leaves such functions to baseline).
+func HasVersionedLoops(fn *qjsbc.Func, abi *rtabi.ABI, opt Options) bool {
+	if reason, _ := unsupportedReason(fn); reason != "" {
+		return false
+	}
+
+	cfg, err := buildCFG(fn)
+	if err != nil {
+		return false
+	}
+
+	fc := &funcCompiler{
+		mod: &wasmModule{}, cfg: cfg, fn: fn, abi: abi, opt: opt, c: &wasmmod.Code{}, paramCount: numParams,
+		argVarRef: make(map[int]int), locVarRef: make(map[int]int),
+	}
+
+	if len(fn.VarDefs) == fn.ArgCount+fn.VarCount && fn.VarRefCount > 0 {
+		for i := range fn.ArgCount {
+			if vd := fn.VarDefs[i]; vd.IsCaptured {
+				fc.argVarRef[i] = vd.VarRefIdx
+			}
+		}
+
+		for i := range fn.VarCount {
+			if vd := fn.VarDefs[fn.ArgCount+i]; vd.IsCaptured {
+				fc.locVarRef[i] = vd.VarRefIdx
+			}
+		}
+	}
+
+	fc.types = analyzeFuncTypes(cfg, fc.locVarRef, nil)
+	fc.analyzeVersionedLoops()
+
+	return len(fc.versionedLoops) > 0
 }

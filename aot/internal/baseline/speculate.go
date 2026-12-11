@@ -160,6 +160,10 @@ type FuncSite struct {
 	ChainICs    []int // for static method chains (OpGetVar -> OpGetField* -> OpGetField2)
 }
 
+// specFuncName names the functions of speculative batches in
+// CompiledFunc.
+const specFuncName = "<spec>"
+
 // FuncSiteMap summarizes a function's IC sites and call pairings so the
 // runtime speculative controller can inspect live b->aot_ic without duplicating
 // CFG analysis.
@@ -396,7 +400,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi rtabi.ABI, opt Options, fb *SpecFeed
 	out.Funcs = []CompiledFunc{{
 		PreorderIndex: 0,
 		ExportName:    "f0",
-		Name:          "<spec>",
+		Name:          specFuncName,
 		ICCount:       uint32(cfg.icCount),
 		Reducible:     cfg.reducible,
 	}}

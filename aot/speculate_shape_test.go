@@ -134,7 +134,7 @@ func TestSpeculateShapeCheckReuseParity(t *testing.T) {
 	for name, clobber := range controls {
 		t.Run("control/"+name, func(t *testing.T) {
 			_, st := evalDiffParity(t, shapeReuseScript(clobber), "shape_reuse_control.js")
-			assert.Positive(t, st.ShapeChecksReused, "the second o.t must reuse the first check")
+			pendingO2(t, o2DeoptFacts).Positive(st.ShapeChecksReused, "the second o.t must reuse the first check")
 		})
 	}
 
