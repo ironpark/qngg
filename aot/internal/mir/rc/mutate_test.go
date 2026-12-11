@@ -73,13 +73,15 @@ func opsOf(f *mir.Func, op mir.Op) []*mir.Value {
 }
 
 // dropOp removes the k-th op of kind op from f: a Free, or a Dup whose
-// uses take its operand instead.
-func dropOp(t *testing.T, f *mir.Func, op mir.Op, k int) {
+// uses take its operand instead (and which the annotations forget, so
+// only the ownership error can be reported).
+func dropOp(t *testing.T, f *mir.Func, r *Result, op mir.Op, k int) {
 	t.Helper()
 
 	v := opsOf(f, op)[k]
 	if op == mir.OpDup {
 		v.ReplaceAllUsesWith(v.Args[0])
+		r.forget(map[*mir.Value]bool{v: true})
 	}
 
 	if err := f.RemoveValue(v); err != nil {
@@ -106,7 +108,7 @@ func TestDropRCOp(t *testing.T) {
 
 			for _, k := range sample(rng, n, 4) {
 				g, r, _ := mf.insert(t)
-				dropOp(t, g, op, k)
+				dropOp(t, g, r, op, k)
 				tried[op]++
 
 				if VerifyOwnership(g, r) == nil {
@@ -232,6 +234,8 @@ func TestCorruptOpTable(t *testing.T) {
 
 		corrupt := func() { info.Own = bad }
 		restore := func() { info.Own = orig }
+
+		t.Cleanup(restore)
 
 		for _, afterInsert := range []bool{true, false} {
 			hit := 0

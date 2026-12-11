@@ -292,7 +292,8 @@ func (vf *oVerifier) inst(b *mir.Block, v *mir.Value, st *oState) *oState {
 		vf.sameSet(st, vf.r.UnwindSet(v), where, "unwind set")
 
 		if IsTryOp(v) {
-			pad = &oState{held: cloneSet(st.held), heap: cloneSet(st.heap)}
+			// The pad gets no result, and loses what the op clobbers.
+			pad = &oState{held: cloneSet(st.held)}
 		}
 	}
 
@@ -308,6 +309,10 @@ func (vf *oVerifier) inst(b *mir.Block, v *mir.Value, st *oState) *oState {
 		if Clobbers(v, r) {
 			delete(st.heap, r)
 		}
+	}
+
+	if pad != nil {
+		pad.heap = cloneSet(st.heap)
 	}
 
 	if KindOf(v) == KindHeap {

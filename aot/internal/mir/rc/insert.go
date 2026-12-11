@@ -740,10 +740,15 @@ func cancelPairs(f *mir.Func, r *Result) error {
 		}
 	}
 
-	if len(gone) == 0 {
-		return nil
+	if len(gone) > 0 {
+		r.forget(gone)
 	}
 
+	return nil
+}
+
+// forget removes the values of gone from the exit annotations.
+func (r *Result) forget(gone map[*mir.Value]bool) {
 	drop := func(vs []*mir.Value) []*mir.Value {
 		return slices.DeleteFunc(vs, func(v *mir.Value) bool { return gone[v] })
 	}
@@ -759,6 +764,4 @@ func cancelPairs(f *mir.Func, r *Result) error {
 			m[k] = drop(vs)
 		}
 	}
-
-	return nil
 }
