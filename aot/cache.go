@@ -845,7 +845,7 @@ func loadOrCompileBaseline(
 		mirVersion string
 	)
 
-	useMIR := mirO0Enabled() && !opt.DeoptStress
+	useMIR := mirO0Enabled()
 	if useMIR {
 		mirVersion = codegen.Version
 	}

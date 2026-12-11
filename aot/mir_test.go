@@ -39,6 +39,12 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "MIR O0: %d/%d functions, %d/%d bytecode instructions; build %v, passes %v, codegen %v\n",
 			s.MIRFuncs, s.Funcs, s.MIRInsts, s.Insts, s.Build, s.Passes, s.Codegen)
 
+		if st := s.Stress; st.States > 0 {
+			fmt.Fprintf(os.Stderr, "  deopt stress: %d/%d states guarded; not resumable %d, landing pad %d, "+
+				"entry after var_refs %d, checkpoint %d, filtered %d\n", st.Guards, st.States, st.NotResumable, st.Pad,
+				st.EntryAfterInit, st.Checkpoint, st.Filtered)
+		}
+
 		keys := slices.Sorted(maps.Keys(s.Rejects))
 		for _, k := range keys {
 			fmt.Fprintf(os.Stderr, "  reject %-40s %d\n", k, s.Rejects[k])
@@ -241,7 +247,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	sum := sha256.Sum256(out.Wasm)
 
 	const (
-		wantVersion = "mir-v2"
+		wantVersion = "mir-v3"
 		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
 	)
 

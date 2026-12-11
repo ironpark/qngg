@@ -29,9 +29,11 @@ import (
 // the same module as the functions baseline compiles (the rest). Tier 1.5
 // speculation keeps working on top: MIR code counts down the speculation
 // budget and records IC feedback in b->aot_ic as baseline does, and Tier
-// 1.5 recompiles from bytecode with baseline. The deopt stress mode turns
-// MIR off (it instruments baseline code). Modules compiled with MIR have
-// their own cache keys (codegen.Version).
+// 1.5 recompiles from bytecode with baseline. In the deopt stress mode
+// (QNGG_AOT_DEOPT_STRESS) MIR puts a stress guard at every frame state it
+// can resume at (mir.DeoptStressPass), and the functions left to baseline
+// get baseline's stress sites. Modules compiled with MIR have their own
+// cache keys (codegen.Version).
 
 // mirEnv names the environment variable that turns MIR O0 on.
 const mirEnv = "QNGG_AOT_MIR"
@@ -64,6 +66,10 @@ func mirO0Enabled() bool {
 // QNGG_MIR_VERIFY=all).
 var mirVerifyOwnership = mir.VerifyAllFromEnv()
 
+// mirGuards, if set (tests, measurements), replaces the deopt stress
+// guards and puts guards in the code with or without the stress mode.
+var mirGuards atomic.Pointer[mir.DeoptStressOptions]
+
 // mirTrace, if set (tests), sees each function MIR compiles after its
 // passes.
 var mirTrace func(name string, f *mir.Func)
@@ -85,6 +91,8 @@ type mirStats struct {
 	// Errors lists unexpected codegen errors (not size or support
 	// rejections).
 	Errors []string
+	// Stress counts the frame states of the deopt stress mode's guards.
+	Stress mir.DeoptStressStats
 }
 
 var mirCounters = &mirStats{Rejects: map[string]int{}}
@@ -116,7 +124,11 @@ func mirAlt(
 	) (wasmmod.Func, uint32, bool) {
 		t0 := time.Now()
 
-		f, rej := build.Build(fn, build.Options{MappedArguments: true})
+		// Code with deopt exits cannot resume in a frame with a mapped
+		// arguments object (build.Options.MappedArguments).
+		guards := opt.DeoptStress || mirGuards.Load() != nil
+
+		f, rej := build.Build(fn, build.Options{MappedArguments: !guards})
 		if rej != nil {
 			mirCounters.reject(fn, "build: "+rej.Key())
 
@@ -125,7 +137,7 @@ func mirAlt(
 
 		t1 := time.Now()
 
-		res, err := mirPasses(f, fn)
+		res, err := mirPasses(f, fn, opt.DeoptStress)
 		if err != nil {
 			mirCounters.reject(fn, "passes")
 			mirCounters.mu.Lock()
@@ -183,17 +195,46 @@ func mirAlt(
 }
 
 // mirPasses runs the O0 pipeline on a built function: the frame states'
-// values are dropped (O0 never resumes at a state), DCE, type propagation
-// (opt.InferTypes), then the RC pass (rc.Insert), whose exit annotations
-// the code generator takes.
-func mirPasses(f *mir.Func, fn *qjsbc.Func) (*rc.Result, error) {
+// values are dropped (O0 code without guards never resumes at a state),
+// DCE, type propagation (opt.InferTypes), the deopt stress guards if
+// stress is set (which keeps the states' values), then the RC pass
+// (rc.Insert), whose exit annotations the code generator takes.
+func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
+	var (
+		stats mir.DeoptStressStats
+		so    mir.DeoptStressOptions
+	)
+
+	if g := mirGuards.Load(); g != nil {
+		so, stress = *g, true
+	}
+
 	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
 		opt.InferTypes(f, fn)
 
 		return nil
 	}}
-	if err := mir.NewPipeline(opt.DropStateValuesPass, mir.DCEPass, types).Run(f); err != nil {
+
+	var passes []mir.Pass
+	if !stress {
+		passes = append(passes, opt.DropStateValuesPass)
+	}
+
+	passes = append(passes, mir.DCEPass, types)
+
+	if stress {
+		so.Stats = &stats
+		passes = append(passes, mir.DeoptStressPass(so))
+	}
+
+	if err := mir.NewPipeline(passes...).Run(f); err != nil {
 		return nil, err //nolint:wrapcheck // names the pass
+	}
+
+	if stress {
+		mirCounters.mu.Lock()
+		mirCounters.Stress.Add(stats)
+		mirCounters.mu.Unlock()
 	}
 
 	res, err := rc.Insert(f)

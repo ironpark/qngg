@@ -3,6 +3,7 @@ package aot_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -89,10 +90,25 @@ func deoptStressRun(
 var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "heap_mallocs", "heap_bytes"}
 
 // assertDeoptHeap checks a run left the heap as the run without deopts did.
+// With MIR O0 the byte total is not compared: after a function catches a
+// new Error it does not use and then runs a for-of loop, MIR code leaves
+// 236 bytes less than the interpreter and baseline, with the same counts,
+// and keeping the error in a variable until the end removes the
+// difference. The likely cause (not pinned to a table): MIR frees a value
+// when it dies (the RC pass), the interpreter when its slot is
+// overwritten or the call returns, so the peak of live values, and the
+// size some runtime table grows to, differ. A run resumed in the
+// interpreter then differs from the MIR run without deopts in bytes only
+// (TestDeoptStressFinally).
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 
-	for _, k := range deoptHeapStats {
+	stats := deoptHeapStats
+	if aot.MIRO0Enabled() {
+		stats = stats[:4]
+	}
+
+	for _, k := range stats {
 		if !assert.Equal(t, want[k], got[k], "%s: %s differs from the run without deopts", what, k) {
 			return false
 		}
@@ -473,7 +489,10 @@ function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 [caller(3), fib(6)].join(";")
 `
 	st := deoptSweep(t, script, sloppy, 0)
-	assert.NotZero(t, st["fast_abi"])
+
+	if !aot.MIRO0Enabled() { // MIR compiles no fast-ABI bodies
+		assert.NotZero(t, st["fast_abi"])
+	}
 }
 
 func TestDeoptStressNested(t *testing.T) {
@@ -540,9 +559,26 @@ f(1)
 
 // TestDeoptStressInterruptAfterResume checks a context cancelled while
 // resumed frames run: the interrupt unwinds through interpreter frames
-// resumed from compiled ones.
+// resumed from compiled ones, resumed directly (by the JS_CallInternal that
+// called the compiled code) or nested (by qjs_rt_deopt_resume).
 func TestDeoptStressInterruptAfterResume(t *testing.T) {
 	t.Parallel()
+
+	for _, knobs := range []uint32{0, aot.DeoptStressKnobNested} {
+		before := deoptInterruptAfterResume(t, knobs)
+		assert.NotZero(t, before["resumes"])
+
+		if knobs == 0 {
+			assert.NotZero(t, before["direct"])
+		} else {
+			assert.Zero(t, before["direct"])
+			assert.NotZero(t, before["nested"])
+		}
+	}
+}
+
+func deoptInterruptAfterResume(t *testing.T, knobs uint32) map[string]uint64 {
+	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -552,7 +588,7 @@ func TestDeoptStressInterruptAfterResume(t *testing.T) {
 
 	defer rt.Close()
 
-	require.NoError(t, aot.ConfigureDeoptStress(rt, 7, 0.05, 1, 0))
+	require.NoError(t, aot.ConfigureDeoptStress(rt, 7, 0.05, 1, knobs))
 
 	var before map[string]uint64
 
@@ -571,31 +607,134 @@ loop()
 	assert.Contains(t, evalErr.Error(), "interrupted")
 	require.NoError(t, err)
 	require.NotNil(t, before)
-	assert.NotZero(t, before["resumes"])
-	assert.NotZero(t, before["nested"])
+
+	return before
 }
 
 // TestDeoptStressStackOverflow recurses until the stack overflows with
 // deopts at most boundaries: the overflow is a RangeError as in the
-// interpreter, whichever check (compiled prologue, JS_CallInternal or
-// qjs_rt_deopt_resume) catches it, and the frames unwind without leaks.
+// interpreter, whichever check (compiled prologue, JS_CallInternal before
+// dispatch or for a direct resume, qjs_rt_deopt_resume) catches it, and the
+// frames unwind without leaks. The second script's frames are large, so
+// that the check of a direct resume's frame (which is larger than what
+// dispatch checked) fails at some depth.
 func TestDeoptStressStackOverflow(t *testing.T) {
 	t.Parallel()
 
-	script := `
+	locals := make([]string, 120)
+	for i := range locals {
+		locals[i] = fmt.Sprintf("v%d = n + %d", i, i)
+	}
+
+	scripts := []string{`
 function r(n, a) { if (n === 0) return 0; const b = [a, n]; return r(n - 1, b) + b.length; }
 function s(n) { try { return r(n, 0); } catch (e) { return e instanceof RangeError ? e.message : "other " + e; } }
 [s(10), s(1e6), s(10)].join(";")
-`
-	want := deoptInterpRun(t, script, sloppy)
-	total := map[string]uint64{}
+`, `
+function r(n) { if (n === 0) return 0; let ` + strings.Join(locals, ", ") + `; return r(n - 1) + v7 - v3; }
+function s(n) { try { return r(n); } catch (e) { return e instanceof RangeError ? e.message : "other " + e; } }
+[s(10), s(1e6), s(10)].join(";")
+`}
 
-	for seed := uint64(1); seed <= 8; seed++ {
-		got, stats := deoptStressRun(t, script, sloppy, seed, 0.5+float64(seed)/20, 0, 0)
-		require.Equal(t, want, got, "seed %d", seed)
-		addDeoptStats(total, stats)
+	for _, knobs := range []uint32{0, aot.DeoptStressKnobNested} {
+		total := map[string]uint64{}
+
+		for _, script := range scripts {
+			want := deoptInterpRun(t, script, sloppy)
+
+			for seed := uint64(1); seed <= 8; seed++ {
+				got, stats := deoptStressRun(t, script, sloppy, seed, 0.5+float64(seed)/20, 0, knobs)
+				require.Equal(t, want, got, "seed %d", seed)
+				addDeoptStats(total, stats)
+			}
+		}
+
+		t.Logf("knobs %d: %v", knobs, total)
+		assert.NotZero(t, total["stack_overflow"], "knobs %d", knobs)
+	}
+}
+
+// TestDeoptStressRecursionDepth measures how deep a recursive function gets
+// before the stack overflows (default stack size): in the interpreter, in
+// Tier 1 code, and with every frame resumed in the interpreter (each call
+// deopts at its first boundary), directly and nested. A direct resume costs
+// one interpreter frame, so it must reach the interpreter's depth (M0 E2'
+// measured 200 against 500 for the nested resume, which keeps the compiled
+// frame, dispatch and the helper on the stack).
+func TestDeoptStressRecursionDepth(t *testing.T) {
+	t.Parallel()
+
+	script := `
+let max = 0;
+function r(n, a, b) { max = n; const c = a + b; return r(n + 1, c, a) + c; }
+try { r(0, 1, 2); } catch (e) { if (!(e instanceof RangeError)) throw e; }
+max`
+	interp := deoptInterpRun(t, script, sloppy)
+	tier1, _ := deoptStressRun(t, script, sloppy, 0, 0, 0, 0)
+	direct, st := deoptStressRun(t, script, sloppy, 1, 1, 0, 0)
+	require.NotZero(t, st["direct"])
+	nested, st := deoptStressRun(t, script, sloppy, 1, 1, 0, aot.DeoptStressKnobNested)
+	require.NotZero(t, st["resumes"])
+	require.Zero(t, st["direct"])
+
+	t.Logf("recursion depth: interpreter %s, Tier 1 %s, every frame resumed: direct %s, nested %s",
+		interp, tier1, direct, nested)
+
+	depth := func(s string) int {
+		n, err := strconv.Atoi(s)
+		require.NoError(t, err, s)
+
+		return n
 	}
 
-	t.Logf("%v", total)
-	assert.NotZero(t, total["stack_overflow"])
+	assert.GreaterOrEqual(t, depth(direct), depth(interp)*9/10, "direct resumes cost about one interpreter frame")
+	assert.Greater(t, depth(direct), depth(nested))
+}
+
+// TestDeoptSiteCounts checks the per-site deopt counts: with every stress
+// check firing, each call of f deopts at its first guard, so one pc of f
+// counts every call, and the counts of freed functions go.
+func TestDeoptSiteCounts(t *testing.T) {
+	t.Parallel()
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+
+	defer func() { _ = rt.Close() }()
+
+	require.NoError(t, aot.ConfigureDeoptStress(rt, 1, 1, 0, 0))
+
+	const calls = 50
+
+	script := `function f(x) { return x + 1; }
+let s = 0;
+for (let i = 0; i < ` + strconv.Itoa(calls) + `; i++) s = f(s);
+s`
+
+	val, b, err := aot.EvalBaseline(context.Background(), rt, script, aot.BaselineConfig{NonStrict: true, Filename: deoptTestFile})
+	require.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(calls), val.String())
+	val.Free()
+
+	defer func() { _ = b.Close() }()
+
+	sites, err := aot.DeoptSiteCounts(rt)
+	require.NoError(t, err)
+	t.Logf("sites: %+v", sites)
+
+	st, err := aot.DeoptStressStats(rt)
+	require.NoError(t, err)
+
+	var total, top uint32
+
+	for _, s := range sites {
+		total += s.Count
+		top = max(top, s.Count)
+	}
+
+	// The script's top-level code deopted once too, but its bytecode was
+	// freed after the eval, and its counts with it.
+	assert.EqualValues(t, st["resumes"]-1, total, "every resume of a live function is counted at its site")
+	assert.Len(t, sites, 1)
+	assert.EqualValues(t, calls, top, "f deopts at the same pc on every call")
 }

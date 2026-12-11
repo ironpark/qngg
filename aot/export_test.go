@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 
@@ -83,6 +84,20 @@ func ConfigureDeoptStress(rt *qngg.Runtime, seed uint64, rate float64, fireAt ui
 // the next resume poll an interrupt at entry.
 const DeoptStressKnobEntryInterrupt = deoptStressKnobEntryInterrupt
 
+// DeoptStressKnobNested is the ConfigureDeoptStress knob that makes every
+// resume nested (qjs_rt_deopt_resume's own JS_CallInternal), never direct.
+const DeoptStressKnobNested = deoptStressKnobNested
+
+// DeoptSiteCounts reads rt's per-site deopt counts.
+func DeoptSiteCounts(rt *qngg.Runtime) ([]DeoptSiteCount, error) {
+	host, addr, err := deoptStressHost(rt)
+	if err != nil {
+		return nil, err
+	}
+
+	return deoptSiteCounts(host, addr)
+}
+
 // deoptStressAddrs caches the stress state address of each runtime, which
 // stays readable after an interrupt (when calls into qjs.wasm fail).
 var deoptStressAddrs sync.Map // *qngg.Runtime -> uint32
@@ -146,6 +161,33 @@ var _ = func() struct{} {
 
 	return struct{}{}
 }()
+
+// MIRGuardsEnv, set in a test binary's environment, replaces the guards
+// of QNGG_AOT_DEOPT_STRESS in the MIR code the binary compiles (whose rate
+// can be 0 to collect the counters only):
+//
+//   - "int32": a type guard (mir.OpCheckTag) admitting only int32 values
+//     before every op with a tagged operand that a guard can precede; it
+//     fails whenever the operand is not an int32;
+//   - "term": the stress guards, each a branch to a block ending in
+//     mir.TermDeopt instead of a DeoptIf.
+const MIRGuardsEnv = "QNGG_TEST_MIR_GUARDS"
+
+var _ = func() struct{} {
+	switch os.Getenv(MIRGuardsEnv) {
+	case "int32":
+		mirGuards.Store(&mir.DeoptStressOptions{CheckTag: mir.TInt32})
+	case "term":
+		mirGuards.Store(&mir.DeoptStressOptions{Terminators: true})
+	}
+
+	return struct{}{}
+}()
+
+// MIRO0Enabled reports whether MIR O0 compiles Tier 1 code
+// (QNGG_AOT_MIR=o0): in the deopt stress mode, MIR code deopts at its own
+// guards.
+func MIRO0Enabled() bool { return mirO0Enabled() }
 
 // ActiveDeoptStress returns the QNGG_AOT_DEOPT_STRESS configuration.
 func ActiveDeoptStress() (seed uint64, rate float64, ok bool) {

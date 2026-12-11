@@ -101,7 +101,7 @@
 // waterfall, plan §7).
 //
 // Deopt exits (plan §6.1) are not taken in O0 but the deopt stress mode
-// and O2 will take them at frame states: DeoptExitAt and TermDeoptExit
+// (mir.DeoptStressPass) and O2 take them at frame states: DeoptExitAt and TermDeoptExit
 // say, for the state of an op or terminator, which slots take the frame's
 // reference (Move: the first slot naming a held value) and which are
 // dup'd into the spill buffer (borrowed values, constants, repeated
