@@ -467,10 +467,13 @@ func (vf *verifier) verifyTerms() {
 		case TermReturn:
 			nargs = 1
 		case TermThrow:
-			needState = true
+			// A landing pad's rethrow continues the exception its trying
+			// op raised, under that op's state.
+			rethrow := len(b.Insts) > 0 && b.Insts[0].Op == OpCatch
+			needState = !rethrow
 
-			if len(t.Args) > 1 {
-				vf.errorf("%v: throw with %d operands", b, len(t.Args))
+			if len(t.Args) > 1 || rethrow && (len(t.Args) != 1 || len(b.Succs) != 0) {
+				vf.errorf("%v: throw with %d operands and %d successors", b, len(t.Args), len(b.Succs))
 			}
 		case TermDeopt:
 			nargs, needState = 0, true
@@ -825,6 +828,10 @@ func (vf *verifier) verifyExceptions() {
 		case TermTry:
 			vf.checkTry(b)
 		case TermThrow:
+			if b.Term.State == nil {
+				break // a rethrow, checked by verifyTerms and checkPad
+			}
+
 			if anyMarker, _, _ := hasCatchMarker(b.Term.State); anyMarker != (len(b.Succs) == 1) {
 				vf.errorf("%v: throw with %d landing pads, catch marker %v", b, len(b.Succs), anyMarker)
 			}
@@ -940,9 +947,11 @@ func (vf *verifier) checkPad(pad *Block, preds []*Block) {
 }
 
 // verifyCheckpoints checks the checkpoint invariant (plan §4.3): between
-// the boundary of a ResumeAt state and an op carrying it, no op writes
-// anything a resumed interpreter could observe (ObservableWrites), or
-// resuming would execute that write again.
+// the boundary of a ResumeAt state and a guard (an op that may deopt, or a
+// deopt terminator) carrying it, no op writes anything a resumed
+// interpreter could observe (ObservableWrites), or resuming would execute
+// that write again. States of ops that may only throw are not resumed at:
+// their exceptions go to landing pads or leave the function.
 //
 // The boundary of state S is where the run of ops tagged with S's pc that
 // leads to the op begins: walking back from the op over ops whose PC is
@@ -951,16 +960,26 @@ func (vf *verifier) checkPad(pad *Block, preds []*Block) {
 func (vf *verifier) verifyCheckpoints() {
 	for _, b := range vf.f.Blocks {
 		for i, v := range b.Insts {
-			s := v.State
-			if s == nil || s.Mode != ResumeAt || s.Outer != nil {
-				continue
-			}
-
-			if w := vf.writeBefore(b, i, s.PC); w != nil {
-				vf.errorf("%v: %v writes %v between the boundary of s%d (pc %d) and %v",
-					w, w.Op, w.Info().ObservableWrites(), s.ID, s.PC, v)
+			if v.Info().Flags&FMayDeopt != 0 {
+				vf.checkCheckpoint(b, i, v.State, v.String())
 			}
 		}
+
+		if b.Term.Kind == TermDeopt {
+			vf.checkCheckpoint(b, len(b.Insts), b.Term.State, b.String()+" deopt")
+		}
+	}
+}
+
+// checkCheckpoint checks the guard at position i of b with state s.
+func (vf *verifier) checkCheckpoint(b *Block, i int, s *FrameState, what string) {
+	if s == nil || s.Mode != ResumeAt || s.Outer != nil {
+		return
+	}
+
+	if w := vf.writeBefore(b, i, s.PC); w != nil {
+		vf.errorf("%v: %v writes %v between the boundary of s%d (pc %d) and %s",
+			w, w.Op, w.Info().ObservableWrites(), s.ID, s.PC, what)
 	}
 }
 

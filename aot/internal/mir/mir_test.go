@@ -274,6 +274,8 @@ func TestVerifyRejects(t *testing.T) {
 			b := v["g"].Block
 			st := b.InsertValueAt(0, OpStoreLocalRef, 1, tt.undef)
 			st.PC = 5
+			g := b.InsertValueAt(1, OpCheckTag, int64(TObject), tt.f.Params[ParamArg0])
+			g.PC, g.State = 5, v["g"].State
 			tt.f.Frame.Captured[1] = true
 			for _, s := range tt.f.States {
 				s.Vars[0] = Slot{Kind: SlotInVarRef}
