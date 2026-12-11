@@ -15,13 +15,13 @@
 | 범위 결정 (2026-12-11) | 병행: baseline 빠른 개선을 먼저 넣고, MIR은 유지보수(emitter 통합, baseline 교체)를 주목표로 M4까지 계속. M4 성능 목표는 Octane geomean +4% 수준 | |
 | baseline 빠른 개선 A (stale epoch, 항상 중단되는 인라인 본문) | 완료: 사이트별 epoch 셀 + 재검증, 인라인 slow path 7종. babylon −7.7%, source-map −6.0%, esprima −5.3%, DeltaBlue −5.3%, babel −4.7% | `7db8692` |
 | baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | shape 부분 완료: 단형 사이트 상수 shape/슬롯 + 블록 내 재검사 제거, Octane +3.7% (Richards +20.8%), Web Tooling +1.6%. loop versioning 변경은 한 번 호출되는 hot 루프가 20% 느려져 보류(브랜치 `worktree-agent-a4eb46dccce705174-loopprobe`) | `9c316af` |
-| M0 E7 | M3로 연기 | |
+| M0 E7 | M3에서 완료: 사이트별 packed spill + 함수당 공용 exit. IC 사이트마다 guard를 두면 모듈 +35%, Cranelift +22% | `docs/research/mir-m0.md` E7 |
 | M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
 | M2a (mir 핵심 + builder) | 완료: 함수 99.4%, 명령어 94.4% 수용, IC 사이트와 frame state가 baseline과 일치 | `2473971`, 결정 사항은 `aot/internal/mir/doc.go` |
 | M2b-1 (RC 삽입 + VerifyOwnership) | 완료: 전체 코퍼스 삽입/검증 통과, dup 81만·free 52만 (단순 dup-on-every-use 대비 dup 31%, free 26%) | `f13638d`, 결정 사항은 `aot/internal/mir/rc/doc.go`. 남은 과제(M5): dup 81만 중 약 53만은 helper가 fast path에서도 피연산자를 consume하는 규약 때문에 생긴다. O0 성능 동등성 작업에서 borrow 피연산자 변형 op로 줄인다 |
 | M2b-2 (하강, out-of-SSA, 구조화, 방출, O0 연결) | 완료: `QNGG_AOT_MIR=o0`에서 parity/leak/fuzz/tier-up/WebTooling 전부 통과, 함수 98.5% MIR 컴파일. 성능은 baseline Tier 1(spec off) 대비 Octane 2.95배 느림(Crypto 35배: 정수 연산 inline fast path 없음), Wasm 크기 0.26배 | `25dc20d`, `aot/internal/mir/codegen/doc.go` |
 | M2c (O0 inline fast path: 정수/실수 산술, 프로퍼티 IC, 배열, borrow 피연산자, 리터럴 IC, mapped arguments) | 완료(브랜치): baseline Tier 1(spec off) 대비 Octane geomean 1.26배, Web Tooling 0.98배, Wasm 0.51배. Crypto만 6.2배: 차이 전체가 baseline의 loop versioning(loopver를 끈 baseline 대비 1.00배)이라 M4c 몫. NavierStokes는 tier2가 대부분이라 비교 무의미. 남은 것: fast ABI, loop versioning, call 피연산자 borrow. dup 81만→62만, free 52만→65만 | `aot/internal/mir/codegen/doc.go`, `aot/internal/mir/opt` |
-| M3 (MIR deopt exit, dispatch 훅 재개로 C 스택 절감, MIR deopt stress) | 진행 중 | |
+| M3 (MIR deopt exit, dispatch 훅 재개로 C 스택 절감, MIR deopt stress) | 완료: CheckTag/DeoptIf/TermDeopt exit, sentinel로 호출한 `JS_CallInternal`이 재개(재귀 한도: 인터프리터 435, Tier 1 1021, 매번 재개 407, 중첩 재개 160), `QNGG_AOT_MIR=o0` + `QNGG_AOT_DEOPT_STRESS`로 코퍼스 seed 4개 통과, 실패하는 type guard 코퍼스 통과(재개 700만), (bytecode, pc)별 deopt 카운터 | `codegen/deopt.go`, `mir/stress.go`, `aot_rt_deopt.c`. 무효화 정책은 M4 |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 
@@ -472,6 +472,7 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 
 - exit 하강(M0 E7에서 정한 인코딩), 사이트 카운터와 무효화 정책. C 헬퍼(§6.2, §6.3)는 M0 E2'에서 이미 검증된 것을 쓴다.
 - **deopt stress 모드** `QNGG_MIR_DEOPT_STRESS=<seed>`: O0의 모든 frame state 지점에 인위적인 `DeoptIf(random)`를 넣는다.
+- 구현(2026-12): 인코딩은 guard마다 인라인 packed spill(값이 있는 슬롯만 저장, 나머지는 `memory.fill`로 0xff, 빌린 슬롯 목록과 해제할 참조 목록을 버퍼 뒤에 둠) + 함수당 공용 exit. stress 모드는 별도 변수 없이 `QNGG_AOT_MIR=o0`와 `QNGG_AOT_DEOPT_STRESS`를 함께 쓴다. MIR이 거부한 함수는 baseline stress 사이트를 받는다. 직접 재개: dispatch로 들어온 호출은 헬퍼가 상태를 `qjs_deopt_pending`에 옮기고 sentinel(`JS_TAG_CATCH_OFFSET`)을 반환하며, 호출한 `JS_CallInternal`이 자기 프레임에서 이어 실행한다. AOT→AOT 직접 호출(`$call0..3`/`$callN`)과 fast ABI는 예전처럼 중첩 재개하고 호출자는 결과를 받는다. 카운터는 `qjs_rt_deopt_resume`이 (bytecode, pc)별로 센다(`aot/deopt_sites.go`). 재컴파일해도 같은 키가 유지된다. 무효화 정책은 M4로 넘긴다.
 
 **종료 조건:**
 1. M2의 모든 parity 테스트가 stress 모드(여러 seed)와 leak check에서 통과한다.

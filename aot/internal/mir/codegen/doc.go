@@ -127,9 +127,26 @@
 // one) run several times slower than baseline Tier 1; that is O2's work
 // (LICM, guard hoisting, representation selection, M4).
 //
+// # Deopt exits
+//
+// Guards (CheckTag, DeoptIf, TermDeopt) leave the code at their frame
+// state through an inline exit that spills the state into a packed buffer
+// and branches to one shared exit per function, which calls
+// qjs_rt_deopt_resume (deopt.go has the layout and the measurements
+// behind the encoding). The helper returns the call's result, or, when the
+// function was entered by qjs_aot_dispatch, a sentinel with which the
+// calling JS_CallInternal resumes the call in its own frame; the function
+// returns either unchanged. A function entered by a direct AOT call
+// ($call0..$callN, which bypass JS_CallInternal) resumes nested under the
+// helper instead, and its caller gets the result as from any call. Only
+// states of non-inlined frames without virtual objects, resumed at their
+// instruction, are supported: the RC pass's exits (rc.Result) give the
+// slots' ownership.
+//
 // # Not supported
 //
-// CheckTag and Deopt (speculation, M3) are rejected with ErrUnsupported,
-// as is NewTarget when the runtime has no new_target slot. A rejected
-// function is compiled by baseline.
+// Guards whose state is inlined, has virtual objects or resumes after its
+// instruction are rejected with ErrUnsupported (O2), as is NewTarget when
+// the runtime has no new_target slot. A rejected function is compiled by
+// baseline.
 package codegen

@@ -99,3 +99,26 @@
 ## E7
 
 M3로 연기. 부분 데이터: 모든 경계에 사이트를 둘 때 (i) 공용 블록 + `br_table`은 Web Tooling Cranelift 시간 +215%, E2'의 사이트별 인라인 spill + 공용 exit는 +69%. (i)은 불리하다.
+
+M3 측정(`aot` `TestMIRDeoptExitCost`, `QNGG_MIR_MEASURE=1`): MIR O0 모듈(Octane 8개 + Web Tooling 8개, 합계 41.8 MB, Cranelift 3.0 s)에 never-fail `CheckTag`를 넣었다. "ic"는 IC 사이트가 있고 tagged 피연산자가 있는 op마다(10.6만 guard, O2의 상한 밀도), "all"은 tagged 피연산자가 있는 모든 op 앞(24만 guard)이다.
+
+전체 16개 workload(Cranelift 합계는 regexp·earley-boyer의 큰 모듈이 지배해서 흔들린다):
+
+| exit 형태 | ic: 바이트 | ic: Cranelift | all: 바이트 | all: Cranelift |
+|---|---|---|---|---|
+| 인라인 spill: 모든 슬롯 저장, dup/free를 인라인 분기로 | +142% | +166% | +268% | +303% |
+| **packed spill(채택)**: 값 있는 슬롯만 저장, dup/free는 헬퍼가 목록으로 | **+35%** | **+22%** | +82% | +58% |
+
+같은 조건의 ablation(richards, raytrace, acorn, source-map, postcss; ic 밀도, 3.8만 guard; 측정용으로 틀린 코드도 허용):
+
+| exit 형태 | 바이트 | Cranelift |
+|---|---|---|
+| 인라인 spill(이전) | +145% | +332% |
+| dup/free만 제거 | +128% | +299% |
+| dup/free와 undefined 저장 제거 | +26% | +30% |
+| **packed spill(채택)** | +33% | +41% |
+| spill 없음(분기와 exit 로컬만, (iii) cold stub의 하한) | +16% | +19% |
+
+- 병목은 dup 분기가 아니라 죽은 슬롯의 undefined 저장이었다. Web Tooling 번들의 큰 함수는 변수가 수백 개라 guard마다 수백 번 저장했다. dup/free만 없애면 Web Tooling Cranelift +332% → +299%, undefined 저장까지 없애면 +30%였다.
+- packed spill에서 guard 하나의 비용은 Web Tooling에서 약 150 B, Cranelift 약 8 µs다(E3의 baseline 사이트 178 B와 비슷하다). Web Tooling 번들만 보면 ic 밀도에서 바이트 +30~42%, Cranelift +35~55%다. M4 게이트(코드 +30%, Cranelift +25%)에 걸리는 밀도이므로 O2는 guard를 합치거나 줄여야 한다. 기준선인 MIR O0 모듈이 M2c(inline fast path)에서 커지면 비율은 작아진다.
+- (iii) cold stub은 만들지 않았다. stub도 살아 있는 값을 guard에서 인자로 넘겨야 하므로 본 함수 비용은 "spill 없음"(+19%)보다 크고, 저장은 stub으로 옮겨 갈 뿐 사라지지 않으며 상태마다 함수 하나의 고정 비용이 붙는다. 같은 부분집합에서 packed와 하한의 차이(+41% 대 +19%)가 (iii)으로 얻을 수 있는 최대치다. Cranelift가 함수를 병렬로 컴파일하므로 벽시계 시간은 줄 수도 있다. O2에서 guard를 합쳐도 게이트를 넘으면 그때 (iii)을 만들어 잰다. 필요한 것은 `wasmmod`의 `return_call` fixup과 상태별 함수 생성이다.
