@@ -1,0 +1,405 @@
+package aot
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
+	"github.com/ironpark/qngg/internal/aotbridge"
+	"github.com/ironpark/qngg/profile"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMIRMeasure measures MIR O0 against baseline Tier 1 on Octane and a
+// Web Tooling subset (speculation off): the share of executed AOT time
+// spent in MIR-compiled functions (sampling profile), interleaved run-time
+// ratios, Wasm bytes and compile times. It only runs with
+// QNGG_MIR_MEASURE=1 (QNGG_MIR_MEASURE_ROUNDS sets the rounds of the A/B,
+// QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads).
+func TestMIRMeasure(t *testing.T) {
+	if os.Getenv("QNGG_MIR_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_MEASURE=1")
+	}
+
+	rounds := 15
+	if n, err := strconv.Atoi(os.Getenv("QNGG_MIR_MEASURE_ROUNDS")); err == nil {
+		rounds = n
+	}
+
+	only := map[string]bool{}
+
+	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
+		if w != "" {
+			only[w] = true
+		}
+	}
+
+	defer mirOverride.Store(0)
+
+	type result struct {
+		name                string
+		cov, covAll         float64
+		ratio               float64
+		bytesMIR, bytesBase int
+		goMIR, goBase       time.Duration
+		evalMIR, evalBase   time.Duration
+		funcsMIR, funcsAll  int
+		instsMIR, instsAll  int
+		covSpec             float64
+		kinds, kindsSpec    map[string]int
+	}
+
+	var results []result
+
+	for _, w := range mirMeasureWorkloads(t) {
+		if len(only) > 0 && !only[w.name] {
+			continue
+		}
+
+		r := result{name: w.name}
+		r.cov, r.covAll, r.kinds = mirCoverage(t, w, false)
+		r.covSpec, _, r.kindsSpec = mirCoverage(t, w, true)
+		r.ratio, r.evalMIR, r.evalBase = mirAB(t, w, rounds)
+		r.bytesMIR, r.bytesBase, r.goMIR, r.goBase, r.funcsMIR, r.funcsAll, r.instsMIR, r.instsAll = mirSize(t, w)
+		results = append(results, r)
+
+		t.Logf("%-14s cov %5.1f%% (of all %5.1f%%) spec-on cov %5.1f%%  MIR/base time %.3f  funcs %d/%d insts %d/%d"+
+			"  wasm %d/%d (%.2fx)  go-compile %v/%v  eval %v/%v",
+			r.name, 100*r.cov, 100*r.covAll, 100*r.covSpec, r.ratio, r.funcsMIR, r.funcsAll, r.instsMIR, r.instsAll,
+			r.bytesMIR, r.bytesBase, float64(r.bytesMIR)/float64(r.bytesBase), r.goMIR, r.goBase, r.evalMIR, r.evalBase)
+		t.Logf("%-14s samples by kind: spec off %v; spec on %v", r.name, r.kinds, r.kindsSpec)
+	}
+
+	geo := func(f func(r result) float64) float64 {
+		s := 0.0
+		for _, r := range results {
+			s += math.Log(f(r))
+		}
+
+		return math.Exp(s / float64(len(results)))
+	}
+
+	if len(results) > 0 {
+		t.Logf("geomean MIR/base time %.3f, wasm %.3f, go-compile %.3f, eval %.3f",
+			geo(func(r result) float64 { return r.ratio }),
+			geo(func(r result) float64 { return float64(r.bytesMIR) / float64(r.bytesBase) }),
+			geo(func(r result) float64 { return float64(r.goMIR) / float64(r.goBase) }),
+			geo(func(r result) float64 { return float64(r.evalMIR) / float64(r.evalBase) }))
+	}
+
+	mirCounters.mu.Lock()
+	defer mirCounters.mu.Unlock()
+
+	keys := slices.Sorted(func(yield func(string) bool) {
+		for k := range mirCounters.Rejects {
+			if !yield(k) {
+				return
+			}
+		}
+	})
+	for _, k := range keys {
+		t.Logf("reject %-45s %d", k, mirCounters.Rejects[k])
+	}
+}
+
+type mirWorkload struct {
+	name, file, src string
+	stack           int
+	limits          CompileLimits
+}
+
+func mirMeasureWorkloads(t *testing.T) []mirWorkload {
+	t.Helper()
+
+	dir := filepath.Join("..", "benchmarks")
+
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(dir, p))
+		require.NoError(t, err)
+
+		return string(b)
+	}
+
+	const octaneDriver = `
+const __suite = BenchmarkSuite.suites[BenchmarkSuite.suites.length - 1];
+BenchmarkSuite.ResetRNG();
+for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].Setup();
+function run() { for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].run(); }
+function tearDown() { for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].TearDown(); }
+`
+
+	var ws []mirWorkload
+
+	base := read("octane/base.js")
+	for _, s := range []string{"richards", "deltablue", "crypto", "raytrace", "earley-boyer", "regexp", "splay", "navier-stokes"} {
+		ws = append(ws, mirWorkload{name: s, file: s + ".js", src: base + "\n" + read("octane/"+s+".js") + "\n" + octaneDriver})
+	}
+
+	var expected map[string]string
+	require.NoError(t, json.Unmarshal([]byte(read("webtooling/expected.json")), &expected))
+
+	driver := read("webtooling/driver.js")
+
+	for _, s := range []string{"acorn", "babylon", "esprima", "espree", "source-map", "chai", "postcss", "uglify-js"} {
+		b, err := os.ReadFile(filepath.Join(dir, "webtooling", "dist", s+".js"))
+		if err != nil {
+			t.Logf("web tooling %s: %v", s, err)
+
+			continue
+		}
+
+		ws = append(ws, mirWorkload{
+			name: "wt/" + s, file: s + ".js",
+			src:   string(b) + "\nvar __wtbExpected = " + strconv.Quote(expected[s]) + ";\n" + driver,
+			stack: 256 << 10,
+			limits: CompileLimits{
+				MaxBytecodeBytes: 256 << 20, MaxAtoms: 8_000_000, MaxObjects: 1_000_000, MaxInstructions: 32_000_000,
+			},
+		})
+	}
+
+	return ws
+}
+
+// mirLoad evaluates w with MIR on or off, speculation on or off, and
+// returns its run function.
+func mirLoad(
+	t *testing.T, w mirWorkload, mirOn, spec bool, opts ...qngg.Option,
+) (*qngg.Runtime, func(), time.Duration) {
+	t.Helper()
+
+	if w.stack > 0 {
+		opts = append(opts, qngg.WithMaxStackSize(w.stack))
+	}
+
+	rt, err := qngg.New(opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	if mirOn {
+		mirOverride.Store(1)
+	} else {
+		mirOverride.Store(-1)
+	}
+
+	t0 := time.Now()
+	v, b, err := EvalBaseline(context.Background(), rt, w.src, BaselineConfig{
+		Filename: w.file, NonStrict: true, DisableSpeculate: !spec, Limits: w.limits,
+	})
+	evalTime := time.Since(t0)
+
+	require.NoError(t, err)
+	v.Free()
+	t.Cleanup(func() { _ = b.Close() })
+
+	run, err := rt.Get("run")
+	require.NoError(t, err)
+	t.Cleanup(run.Free)
+
+	return rt, func() {
+		v, err := run.Call(context.Background(), nil)
+		require.NoError(t, err)
+		v.Free()
+	}, evalTime
+}
+
+// mirCoverage profiles w under MIR O0 and returns the share of the
+// samples with AOT code on the stack whose innermost compiled function MIR
+// compiled, the share of all samples, and the AOT samples by module kind
+// ("aot" split into "aot/mir" and "aot/baseline").
+func mirCoverage(t *testing.T, w mirWorkload, spec bool) (cov, covAll float64, kinds map[string]int) {
+	t.Helper()
+
+	labels := map[string]bool{}
+	mirCompiled = func(l string) { labels[l] = true }
+
+	rt, run, _ := mirLoad(t, w, true, spec, qngg.WithProfiling())
+	mirCompiled = nil
+
+	// Warm up: with speculation, Tier 1.5 compiles (in the background)
+	// here; the profile covers only the modules instantiated before it
+	// starts.
+	warm := 2 * time.Millisecond
+	if spec {
+		warm = 1500 * time.Millisecond
+	}
+
+	for t0 := time.Now(); time.Since(t0) < warm; {
+		run()
+	}
+
+	p, err := rt.StartProfile(200 * time.Microsecond)
+	require.NoError(t, err)
+
+	for t0 := time.Now(); time.Since(t0) < time.Second; {
+		run()
+	}
+
+	data, err := p.Stop()
+	require.NoError(t, err)
+
+	rep, err := profile.Analyze(data, p.Modules(), profile.Options{})
+	require.NoError(t, err)
+
+	kinds = map[string]int{}
+
+	var aot int
+
+	for _, f := range rep.JSFuncs {
+		switch {
+		case f.Kind == "":
+			kinds["none"] += f.Self // no AOT frame
+		case f.Kind == "aot" && labels[f.Name]:
+			kinds["aot/mir"] += f.Self
+			aot += f.Self
+		case f.Kind == "aot":
+			kinds["aot/baseline"] += f.Self
+			aot += f.Self
+		default:
+			kinds[f.Kind] += f.Self
+			aot += f.Self
+		}
+	}
+
+	if aot == 0 {
+		return 0, 0, kinds
+	}
+
+	return float64(kinds["aot/mir"]) / float64(aot), float64(kinds["aot/mir"]) / float64(rep.Samples), kinds
+}
+
+// mirAB alternates single runs of w on a MIR and a baseline runtime and
+// returns the median of the per-round time ratios MIR/baseline.
+func mirAB(t *testing.T, w mirWorkload, rounds int) (ratio float64, evalMIR, evalBase time.Duration) {
+	t.Helper()
+
+	_, runMIR, evalMIR := mirLoad(t, w, true, false)
+	_, runBase, evalBase := mirLoad(t, w, false, false)
+
+	runMIR()
+	runBase()
+
+	ratios := make([]float64, 0, rounds)
+
+	timeIt := func(f func()) time.Duration {
+		t0 := time.Now()
+		f()
+
+		return time.Since(t0)
+	}
+
+	for i := range rounds {
+		var dm, db time.Duration
+
+		if i%2 == 0 {
+			dm = timeIt(runMIR)
+			db = timeIt(runBase)
+		} else {
+			db = timeIt(runBase)
+			dm = timeIt(runMIR)
+		}
+
+		ratios = append(ratios, float64(dm)/float64(db))
+	}
+
+	slices.Sort(ratios)
+
+	return ratios[len(ratios)/2], evalMIR, evalBase
+}
+
+// mirSize compiles w's bytecode with and without MIR and returns the Wasm
+// sizes and the Go-side compile times (best of 3).
+func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBase time.Duration, funcsMIR, funcsAll, instsMIR, instsAll int) {
+	t.Helper()
+
+	opts := []qngg.Option{}
+	if w.stack > 0 {
+		opts = append(opts, qngg.WithMaxStackSize(w.stack))
+	}
+
+	rt, err := qngg.New(opts...)
+	require.NoError(t, err)
+
+	defer func() { _ = rt.Close() }()
+
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+
+	loaded, err := host.Loader().CompileAndLoad(context.Background(), w.file, w.src, 0)
+	require.NoError(t, err)
+
+	bc, err := loaded.Bytecode()
+	loaded.Free()
+	require.NoError(t, err)
+
+	file, err := qjsbc.Decode(bc, qjsbc.Limits(w.limits))
+	require.NoError(t, err)
+
+	abi := rtabi.DefaultABI()
+	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
+
+	compile := func(o baseline.Options) (int, time.Duration) {
+		t0 := time.Now()
+		out, err := baseline.Compile(file, abi, o)
+		el := time.Since(t0)
+
+		require.NoError(t, err)
+
+		return len(out.Wasm), el
+	}
+
+	mopt := opt
+	alt := mirAlt(&abi, opt)
+	mopt.Alt = func(m *wasmmod.Module, f *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
+		funcsAll++
+		instsAll += len(fn.Insts)
+
+		wf, ic, ok := alt(m, f, fn, exportName, name)
+		if ok {
+			funcsMIR++
+			instsMIR += len(fn.Insts)
+		}
+
+		return wf, ic, ok
+	}
+
+	// Alternate the two compilers and take the medians.
+	const n = 5
+
+	var dBase, dMIR []time.Duration
+
+	for i := range n {
+		var d time.Duration
+
+		if i%2 == 0 {
+			bytesBase, d = compile(opt)
+			dBase = append(dBase, d)
+			bytesMIR, d = compile(mopt)
+			dMIR = append(dMIR, d)
+		} else {
+			bytesMIR, d = compile(mopt)
+			dMIR = append(dMIR, d)
+			bytesBase, d = compile(opt)
+			dBase = append(dBase, d)
+		}
+	}
+
+	slices.Sort(dBase)
+	slices.Sort(dMIR)
+	goBase, goMIR = dBase[n/2], dMIR[n/2]
+	funcsAll, funcsMIR, instsAll, instsMIR = funcsAll/n, funcsMIR/n, instsAll/n, instsMIR/n
+
+	return bytesMIR, bytesBase, goMIR, goBase, funcsMIR, funcsAll, instsMIR, instsAll
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
@@ -216,6 +217,9 @@ type baselineKeyParams struct {
 	opt           baseline.Options
 	limits        CompileLimits
 	bcBytes       []byte
+	// mirVersion is codegen.Version when MIR O0 compiles Tier 1 code
+	// (mir.go), and empty otherwise, which leaves the key as it was.
+	mirVersion string
 }
 
 // baselineCacheMeta is the binding metadata framed alongside a serialized
@@ -314,6 +318,10 @@ func baselineCacheKey(p *baselineKeyParams) CacheKey {
 	}
 
 	h.Write(flags[:])
+
+	if p.mirVersion != "" {
+		hashField(h, []byte(p.mirVersion))
+	}
 
 	if p.opt.DeoptStress {
 		stressHash := baseline.DeoptStressManifestHash()
@@ -832,7 +840,15 @@ func loadOrCompileBaseline(
 	limits CompileLimits,
 	detached bool,
 ) (*wasmtime.Module, baselineCacheMeta, bool, error) {
-	var key CacheKey
+	var (
+		key        CacheKey
+		mirVersion string
+	)
+
+	useMIR := mirO0Enabled() && !opt.DeoptStress
+	if useMIR {
+		mirVersion = codegen.Version
+	}
 
 	if cache != nil {
 		key = baselineCacheKey(&baselineKeyParams{
@@ -846,6 +862,7 @@ func loadOrCompileBaseline(
 			opt:           opt,
 			limits:        limits,
 			bcBytes:       bcBytes,
+			mirVersion:    mirVersion,
 		})
 
 		mod, meta, cacheErr := loadCachedBaseline(host.Engine(), cache, key)
@@ -888,6 +905,10 @@ func loadOrCompileBaseline(
 
 	if err != nil {
 		return nil, baselineCacheMeta{}, false, decodeError(err)
+	}
+
+	if useMIR {
+		opt.Alt = mirAlt(&abi, opt)
 	}
 
 	out, err := baseline.Compile(file, abi, opt)

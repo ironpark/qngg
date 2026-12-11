@@ -41,6 +41,14 @@ type Options struct {
 	// DeoptStress compiles a deopt stress site at each instruction boundary
 	// (deopt_stress.go). Test only; it turns EnableSpeculate off.
 	DeoptStress bool
+	// Alt, if non-nil, is offered each function baseline supports (fn of
+	// file, with debug name name) before baseline compiles it. When it
+	// reports ok, it has compiled the function into m with export name
+	// exportName, needing icCount IC slots, and baseline uses that. (MIR
+	// O0, see aot/mir.go.)
+	Alt func(
+		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
+	) (wf wasmmod.Func, icCount uint32, ok bool)
 }
 
 // CompiledFunc describes one function compiled into the output Wasm module.
@@ -129,6 +137,18 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 			})
 
 			continue
+		}
+
+		if opt.Alt != nil {
+			exportName := fmt.Sprintf("f%d", len(mod.Funcs))
+			if wf, icCount, ok := opt.Alt(&mod.Module, file, fn, exportName, name); ok {
+				mod.Funcs = append(mod.Funcs, wf)
+				out.Funcs = append(out.Funcs, CompiledFunc{
+					PreorderIndex: preIdx, ExportName: exportName, Name: name, ICCount: icCount, Reducible: true,
+				})
+
+				continue
+			}
 		}
 
 		cfg, err := buildCFGOpts(fn, opt.DeoptStress)
