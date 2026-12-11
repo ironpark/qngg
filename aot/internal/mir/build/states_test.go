@@ -465,3 +465,53 @@ func compareState(st *mir.FrameState, s *stressSite, nslots int) string {
 
 	return ""
 }
+
+// TestCompareStateDetects checks that compareState tells each kind of
+// difference from a matching site.
+func TestCompareStateDetects(t *testing.T) {
+	t.Parallel()
+
+	v := &mir.Value{}
+	state := func() *mir.FrameState {
+		return &mir.FrameState{
+			Args:   []mir.Slot{{Kind: mir.SlotDead}},
+			Vars:   []mir.Slot{{Kind: mir.SlotInVarRef}},
+			Stack:  []mir.Slot{{Kind: mir.SlotCatchOffset, Aux: 40}, {Kind: mir.SlotRetPC, Aux: 7}, {Kind: mir.SlotValue, V: v}},
+			CopyID: 1,
+		}
+	}
+	site := func() *stressSite {
+		return &stressSite{
+			depth: 3, flags: deoptFlagGosub,
+			written: map[int]bool{0: true, 2: true, 3: true, 4: true},
+			consts: map[int]uint64{
+				2: uint64(uint32(rtabi.TagCatchOffset))<<32 | 40,
+				3: rtabi.BoxInt32(7),
+			},
+		}
+	}
+
+	if msg := compareState(state(), site(), 2); msg != "" {
+		t.Fatalf("matching site: %s", msg)
+	}
+
+	for name, mutate := range map[string]func(*mir.FrameState, *stressSite){
+		"depth":       func(_ *mir.FrameState, s *stressSite) { s.depth = 2 },
+		"varref":      func(_ *mir.FrameState, s *stressSite) { s.written[1] = true },
+		"arg":         func(_ *mir.FrameState, s *stressSite) { delete(s.written, 0) },
+		"stack":       func(_ *mir.FrameState, s *stressSite) { delete(s.written, 4) },
+		"beyond":      func(_ *mir.FrameState, s *stressSite) { s.written[5] = true },
+		"handler":     func(_ *mir.FrameState, s *stressSite) { s.consts[2]++ },
+		"no catch":    func(_ *mir.FrameState, s *stressSite) { delete(s.consts, 2) },
+		"extra catch": func(st *mir.FrameState, _ *stressSite) { st.Stack[0] = mir.Slot{Kind: mir.SlotValue, V: v} },
+		"ret":         func(_ *mir.FrameState, s *stressSite) { s.consts[3] = rtabi.BoxInt32(8) },
+		"flag":        func(_ *mir.FrameState, s *stressSite) { s.flags = 0 },
+	} {
+		st, s := state(), site()
+		mutate(st, s)
+
+		if compareState(st, s, 2) == "" {
+			t.Errorf("%s: difference not detected", name)
+		}
+	}
+}
