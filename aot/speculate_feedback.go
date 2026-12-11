@@ -1234,7 +1234,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	}
 
 	if depth == 0 {
-		rc.assignEpochCells(fb, false)
+		rc.assignEpochCells(fb)
 	}
 
 	return fb, checks

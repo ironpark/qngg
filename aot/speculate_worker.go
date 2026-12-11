@@ -253,15 +253,15 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		keepIntr := outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0
 
 		results = append(results, specBatchItemResult{
-			entry:             job.entry,
-			exportName:        outItem.ExportName,
-			inlinedSites:      outItem.InlinedSites,
-			intrinsicSites:    outItem.IntrinsicSites,
-			specUnboxedFields: outItem.SpecUnboxedFields,
-			directBatchCalls:  outItem.DirectBatchCalls,
-			inlinedCalleeBCs:  outItem.InlinedCalleeBCs,
-			checks:            collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
-			protoEpoch:        job.protoEpoch,
+			entry:            job.entry,
+			exportName:       outItem.ExportName,
+			inlinedSites:     outItem.InlinedSites,
+			intrinsicSites:   outItem.IntrinsicSites,
+			stats:            specStatsOf(outItem),
+			directBatchCalls: outItem.DirectBatchCalls,
+			inlinedCalleeBCs: outItem.InlinedCalleeBCs,
+			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
+			protoEpoch:       job.protoEpoch,
 		})
 	}
 
@@ -578,8 +578,7 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		slot := slots[i]
 		entry := it.entry
 		entry.specSlot = slot
-		entry.readyInlined = it.inlinedSites
-		entry.readyUnboxed = it.specUnboxedFields
+		entry.readyStats = it.stats
 		entry.readyInlinedBCs = it.inlinedCalleeBCs
 		entry.readyChecks = it.checks
 		entry.readyProtoEpoch = it.protoEpoch

@@ -113,8 +113,25 @@ func shouldUseSyncSpeculate(syncFlag bool, threshold uint32) bool {
 // Close() releases all Tier 1 and Tier 1.5 resources together.
 type specOwner interface {
 	addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64)
-	recordSpecFunc(inlined, unboxed int)
+	recordSpecFunc(st specFuncStats)
 	isClosed() bool
+}
+
+// specFuncStats are the metrics of one installed Tier 1.5 function.
+type specFuncStats struct {
+	inlined    int // guarded inline call sites
+	unboxed    int // pure-prefix unboxed numeric field loads
+	constShape int // property sites with a constant-shape fast path
+	shapeReuse int // constant-shape sites reusing an earlier shape check
+}
+
+func specStatsOf(it baseline.SpecBatchFuncOutput) specFuncStats {
+	return specFuncStats{
+		inlined:    it.InlinedSites,
+		unboxed:    it.SpecUnboxedFields,
+		constShape: it.ConstShapeSites,
+		shapeReuse: it.ShapeChecksReused,
+	}
 }
 
 // specScript holds lazily decoded QuickJS bytecode for a compiled script or
@@ -189,8 +206,7 @@ type specEntry struct {
 
 	state           specState
 	rePollBudget    uint32
-	readyInlined    int
-	readyUnboxed    int
+	readyStats      specFuncStats
 	readyInlinedBCs []uint32
 	readyChecks     []liveTargetCheck
 	readyProtoEpoch uint32
@@ -292,15 +308,15 @@ type specJob struct {
 }
 
 type specBatchItemResult struct {
-	entry             *specEntry
-	exportName        string
-	inlinedSites      int
-	intrinsicSites    int
-	specUnboxedFields int
-	directBatchCalls  int
-	inlinedCalleeBCs  []uint32
-	checks            []liveTargetCheck
-	protoEpoch        uint32
+	entry            *specEntry
+	exportName       string
+	inlinedSites     int
+	intrinsicSites   int
+	stats            specFuncStats
+	directBatchCalls int
+	inlinedCalleeBCs []uint32
+	checks           []liveTargetCheck
+	protoEpoch       uint32
 }
 
 type specBatchResult struct {
@@ -510,7 +526,7 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 		return 0, nil
 	}
 
-	entry.owner.recordSpecFunc(entry.readyInlined, entry.readyUnboxed)
+	entry.owner.recordSpecFunc(entry.readyStats)
 
 	return entry.specSlot, inlinedBCs
 }
@@ -783,7 +799,7 @@ func (m *specManager) compileSync(
 	entry.specSlot = newSlot
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
-	entry.owner.recordSpecFunc(item.InlinedSites, item.SpecUnboxedFields)
+	entry.owner.recordSpecFunc(specStatsOf(item))
 
 	return newSlot, item.InlinedCalleeBCs
 }

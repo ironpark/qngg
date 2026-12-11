@@ -146,6 +146,15 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.Block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
+	if fb, ok := fc.specConstField(ci, false); ok {
+		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
+		fc.pushFrame(ctrlBlock, -1)
+		fc.emitConstGetFieldFast(fb, objReadSlot, borrowed)
+		fc.emitGetFieldHitTail(ci, keepObj, borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
+		fc.popFrame()
+		fc.c.End() // $cmiss
+	}
+
 	fc.emitGuardICGetReceiverAndShape(objReadSlot, ci)
 	fc.emitIC4WayMatch()
 
@@ -179,24 +188,12 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.End()
 	fc.c.LocalSet(fc.tmpRes)
 
-	fc.emitDupIfRC(fc.tmpRes)
-
-	if keepObj {
-		fc.c.LocalGet(fc.tmpRes)
-		fc.c.LocalSet(fc.stackSlot[ci.depth])
-	} else {
-		if !borrowed {
-			fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
-		}
-
-		fc.c.LocalGet(fc.tmpRes)
-		fc.c.LocalSet(stackObjSlot)
-	}
-
-	fc.c.Br(1) // -> $done
+	fc.emitGetFieldHitTail(ci, keepObj, borrowed, stackObjSlot, 1) // -> $done
 
 	fc.popFrame()
 	fc.c.End() // $slow
+
+	fc.emitClearShapeFacts()
 
 	if borrowed {
 		if keepObj {
@@ -216,6 +213,28 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 
 	fc.popFrame()
 	fc.c.End() // $done
+}
+
+// emitGetFieldHitTail finishes an inline get_field hit whose property value
+// is in tmpRes and receiver pointer in tmpPtr: it takes a reference to the
+// value, stores it, releases an owned receiver, and branches to $done at
+// label doneDepth.
+func (fc *funcCompiler) emitGetFieldHitTail(ci *cfgInst, keepObj, borrowed bool, stackObjSlot, doneDepth uint32) {
+	fc.emitDupIfRC(fc.tmpRes)
+
+	if keepObj {
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.LocalSet(fc.stackSlot[ci.depth])
+	} else {
+		if !borrowed {
+			fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
+		}
+
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.LocalSet(stackObjSlot)
+	}
+
+	fc.c.Br(doneDepth)
 }
 
 // emitGetField2SlowBorrowed runs qjs_rt_get_field_ic for a borrowed OpGetField2
@@ -322,6 +341,15 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	fc.c.Block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
+	if fb, ok := fc.specConstField(ci, true); ok {
+		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
+		fc.pushFrame(ctrlBlock, -1)
+		fc.emitConstPutFieldFast(fb, objReadSlot, valSlot, borrowed)
+		fc.emitPutFieldHitTail(borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
+		fc.popFrame()
+		fc.c.End() // $cmiss
+	}
+
 	fc.emitGuardICObjAndShape(objReadSlot, ci)
 	// 4-way polymorphic match: qjs_rt_put_field_ic only caches own writable
 	// non-length JS_PROP_NORMAL slots (holder_ptr is guaranteed 0).
@@ -341,16 +369,12 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	fc.c.LocalGet(valSlot)
 	fc.c.Mem(opI64Store, 3, fc.abi.OffPropValue)
 
-	fc.emitFreeIfRC(fc.tmpOld)
-
-	if !borrowed {
-		fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
-	}
-
-	fc.c.Br(1) // -> $done
+	fc.emitPutFieldHitTail(borrowed, stackObjSlot, 1) // -> $done
 
 	fc.popFrame()
 	fc.c.End() // $slow
+
+	fc.emitClearShapeFacts()
 
 	if borrowed {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
@@ -362,8 +386,21 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	fc.c.End() // $done
 }
 
+// emitPutFieldHitTail finishes an inline put_field hit that replaced the
+// value now in tmpOld on the receiver in tmpPtr, and branches to $done at
+// label doneDepth.
+func (fc *funcCompiler) emitPutFieldHitTail(borrowed bool, stackObjSlot, doneDepth uint32) {
+	fc.emitFreeIfRC(fc.tmpOld)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
+	}
+
+	fc.c.Br(doneDepth)
+}
+
 // emitGuardICGetReceiverAndShape validates paramICData != 0 and extracts either
-// JSObject->shape->shape_id (for JS_TAG_OBJECT) or StringICShapeID (for
+// JSObject->shape->shape_id (for JS_TAG_OBJECT) or rtabi.StringICShapeID (for
 // primitive JS_TAG_STRING / JS_TAG_STRING_ROPE), branching to $slow at label 0
 // otherwise. Populates tmpPtr, tmpI0 = shape_id, tmpI1 = &icData[ci.icIndex].
 func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *cfgInst) {
@@ -387,7 +424,7 @@ func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *c
 
 	fc.c.Else()
 
-	// Primitive JS_TAG_STRING (-7) or JS_TAG_STRING_ROPE (-6) -> StringICShapeID.
+	// Primitive JS_TAG_STRING (-7) or JS_TAG_STRING_ROPE (-6) -> rtabi.StringICShapeID.
 	fc.c.LocalGet(objReadSlot)
 	fc.c.I64Const(32)
 	fc.c.Op(opI64ShrU)
@@ -401,7 +438,7 @@ func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *c
 	fc.c.LocalGet(objReadSlot)
 	fc.c.Op(opI32WrapI64)
 	fc.c.LocalSet(fc.tmpPtr)
-	fc.c.I32Const(-2) // StringICShapeID (0xFFFFFFFE)
+	fc.c.I32Const(-2) // rtabi.StringICShapeID (0xFFFFFFFE)
 	fc.c.LocalSet(fc.tmpI0)
 
 	fc.c.End()

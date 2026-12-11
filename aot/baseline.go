@@ -135,6 +135,14 @@ type BaselineStats struct {
 	// SpecUnboxedFields is the total number of pure-prefix numeric property
 	// loads speculatively unboxed across speculated functions.
 	SpecUnboxedFields int
+	// ConstShapeSites is the total number of monomorphic property get/put
+	// sites compiled with a constant shape check and slot offset in front of
+	// the inline cache across speculated functions.
+	ConstShapeSites int
+	// ShapeChecksReused is the number of those sites that test the result
+	// of an earlier shape check of the same receiver in the same block
+	// instead of loading the shape again.
+	ShapeChecksReused int
 	// Tier2Functions is the number of numeric/TypedArray functions
 	// automatically promoted to shared-memory Tier 2 Wasm (SIMD128 / 4x unroll
 	// / FastMath).
@@ -382,10 +390,12 @@ func (b *BaselineBinding) addSpecModule(mod *wasmtime.Module, slots []uint32, ge
 	b.gen = gen
 }
 
-func (b *BaselineBinding) recordSpecFunc(inlined, unboxed int) {
+func (b *BaselineBinding) recordSpecFunc(st specFuncStats) {
 	b.stats.SpeculatedFunctions++
-	b.stats.InlinedCallSites += inlined
-	b.stats.SpecUnboxedFields += unboxed
+	b.stats.InlinedCallSites += st.inlined
+	b.stats.SpecUnboxedFields += st.unboxed
+	b.stats.ConstShapeSites += st.constShape
+	b.stats.ShapeChecksReused += st.shapeReuse
 }
 
 func (b *BaselineBinding) isClosed() bool { return b == nil || b.closed }

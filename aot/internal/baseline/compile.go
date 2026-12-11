@@ -324,6 +324,7 @@ type specState struct {
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
 	batchDirectCalls map[int][]resolvedBatchDirectCall
+	constFieldInsts  map[int]bool // property sites lowered by the constant-shape path (ic_const.go)
 }
 
 // loopVerState holds loop versioning and loop-wide speculative unboxing state.
@@ -369,6 +370,7 @@ type funcCompiler struct {
 	directABIState
 	borrowState
 	specState
+	shapeFactState
 	loopVerState
 	controlState
 	scratchLocals
@@ -544,6 +546,9 @@ func compileFuncSpecWithBatch(
 
 		return wasmmod.Func{}, specCompileMetrics{}, err
 	}
+
+	metrics.constShapeSites = len(fc.constFieldInsts)
+	metrics.shapeChecksReused = len(fc.shapeReuseInst)
 
 	return wasmmod.Func{
 		Name:   exportName,
@@ -1342,6 +1347,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		fc.curUnwindTypes = fc.curInTypes
 
 		fc.emitDeoptStressSite(b, i)
+		fc.shapeFactsBeforeInst(b, i)
 
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
@@ -1395,6 +1401,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		}
 
 		fc.clearBlockBorrows()
+		fc.shapeFactsAfterInst(ci)
 	}
 
 	// Implicit fallthrough to b.succs[0] if not terminated.
