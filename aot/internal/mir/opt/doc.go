@@ -75,9 +75,10 @@
 // a function whose Tier 1.5 feedback inlines, calls directly or uses
 // intrinsics stays on Tier 1.5 (inlining is M4b), and so does one where
 // baseline versions a loop (baseline.HasVersionedLoops) and Loops left a
-// loop of it unversioned (M4c). Of the
-// rest, O2 takes a function only when it gains over Tier 1 by Tier 1.5's
-// measure: GVN removed a guard or load, two constant global reads, two
+// loop of it unversioned (M4c), and one Tier 1.5 calls directly in the
+// same batch (O2 code has no fast ABI entry). Of the rest, O2 takes a
+// function only when it gains over Tier 1 by Tier 1.5's measure: GVN
+// removed a guard or load, two constant global reads, two
 // typed numeric gets, or a pruned call. A lone speculated get is about as
 // fast as Tier 1's inline cache and costs a compile. Measured with O2
 // taking every function it can, Richards, DeltaBlue and Crypto ran
