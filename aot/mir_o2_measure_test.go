@@ -110,6 +110,14 @@ func TestMIRO2Measure(t *testing.T) {
 
 		t.Logf("%-14s calls: direct %d, inlined %d, intrinsics %d; deferred for calls %d (M4a's rule %d)",
 			"", o2.o2.DirectCalls, o2.o2.Inlined, o2.o2.Intrinsics, callDefers, o2.o2.M4aCallDefers)
+
+		if os.Getenv("QNGG_MIR_MEASURE_REPORT") != "" {
+			for _, k := range slices.Sorted(maps.Keys(o2.rejects)) {
+				if strings.HasPrefix(k, "deferred: ") || strings.HasPrefix(k, "all: ") {
+					t.Logf("%-14s %s %d", "", k, o2.rejects[k])
+				}
+			}
+		}
 	}
 
 	if len(logO2) > 0 {
