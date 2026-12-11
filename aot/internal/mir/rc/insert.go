@@ -189,36 +189,54 @@ func ensureProjs(f *mir.Func) error {
 
 // heldSet is the ordered set of owned values a point holds.
 type heldSet struct {
+	// order lists the members in insertion order, with nil where a member
+	// was removed; in maps each member to its index in order plus one.
 	order []*mir.Value
-	in    map[*mir.Value]bool
+	in    map[*mir.Value]int
+	holes int
 }
 
-func newHeldSet() *heldSet { return &heldSet{in: map[*mir.Value]bool{}} }
+func newHeldSet() *heldSet { return &heldSet{in: map[*mir.Value]int{}} }
 
 func (h *heldSet) add(v *mir.Value) {
-	if !h.in[v] {
-		h.in[v] = true
+	if h.in[v] == 0 {
 		h.order = append(h.order, v)
+		h.in[v] = len(h.order)
 	}
 }
 
-func (h *heldSet) remove(v *mir.Value) { delete(h.in, v) }
+func (h *heldSet) remove(v *mir.Value) {
+	if p := h.in[v]; p > 0 {
+		h.order[p-1] = nil
+		h.holes++
 
-func (h *heldSet) has(v *mir.Value) bool { return h.in[v] }
+		delete(h.in, v)
+	}
+}
+
+func (h *heldSet) has(v *mir.Value) bool { return h.in[v] > 0 }
 
 // list returns the members, in insertion order.
 func (h *heldSet) list() []*mir.Value {
 	out := make([]*mir.Value, 0, len(h.in))
 
 	for _, v := range h.order {
-		if h.in[v] {
+		if v != nil {
 			out = append(out, v)
 		}
 	}
 
-	h.order = out
+	// Compact order once holes make up half of it.
+	if h.holes > len(out) {
+		h.order = append(h.order[:0], out...)
+		h.holes = 0
 
-	return slices.Clone(out)
+		for i, v := range h.order {
+			h.in[v] = i + 1
+		}
+	}
+
+	return out
 }
 
 func (h *heldSet) clone() *heldSet {
@@ -365,7 +383,7 @@ func (ins *inserter) consumeOperands(b *mir.Block, p int, op mir.Op, args []*mir
 func (ins *inserter) walk(b *mir.Block) error {
 	pl := ins.plans[b]
 	n := len(pl.orig)
-	d := scanDeaths(b, ins.live.out[b.ID], ins.f.NumValues)
+	d := ins.live.scanDeaths(b)
 	held := newHeldSet()
 
 	for _, id := range ins.live.in[b.ID].Members() {

@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v1"
+const Version = "mir-v2"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -49,6 +49,10 @@ type Options struct {
 	// EnableSpeculate emits the Tier 1.5 budget countdown and call IC
 	// recording, as baseline does.
 	EnableSpeculate bool
+	// EnableArrayFastPath inlines the dense array and typed array element
+	// accesses and the array and string lengths, as baseline does with
+	// the same option.
+	EnableArrayFastPath bool
 }
 
 // Input is one function to compile.
@@ -91,6 +95,8 @@ func Compile(in Input) (wasmmod.Func, error) {
 	m.NeedMemory = m.NeedMemory || g.needMemory
 	m.NeedSP = m.NeedSP || g.needSP
 
+	g.addHelpers()
+
 	for _, argc := range slices.Sorted(maps.Keys(g.directArgc)) {
 		if argc <= 3 {
 			m.UseHelper(wasmmod.DirectCallHelperID(argc), func() wasmmod.Func {
@@ -132,6 +138,7 @@ type gen struct {
 	capVR                                                          []uint32 // by var_ref index, without spilling
 	vrSpill                                                        bool
 	vrBase                                                         uint32
+	fx                                                             fastLocals
 
 	needs prologueNeeds
 
@@ -214,21 +221,7 @@ func newGen(in Input) (*gen, error) {
 
 	g.cfg = cfg
 
-	extra := g.exitUses()
-	uses := func(b *mir.Block, i int) []*mir.Value {
-		var base []*mir.Value
-		if i < len(b.Insts) {
-			base = b.Insts[i].Args
-		} else {
-			base = b.Term.Args
-		}
-
-		if x := extra[usePos{b, i}]; len(x) > 0 {
-			return append(slices.Clip(base), x...)
-		}
-
-		return base
-	}
+	uses := g.usesWithExits()
 
 	live := computeLiveness(f, uses)
 	alloc := allocate(f, in.Fn, dom, live, uses)
@@ -243,6 +236,41 @@ func newGen(in Input) (*gen, error) {
 type usePos struct {
 	b *mir.Block
 	i int
+}
+
+// usesWithExits returns the uses at each position: the operands, and for
+// an exception exit the owned values it frees (built once per position).
+func (g *gen) usesWithExits() usesFunc {
+	withExits := make([][][]*mir.Value, len(g.f.Blocks))
+
+	for p, x := range g.exitUses() {
+		if len(x) == 0 {
+			continue
+		}
+
+		if withExits[p.b.ID] == nil {
+			withExits[p.b.ID] = make([][]*mir.Value, len(p.b.Insts)+1)
+		}
+
+		base := p.b.Term.Args
+		if p.i < len(p.b.Insts) {
+			base = p.b.Insts[p.i].Args
+		}
+
+		withExits[p.b.ID][p.i] = append(slices.Clip(base), x...)
+	}
+
+	return func(b *mir.Block, i int) []*mir.Value {
+		if w := withExits[b.ID]; w != nil && w[i] != nil {
+			return w[i]
+		}
+
+		if i < len(b.Insts) {
+			return b.Insts[i].Args
+		}
+
+		return b.Term.Args
+	}
 }
 
 // exitUses returns the owned values each exception exit frees, by the
@@ -328,6 +356,8 @@ func (g *gen) layout(a *allocation) {
 		g.scratch[c] = g.allocLocal(classType[c])
 	}
 
+	g.layoutFast()
+
 	g.vrSpill = g.fn.VarRefCount > maxVarRefLocals
 	if g.vrSpill {
 		g.vrBase = g.allocLocal(i32)
@@ -381,6 +411,8 @@ func (g *gen) scanNeeds() {
 			}
 		}
 	}
+
+	g.scanFastNeeds()
 
 	if n.bcBuf || n.cpool || n.specBudget {
 		n.bytecode = true
@@ -587,41 +619,81 @@ func (g *gen) buildExits() {
 		}
 	}
 
+	// The locals are dense (below numParams+len(g.locals)): deduplicate
+	// each set with a stamp per local.
+	nloc := int(numParams) + len(g.locals)
 	sets := make([][]uint32, len(exits))
-	freq := map[uint32]int{}
+	stamp := make([]int, nloc)
 
 	for k, e := range exits {
 		for _, v := range e.vals {
-			if l := g.loc[v.ID]; l != noLocal && v.Rep == mir.RepTagged && v.Type&rcTypes != 0 &&
-				!slices.Contains(sets[k], l) {
+			if l := g.loc[v.ID]; l != noLocal && v.Rep == mir.RepTagged && v.Type&rcTypes != 0 && stamp[l] != k+1 {
+				stamp[l] = k + 1
 				sets[k] = append(sets[k], l)
 			}
 		}
-
-		for _, l := range sets[k] {
-			freq[l]++
-		}
 	}
+
+	orderExitSets(sets, nloc)
 
 	g.exits = newExitTrie()
 
 	for k, e := range exits {
-		s := sets[k]
-		slices.SortFunc(s, func(a, b uint32) int {
-			if freq[a] != freq[b] {
-				return freq[b] - freq[a]
-			}
-
-			return int(a) - int(b)
-		})
-
-		g.exitOf[e.key] = g.exits.insert(s)
+		g.exitOf[e.key] = g.exits.insert(sets[k])
 	}
 
 	g.exits.order()
 
 	for k, n := range g.exitOf {
 		g.exitOf[k] = g.exits.pos[n]
+	}
+}
+
+// orderExitSets sorts each set of locals (below nloc) most shared first:
+// by descending number of sets holding the local, then by local. It sorts
+// each set as the ranks of its locals in that order, which is cheaper
+// than comparing frequencies.
+func orderExitSets(sets [][]uint32, nloc int) {
+	freq := make([]int, nloc)
+
+	for _, s := range sets {
+		for _, l := range s {
+			freq[l]++
+		}
+	}
+
+	var byRank []uint32
+
+	for l, n := range freq {
+		if n > 0 {
+			byRank = append(byRank, uint32(l))
+		}
+	}
+
+	slices.SortFunc(byRank, func(a, b uint32) int {
+		if freq[a] != freq[b] {
+			return freq[b] - freq[a]
+		}
+
+		return int(a) - int(b)
+	})
+
+	rank := freq // reused: indexed by local
+
+	for r, l := range byRank {
+		rank[l] = r
+	}
+
+	for _, s := range sets {
+		for i, l := range s {
+			s[i] = uint32(rank[l])
+		}
+
+		slices.Sort(s)
+
+		for i, r := range s {
+			s[i] = byRank[r]
+		}
 	}
 }
 

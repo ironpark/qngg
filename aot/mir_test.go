@@ -241,8 +241,8 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	sum := sha256.Sum256(out.Wasm)
 
 	const (
-		wantVersion = "mir-v1"
-		wantDigest  = "17a096c7a3b12a3aaa19402a3e621b199b25aab2b2ef8d9e6a159f36c04e49f2"
+		wantVersion = "mir-v2"
+		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
 	)
 
 	assert.Equal(t, wantVersion, codegen.Version, "codegen.Version changed; update wantVersion and wantDigest together")

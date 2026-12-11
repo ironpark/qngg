@@ -152,10 +152,25 @@ func stateValues(s *mir.FrameState, fn func(slot int, v *mir.Value)) {
 	base := 0
 
 	for ; s != nil; s = s.Outer {
-		for i := range s.NumSlots() {
-			if v := s.Slot(i).V; v != nil {
-				fn(base+i, v)
+		// The slots in NumSlots order (FrameState.Slot), read in place.
+		i := base
+
+		for _, part := range [...][]mir.Slot{s.Args, s.Vars, s.Stack} {
+			for k := range part {
+				if v := part[k].V; v != nil {
+					fn(i+k, v)
+				}
 			}
+
+			i += len(part)
+		}
+
+		if v := s.This.V; v != nil {
+			fn(i, v)
+		}
+
+		if v := s.NewTarget.V; v != nil {
+			fn(i+1, v)
 		}
 
 		base += s.NumSlots()

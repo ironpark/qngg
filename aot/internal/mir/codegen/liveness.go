@@ -31,7 +31,24 @@ func computeLiveness(f *mir.Func, uses usesFunc) *liveness {
 	}
 
 	phiOut := phiOperands(f)
-	live := mir.NewBitSet(f.NumValues)
+
+	// Each block's transfer is in = gen | (out &^ kill): its upward
+	// exposed uses, and its definitions.
+	gen := make([]mir.BitSet, n)
+	kill := make([]mir.BitSet, n)
+
+	for bi, b := range f.Blocks {
+		gen[bi], kill[bi] = mir.NewBitSet(f.NumValues), mir.NewBitSet(f.NumValues)
+		transfer(b, gen[bi], uses)
+
+		for _, v := range b.Insts {
+			kill[bi].Add(v.ID)
+		}
+
+		for _, phi := range b.Phis {
+			kill[bi].Add(phi.ID)
+		}
+	}
 
 	for changed := true; changed; {
 		changed = false
@@ -45,12 +62,13 @@ func computeLiveness(f *mir.Func, uses usesFunc) *liveness {
 				out.Union(l.in[s.ID])
 			}
 
-			clear(live)
-			live.Union(out)
-			transfer(b, live, uses)
+			in, g, k := l.in[bi], gen[bi], kill[bi]
 
-			if l.in[bi].Union(live) {
-				changed = true
+			for w := range in {
+				if nw := in[w] | g[w] | out[w]&^k[w]; nw != in[w] {
+					in[w] = nw
+					changed = true
+				}
 			}
 		}
 	}

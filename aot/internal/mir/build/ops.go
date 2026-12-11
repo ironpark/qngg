@@ -353,7 +353,9 @@ func (b *builder) propertyOp(in qjsbc.Inst) bool {
 	case qjsbc.OpDefineField: // obj v -> obj
 		v := b.pop()
 		o := b.pop()
-		b.emit(mir.OpDefineField, atom, o, v)
+		// A field of a fused object literal (see analyzeObjLiterals).
+		slot := int64(b.c.insts[b.idx].litSlotIdx + 1)
+		b.emit(mir.OpDefineField, atom|slot<<32, o, v)
 		b.push(o)
 	case qjsbc.OpSetName: // f -> f
 		v := b.pop()
@@ -370,6 +372,23 @@ func (b *builder) propertyOp(in qjsbc.Inst) bool {
 		b.emit(op, 0, vs[1], vs[0]) // the function first
 		b.push(vs[0])
 		b.push(vs[1])
+	case qjsbc.OpGetSuperValue: // this obj key -> value
+		vs := b.popN(3)
+		b.push(b.emit(mir.OpGetSuperValue, 0, vs...))
+	case qjsbc.OpPutSuperValue: // this obj key v ->
+		vs := b.popN(4)
+		b.emit(mir.OpPutSuperValue, 0, vs...)
+	case qjsbc.OpCopyDataProperties: // the stack is unchanged
+		mask := int(in.A)
+		at := func(off int) *mir.Value {
+			v := b.readVar(b.nslots+b.sp-1-off, b.cur)
+			if b.isSentinel(v) {
+				bailf(ReasonMarkerAsValue, "catch offset or return address used as a value at inst %d", b.idx)
+			}
+
+			return v
+		}
+		b.emit(mir.OpCopyDataProperties, 0, at(mask&3), at((mask>>2)&7), at((mask>>5)&7))
 	case qjsbc.OpSetProto: // obj proto -> obj
 		p := b.pop()
 		o := b.pop()

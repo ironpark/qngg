@@ -22,64 +22,61 @@ b4: <- b3
   jump -> b5
 b5: <- b4 pc=59
   v11 = checkinit[var0] v9 @60 s9 : js tagged
-  v12 = dup v4 : js tagged
-  v13 = dup v11 @60 : js tagged
-  putfield["done"] v12 v13 ic1 @63 s10
+  v12 = dup v11 @60 : js tagged
+  putfield["done"] v4 v12 ic1 @63 s10
   jump -> b6
 b6: <- b5 pc=28
   jump -> b14
 b7: <- b3
-  v15 = catch @17 : js tagged
+  v14 = catch @17 : js tagged
   free v9 @11
   jump -> b9
 b8: <- b2
-  v17 = catch @11 : js tagged
+  v16 = catch @11 : js tagged
   jump -> b9
 b9: <- b8 b7 pc=31
-  v18 = phi v17 v15 : any tagged
+  v17 = phi v16 v14 : any tagged
   jump -> b10
 b10: <- b9 pc=37
-  v19 = checkinit[var0] v8 @39 s3 : js tagged
+  v18 = checkinit[var0] v8 @39 s3 : js tagged
   try -> b11 b15 @39
 b11: <- b10
   jump -> b12
 b12: <- b11 pc=59
-  v20 = checkinit[var0] v18 @60 s7 : js tagged
-  v21 = dup v4 : js tagged
-  v22 = dup v20 @60 : js tagged
-  putfield["done"] v21 v22 ic2 @63 s8
+  v19 = checkinit[var0] v17 @60 s7 : js tagged
+  v20 = dup v19 @60 : js tagged
+  putfield["done"] v4 v20 ic2 @63 s8
   jump -> b13
 b13: <- b12 pc=50
   jump -> b14
 b14: <- b13 b6 pc=69
-  v24 = phi v18 v9 : any tagged
-  v25 = checkinit[var0] v24 @69 s11 : js tagged
-  return v25 @72
+  v22 = phi v17 v9 : any tagged
+  v23 = checkinit[var0] v22 @69 s11 : js tagged
+  return v23 @72
 b15: <- b10
-  v26 = catch @39 : js tagged
-  free v18
+  v24 = catch @39 : js tagged
+  free v17
   jump -> b16
 b16: <- b15 pc=53
   jump -> b17
 b17: <- b16 pc=59
-  v28 = checkinit[var0] v8 @60 s4 : js tagged
-  v29 = dup v4 : js tagged
-  putfield["done"] v29 v28 ic3 @63 s5
+  v26 = checkinit[var0] v8 @60 s4 : js tagged
+  putfield["done"] v4 v26 ic3 @63 s5
   jump -> b18
 b18: <- b17 pc=58
-  throw v26 @58 s6
+  throw v24 @58 s6
 s0 pc=0 at entry args=[v4] vars=[dead dead] stack=[] this=v0 nt=v1
 s1 pc=11 at args=[v4] vars=[=v8 dead] stack=[catch:31 v4] this=v0 nt=v1
 s2 pc=17 at args=[v4] vars=[=v8 dead] stack=[catch:31 v9 v9] this=v0 nt=v1
-s3 pc=39 at args=[v4] vars=[=v8 dead] stack=[catch:53 v18 v18] this=v0 nt=v1
-s4 pc=60 at copy=1 args=[dead] vars=[=v8 dead] stack=[v26 ret:58 v4] this=v0 nt=v1
-s5 pc=63 at copy=1 args=[dead] vars=[dead dead] stack=[v26 ret:58 v4 v28] this=v0 nt=v1
-s6 pc=58 at args=[dead] vars=[dead dead] stack=[v26] this=v0 nt=v1
-s7 pc=60 at copy=2 args=[dead] vars=[v18 dead] stack=[=v5 ret:50 v4] this=v0 nt=v1
-s8 pc=63 at copy=2 args=[dead] vars=[v18 dead] stack=[=v5 ret:50 v4 v20] this=v0 nt=v1
+s3 pc=39 at args=[v4] vars=[=v8 dead] stack=[catch:53 v17 v17] this=v0 nt=v1
+s4 pc=60 at copy=1 args=[dead] vars=[=v8 dead] stack=[v24 ret:58 v4] this=v0 nt=v1
+s5 pc=63 at copy=1 args=[dead] vars=[dead dead] stack=[v24 ret:58 v4 v26] this=v0 nt=v1
+s6 pc=58 at args=[dead] vars=[dead dead] stack=[v24] this=v0 nt=v1
+s7 pc=60 at copy=2 args=[dead] vars=[v17 dead] stack=[=v5 ret:50 v4] this=v0 nt=v1
+s8 pc=63 at copy=2 args=[dead] vars=[v17 dead] stack=[=v5 ret:50 v4 v19] this=v0 nt=v1
 s9 pc=60 at copy=3 args=[dead] vars=[v9 dead] stack=[=v5 ret:28 v4] this=v0 nt=v1
 s10 pc=63 at copy=3 args=[dead] vars=[v9 dead] stack=[=v5 ret:28 v4 v11] this=v0 nt=v1
-s11 pc=69 at args=[dead] vars=[v24 dead] stack=[] this=v0 nt=v1
+s11 pc=69 at args=[dead] vars=[v22 dead] stack=[] this=v0 nt=v1
 site 0 getfield pc=11 copy=0 inst=5
 site 1 putfield pc=63 copy=3 inst=25
 site 2 putfield pc=63 copy=2 inst=32
@@ -88,14 +85,14 @@ unwind v6 stackcheck: []
 unwind v9 getfield: []
 unwind v10 checkinit: [v9]
 unwind v11 checkinit: [v9]
-unwind v14 putfield: [v9]
-unwind v15 catch: [v9]
-unwind v17 catch: []
-unwind v19 checkinit: [v18]
-unwind v20 checkinit: [v18]
-unwind v23 putfield: [v18]
-unwind v25 checkinit: [v24]
-unwind v26 catch: [v18]
-unwind v28 checkinit: [v26]
-unwind v30 putfield: [v26]
+unwind v13 putfield: [v9]
+unwind v14 catch: [v9]
+unwind v16 catch: []
+unwind v18 checkinit: [v17]
+unwind v19 checkinit: [v17]
+unwind v21 putfield: [v17]
+unwind v23 checkinit: [v22]
+unwind v24 catch: [v17]
+unwind v26 checkinit: [v24]
+unwind v27 putfield: [v24]
 unwind b18 throw: []

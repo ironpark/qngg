@@ -57,6 +57,82 @@ type oVerifier struct {
 	// predecessor (a borrow continues over such an edge).
 	heap map[*mir.Block]map[*mir.Value]bool
 	errs []string
+	// seen (sameSet) and taken (deopt) are scratch sets of values.
+	seen, taken valueMarks
+}
+
+// valueMarks is a set of values by ID, emptied by bumping its epoch.
+type valueMarks struct {
+	mark  []uint32
+	epoch uint32
+}
+
+// where names the point a check is at, formatted only for an error: op v
+// of b (b's terminator if v is nil), and its operand or frame-state slot.
+type where struct {
+	b *mir.Block
+	v *mir.Value
+	// operand is the operand index, -1 for none; state and slot name a
+	// frame-state slot instead.
+	operand int
+	state   *mir.FrameState
+	slot    int
+}
+
+func atOp(b *mir.Block, v *mir.Value) where { return where{b: b, v: v, operand: -1} }
+
+func atTerm(b *mir.Block) where { return where{b: b, operand: -1} }
+
+func (w where) String() string {
+	var s string
+	if w.v != nil {
+		s = fmt.Sprintf("%v: %v", w.b, w.v)
+	} else {
+		s = fmt.Sprintf("%v: %v", w.b, w.b.Term.Kind)
+	}
+
+	switch {
+	case w.state != nil:
+		s += fmt.Sprintf(" state s%d slot %d", w.state.ID, w.slot)
+	case w.operand >= 0:
+		s += fmt.Sprintf(" operand %d", w.operand)
+	}
+
+	return s
+}
+
+func (w where) withOperand(i int) where {
+	w.operand = i
+
+	return w
+}
+
+// reset empties m.
+func (m *valueMarks) reset() {
+	m.epoch++
+	if m.epoch == 0 {
+		clear(m.mark)
+		m.epoch = 1
+	}
+}
+
+// add adds v and reports whether it was already in m.
+func (m *valueMarks) add(v *mir.Value) bool {
+	if v.ID >= len(m.mark) {
+		m.mark = append(m.mark, make([]uint32, v.ID+1-len(m.mark))...)
+	}
+
+	if m.mark[v.ID] == m.epoch {
+		return true
+	}
+
+	m.mark[v.ID] = m.epoch
+
+	return false
+}
+
+func (m *valueMarks) has(v *mir.Value) bool {
+	return v.ID < len(m.mark) && m.mark[v.ID] == m.epoch
 }
 
 func (vf *oVerifier) errorf(format string, args ...any) {
@@ -67,22 +143,10 @@ func (vf *oVerifier) errorf(format string, args ...any) {
 
 // oState is the abstract state at one point of a block: the owned values
 // holding their reference, and the heap-borrowed values (of this block)
-// whose borrow is valid.
+// whose borrow is valid. Both maps hold only true entries.
 type oState struct {
 	held map[*mir.Value]bool
 	heap map[*mir.Value]bool
-}
-
-func (s *oState) heldSet() map[*mir.Value]bool {
-	out := make(map[*mir.Value]bool, len(s.held))
-
-	for v, h := range s.held {
-		if h {
-			out[v] = true
-		}
-	}
-
-	return out
 }
 
 func (vf *oVerifier) run() {
@@ -119,7 +183,7 @@ func cloneSet(m map[*mir.Value]bool) map[*mir.Value]bool {
 }
 
 // valid checks that a may be used at this point.
-func (vf *oVerifier) valid(st *oState, a *mir.Value, where string) bool {
+func (vf *oVerifier) valid(st *oState, a *mir.Value, where where) bool {
 	if KindOf(a) == KindNone {
 		return true
 	}
@@ -154,7 +218,7 @@ func describe(a, r *mir.Value) string {
 }
 
 // consume takes a's reference.
-func (vf *oVerifier) consume(st *oState, a *mir.Value, where string) {
+func (vf *oVerifier) consume(st *oState, a *mir.Value, where where) {
 	if KindOf(a) == KindNone || !vf.valid(st, a, where) {
 		return
 	}
@@ -166,47 +230,60 @@ func (vf *oVerifier) consume(st *oState, a *mir.Value, where string) {
 		return
 	}
 
-	st.held[h] = false
+	delete(st.held, h)
 }
 
 // sameSet compares the held set with an annotation.
-func (vf *oVerifier) sameSet(st *oState, got []*mir.Value, where, what string) {
-	want := st.heldSet()
-	seen := map[*mir.Value]bool{}
+func (vf *oVerifier) sameSet(st *oState, got []*mir.Value, where where, what string) {
+	want := st.held
+	n := 0 // distinct held values listed
+
+	vf.seen.reset()
 
 	for _, v := range got {
 		switch {
-		case seen[v]:
+		case vf.seen.add(v):
 			vf.errorf("%s: %s lists %v twice", where, what, v)
 		case !want[v]:
 			vf.errorf("%s: %s lists %v, which is not held", where, what, v)
+		default:
+			n++
 		}
+	}
 
-		seen[v] = true
+	if n == len(want) {
+		return
 	}
 
 	for v := range want {
-		if !seen[v] {
+		if !vf.seen.has(v) {
 			vf.errorf("%s: %s misses the held %v", where, what, v)
 		}
 	}
 }
 
 // deopt checks the deopt exit at a frame state.
-func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, where string) {
+func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, where where) {
 	if !ok || d.State != s {
 		vf.errorf("%s: no deopt exit for s%d", where, s.ID)
 
 		return
 	}
 
-	taken := map[*mir.Value]bool{}
+	// all lists the members of vf.taken.
+	var all []*mir.Value
+
+	vf.taken.reset()
+
 	n := 0
 
 	stateValues(s, func(i int, v *mir.Value) {
 		n = max(n, i+1)
 
-		if !vf.valid(st, v, fmt.Sprintf("%s state s%d slot %d", where, s.ID, i)) {
+		at := where
+		at.state, at.slot = s, i
+
+		if !vf.valid(st, v, at) {
 			return
 		}
 
@@ -219,10 +296,10 @@ func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, 
 		switch {
 		case h == nil:
 			vf.errorf("%s: deopt exit moves slot %d (%v), which holds no reference of the frame", where, i, v)
-		case taken[h]:
+		case vf.taken.add(h):
 			vf.errorf("%s: deopt exit moves %v twice", where, h)
 		default:
-			taken[h] = true
+			all = append(all, h)
 		}
 	})
 
@@ -233,16 +310,11 @@ func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, 
 	}
 
 	for _, h := range d.Free {
-		if taken[h] {
+		if vf.taken.add(h) {
 			vf.errorf("%s: deopt exit moves and frees %v", where, h)
+		} else {
+			all = append(all, h)
 		}
-
-		taken[h] = true
-	}
-
-	var all []*mir.Value
-	for h := range taken {
-		all = append(all, h)
 	}
 
 	vf.sameSet(st, all, where, "deopt exit")
@@ -269,7 +341,7 @@ func (vf *oVerifier) block(b *mir.Block, st *oState) {
 // inst steps st over v; for a trying op it returns the state its landing
 // pad receives.
 func (vf *oVerifier) inst(b *mir.Block, v *mir.Value, st *oState) *oState {
-	where := fmt.Sprintf("%v: %v", b, v)
+	where := atOp(b, v)
 
 	if v.State != nil {
 		d, ok := vf.r.DeoptExitAt(v)
@@ -323,14 +395,14 @@ func (vf *oVerifier) inst(b *mir.Block, v *mir.Value, st *oState) *oState {
 }
 
 // operands checks and applies v's operand uses.
-func (vf *oVerifier) operands(v *mir.Value, st *oState, where string) {
+func (vf *oVerifier) operands(v *mir.Value, st *oState, where where) {
 	for i, a := range v.Args {
-		vf.valid(st, a, fmt.Sprintf("%s operand %d", where, i))
+		vf.valid(st, a, where.withOperand(i))
 	}
 
 	for i, a := range v.Args {
 		if OperandOwn(v, i) == mir.Consume {
-			vf.consume(st, a, fmt.Sprintf("%s operand %d", where, i))
+			vf.consume(st, a, where.withOperand(i))
 		}
 	}
 
@@ -357,7 +429,7 @@ func (vf *oVerifier) operands(v *mir.Value, st *oState, where string) {
 
 func (vf *oVerifier) term(b *mir.Block, st *oState, pad *oState) {
 	t := &b.Term
-	where := fmt.Sprintf("%v: %v", b, t.Kind)
+	where := atTerm(b)
 
 	if t.State != nil {
 		d, ok := vf.r.TermDeoptExit(b)
@@ -365,12 +437,12 @@ func (vf *oVerifier) term(b *mir.Block, st *oState, pad *oState) {
 	}
 
 	for i, a := range t.Args {
-		vf.valid(st, a, fmt.Sprintf("%s operand %d", where, i))
+		vf.valid(st, a, where.withOperand(i))
 	}
 
 	if TermConsumes(b) {
 		for i, a := range t.Args {
-			vf.consume(st, a, fmt.Sprintf("%s operand %d", where, i))
+			vf.consume(st, a, where.withOperand(i))
 		}
 	}
 
@@ -425,15 +497,19 @@ func (vf *oVerifier) edge(b *mir.Block, j int, st *oState) {
 	}
 
 	for _, phi := range s.Phis {
-		vf.consume(es, phi.Args[k], fmt.Sprintf("%v: %v operand %d", s, phi, k))
+		vf.consume(es, phi.Args[k], atOp(s, phi).withOperand(k))
 	}
 
-	got := es.heldSet()
+	got := es.held
 
 	want, ok := vf.entry[s]
 	if !ok {
 		vf.entry[s] = got
 
+		return
+	}
+
+	if sameKeys(got, want) {
 		return
 	}
 
@@ -448,6 +524,21 @@ func (vf *oVerifier) edge(b *mir.Block, j int, st *oState) {
 			vf.errorf("%v -> %v: does not hold %v, which another edge into %v does", b, s, v, s)
 		}
 	}
+}
+
+// sameKeys reports whether a and b (of only true entries) are equal.
+func sameKeys(a, b map[*mir.Value]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for v := range a {
+		if !b[v] {
+			return false
+		}
+	}
+
+	return true
 }
 
 func sortedValues(m map[*mir.Value]bool) []*mir.Value {

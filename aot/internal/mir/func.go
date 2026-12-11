@@ -493,6 +493,18 @@ func (s *FrameState) SetSlot(i int, v *Value) {
 	v.addUse(Use{State: s, Index: i})
 }
 
+// KillSlot makes slot i (in the order of NumSlots) dead, dropping its
+// value's use: for pipelines that never resume at the state (O0), so the
+// value need not be kept alive for it.
+func (s *FrameState) KillSlot(i int) {
+	sl := s.slotAt(i)
+	if sl.V != nil {
+		sl.V.removeUse(Use{State: s, Index: i})
+	}
+
+	*sl = Slot{Kind: SlotDead}
+}
+
 func (s *FrameState) slotAt(i int) *Slot {
 	switch {
 	case i < len(s.Args):

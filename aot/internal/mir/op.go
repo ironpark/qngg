@@ -249,7 +249,7 @@ const (
 	OpPutField    // Args[0].atom = Args[1]
 	OpGetElem     // Args[0][Args[1]]
 	OpPutElem     // Args[0][Args[1]] = Args[2]
-	OpDefineField // define own Args[0].atom = Args[1]
+	OpDefineField // define own Args[0].atom = Args[1]; flags: 1 + its slot in a fused object literal, or 0
 	OpDefineMethod
 	OpDefineMethodComputed
 	OpDefineArrayEl
@@ -259,6 +259,9 @@ const (
 	OpSetHomeObject
 	OpSetProto
 	OpGetSuper
+	OpGetSuperValue      // Args[1][Args[2]] with receiver Args[0]
+	OpPutSuperValue      // Args[1][Args[2]] = Args[3] with receiver Args[0]
+	OpCopyDataProperties // copy Args[1]'s own enumerable properties to Args[0], excluding Args[2]'s
 	OpGetPrivateField
 	OpPutPrivateField
 	OpDefinePrivateField
@@ -529,9 +532,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Reads: EGlobals, Writes: EAlloc, Flags: thr},
 
 	OpBinary:  consuming(generic("binary", 2, TNumeric|TString, AuxBinary)),
-	OpCompare: consuming(generic("compare", 2, TBool, AuxCompare)),
+	OpCompare: generic("compare", 2, TBool, AuxCompare),
 	OpStrictEq: {Name: "stricteq", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
-		Own: []Own{cons}, Aux: AuxBool, Flags: thr},
+		Aux: AuxBool, Flags: thr},
 	OpUnary:      consuming(generic("unary", 1, TNumeric, AuxUnary)),
 	OpPostIncDec: consuming(withExtra(generic("postincdec", 1, TNumeric, AuxUnary), TNumeric)),
 	OpLNot:       {Name: "lnot", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned, Pure: true},
@@ -544,16 +547,16 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpToObject: {Name: "toobject", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
 		Own: []Own{cons}, Writes: EAlloc, Flags: thr},
 	OpIn:         consuming(generic("in", 2, TBool, AuxNone)),
-	OpInstanceof: consuming(withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired)),
+	OpInstanceof: withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired),
 	OpDelete:     consuming(generic("delete", 2, TBool, AuxNone)),
 	OpPrivateIn: {Name: "privatein", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
 		Own: []Own{cons}, Reads: EObjSlots, Flags: thr},
 	OpGetField:             withSite(generic("getfield", 1, TJS, AuxAtom), SiteRequired),
 	OpGetLength:            withSite(generic("getlength", 1, TJS, AuxNone), SiteRequired),
-	OpPutField:             withSite(effect("putfield", 2, []Own{cons, cons}, AuxAtom), SiteRequired),
-	OpGetElem:              withOwn(generic("getelem", 2, TJS, AuxNone), []Own{borr, cons}),
-	OpPutElem:              effect("putelem", 3, []Own{cons, cons, cons}, AuxNone),
-	OpDefineField:          effect("definefield", 2, []Own{borr, cons}, AuxAtom),
+	OpPutField:             withSite(effect("putfield", 2, []Own{borr, cons}, AuxAtom), SiteRequired),
+	OpGetElem:              generic("getelem", 2, TJS, AuxNone),
+	OpPutElem:              effect("putelem", 3, []Own{borr, borr, cons}, AuxNone),
+	OpDefineField:          effect("definefield", 2, []Own{borr, cons}, AuxAtomFlags),
 	OpDefineMethod:         effect("definemethod", 2, []Own{borr, cons}, AuxAtomFlags),
 	OpDefineMethodComputed: effect("definemethodcomputed", 3, []Own{borr, cons, cons}, AuxInt),
 	OpDefineArrayEl: {Name: "definearrayel", Args: 3, ArgRep: RepTagged, Own: []Own{borr, borr, cons},
@@ -568,6 +571,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Flags: thr},
 	OpGetSuper: {Name: "getsuper", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject | TNull,
 		Own: []Own{cons}, ResOwn: ResOwned, Reads: EShapesProto, Flags: thr},
+	OpGetSuperValue:      consuming(generic("getsupervalue", 3, TJS, AuxNone)),
+	OpPutSuperValue:      consuming(effect("putsupervalue", 4, nil, AuxNone)),
+	OpCopyDataProperties: effect("copydataproperties", 3, nil, AuxNone),
 	OpGetPrivateField: {Name: "getprivatefield", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TJS,
 		Own: []Own{cons}, ResOwn: ResOwned, Reads: EObjSlots, Flags: thr},
 	OpPutPrivateField: {Name: "putprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{cons},

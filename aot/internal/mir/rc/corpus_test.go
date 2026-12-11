@@ -8,17 +8,30 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
+	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
 
 // insertChecked builds fn, inserts the RC ops and checks the result with
-// VerifyOwnership and mir.Verify. It returns nil if Build rejects fn.
-func insertChecked(t testing.TB, file *qjsbc.File, fn *qjsbc.Func, name string) (*mir.Func, *Result) {
+// VerifyOwnership and mir.Verify. It returns nil if Build rejects fn. With
+// typed, the O0 passes before RC run first (opt.DropStateValues, DCE and
+// opt.InferTypes).
+func insertChecked(t testing.TB, file *qjsbc.File, fn *qjsbc.Func, name string, typed bool) (*mir.Func, *Result) {
 	t.Helper()
 
 	f, rej := build.Build(fn, build.Options{File: file})
 	if rej != nil {
 		return nil, nil
+	}
+
+	if typed {
+		if err := mir.NewPipeline(opt.DropStateValuesPass, mir.DCEPass).Run(f); err != nil {
+			t.Errorf("%s: %v", name, err)
+
+			return nil, nil
+		}
+
+		opt.InferTypes(f, fn)
 	}
 
 	before := mir.Format(f)
@@ -46,9 +59,26 @@ func insertChecked(t testing.TB, file *qjsbc.File, fn *qjsbc.Func, name string) 
 }
 
 // TestCorpus runs build, Insert, VerifyOwnership and mir.Verify over the
-// whole corpus and reports the counts.
+// whole corpus and reports the counts, on the built functions ("raw") and
+// after the O0 passes that precede RC ("o0": state values dropped, DCE,
+// type propagation).
 func TestCorpus(t *testing.T) {
 	t.Parallel()
+
+	for _, typed := range []bool{false, true} {
+		name := "raw"
+		if typed {
+			name = "o0"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			corpusCounts(t, typed)
+		})
+	}
+}
+
+func corpusCounts(t *testing.T, typed bool) {
 
 	groups := map[string]*Stats{}
 	funcs := map[string]int{}
@@ -61,7 +91,7 @@ func TestCorpus(t *testing.T) {
 		}
 
 		for fi, fn := range cf.File.Funcs() {
-			f, r := insertChecked(t, cf.File, fn, cf.Name+" func "+itoa(fi))
+			f, r := insertChecked(t, cf.File, fn, cf.Name+" func "+itoa(fi), typed)
 			if f == nil {
 				continue
 			}
