@@ -122,6 +122,61 @@ func TestDeoptStressCorpus(t *testing.T) {
 	t.Logf("total: %s", formatDeoptStats(total))
 }
 
+// TestMIRTypeGuardCorpus runs deoptStressCorpusTests with MIR O0 code
+// that has a type guard admitting only int32 values before every op with
+// a tagged operand (aot.MIRTypeGuardsEnv), in a child process, so that
+// CheckTag's exits are taken wherever an operand is not an int32: the
+// tests' results and leak checks must hold.
+func TestMIRTypeGuardCorpus(t *testing.T) {
+	if _, _, ok := aot.ActiveDeoptStress(); ok {
+		t.Skip("already in deopt stress mode")
+	}
+
+	if testing.Short() {
+		t.Skip("slow")
+	}
+
+	if raceEnabled {
+		t.Skip("slow under the race detector")
+	}
+
+	t.Parallel()
+
+	statsFile := filepath.Join(t.TempDir(), "stats.txt")
+	runPattern := "^(" + strings.Join(deoptStressCorpusTests, "|") + ")$"
+
+	cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=30m")
+	cmd.Env = append(os.Environ(),
+		"QNGG_AOT_MIR=o0",
+		"QNGG_AOT_DEOPT_STRESS=1:0", // the counters only: no stress deopts
+		aot.MIRTypeGuardsEnv+"=1",
+		aot.DeoptStressStatsFileEnv+"="+statsFile,
+	)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		tail := string(out)
+		if len(tail) > 8192 {
+			tail = tail[len(tail)-8192:]
+		}
+
+		t.Fatalf("%v\n%s", err, tail)
+	}
+
+	stats := readDeoptStressStats(t, statsFile)
+	t.Logf("%s", formatDeoptStats(stats))
+
+	// A guard fails at the first op with an operand that is not an int32,
+	// mostly near the start of the call, so the deopts at states deep in
+	// loops, finally blocks or handlers that the stress mode reaches are
+	// rare here.
+	for _, c := range []string{
+		"mir_resumes", "mir_direct", "mir_nested", "mir_varrefs", "mir_entry_state", "mir_ctor_before_super", "mir_try",
+	} {
+		assert.NotZero(t, stats[c], "no deopt of category %s", c)
+	}
+}
+
 func readDeoptStressStats(t *testing.T, path string) map[string]uint64 {
 	t.Helper()
 

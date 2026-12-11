@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 
@@ -156,6 +157,22 @@ var _ = func() struct{} {
 
 		_, _ = f.WriteString(line.String())
 		_ = f.Close()
+	}
+
+	return struct{}{}
+}()
+
+// MIRTypeGuardsEnv, set in a test binary's environment, puts a type guard
+// (mir.OpCheckTag) admitting only int32 values before every op with a
+// tagged operand that a guard can precede in the MIR code the binary
+// compiles: the guards fail whenever the operand is not an int32, and the
+// call resumes in the interpreter. It replaces the stress guards of
+// QNGG_AOT_DEOPT_STRESS (whose rate can be 0 to collect the counters only).
+const MIRTypeGuardsEnv = "QNGG_TEST_MIR_TYPE_GUARDS"
+
+var _ = func() struct{} {
+	if os.Getenv(MIRTypeGuardsEnv) != "" {
+		mirGuards.Store(&mir.DeoptStressOptions{CheckTag: mir.TInt32})
 	}
 
 	return struct{}{}
