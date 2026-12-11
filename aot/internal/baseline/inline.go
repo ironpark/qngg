@@ -1234,8 +1234,9 @@ func polySharedProtoEpoch(arms []*preparedInline) (uint32, bool) {
 	}
 
 	ep := arms[0].target.ProtoEpoch
-	for _, arm := range arms[1:] {
-		if arm.target.ProtoEpoch != ep {
+	for _, arm := range arms {
+		// Arms with epoch cells revalidate one by one.
+		if arm.target.ProtoEpoch != ep || arm.target.EpochCell != 0 {
 			return 0, false
 		}
 	}

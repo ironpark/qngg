@@ -302,11 +302,12 @@ func (fc *funcCompiler) emitIntrinsicCalleeGuard(
 			fc.c.BrIf(bailDepth)
 		}
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(t.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(bailDepth)
+		g := protoGuardAt(t.EpochCell, t.ProtoEpoch, fc.tmpB, 0, fc.cfg, t.LookupInstIdx, t.HolderPtr, t.SlotOffset)
+		if t.ShapeID == rtabi.StringICShapeID {
+			g.cell = 0 // a string receiver is no object to look the method up from
+		}
+
+		fc.emitEpochGuard(g, bailDepth)
 
 		fc.c.I32Const(int32(t.HolderPtr))
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
@@ -929,11 +930,15 @@ func (em *inlineEmitter) emitInlineIntrinsicGuard(
 			em.emitNestedObjShapeGuard(s[base], fc.tmpPtr, t.ShapeID, abort)
 		}
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(t.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
+		g := protoGuardAt(
+			t.EpochCell, t.ProtoEpoch, s[base], em.prep.target.CalleeBC, em.prep.cfg, t.LookupInstIdx,
+			t.HolderPtr, t.SlotOffset,
+		)
+		if t.ShapeID == rtabi.StringICShapeID {
+			g.cell = 0 // a string receiver is no object to look the method up from
+		}
+
+		fc.emitEpochGuard(g, abort)
 
 		fc.c.I32Const(int32(t.HolderPtr))
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)

@@ -33,6 +33,7 @@ type SpecDirectCallTarget struct {
 	CalleeBC     uint32 // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
 	Tier1Slot    uint32 // callee's Tier 1 aot_slot (guards Tier 1.5 active state)
 	ProtoEpoch   uint32 // expected rt->proto_epoch when feedback was sampled
+	EpochCell    uint32 // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
 // SpecBatchItem describes one hot function to compile inside a coalesced
@@ -81,6 +82,7 @@ type batchDirectCallKey struct {
 	calleeBC      uint32
 	tier1Slot     uint32
 	protoEpoch    uint32
+	epochCell     uint32
 	argcKey       int // 0..3 for fixed arity, -1 for varargs (>=4)
 }
 

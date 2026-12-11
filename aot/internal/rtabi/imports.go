@@ -134,9 +134,11 @@ const (
 	IteratorClose
 	IteratorCall
 
-	// Speculate through Deopt: speculative Tier 1.5 recompilation & deopt.
+	// Speculate through SpecRevalidate: speculative Tier 1.5 recompilation,
+	// deopt, and epoch cell revalidation (baseline epoch_cell.go).
 	Speculate
 	Deopt
+	SpecRevalidate
 
 	// NewObjectProto: escape analysis.
 	NewObjectProto
@@ -200,6 +202,10 @@ var (
 	sigValIIL    = FuncSig{Params: []ValType{I32, I32, I64}, Results: []ValType{I64}}
 	sigValIILI   = FuncSig{Params: []ValType{I32, I32, I64, I32}, Results: []ValType{I64}}
 	sigValIILL   = FuncSig{Params: []ValType{I32, I32, I64, I64}, Results: []ValType{I64}}
+
+	// qjs_rt_spec_revalidate(ctx, cell, v, bc, pc, holder, slot_off,
+	// expected_func, callee_bc) -> int32.
+	sigSpecRevalidate = FuncSig{Params: []ValType{I32, I32, I64, I32, I32, I32, I32, I64, I32}, Results: []ValType{I32}}
 )
 
 var specs = [ImportCount]funcSpec{
@@ -291,6 +297,7 @@ var specs = [ImportCount]funcSpec{
 	IteratorCall:         {name: "qjs_rt_iterator_call", sig: sigValILLII},
 	Speculate:            {name: "qjs_rt_speculate", sig: sigVoidII},
 	Deopt:                {name: "qjs_rt_deopt", sig: sigVoidIL},
+	SpecRevalidate:       {name: "qjs_rt_spec_revalidate", sig: sigSpecRevalidate},
 	DeoptStressCheck:     {name: "qjs_rt_deopt_stress_check", sig: sigIntII},
 	DeoptResume: {name: "qjs_rt_deopt_resume", sig: FuncSig{
 		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},

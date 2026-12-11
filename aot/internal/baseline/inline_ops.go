@@ -525,11 +525,9 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 
 		fc.c.Mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
 	} else {
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(fb.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
+		fc.emitEpochGuard(protoLookupGuard(
+			fb.EpochCell, fb.ProtoEpoch, readReg, em.prep.target.CalleeBC, ci.inst.PC, fb.HolderPtr, fb.SlotOffset,
+		), abort)
 
 		fc.c.I32Const(int32(fb.HolderPtr))
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)

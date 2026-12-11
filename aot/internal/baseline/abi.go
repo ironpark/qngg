@@ -21,7 +21,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change (enforced by TestCompilerVersionMatchesCodegenFingerprint).
-const CompilerVersion = "baseline-v2.14"
+const CompilerVersion = "baseline-v2.15"
 
 var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {
 	return rtabi.RuntimeManifestHash(CompilerVersion)

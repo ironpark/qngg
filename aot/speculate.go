@@ -326,6 +326,7 @@ type specManager struct {
 	owners         map[specOwner]bool
 	builtinsLoaded bool
 	builtins       map[uint64]baseline.SpecIntrinsicKind
+	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
