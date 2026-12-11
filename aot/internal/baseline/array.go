@@ -1,5 +1,7 @@
 package baseline
 
+import "github.com/ironpark/qngg/aot/internal/rtabi"
+
 // Phase 2 inline fast paths for OpGetArrayEl, OpGetArrayEl2, OpPutArrayEl, and
 // OpGetLength on dense JS_CLASS_ARRAY (fast_array == 1) and TypedArrays
 // (Uint8C..Float64). Dense JS_CLASS_ARRAY hits stay completely inline (~15 Wasm
@@ -8,23 +10,6 @@ package baseline
 // stay tiny for Cranelift register allocation while still making zero C calls.
 
 const maxFastArrayAppendIdx = 0x7fffffff
-
-func (a *ABI) hasContiguousTypedArrays() bool {
-	base := a.ClassUint8CArray
-
-	return base != 0 &&
-		a.ClassInt8Array == base+1 &&
-		a.ClassUint8Array == base+2 &&
-		a.ClassInt16Array == base+3 &&
-		a.ClassUint16Array == base+4 &&
-		a.ClassInt32Array == base+5 &&
-		a.ClassUint32Array == base+6 &&
-		a.ClassBigInt64Array == base+7 &&
-		a.ClassBigUint64Array == base+8 &&
-		a.ClassFloat16Array == base+9 &&
-		a.ClassFloat32Array == base+10 &&
-		a.ClassFloat64Array == base+11
-}
 
 // emitGetArrayEl lowers OpGetArrayEl (keepObj == false) and OpGetArrayEl2
 // (keepObj == true).
@@ -94,14 +79,14 @@ func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
 	fc.c.br(2) // -> $done
 	fc.c.end()
 
-	if fc.abi.hasContiguousTypedArrays() {
+	if fc.abi.HasContiguousTypedArrays() {
 		fc.mod.useHelper(helperTAGet, func() wasmFunc { return buildTAGetHelper(fc.abi) })
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.localGet(fc.tmpI0)
 		fc.c.localGet(fc.tmpI1)
 		fc.c.callHelper(helperTAGet)
 		fc.c.localTee(fc.tmpRes)
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.op(opI64Eq)
 		fc.c.brIf(0) // -> $slow
 
@@ -142,7 +127,7 @@ func (fc *funcCompiler) emitGuardObjAndIntKey(
 	switch {
 	case keyT.isUnboxedI32():
 		fc.c.localGet(objSlot)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(0) // -> $slow
 
@@ -157,7 +142,7 @@ func (fc *funcCompiler) emitGuardObjAndIntKey(
 	case keyT.isUnboxedF64():
 		// Check obj is JS_TAG_OBJECT and key f64 is an exact int32 (handles -0 -> 0).
 		fc.c.localGet(objSlot)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.localGet(fc.stackF64[keyIdx])
 		fc.c.fc(fcI32TruncSatF64S)
@@ -180,7 +165,7 @@ func (fc *funcCompiler) emitGuardObjAndIntKey(
 		}
 
 		fc.c.localGet(objSlot)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.localGet(keySlot)
 		fc.c.u64Const(1 << 32)
@@ -223,11 +208,11 @@ func (fc *funcCompiler) emitGetArrayElSlow(ci *cfgInst, keepObj bool) {
 	// qjs_rt_get_array_el(ctx, obj, key) borrows obj and consumes key.
 	// On exception, obj remains owned at stack[depth-2], so unwindDepth = depth-1.
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtGetArrayEl)
+	fc.mod.useRT(rtabi.GetArrayEl)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(objSlot)
 	fc.c.localGet(keySlot)
-	fc.c.callRT(rtGetArrayEl)
+	fc.c.callRT(rtabi.GetArrayEl)
 	fc.c.localSet(fc.tmpRes)
 	fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
 
@@ -344,7 +329,7 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.br(2) // -> $done
 	fc.c.end()
 
-	if fc.abi.hasContiguousTypedArrays() {
+	if fc.abi.HasContiguousTypedArrays() {
 		fc.emitEnsureStackBoxed(valIdx, valT)
 		fc.mod.useHelper(helperTAPut, func() wasmFunc { return buildTAPutHelper(fc.abi) })
 		fc.c.localGet(fc.tmpPtr)
@@ -390,12 +375,12 @@ func (fc *funcCompiler) emitPutArrayElSlow(ci *cfgInst) {
 
 	// qjs_rt_put_array_el(ctx, obj, key, val) consumes obj, key, and val.
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtPutArrayEl)
+	fc.mod.useRT(rtabi.PutArrayEl)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(objSlot)
 	fc.c.localGet(keySlot)
 	fc.c.localGet(valSlot)
-	fc.c.callRT(rtPutArrayEl)
+	fc.c.callRT(rtabi.PutArrayEl)
 	fc.emitCheckStatus(ci.depth-3, ci.catches)
 }
 
@@ -429,13 +414,13 @@ func (fc *funcCompiler) emitGetLengthFast(ci *cfgInst) {
 	fc.c.end() // $slow
 
 	if fc.icFastEnabled(ci) {
-		fc.emitGetFieldIC(ci, false, AtomLength)
+		fc.emitGetFieldIC(ci, false, rtabi.AtomLength)
 	} else {
 		if borrowed {
 			fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth-1, ci.catches)
 		}
 
-		fc.emitGetFieldSlow(ci, false, AtomLength)
+		fc.emitGetFieldSlow(ci, false, rtabi.AtomLength)
 	}
 
 	fc.popFrame()
@@ -455,7 +440,7 @@ func (fc *funcCompiler) emitGetLengthFastPaths(
 ) {
 	fc.mod.needMemory = true
 	fc.c.localGet(objReadSlot)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid) // inside if/else: miss = missDepth+1, done = doneDepth+1
 
@@ -512,7 +497,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(
 	fc.c.op(opI64ShrU)
 	fc.c.op(opI32WrapI64)
 	fc.c.localTee(fc.tmpI0)
-	fc.c.i32Const(TagString)
+	fc.c.i32Const(rtabi.TagString)
 	fc.c.op(opI32Sub)
 	fc.c.i32Const(1)
 	fc.c.op(opI32GtU)
@@ -529,7 +514,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(
 		fc.c.op(opI32And)
 	} else {
 		fc.c.localGet(fc.tmpI0)
-		fc.c.i32Const(TagString)
+		fc.c.i32Const(rtabi.TagString)
 		fc.c.op(opI32Eq)
 		fc.c.ifOpen(tI32)
 		fc.c.localGet(fc.tmpPtr)
@@ -567,7 +552,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(
 
 // buildTAGetHelper emits internal helper $ta_get(objPtr i32, idx i32, cid i32) -> i64.
 // Returns the NaN-boxed int32/float64 element on hit, or JSUninitialized on miss.
-func buildTAGetHelper(abi *ABI) wasmFunc {
+func buildTAGetHelper(abi *rtabi.ABI) wasmFunc {
 	const (
 		pObj uint32 = 0
 		pIdx uint32 = 1
@@ -593,9 +578,9 @@ func buildTAGetHelper(abi *ABI) wasmFunc {
 	emitBoxF64 := func() {
 		c.localGet(lF64)
 		c.op(opI64ReinterpretF64)
-		c.u64Const(Float64TagAddend << 32)
+		c.u64Const(rtabi.Float64TagAddend << 32)
 		c.op(opI64Sub)
-		c.u64Const(JSNaN)
+		c.u64Const(rtabi.JSNaN)
 		c.localGet(lF64)
 		c.localGet(lF64)
 		c.op(opF64Eq)
@@ -697,10 +682,10 @@ func buildTAGetHelper(abi *ABI) wasmFunc {
 	c.op(opReturn)
 
 	c.end() // $miss
-	c.u64Const(JSUninitialized)
+	c.u64Const(rtabi.JSUninitialized)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I32, I32}, Results: []ValType{I64}},
+		sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32}, Results: []rtabi.ValType{rtabi.I64}},
 		locals: []byte{tI32, tF64},
 		body:   c,
 	}
@@ -708,7 +693,7 @@ func buildTAGetHelper(abi *ABI) wasmFunc {
 
 // buildTAPutHelper emits internal helper $ta_put(objPtr i32, idx i32, cid i32, val i64) -> i32.
 // Returns 1 on fast-path store, 0 to fall back to qjs_rt_put_array_el.
-func buildTAPutHelper(abi *ABI) wasmFunc {
+func buildTAPutHelper(abi *rtabi.ABI) wasmFunc {
 	const (
 		pObj uint32 = 0
 		pIdx uint32 = 1
@@ -749,13 +734,13 @@ func buildTAPutHelper(abi *ABI) wasmFunc {
 		c.op(opF64ConvertI32S)
 		c.elseOp()
 		c.localGet(pVal)
-		c.u64Const(Float64AddShift)
+		c.u64Const(rtabi.Float64AddShift)
 		c.op(opI64Add)
-		c.u64Const(Float64Threshold)
+		c.u64Const(rtabi.Float64Threshold)
 		c.op(opI64LtU)
 		c.brIf(missDepth + 1) // inside else -> +1 to reach $miss
 		c.localGet(pVal)
-		c.u64Const(Float64TagAddend << 32)
+		c.u64Const(rtabi.Float64TagAddend << 32)
 		c.op(opI64Add)
 		c.op(opF64ReinterpretI64)
 		c.end()
@@ -869,7 +854,8 @@ func buildTAPutHelper(abi *ABI) wasmFunc {
 	c.i32Const(0)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64}, Results: []ValType{I32}},
+		sig: rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64},
+			Results: []rtabi.ValType{rtabi.I32}},
 		locals: []byte{tI32, tF64},
 		body:   c,
 	}
@@ -877,7 +863,7 @@ func buildTAPutHelper(abi *ABI) wasmFunc {
 
 // buildArrAppendHelper emits internal helper $arr_append(ctx i32, objPtr i32, idx i32, val i64) -> i32.
 // Implements QuickJS's dense JS_CLASS_ARRAY fast append (quickjs.c:20166-20187).
-func buildArrAppendHelper(abi *ABI) wasmFunc {
+func buildArrAppendHelper(abi *rtabi.ABI) wasmFunc {
 	const (
 		pCtx   uint32 = 0
 		pObj   uint32 = 1
@@ -986,7 +972,10 @@ func buildArrAppendHelper(abi *ABI) wasmFunc {
 	c.i32Const(0)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64}, Results: []ValType{I32}},
+		sig: rtabi.FuncSig{
+			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64},
+			Results: []rtabi.ValType{rtabi.I32},
+		},
 		locals: []byte{tI32, tI64},
 		body:   c,
 	}
@@ -997,14 +986,14 @@ func buildArrAppendHelper(abi *ABI) wasmFunc {
 // bit says that every element of the array is a number: every store into
 // the element storage of a JS_CLASS_ARRAY whose value may not be a number
 // must run this first, like qjs_array_note_store in C.
-func emitClearNumElemsUnlessNumber(c *wasmCode, abi *ABI, objPtr, v uint32) {
+func emitClearNumElemsUnlessNumber(c *wasmCode, abi *rtabi.ABI, objPtr, v uint32) {
 	c.localGet(v)
 	c.u64Const(1 << 32)
 	c.op(opI64LtU)
 	c.localGet(v)
-	c.u64Const(Float64AddShift)
+	c.u64Const(rtabi.Float64AddShift)
 	c.op(opI64Add)
-	c.u64Const(Float64Threshold)
+	c.u64Const(rtabi.Float64Threshold)
 	c.op(opI64GeU)
 	c.op(opI32Or)
 	c.op(opI32Eqz)

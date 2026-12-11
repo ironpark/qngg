@@ -13,6 +13,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/ironpark/qngg/internal/wasmcache"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -824,7 +825,7 @@ func loadOrCompileBaseline(
 	host aotbridge.Host,
 	cache Cache,
 	abiOffsets aotbridge.ABIOffsets,
-	parsedABI *baseline.ABI,
+	parsedABI *rtabi.ABI,
 	engineProfile string,
 	bcBytes []byte,
 	opt baseline.Options,
@@ -862,13 +863,13 @@ func loadOrCompileBaseline(
 		}
 	}
 
-	var abi baseline.ABI
+	var abi rtabi.ABI
 	if parsedABI != nil {
 		abi = *parsedABI
 	} else {
 		var err error
 
-		abi, err = baseline.ParseABI(abiOffsets.Raw)
+		abi, err = rtabi.ParseABI(abiOffsets.Raw)
 		if err != nil {
 			return nil, baselineCacheMeta{}, false, fmt.Errorf("aot: baseline parse ABI: %w", err)
 		}

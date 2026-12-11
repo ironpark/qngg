@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -135,7 +136,7 @@ type TieredController struct {
 	cfg           TieredConfig
 	cache         Cache
 	abiOffsets    aotbridge.ABIOffsets
-	abi           baseline.ABI
+	abi           rtabi.ABI
 	engineProfile string
 	enableIC      bool
 	enableSpec    bool
@@ -188,7 +189,7 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		return nil, fmt.Errorf("aot: tier-up ABI offsets: %w", err)
 	}
 
-	abi, err := baseline.ParseABI(abiOffsets.Raw)
+	abi, err := rtabi.ParseABI(abiOffsets.Raw)
 	if err != nil {
 		return nil, fmt.Errorf("aot: tier-up parse ABI: %w", err)
 	}

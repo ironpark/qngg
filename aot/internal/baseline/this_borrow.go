@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // Borrowed `this` local.
 //
@@ -109,9 +112,9 @@ func (fc *funcCompiler) emitPushThisBorrowedInit(ci *cfgInst, dst uint32) {
 		return
 	}
 
-	fc.mod.useRT(rtPushThis)
+	fc.mod.useRT(rtabi.PushThis)
 	fc.c.localGet(paramThisVal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -121,7 +124,7 @@ func (fc *funcCompiler) emitPushThisBorrowedInit(ci *cfgInst, dst uint32) {
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramThisVal)
-	fc.c.callRT(rtPushThis)
+	fc.c.callRT(rtabi.PushThis)
 	fc.c.localTee(fc.tmpRes)
 	fc.c.localSet(dst)
 	fc.c.i32Const(1)

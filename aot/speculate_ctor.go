@@ -7,6 +7,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 
@@ -24,7 +25,7 @@ func (rc *specReadCtx) recordCtorFeedback(
 
 	for ctorIdx, chainICs := range chains {
 		ctorVal, chain, ok := rc.walkGlobalChain(icBytes, chainICs)
-		if !ok || ctorVal < baseline.ObjectTagThreshold {
+		if !ok || ctorVal < rtabi.ObjectTagThreshold {
 			continue
 		}
 
@@ -117,7 +118,7 @@ func (rc *specReadCtx) enrichCtorTarget(
 	}
 
 	protoSlotOff, protoFlags, protoVal, found, ok := rc.findOwnPropByAtom(ctorObj, jsAtomPrototype)
-	if !ok || !found || (protoFlags&jsPropTMask) != jsPropNormal || protoVal < baseline.ObjectTagThreshold {
+	if !ok || !found || (protoFlags&jsPropTMask) != jsPropNormal || protoVal < rtabi.ObjectTagThreshold {
 		return nil
 	}
 
@@ -294,7 +295,7 @@ func (rc *specReadCtx) resolveDelegatedInitProp(protoObj, liveInitAtom uint32) (
 		}
 
 		if found {
-			if (flags&jsPropTMask) != jsPropNormal || val < baseline.ObjectTagThreshold {
+			if (flags&jsPropTMask) != jsPropNormal || val < rtabi.ObjectTagThreshold {
 				return 0, 0, 0, false
 			}
 
@@ -312,7 +313,7 @@ func (rc *specReadCtx) resolveDelegatedInitProp(protoObj, liveInitAtom uint32) (
 
 func (rc *specReadCtx) verifyFunctionProtoApply(initObj uint32) (uint32, uint32, uint64, bool) {
 	fnProtoVal, ok := rc.m.readU64(rc.ctxPtr + offCtxFunctionProto(rc.m.abi))
-	if !ok || fnProtoVal < baseline.ObjectTagThreshold {
+	if !ok || fnProtoVal < rtabi.ObjectTagThreshold {
 		return 0, 0, 0, false
 	}
 
@@ -334,7 +335,7 @@ func (rc *specReadCtx) verifyFunctionProtoApply(initObj uint32) (uint32, uint32,
 	}
 
 	applySlotOff, applyFlags, applyVal, found, ok := rc.findOwnPropByAtom(fnProtoObj, jsAtomApply)
-	if !ok || !found || (applyFlags&jsPropTMask) != jsPropNormal || applyVal < baseline.ObjectTagThreshold {
+	if !ok || !found || (applyFlags&jsPropTMask) != jsPropNormal || applyVal < rtabi.ObjectTagThreshold {
 		return 0, 0, 0, false
 	}
 
@@ -386,13 +387,13 @@ func readApplyCFuncPtr(m *specManager, objPtr uint32) (uint32, bool) {
 	return cfuncPtr, true
 }
 
-func offCtxFunctionProto(abi baseline.ABI) uint32 {
+func offCtxFunctionProto(abi rtabi.ABI) uint32 {
 	// JSContext.function_proto (8-byte aligned JSValue) immediately follows
 	// JSContext.class_proto (4-byte pointer at OffCtxClassProto).
 	return (abi.OffCtxClassProto + 4 + 7) &^ 7
 }
 
-func resolveCanonicalApplyFuncPtr(abi baseline.ABI) (uint32, bool) {
+func resolveCanonicalApplyFuncPtr(abi rtabi.ABI) (uint32, bool) {
 	if abi.Hash == 0 {
 		return 0, false
 	}
@@ -414,7 +415,7 @@ func resolveCanonicalApplyFuncPtr(abi baseline.ABI) (uint32, bool) {
 	return ptr, ptr != 0
 }
 
-func probeCanonicalApplyFuncPtr(abi baseline.ABI) uint32 {
+func probeCanonicalApplyFuncPtr(abi rtabi.ABI) uint32 {
 	ctx := context.Background()
 
 	rt, err := qngg.New()
@@ -461,14 +462,14 @@ func probeCanonicalApplyFuncPtr(abi baseline.ABI) uint32 {
 	}
 
 	fnProtoVal, ok := tmpMgr.readU64(ctxPtr + offCtxFunctionProto(abi))
-	if !ok || fnProtoVal < baseline.ObjectTagThreshold {
+	if !ok || fnProtoVal < rtabi.ObjectTagThreshold {
 		return 0
 	}
 
 	tmpRC := specReadCtx{m: tmpMgr, ctxPtr: ctxPtr}
 
 	_, flags, applyVal, found, ok := tmpRC.findOwnPropByAtom(uint32(fnProtoVal), jsAtomApply)
-	if !ok || !found || (flags&jsPropTMask) != jsPropNormal || applyVal < baseline.ObjectTagThreshold {
+	if !ok || !found || (flags&jsPropTMask) != jsPropNormal || applyVal < rtabi.ObjectTagThreshold {
 		return 0
 	}
 

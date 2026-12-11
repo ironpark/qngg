@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // emitLoopVerInst intercepts local/arg/VarRef/step/propkey ops promoted inside
 // a specUnbox fast loop. Returns true if ci was lowered here.
@@ -579,7 +582,7 @@ func (fc *funcCompiler) emitLoopVerGetLength(ci *cfgInst) bool {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth-1, ci.catches)
 	}
 
-	fc.emitGetFieldSlow(ci, false, AtomLength)
+	fc.emitGetFieldSlow(ci, false, rtabi.AtomLength)
 	fc.emitRefreshHoisted()
 	fc.popFrame()
 	fc.c.end()

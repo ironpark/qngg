@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 type specReadCtx struct {
@@ -102,8 +103,8 @@ type rawICEntry struct {
 }
 
 func readMonoICEntry(icBytes []byte, icIdx int) (rawICEntry, bool) {
-	off := icIdx * int(baseline.PropICSize)
-	if off < 0 || off+int(baseline.PropICSize) > len(icBytes) {
+	off := icIdx * int(rtabi.PropICSize)
+	if off < 0 || off+int(rtabi.PropICSize) > len(icBytes) {
 		return rawICEntry{}, false
 	}
 
@@ -152,8 +153,8 @@ func (rc *specReadCtx) recordSiteFeedback(
 	visiting map[uint32]bool,
 ) []liveTargetCheck {
 	switch site.Kind {
-	case baseline.SiteGetField:
-		if e0.shapeID != baseline.StringICShapeID {
+	case rtabi.SiteGetField:
+		if e0.shapeID != rtabi.StringICShapeID {
 			if e0.holderPtr == 0 {
 				fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
 					ShapeID:    e0.shapeID,
@@ -181,7 +182,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 			}
 		}
 
-	case baseline.SitePutField:
+	case rtabi.SitePutField:
 		if e0.holderPtr == 0 {
 			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
 				ShapeID:    e0.shapeID,
@@ -189,7 +190,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 			}
 		}
 
-	case baseline.SiteGetVar:
+	case rtabi.SiteGetVar:
 		fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
 			ShapeID:    e0.shapeID,
 			SlotOffset: e0.slotOffset,
@@ -205,7 +206,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 			rc.recordGlobalConst(fb, site.ICIndex, e0)
 		}
 
-	case baseline.SiteInstanceof:
+	case rtabi.SiteInstanceof:
 		if e0.holderPtr == 0 && e0.protoEpoch == rc.curEpoch {
 			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
 				ShapeID:    e0.shapeID,
@@ -305,7 +306,7 @@ func (rc *specReadCtx) recordGlobalCallSite(
 }
 
 func (rc *specReadCtx) resolveCalleeFunc(fnVal uint64, baseCheck liveTargetCheck) (resolvedCallee, bool) {
-	if fnVal < baseline.ObjectTagThreshold {
+	if fnVal < rtabi.ObjectTagThreshold {
 		return resolvedCallee{}, false
 	}
 
@@ -454,7 +455,7 @@ func (rc *specReadCtx) walkGlobalChain(icBytes []byte, chainICs []int) (uint64, 
 	}
 
 	for _, icIdx := range chainICs[1:] {
-		if curVal < baseline.ObjectTagThreshold {
+		if curVal < rtabi.ObjectTagThreshold {
 			return 0, nil, false
 		}
 
@@ -519,8 +520,8 @@ var (
 // readPolyICEntries reads all 1..4 valid (non-zero, non-megamorphic) entries
 // from a 4-way QJSAOTPropIC slot, deduplicated by shape_id.
 func readPolyICEntries(icBytes []byte, icIdx int) ([]rawICEntry, bool) {
-	off := icIdx * int(baseline.PropICSize)
-	if off < 0 || off+int(baseline.PropICSize) > len(icBytes) {
+	off := icIdx * int(rtabi.PropICSize)
+	if off < 0 || off+int(rtabi.PropICSize) > len(icBytes) {
 		return nil, false
 	}
 
@@ -610,9 +611,9 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 	receiverShapeID uint32,
 ) []liveTargetCheck {
 	switch site.Kind {
-	case baseline.SiteGetField2:
+	case rtabi.SiteGetField2:
 		return rc.recordGetField2Poly(fb, icBytes, site, depth, visiting, receiverShapeID)
-	case baseline.SiteCall:
+	case rtabi.SiteCall:
 		return rc.recordStandaloneCallSitePoly(fb, icBytes, site, depth, visiting)
 	}
 
@@ -659,7 +660,7 @@ func (rc *specReadCtx) recordGetField2Poly(
 	)
 
 	for _, e := range entries {
-		if e.shapeID == baseline.StringICShapeID {
+		if e.shapeID == rtabi.StringICShapeID {
 			continue
 		}
 
@@ -720,7 +721,7 @@ func (rc *specReadCtx) recordStandaloneCallSitePoly(
 			continue
 		}
 
-		fnVal := baseline.ObjectTagThreshold | uint64(e.shapeID)
+		fnVal := rtabi.ObjectTagThreshold | uint64(e.shapeID)
 
 		res, ok := rc.resolveCalleeFunc(fnVal, liveTargetCheck{kind: checkDirectCall})
 		if !ok || res.calleeBC != e.slotOffset {
@@ -814,7 +815,7 @@ func (rc *specReadCtx) recordGetField2Field(
 	receiverShapeID uint32,
 ) {
 	eField, match := selectFieldEntry(entries, receiverShapeID)
-	if !match || eField.shapeID == baseline.StringICShapeID {
+	if !match || eField.shapeID == rtabi.StringICShapeID {
 		return
 	}
 
@@ -897,7 +898,7 @@ func selectFieldEntry(entries []rawICEntry, receiverShapeID uint32) (rawICEntry,
 }
 
 func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (baseline.SpecIntrinsicKind, uint64, bool) {
-	if fnVal < baseline.ObjectTagThreshold {
+	if fnVal < rtabi.ObjectTagThreshold {
 		return baseline.IntrinsicNone, 0, false
 	}
 
@@ -1144,7 +1145,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 		return nil, nil
 	}
 
-	icBytes, err := rc.m.host.Memory().Read(icPtr, uint32(sm.ICCount)*baseline.PropICSize)
+	icBytes, err := rc.m.host.Memory().Read(icPtr, uint32(sm.ICCount)*rtabi.PropICSize)
 	if err != nil {
 		return nil, nil
 	}

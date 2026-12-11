@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Fixed parameter indices matching JSAOTFunc:
@@ -81,13 +82,13 @@ type Output struct {
 // WebAssembly module linked against "qjs". Unsupported functions (generators,
 // async, direct eval, with, using, etc.) are reported in Output.Skipped and
 // stay on QuickJS's bytecode interpreter.
-func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
+func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) {
 	if file == nil {
 		return nil, errors.New("baseline: nil bytecode file")
 	}
 
 	if err := abi.Validate(); err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
 
 	var opt Options
@@ -356,7 +357,7 @@ type funcCompiler struct {
 	mod *wasmModule
 	cfg *funcCFG
 	fn  *qjsbc.Func
-	abi *ABI
+	abi *rtabi.ABI
 	opt Options
 	c   *wasmCode
 
@@ -367,7 +368,7 @@ type funcCompiler struct {
 	curPC int
 }
 
-func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportName string) (wasmFunc, error) {
+func compileFunc(mod *wasmModule, cfg *funcCFG, abi *rtabi.ABI, opt Options, exportName string) (wasmFunc, error) {
 	wf, _, err := compileFuncSpec(mod, cfg, abi, opt, exportName, nil)
 
 	return wf, err
@@ -376,7 +377,7 @@ func compileFunc(mod *wasmModule, cfg *funcCFG, abi *ABI, opt Options, exportNam
 func compileFuncTier1(
 	mod *wasmModule,
 	cfg *funcCFG,
-	abi *ABI,
+	abi *rtabi.ABI,
 	opt Options,
 	exportName string,
 	lazyCache *lazyFrameHelperCache,
@@ -435,7 +436,7 @@ func cfgHasDirectCallOp(cfg *funcCFG) bool {
 func compileFuncSpec(
 	mod *wasmModule,
 	cfg *funcCFG,
-	abi *ABI,
+	abi *rtabi.ABI,
 	opt Options,
 	exportName string,
 	spec *SpecFeedback,
@@ -446,7 +447,7 @@ func compileFuncSpec(
 func compileFuncSpecWithBatch(
 	mod *wasmModule,
 	cfg *funcCFG,
-	abi *ABI,
+	abi *rtabi.ABI,
 	opt Options,
 	exportName string,
 	spec *SpecFeedback,
@@ -576,7 +577,7 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.mod.needMemory = true
 	}
 
-	if !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() && (fc.fastABI == nil || !fc.fastABI.isLeaf) {
+	if !fc.opt.DisableStackCheck && fc.abi.HasInlineStackCheck() && (fc.fastABI == nil || !fc.fastABI.isLeaf) {
 		fc.needRT = true
 		fc.mod.needSP = true
 		fc.mod.needMemory = true
@@ -614,7 +615,7 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 }
 
 func (fc *funcCompiler) wantsSpecBudget() bool {
-	return fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate()
+	return fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate()
 }
 
 func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
@@ -631,7 +632,7 @@ func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
 		return
 	}
 
-	if !fc.fastABI.isLeaf && !fc.opt.DisableStackCheck && fc.abi.hasInlineStackCheck() {
+	if !fc.fastABI.isLeaf && !fc.opt.DisableStackCheck && fc.abi.HasInlineStackCheck() {
 		fc.lazyReserveSP = true
 		fc.needRT = true
 		fc.mod.needSP = true
@@ -655,7 +656,7 @@ func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
 }
 
 func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
-	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate() {
+	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate() {
 		fc.needBytecode = true
 	}
 
@@ -926,9 +927,9 @@ func (fc *funcCompiler) emitPrologue() {
 	fc.emitReserveVarRefSpill()
 
 	if !fc.opt.DisableStackCheck {
-		fc.mod.useRT(rtCheckStack)
+		fc.mod.useRT(rtabi.CheckStack)
 
-		if fc.abi.hasInlineStackCheck() {
+		if fc.abi.HasInlineStackCheck() {
 			fc.mod.needSP = true
 			fc.mod.needMemory = true
 			fc.c.globalGet(0)
@@ -937,19 +938,19 @@ func (fc *funcCompiler) emitPrologue() {
 			fc.c.op(opI32LtU)
 			fc.c.ifOpen(tVoid)
 			fc.c.localGet(paramCtx)
-			fc.c.callRT(rtCheckStack)
+			fc.c.callRT(rtabi.CheckStack)
 			fc.c.ifOpen(tVoid)
 			fc.emitReleaseVarRefSpill()
-			fc.c.u64Const(JSException)
+			fc.c.u64Const(rtabi.JSException)
 			fc.c.op(opReturn)
 			fc.c.end()
 			fc.c.end()
 		} else {
 			fc.c.localGet(paramCtx)
-			fc.c.callRT(rtCheckStack)
+			fc.c.callRT(rtabi.CheckStack)
 			fc.c.ifOpen(tVoid)
 			fc.emitReleaseVarRefSpill()
-			fc.c.u64Const(JSException)
+			fc.c.u64Const(rtabi.JSException)
 			fc.c.op(opReturn)
 			fc.c.end()
 		}
@@ -967,7 +968,7 @@ func (fc *funcCompiler) emitPrologue() {
 	// early OOM while allocating captured JSVarRefs can safely free them.
 	for i := range fc.fn.ArgCount {
 		if _, isCap := fc.argVarRef[i]; !isCap && !fc.argReadOnly[i] {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fc.argLocal[i])
 		}
 	}
@@ -975,7 +976,7 @@ func (fc *funcCompiler) emitPrologue() {
 	for i := range fc.fn.VarCount {
 		if _, isCap := fc.locVarRef[i]; !isCap {
 			if rep := fc.varRepOf(i); rep == repAny || rep == repNonRC {
-				fc.c.u64Const(JSUndefined)
+				fc.c.u64Const(rtabi.JSUndefined)
 				fc.c.localSet(fc.varLocal[i])
 			}
 		}
@@ -999,7 +1000,7 @@ func (fc *funcCompiler) emitPrologue() {
 		}
 
 		fc.c.elseOp()
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.end()
 
 		if vrIdx, isCap := fc.argVarRef[i]; isCap {
@@ -1012,7 +1013,7 @@ func (fc *funcCompiler) emitPrologue() {
 	// Allocate detached JSVarRefs for captured locals (initialized to JS_UNDEFINED).
 	for i := range fc.fn.VarCount {
 		if vrIdx, isCap := fc.locVarRef[i]; isCap {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.emitInitCapturedVR(vrIdx, fc.fn.ArgCount)
 		}
 	}
@@ -1023,11 +1024,11 @@ func (fc *funcCompiler) emitPrologue() {
 // initialized non-captured args on OOM before returning JS_EXCEPTION.
 func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
 	fc.c.localSet(fc.tmpA)
-	fc.mod.useRT(rtNewVarRef)
+	fc.mod.useRT(rtabi.NewVarRef)
 	fc.c.localGet(paramCtx)
 	fc.c.i32Const(int32(vrIdx))
 	fc.c.localGet(fc.tmpA)
-	fc.c.callRT(rtNewVarRef)
+	fc.c.callRT(rtabi.NewVarRef)
 	fc.emitTeeVarRefPtr(vrIdx)
 	fc.c.op(opI32Eqz)
 	fc.c.ifOpen(tVoid)
@@ -1039,7 +1040,7 @@ func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
 	}
 
 	fc.emitReleaseVarRefSpill()
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opReturn)
 	fc.c.end()
 	fc.emitStoreVarRefPtr(vrIdx)
@@ -1070,7 +1071,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	}
 
 	// Fallback if control reaches end of body without explicit terminator.
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(fc.retVal)
 	fc.c.i32Const(0)
 	fc.c.localSet(fc.errDepth)
@@ -1084,7 +1085,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(true)
 	fc.emitReleaseVarRefSpill()
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opReturn)
 
 	if stress {
@@ -1098,16 +1099,16 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 		fc.popFrame()
 		fc.c.end() // $deopt_fn
 
-		fc.mod.useRT(rtDeopt)
+		fc.mod.useRT(rtabi.Deopt)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(paramFuncObj)
-		fc.c.callRT(rtDeopt)
+		fc.c.callRT(rtabi.Deopt)
 		fc.emitStackWaterfall()
 		fc.emitReleaseLiveVirtualProtos()
 		fc.emitFreeVarsAndArgs()
 		fc.emitLazyFrameEpilogue(false)
 		fc.emitReleaseVarRefSpill()
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.op(opReturn)
 	}
 
@@ -1347,7 +1348,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 			// Leave non-RC JSUndefined in stackSlot[depth] so any intermediate
 			// exception unwind is a safe no-op while the target op borrows
 			// the non-captured local/arg/this or defers lookup to bailout.
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fc.stackSlot[ci.depth])
 
 			continue
@@ -1715,9 +1716,9 @@ func (fc *funcCompiler) emitMaterializeBorrowedObj(
 	}
 
 	// Non-strict `this`: if already JS_TAG_OBJECT, dup directly; otherwise box via qjs_rt_push_this.
-	fc.mod.useRT(rtPushThis)
+	fc.mod.useRT(rtabi.PushThis)
 	fc.c.localGet(paramThisVal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -1728,7 +1729,7 @@ func (fc *funcCompiler) emitMaterializeBorrowedObj(
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramThisVal)
-	fc.c.callRT(rtPushThis)
+	fc.c.callRT(rtabi.PushThis)
 	fc.c.localTee(fc.tmpRes)
 	fc.c.localSet(stackObjSlot)
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
@@ -1889,7 +1890,7 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	}
 
 	fc.mod.needMemory = true
-	fc.mod.useRT(rtPollInterrupt)
+	fc.mod.useRT(rtabi.PollInterrupt)
 
 	// Fast path: decrement function-local i32 countdown (zero memory traffic).
 	fc.c.localGet(fc.intCountdown)
@@ -1918,7 +1919,7 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 
-	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.hasSpeculate() {
+	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate() {
 		// Hot loop inside a Tier 1 function: accelerate speculation budget to 1
 		// on the cold interrupt poll path so the very next call upgrades to Tier 1.5
 		// with warmed-up IC feedback (zero cycles added to the loop fast path).
@@ -1935,7 +1936,7 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
-	fc.c.callRT(rtPollInterrupt)
+	fc.c.callRT(rtabi.PollInterrupt)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitOnException(depth, catches)
@@ -2018,11 +2019,11 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 		if fr.isIter {
 			// Close for..of iterator with throw flag (1): free next, close+free iter.
 			fc.emitFreeIfRC(fc.stackSlot[fr.slot-1])
-			fc.mod.useRT(rtIteratorClose)
+			fc.mod.useRT(rtabi.IteratorClose)
 			fc.c.localGet(paramCtx)
 			fc.c.localGet(fc.stackSlot[fr.slot-2])
 			fc.c.i32Const(1)
-			fc.c.callRT(rtIteratorClose)
+			fc.c.callRT(rtabi.IteratorClose)
 			fc.c.op(opDrop)
 
 			curDepth = fr.slot - 2
@@ -2031,11 +2032,11 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 		}
 
 		// Real catch handler: attempt to catch exception (returns JS_EXCEPTION if uncatchable).
-		fc.mod.useRT(rtCatchException)
+		fc.mod.useRT(rtabi.CatchException)
 		fc.c.localGet(paramCtx)
-		fc.c.callRT(rtCatchException)
+		fc.c.callRT(rtabi.CatchException)
 		fc.c.localTee(fc.tmpRes)
-		fc.c.u64Const(JSException)
+		fc.c.u64Const(rtabi.JSException)
 		fc.c.op(opI64Eq)
 		fc.c.ifOpen(tVoid)
 		fc.pushFrame(ctrlIf, -1)
@@ -2078,7 +2079,7 @@ func (fc *funcCompiler) emitOnException(unwindDepth int, catches []catchFrame) {
 // emitOnException(unwindDepth, catches).
 func (fc *funcCompiler) emitCheckException(resLocal uint32, unwindDepth int, catches []catchFrame) {
 	fc.c.localGet(resLocal)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)

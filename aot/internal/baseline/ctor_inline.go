@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // CtorFieldSrcKind identifies how a fixed-shape constructor initializes one own
@@ -111,7 +112,7 @@ func matchesDelegatedApplyPrologue(insts []qjsbc.Inst) bool {
 	return insts[0].Op == qjsbc.OpPushThis &&
 		insts[1].Op == qjsbc.OpPutLoc && insts[1].A == 0 &&
 		insts[2].Op == qjsbc.OpSpecialObject &&
-		(insts[2].A == SpecialObjectArguments || insts[2].A == SpecialObjectMappedArguments) &&
+		(insts[2].A == rtabi.SpecialObjectArguments || insts[2].A == rtabi.SpecialObjectMappedArguments) &&
 		insts[3].Op == qjsbc.OpPutLoc && insts[3].A == 1 &&
 		insts[4].Op == qjsbc.OpGetLoc && insts[4].A == 0 &&
 		insts[5].Op == qjsbc.OpGetField
@@ -435,7 +436,7 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	// returns JS_UNINITIALIZED on any non-direct-fill decline; consumes
 	// s[base..d) only on direct-fill hit (or OOM JS_EXCEPTION).
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtCallCtor)
+	fc.mod.useRT(rtabi.CallCtor)
 
 	if argc == 0 {
 		fc.c.localGet(paramCtx)
@@ -443,7 +444,7 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 		fc.c.localGet(s[base+1])
 		fc.c.i32Const(ctorDirectFillOnlyFlag)
 		fc.c.i32Const(0)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 	} else {
 		fc.emitAllocTempSP(argc)
@@ -459,14 +460,14 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 		fc.c.localGet(s[base+1])
 		fc.c.i32Const(int32(argc) | ctorDirectFillOnlyFlag)
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitRestoreTempSP()
 	}
 
 	// Decline -> s[base..d) were NOT consumed; $inline_abort frees them cleanly.
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(abort)
 
@@ -477,7 +478,7 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 
 	// Propagate OOM exceptions cleanly out to the caller's handler.
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	em.pushFrame(ctrlIf, -1)
@@ -504,7 +505,7 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 		abortAfter := em.frameDepth(ctrlInlineAbort, -1)
 
 		fc.c.localGet(s[base])
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(abortAfter)
 

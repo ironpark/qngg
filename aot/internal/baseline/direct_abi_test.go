@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,7 +44,7 @@ func validateWasmModule(t *testing.T, wasmBytes []byte) {
 func TestAnalyzeFastABIEligibility(t *testing.T) {
 	t.Parallel()
 
-	abi := DefaultABI()
+	abi := rtabi.DefaultABI()
 
 	t.Run("eligible leaf no-throw", func(t *testing.T) {
 		t.Parallel()
@@ -105,7 +106,7 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 			Strict:      true,
 			ClosureVars: []qjsbc.ClosureVar{{Name: 50}},
 			Insts: []qjsbc.Inst{
-				{Op: qjsbc.OpSpecialObject, A: SpecialObjectThisFunc, PC: 0},
+				{Op: qjsbc.OpSpecialObject, A: rtabi.SpecialObjectThisFunc, PC: 0},
 				{Op: qjsbc.OpGetArg, A: 0, PC: 2},
 				{Op: qjsbc.OpCall, A: 1, PC: 4},
 				{Op: qjsbc.OpReturn, PC: 7},
@@ -161,7 +162,7 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 					Kind:     qjsbc.FuncNormal,
 					ArgCount: 1,
 					Insts: []qjsbc.Inst{
-						{Op: qjsbc.OpSpecialObject, A: SpecialObjectArguments, PC: 0},
+						{Op: qjsbc.OpSpecialObject, A: rtabi.SpecialObjectArguments, PC: 0},
 						{Op: qjsbc.OpReturn, PC: 2},
 					},
 				},
@@ -172,7 +173,7 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 					Kind:     qjsbc.FuncNormal,
 					ArgCount: 0,
 					Insts: []qjsbc.Inst{
-						{Op: qjsbc.OpSpecialObject, A: SpecialObjectNewTarget, PC: 0},
+						{Op: qjsbc.OpSpecialObject, A: rtabi.SpecialObjectNewTarget, PC: 0},
 						{Op: qjsbc.OpReturn, PC: 2},
 					},
 				},
@@ -219,7 +220,7 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 func TestFastABIParamLayoutAndWasmValidation(t *testing.T) {
 	t.Parallel()
 
-	abi := DefaultABI()
+	abi := rtabi.DefaultABI()
 	opt := Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
@@ -315,7 +316,7 @@ func TestFastABIParamLayoutAndWasmValidation(t *testing.T) {
 							DirectCalls: map[int]SpecDirectCallTarget{
 								callInstIdx: {
 									CallInstIdx:  callInstIdx,
-									ExpectedFunc: ObjectTagThreshold | 0x4000,
+									ExpectedFunc: rtabi.ObjectTagThreshold | 0x4000,
 									CalleeBC:     0x2000,
 									Tier1Slot:    102,
 									ProtoEpoch:   3,
@@ -342,7 +343,7 @@ func TestFastABIParamLayoutAndWasmValidation(t *testing.T) {
 func TestCompileTier1SelfRecursionFastABIValidation(t *testing.T) {
 	t.Parallel()
 
-	abi := DefaultABI()
+	abi := rtabi.DefaultABI()
 
 	// Named function expression self-recursion with icCount == 0.
 	nfeSelf := &qjsbc.Func{
@@ -356,7 +357,7 @@ func TestCompileTier1SelfRecursionFastABIValidation(t *testing.T) {
 			{Op: qjsbc.OpIfFalse, Target: 6, PC: 8},
 			{Op: qjsbc.OpGetArg, A: 0, PC: 13},
 			{Op: qjsbc.OpReturn, PC: 15},
-			{Op: qjsbc.OpSpecialObject, A: SpecialObjectThisFunc, PC: 16},
+			{Op: qjsbc.OpSpecialObject, A: rtabi.SpecialObjectThisFunc, PC: 16},
 			{Op: qjsbc.OpGetArg, A: 0, PC: 18},
 			{Op: qjsbc.OpPushI32, A: 1, PC: 20},
 			{Op: qjsbc.OpSub, PC: 25},
@@ -397,17 +398,17 @@ func TestCompileTier1SelfRecursionFastABIValidation(t *testing.T) {
 func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	t.Parallel()
 
-	abi := DefaultABI()
-	assert.True(t, abi.hasPackedStackFrameLayout())
+	abi := rtabi.DefaultABI()
+	assert.True(t, abi.HasPackedStackFrameLayout())
 
 	// Overlapping or misaligned offsets must cleanly decline packed layout.
 	badSize := abi
 	badSize.SizeofStackFrame = 44
-	assert.False(t, badSize.hasPackedStackFrameLayout())
+	assert.False(t, badSize.HasPackedStackFrameLayout())
 
 	badOverlap := abi
 	badOverlap.OffStackFrameArgBuf = badOverlap.OffStackFramePrevFrame
-	assert.False(t, badOverlap.hasPackedStackFrameLayout())
+	assert.False(t, badOverlap.HasPackedStackFrameLayout())
 
 	// Non-packed fallback must still produce valid Wasm.
 	fn := &qjsbc.Func{

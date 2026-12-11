@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 const (
@@ -49,8 +50,8 @@ type lazyFrameHelperCache struct {
 
 // analyzeFastABI checks whether cfg can be compiled with a lightweight direct
 // Wasm call ABI entrypoint alongside its standard JSAOTFunc export.
-func analyzeFastABI(cfg *funcCFG, abi *ABI, bcPtr uint32) fastABISpec {
-	if cfg == nil || cfg.fn == nil || abi == nil || !abi.hasDirectCall() {
+func analyzeFastABI(cfg *funcCFG, abi *rtabi.ABI, bcPtr uint32) fastABISpec {
+	if cfg == nil || cfg.fn == nil || abi == nil || !abi.HasDirectCall() {
 		return fastABISpec{}
 	}
 
@@ -126,7 +127,7 @@ func isFastABIDisallowedOp(op qjsbc.Op, argA int32) bool {
 	case qjsbc.OpSpecialObject:
 		// SpecialObjectThisFunc reads paramFuncObj directly; all other kinds
 		// (arguments, new.target, home_object, etc.) inspect argc/argv or sf.
-		return argA != SpecialObjectThisFunc
+		return argA != rtabi.SpecialObjectThisFunc
 	default:
 		return false
 	}
@@ -189,29 +190,29 @@ func (s *fastABISpec) initParamLayout() {
 	s.paramCount = uint32(3 + s.argCount)
 }
 
-func (s *fastABISpec) wasmSig() FuncSig {
-	params := make([]ValType, 0, s.paramCount)
-	params = append(params, I32, I64, I64) // ctx, funcObj, thisVal
+func (s *fastABISpec) wasmSig() rtabi.FuncSig {
+	params := make([]rtabi.ValType, 0, s.paramCount)
+	params = append(params, rtabi.I32, rtabi.I64, rtabi.I64) // ctx, funcObj, thisVal
 
 	if s.icInParam5 {
-		params = append(params, I64, I64, I32) // arg0, arg1, icData
+		params = append(params, rtabi.I64, rtabi.I64, rtabi.I32) // arg0, arg1, icData
 		for i := 2; i < s.argCount; i++ {
-			params = append(params, I64)
+			params = append(params, rtabi.I64)
 		}
 	} else {
 		for range s.argCount {
-			params = append(params, I64)
+			params = append(params, rtabi.I64)
 		}
 	}
 
-	return FuncSig{Params: params, Results: []ValType{I64}}
+	return rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}}
 }
 
-func fastABIStackStepSize(abi *ABI) uint32 {
+func fastABIStackStepSize(abi *rtabi.ABI) uint32 {
 	return max((abi.SizeofStackFrame+15)&^15, fastABIStackStep)
 }
 
-func fastABILeafFrameSize(abi *ABI) uint32 {
+func fastABILeafFrameSize(abi *rtabi.ABI) uint32 {
 	return max((abi.SizeofStackFrame+15)&^15, fastABILeafFrameBytes)
 }
 
@@ -235,55 +236,6 @@ func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
 	}
 
 	return cache.extraIdx
-}
-
-// hasPackedStackFrameLayout reports whether abi's JSStackFrame fields sit at
-// standard aligned non-overlapping positions within 8-byte words so we can
-// initialize the entire struct with one i64.store per 8-byte word (zero
-// overlapping partial writes and zero branches).
-func (a *ABI) hasPackedStackFrameLayout() bool {
-	if a.SizeofStackFrame == 0 || a.SizeofStackFrame%8 != 0 {
-		return false
-	}
-
-	inRange := func(off, size uint32) bool {
-		return off+size <= a.SizeofStackFrame && (off/8) == ((off+size-1)/8)
-	}
-
-	if !inRange(a.OffStackFramePrevFrame, 4) ||
-		!inRange(a.OffStackFrameCurFunc, 8) ||
-		a.OffStackFrameCurFunc%8 != 0 ||
-		!inRange(a.OffStackFrameArgBuf, 4) ||
-		!inRange(a.OffStackFrameCurPC, 4) ||
-		!inRange(a.OffStackFrameArgCount, 2) ||
-		!inRange(a.OffStackFrameIsStrictByte, 1) {
-		return false
-	}
-
-	// Verify none of the fields overlap each other.
-	type span struct{ off, size uint32 }
-
-	spans := []span{
-		{a.OffStackFramePrevFrame, 4},
-		{a.OffStackFrameCurFunc, 8},
-		{a.OffStackFrameArgBuf, 4},
-		{a.OffStackFrameCurPC, 4},
-		{a.OffStackFrameArgCount, 2},
-		{a.OffStackFrameIsStrictByte, 1},
-	}
-
-	for i := range spans {
-		for j := i + 1; j < len(spans); j++ {
-			a0, a1 := spans[i].off, spans[i].off+spans[i].size
-			b0, b1 := spans[j].off, spans[j].off+spans[j].size
-
-			if a0 < b1 && b0 < a1 {
-				return false
-			}
-		}
-	}
-
-	return true
 }
 
 // packedSFSource supplies the field emitters for emitPackedStackFrame.
@@ -370,7 +322,7 @@ func (fc *funcCompiler) nonInlinedCallPostDominatesEntry() bool {
 
 // emitPackedStackFrame writes every 8-byte word of JSStackFrame at baseLocal
 // exactly once with zero overlapping stores and zero branches.
-func emitPackedStackFrame(c *wasmCode, abi *ABI, baseLocal uint32, src packedSFSource) {
+func emitPackedStackFrame(c *wasmCode, abi *rtabi.ABI, baseLocal uint32, src packedSFSource) {
 	type fieldSpec struct {
 		off  uint32
 		push func()
@@ -428,7 +380,7 @@ func emitPackedStackFrame(c *wasmCode, abi *ABI, baseLocal uint32, src packedSFS
 // (for leaf functions) and link a JSStackFrame into rt->current_stack_frame:
 //
 //	(rt i32, funcObj i64, bcBuf i32, pcOff i32, strict i32, preallocSF i32) -> (sf i32)
-func buildLazyFrameEnterHelper(mod *wasmModule, abi *ABI) wasmFunc {
+func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) wasmFunc {
 	mod.needMemory = true
 	mod.needSP = true
 
@@ -461,7 +413,7 @@ func buildLazyFrameEnterHelper(mod *wasmModule, abi *ABI) wasmFunc {
 	c.end()
 	c.localSet(lSF)
 
-	if abi.hasPackedStackFrameLayout() {
+	if abi.HasPackedStackFrameLayout() {
 		emitPackedStackFrame(c, abi, lSF, packedSFSource{
 			pushPrevFrame: func() {
 				c.localGet(pRT)
@@ -541,9 +493,9 @@ func buildLazyFrameEnterHelper(mod *wasmModule, abi *ABI) wasmFunc {
 	c.localGet(lSF)
 
 	return wasmFunc{
-		sig: FuncSig{
-			Params:  []ValType{I32, I64, I32, I32, I32, I32},
-			Results: []ValType{I32},
+		sig: rtabi.FuncSig{
+			Params:  []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I32},
+			Results: []rtabi.ValType{rtabi.I32},
 		},
 		locals: []byte{tI32},
 		body:   c,
@@ -555,7 +507,7 @@ func (fc *funcCompiler) emitEagerFastFrameInit() {
 	fc.c.localGet(fc.lazyBaseSP)
 	fc.c.localSet(fc.fnStackFrame)
 
-	if fc.abi.hasPackedStackFrameLayout() {
+	if fc.abi.HasPackedStackFrameLayout() {
 		emitPackedStackFrame(fc.c, fc.abi, fc.fnStackFrame, packedSFSource{
 			pushPrevFrame: func() {
 				fc.c.localGet(fc.fnRT)
@@ -668,7 +620,7 @@ func (fc *funcCompiler) emitFastABIPrologue() {
 	for i := range fc.fn.VarCount {
 		if _, isCap := fc.locVarRef[i]; !isCap {
 			if rep := fc.varRepOf(i); rep == repAny || rep == repNonRC {
-				fc.c.u64Const(JSUndefined)
+				fc.c.u64Const(rtabi.JSUndefined)
 				fc.c.localSet(fc.varLocal[i])
 			}
 		}
@@ -764,7 +716,7 @@ func (fc *funcCompiler) emitFastABIPrologueDynamicBC(loadBCBuf, loadIC bool) {
 
 func (fc *funcCompiler) emitFastABINonLeafInterruptCheck() {
 	fc.mod.needMemory = true
-	fc.mod.useRT(rtPollInterrupt)
+	fc.mod.useRT(rtabi.PollInterrupt)
 
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramCtx)
@@ -779,22 +731,22 @@ func (fc *funcCompiler) emitFastABINonLeafInterruptCheck() {
 	fc.c.op(opI32LeS)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(paramCtx)
-	fc.c.callRT(rtPollInterrupt)
+	fc.c.callRT(rtabi.PollInterrupt)
 	fc.c.ifOpen(tVoid)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opReturn)
 	fc.c.end()
 	fc.c.end()
 }
 
 func (fc *funcCompiler) emitFastABINonLeafStackGuard() {
-	fc.mod.useRT(rtCheckStack)
+	fc.mod.useRT(rtabi.CheckStack)
 
 	if !fc.lazyReserveSP {
 		fc.c.localGet(paramCtx)
-		fc.c.callRT(rtCheckStack)
+		fc.c.callRT(rtabi.CheckStack)
 		fc.c.ifOpen(tVoid)
-		fc.c.u64Const(JSException)
+		fc.c.u64Const(rtabi.JSException)
 		fc.c.op(opReturn)
 		fc.c.end()
 
@@ -832,11 +784,11 @@ func (fc *funcCompiler) emitFastABINonLeafStackGuard() {
 	fc.c.end()
 
 	fc.c.localGet(paramCtx)
-	fc.c.callRT(rtCheckStack)
+	fc.c.callRT(rtabi.CheckStack)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fc.lazyBaseSP)
 	fc.c.globalSet(0)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opReturn)
 	fc.c.end()
 	fc.c.end()
@@ -917,9 +869,9 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 		fc.mod.needSP = true
 
 		if isException {
-			fc.mod.useRT(rtOnCallException)
+			fc.mod.useRT(rtabi.OnCallException)
 			fc.c.localGet(paramCtx)
-			fc.c.callRT(rtOnCallException)
+			fc.c.callRT(rtabi.OnCallException)
 		}
 
 		// rt->current_stack_frame = sf->prev_frame
@@ -943,9 +895,9 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 		fc.c.ifOpen(tVoid)
 
 		if isException {
-			fc.mod.useRT(rtOnCallException)
+			fc.mod.useRT(rtabi.OnCallException)
 			fc.c.localGet(paramCtx)
-			fc.c.callRT(rtOnCallException)
+			fc.c.callRT(rtabi.OnCallException)
 		}
 
 		// rt->current_stack_frame = sf->prev_frame
@@ -1105,7 +1057,7 @@ func (fc *funcCompiler) emitCallFastDirect(
 	fc.c.localTee(fc.tmpRes)
 
 	// Check if direct call declined or callee deopted (JSUninitialized -> qjs_rt_call*).
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -1283,7 +1235,7 @@ func (fc *funcCompiler) emitPushFastABIInvokeArgs(
 ) {
 	pushArg := func(i int) {
 		if i >= argc {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 
 			return
 		}
@@ -1328,7 +1280,7 @@ func (fc *funcCompiler) emitPushFastABIInvokeArgs(
 func compileFuncFastABI(
 	mod *wasmModule,
 	cfg *funcCFG,
-	abi *ABI,
+	abi *rtabi.ABI,
 	opt Options,
 	spec *SpecFeedback,
 	batchCtx *batchCompileCtx,

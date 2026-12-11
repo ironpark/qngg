@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // jsPropWritableShift is the bit offset of JS_PROP_WRITABLE (bit 1 of the
@@ -69,40 +70,12 @@ func (k SpecIntrinsicKind) validArity(argc int) bool {
 	}
 }
 
-func (a *ABI) hasIntrinsicGuards() bool {
-	return a.ClassBytecodeFunction > 0 &&
-		a.OffObjClassID != 0 &&
-		a.OffObjFuncBytecode != 0 &&
-		a.OffRTProtoEpoch != 0
-}
-
-func (a *ABI) hasFastArrayIntrinsic() bool {
-	return a.hasIntrinsicGuards() &&
-		a.OffShapeProto >= 20 &&
-		a.OffShapeID == a.OffShapeProto+4 &&
-		a.OffObjFastArrayByte != 0 &&
-		a.OffObjExtensibleByte != 0 &&
-		a.OffCtxStdArrayProtoByte != 0 &&
-		a.OffCtxClassProto != 0 &&
-		a.OffObjArraySize != 0 &&
-		a.OffObjArrayValues != 0 &&
-		a.OffObjArrayCount != 0
-}
-
-func (a *ABI) hasStringCharCodeAtIntrinsic() bool {
-	return a.hasIntrinsicGuards() &&
-		a.StrLenMask != 0 &&
-		a.MaskStrIsWide != 0 &&
-		a.MaskStrKind != 0 &&
-		a.OffStrBuf8 != 0
-}
-
 type preparedIntrinsic struct {
 	target      SpecIntrinsicTarget
 	deferLookup bool
 }
 
-func (p *preparedIntrinsic) isSupportedByABI(abi *ABI) bool {
+func (p *preparedIntrinsic) isSupportedByABI(abi *rtabi.ABI) bool {
 	switch {
 	case p.target.Kind.isCFuncF64():
 		// call_indirect's (f64[, f64]) -> f64 type must match the guarded cproto.
@@ -111,17 +84,17 @@ func (p *preparedIntrinsic) isSupportedByABI(abi *ABI) bool {
 			want = CProtoFFF
 		}
 
-		return abi.hasIntrinsicGuards() &&
+		return abi.HasIntrinsicGuards() &&
 			CFuncSigProto(p.target.ExpectedCFunc) == want &&
 			CFuncSigFunc(p.target.ExpectedCFunc) != 0
 	case p.target.Kind.IsMath():
-		return abi.hasIntrinsicGuards()
+		return abi.HasIntrinsicGuards()
 	case p.target.Kind.isArrayMut():
-		return abi.hasFastArrayIntrinsic()
+		return abi.HasFastArrayIntrinsic()
 	case p.target.Kind == IntrinsicFuncCall:
-		return abi.hasIntrinsicGuards() && abi.hasDirectCall()
+		return abi.HasIntrinsicGuards() && abi.HasDirectCall()
 	case p.target.Kind == IntrinsicStringCharCodeAt:
-		return abi.hasStringCharCodeAtIntrinsic()
+		return abi.HasStringCharCodeAtIntrinsic()
 	default:
 		return false
 	}
@@ -132,11 +105,11 @@ func (p *preparedIntrinsic) isSupportedByABI(abi *ABI) bool {
 func prepareSpecIntrinsics(
 	cfg *funcCFG,
 	fb *SpecFeedback,
-	abi *ABI,
+	abi *rtabi.ABI,
 	inlines map[int]*preparedInline,
 	skipLookup *map[int]bool,
 ) map[int]*preparedIntrinsic {
-	if fb == nil || len(fb.Intrinsics) == 0 || !abi.hasIntrinsicGuards() {
+	if fb == nil || len(fb.Intrinsics) == 0 || !abi.HasIntrinsicGuards() {
 		return nil
 	}
 
@@ -155,7 +128,7 @@ func prepareSpecIntrinsics(
 		}
 
 		t := fb.Intrinsics[callIdx]
-		if t.Kind == IntrinsicNone || t.ExpectedFunc < ObjectTagThreshold || t.ExpectedCFunc == 0 {
+		if t.Kind == IntrinsicNone || t.ExpectedFunc < rtabi.ObjectTagThreshold || t.ExpectedCFunc == 0 {
 			continue
 		}
 
@@ -311,15 +284,15 @@ func (fc *funcCompiler) emitIntrinsicCalleeGuard(
 		fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 		fc.c.localTee(fc.tmpB)
 
-		if t.ShapeID == StringICShapeID {
+		if t.ShapeID == rtabi.StringICShapeID {
 			fc.c.i64Const(32)
 			fc.c.op(opI64ShrU)
 			fc.c.op(opI32WrapI64)
-			fc.c.i32Const(TagString)
+			fc.c.i32Const(rtabi.TagString)
 			fc.c.op(opI32Ne)
 			fc.c.brIf(bailDepth)
 		} else {
-			fc.c.u64Const(ObjectTagThreshold)
+			fc.c.u64Const(rtabi.ObjectTagThreshold)
 			fc.c.op(opI64LtU)
 			fc.c.brIf(bailDepth)
 
@@ -347,7 +320,7 @@ func (fc *funcCompiler) emitIntrinsicCalleeGuard(
 	case InlineOwnMethod:
 		fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 		fc.c.localTee(fc.tmpB)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(bailDepth)
 
@@ -600,7 +573,7 @@ func (fc *funcCompiler) emitToInt32NumericOrSlow(valReg, dstI32, slowDepth uint3
 	fc.c.op(opI32Eqz)
 	fc.c.brIf(slowDepth + 1)
 	fc.c.localGet(valReg)
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.localTee(fc.tmpF0)
@@ -633,7 +606,7 @@ func (fc *funcCompiler) emitOuterArrayPushIntrinsic(
 	fc.c.localGet(arg0)
 	fc.c.callHelper(helperIntrArrPush)
 	fc.c.localTee(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(0) // -> $intr_bailout (array unmodified)
 
@@ -659,7 +632,7 @@ func (fc *funcCompiler) emitOuterArrayPopIntrinsic(
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 	fc.c.callHelper(helperIntrArrPop)
 	fc.c.localTee(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(0) // -> $intr_bailout
 
@@ -690,7 +663,7 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 		if argc >= 1 {
 			fc.c.localGet(fc.callArgReg(0, argSlots, info))
 		} else {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 		}
 	}
 
@@ -731,7 +704,7 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 		fc.c.localGet(fc.tmpRes)
 	}
 
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(0) // -> $intr_bailout (non-callable, C function, var_refs, stack overflow)
 
@@ -743,7 +716,7 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 // buildIntrArrPushHelper emits shared helper $intr_arr_push(ctx i32, thisVal i64, val i64) -> i64.
 // Returns BoxInt32(newLen) on fast-path dense append (caller handles RC ownership of val),
 // or JSUninitialized on any guard miss (including full capacity) with zero side effects.
-func buildIntrArrPushHelper(abi *ABI) wasmFunc {
+func buildIntrArrPushHelper(abi *rtabi.ABI) wasmFunc {
 	const (
 		pCtx   uint32 = 0
 		pThis  uint32 = 1
@@ -802,10 +775,10 @@ func buildIntrArrPushHelper(abi *ABI) wasmFunc {
 	c.op(opReturn)
 
 	c.end() // $miss
-	c.u64Const(JSUninitialized)
+	c.u64Const(rtabi.JSUninitialized)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I64, I64}, Results: []ValType{I64}},
+		sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
 		locals: []byte{tI32, tI32, tI32, tI32, tI64},
 		body:   c,
 	}
@@ -814,7 +787,7 @@ func buildIntrArrPushHelper(abi *ABI) wasmFunc {
 // buildIntrArrPopHelper emits shared helper $intr_arr_pop(ctx i32, thisVal i64) -> i64.
 // Returns the popped element (with transferred RC ownership) or JSUndefined when empty,
 // or JSUninitialized on any guard miss with zero side effects.
-func buildIntrArrPopHelper(abi *ABI) wasmFunc {
+func buildIntrArrPopHelper(abi *rtabi.ABI) wasmFunc {
 	const (
 		pCtx   uint32 = 0
 		pThis  uint32 = 1
@@ -834,7 +807,7 @@ func buildIntrArrPopHelper(abi *ABI) wasmFunc {
 	c.localGet(lCount)
 	c.op(opI32Eqz)
 	c.ifOpen(tVoid)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.op(opReturn)
 	c.end()
 
@@ -863,10 +836,10 @@ func buildIntrArrPopHelper(abi *ABI) wasmFunc {
 	c.op(opReturn)
 
 	c.end() // $miss
-	c.u64Const(JSUninitialized)
+	c.u64Const(rtabi.JSUninitialized)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I64}, Results: []ValType{I64}},
+		sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
 		locals: []byte{tI32, tI32, tI32, tI32, tI64},
 		body:   c,
 	}
@@ -877,13 +850,13 @@ func buildIntrArrPopHelper(abi *ABI) wasmFunc {
 // branching to label 0 ($miss) otherwise.
 func emitFastArrayCommonGuards(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	pCtx, pThis, lPtr, lShape, lCount, lProp, lLen uint32,
 	requireExtensible bool,
 ) {
 	// 1. JS_TAG_OBJECT.
 	c.localGet(pThis)
-	c.u64Const(ObjectTagThreshold)
+	c.u64Const(rtabi.ObjectTagThreshold)
 	c.op(opI64LtU)
 	c.brIf(0)
 
@@ -986,22 +959,22 @@ func (fc *funcCompiler) emitDeferredLookupByTarget(
 	switch kind {
 	case InlineProtoMethod, InlineOwnMethod:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetFieldIC)
+		fc.mod.useRT(rtabi.GetFieldIC)
 
 		if info.hasThis {
 			if !info.thisSrc.isThis || fc.fn.Strict {
 				fc.c.localGet(paramCtx)
 				fc.c.localGet(info.thisSrc.localReg)
 			} else {
-				fc.mod.useRT(rtPushThis)
+				fc.mod.useRT(rtabi.PushThis)
 				fc.c.localGet(paramThisVal)
-				fc.c.u64Const(ObjectTagThreshold)
+				fc.c.u64Const(rtabi.ObjectTagThreshold)
 				fc.c.op(opI64LtU)
 				fc.c.ifOpen(tVoid)
 				fc.pushFrame(ctrlIf, -1)
 				fc.c.localGet(paramCtx)
 				fc.c.localGet(paramThisVal)
-				fc.c.callRT(rtPushThis)
+				fc.c.callRT(rtabi.PushThis)
 				fc.c.localTee(fc.tmpRes)
 				fc.c.localSet(thisSlot)
 				fc.emitCheckException(fc.tmpRes, d, catches)
@@ -1012,7 +985,7 @@ func (fc *funcCompiler) emitDeferredLookupByTarget(
 				fc.c.localGet(paramThisVal)
 				fc.c.localGet(thisSlot)
 				fc.c.localGet(paramThisVal)
-				fc.c.u64Const(ObjectTagThreshold)
+				fc.c.u64Const(rtabi.ObjectTagThreshold)
 				fc.c.op(opI64GeU)
 				fc.c.op(opSelect)
 			}
@@ -1023,14 +996,14 @@ func (fc *funcCompiler) emitDeferredLookupByTarget(
 
 		fc.emitLoadAtom(lkCI)
 		fc.emitICPtr(lkCI)
-		fc.c.callRT(rtGetFieldIC)
+		fc.c.callRT(rtabi.GetFieldIC)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(funcSlot)
 		fc.emitCheckException(fc.tmpRes, d, catches)
 
 	case InlineGlobalFunc:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetVarIC)
+		fc.mod.useRT(rtabi.GetVarIC)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(lkCI)
 
@@ -1041,7 +1014,7 @@ func (fc *funcCompiler) emitDeferredLookupByTarget(
 		}
 
 		fc.emitICPtr(lkCI)
-		fc.c.callRT(rtGetVarIC)
+		fc.c.callRT(rtabi.GetVarIC)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(funcSlot)
 		fc.emitCheckException(fc.tmpRes, d, catches)
@@ -1054,7 +1027,7 @@ func (fc *funcCompiler) emitDeferredLookupByTarget(
 // prepareInlineIntrinsics validates verified Math.* and Array.{push,pop}
 // intrinsic calls inside an inlined callee, marking deferrable lookups in
 // prep.nestedSkipLkup.
-func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *ABI) {
+func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *rtabi.ABI) {
 	if fb == nil || len(fb.Intrinsics) == 0 {
 		return
 	}
@@ -1075,7 +1048,7 @@ func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *ABI) {
 
 		t := fb.Intrinsics[callIdx]
 		if (!t.Kind.IsMath() && !t.Kind.isArrayMut()) ||
-			t.ExpectedFunc < ObjectTagThreshold || t.ExpectedCFunc == 0 {
+			t.ExpectedFunc < rtabi.ObjectTagThreshold || t.ExpectedCFunc == 0 {
 			continue
 		}
 
@@ -1173,12 +1146,12 @@ func (em *inlineEmitter) emitInlineIntrinsicGuard(
 
 	switch t.LookupKind {
 	case InlineProtoMethod:
-		if t.ShapeID == StringICShapeID {
+		if t.ShapeID == rtabi.StringICShapeID {
 			fc.c.localGet(s[base])
 			fc.c.i64Const(32)
 			fc.c.op(opI64ShrU)
 			fc.c.op(opI32WrapI64)
-			fc.c.i32Const(TagString)
+			fc.c.i32Const(rtabi.TagString)
 			fc.c.op(opI32Ne)
 			fc.c.brIf(abort)
 		} else {
@@ -1387,7 +1360,7 @@ func (em *inlineEmitter) emitInlineArrayPushIntrinsic(
 	fc.c.localGet(s[argBase])
 	fc.c.callHelper(helperIntrArrPush)
 	fc.c.localTee(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(abort)
 
@@ -1410,7 +1383,7 @@ func (em *inlineEmitter) emitInlineArrayPopIntrinsic(
 	fc.c.localGet(s[base])
 	fc.c.callHelper(helperIntrArrPop)
 	fc.c.localTee(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(abort)
 
@@ -1428,7 +1401,7 @@ func (fc *funcCompiler) emitStringCharCodeAtCore(thisReg, argReg, bailDepth uint
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
 	fc.c.op(opI32WrapI64)
-	fc.c.i32Const(TagString)
+	fc.c.i32Const(rtabi.TagString)
 	fc.c.op(opI32Ne)
 	fc.c.brIf(bailDepth)
 

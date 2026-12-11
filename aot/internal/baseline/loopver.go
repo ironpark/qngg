@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Loop Versioning (LICM + Guard Hoisting) and Loop-Wide Speculative i32/f64
@@ -348,7 +349,7 @@ func (fc *funcCompiler) buildVersionedLoopCandidate(h int) *versionedLoop {
 		return nil
 	}
 
-	lp.wantTAVersion = len(lp.arrays) > 0 && fc.opt.EnableArrayFastPath && fc.abi.hasContiguousTypedArrays()
+	lp.wantTAVersion = len(lp.arrays) > 0 && fc.opt.EnableArrayFastPath && fc.abi.HasContiguousTypedArrays()
 	fc.tryBuildSpecUnbox(lp, writtenLoc, writtenArg, tdzLoc)
 
 	// Store-sinking for OpPutField requires specUnbox; never run Level 1 with OpPutField.
@@ -927,9 +928,9 @@ func (fc *funcCompiler) recordHoistedFieldTarget(
 		slotOffset = fb.SlotOffset
 
 		switch fb.ValHint {
-		case ValHintInt:
+		case rtabi.ValHintInt:
 			specT = vtInt32
-		case ValHintFloat64, ValHintInt | ValHintFloat64:
+		case rtabi.ValHintFloat64, rtabi.ValHintInt | rtabi.ValHintFloat64:
 			specT = vtNum
 		}
 	} else if !fc.icFastEnabled(ci) {

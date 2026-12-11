@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Loop-Entry Range Check Elimination (BCE) and Countdown-Fill Dense Array
@@ -1093,7 +1094,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 
 	// Grow in ascending order k = a.cntLocal .. iters-1 using $arr_append + rtPutArrayEl on realloc.
 	fc.mod.useHelper(helperArrAppend, func() wasmFunc { return buildArrAppendHelper(fc.abi) })
-	fc.mod.useRT(rtPutArrayEl)
+	fc.mod.useRT(rtabi.PutArrayEl)
 
 	fc.c.localGet(a.cntLocal)
 	fc.c.localSet(plan.preGrowIdxLocal)
@@ -1113,7 +1114,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 	// Capacity full: call qjs_rt_put_array_el(ctx, dup(dst), k, 0) to realloc while keeping fast_array.
 	fc.c.localGet(a.objPtrLocal)
 	fc.c.op(opI64ExtendI32U)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64Or)
 	fc.c.localSet(fc.tmpA)
 	fc.emitDupIfRC(fc.tmpA)
@@ -1125,7 +1126,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 	fc.c.localGet(plan.preGrowIdxLocal)
 	fc.c.op(opI64ExtendI32U)
 	fc.c.i64Const(0)
-	fc.c.callRT(rtPutArrayEl)
+	fc.c.callRT(rtabi.PutArrayEl)
 	fc.emitCheckStatus(0, nil)
 
 	fc.popFrame()

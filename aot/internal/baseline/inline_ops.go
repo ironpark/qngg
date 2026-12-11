@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 func (em *inlineEmitter) emitInst(ci *cfgInst) {
 	in := ci.inst
@@ -39,7 +42,7 @@ func (em *inlineEmitter) emitInst(ci *cfgInst) {
 }
 
 func (em *inlineEmitter) clearSlot(slot uint32) {
-	em.fc.c.u64Const(JSUndefined)
+	em.fc.c.u64Const(rtabi.JSUndefined)
 	em.fc.c.localSet(slot)
 }
 
@@ -51,29 +54,29 @@ func (em *inlineEmitter) emitStackAndLocalOp(ci *cfgInst) {
 
 	switch in.Op {
 	case qjsbc.OpPushI32:
-		fc.c.u64Const(BoxInt32(in.A))
+		fc.c.u64Const(rtabi.BoxInt32(in.A))
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushConst:
 		em.emitPushConstOp(ci)
 	case qjsbc.OpPushEmptyString:
 		fc.mod.needMemory = true
-		fc.emitLoadPredefAtomStringConst(AtomEmptyString)
+		fc.emitLoadPredefAtomStringConst(rtabi.AtomEmptyString)
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushAtomValue:
 		fc.mod.needMemory = true
 		fc.emitLoadPredefAtomStringConst(uint32(in.Atom))
 		fc.c.localSet(s[d])
 	case qjsbc.OpUndefined:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[d])
 	case qjsbc.OpNull:
-		fc.c.u64Const(JSNull)
+		fc.c.u64Const(rtabi.JSNull)
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushFalse:
-		fc.c.u64Const(JSFalse)
+		fc.c.u64Const(rtabi.JSFalse)
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushTrue:
-		fc.c.u64Const(JSTrue)
+		fc.c.u64Const(rtabi.JSTrue)
 		fc.c.localSet(s[d])
 	case qjsbc.OpPushThis:
 		fc.c.localGet(em.thisReg)
@@ -140,19 +143,19 @@ func (em *inlineEmitter) emitPushConstOp(ci *cfgInst) {
 
 	switch c.Kind {
 	case qjsbc.ConstInt32:
-		fc.c.u64Const(BoxInt32(c.Int))
+		fc.c.u64Const(rtabi.BoxInt32(c.Int))
 	case qjsbc.ConstFloat64:
-		fc.c.u64Const(BoxFloat64(c.Num))
+		fc.c.u64Const(rtabi.BoxFloat64(c.Num))
 	case qjsbc.ConstBool:
 		if c.Bool {
-			fc.c.u64Const(JSTrue)
+			fc.c.u64Const(rtabi.JSTrue)
 		} else {
-			fc.c.u64Const(JSFalse)
+			fc.c.u64Const(rtabi.JSFalse)
 		}
 	case qjsbc.ConstNull:
-		fc.c.u64Const(JSNull)
+		fc.c.u64Const(rtabi.JSNull)
 	default:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 	}
 
 	fc.c.localSet(em.stack[d])
@@ -338,11 +341,11 @@ func (em *inlineEmitter) shouldUnboxFieldToF64(
 		return false
 	}
 
-	if fb.ValHint&ValHintOther != 0 {
+	if fb.ValHint&rtabi.ValHintOther != 0 {
 		return false
 	}
 
-	if fb.ValHint&ValHintFloat64 == 0 && (!allowZeroHint || fb.ValHint != 0) {
+	if fb.ValHint&rtabi.ValHintFloat64 == 0 && (!allowZeroHint || fb.ValHint != 0) {
 		return false
 	}
 
@@ -495,7 +498,7 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 	}
 
 	fc.c.localGet(readReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(abort)
 
@@ -657,7 +660,7 @@ func (em *inlineEmitter) emitInlinePutField(ci *cfgInst) {
 		readReg := em.borrowReadReg(objSlot)
 
 		fc.c.localGet(readReg)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(abort)
 
@@ -740,7 +743,7 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	readReg := em.borrowReadReg(objSlot)
 
 	fc.c.localGet(readReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.localGet(keySlot)
 	fc.c.u64Const(1 << 32)
@@ -822,7 +825,7 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	fc.mod.needMemory = true
 
 	fc.c.localGet(readReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.localGet(keySlot)
 	fc.c.u64Const(1 << 32)
@@ -892,7 +895,7 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	em.popFrame()
 	fc.c.end()
 
-	if fc.abi.hasContiguousTypedArrays() {
+	if fc.abi.HasContiguousTypedArrays() {
 		// $ta_put stores only numeric (non-RC) values and leaves the
 		// TypedArray untouched when it returns 0.
 		fc.mod.useHelper(helperTAPut, func() wasmFunc { return buildTAPutHelper(fc.abi) })
@@ -928,7 +931,7 @@ func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {
 		fb = em.prep.target.CalleeFeedback.Fields[ci.icIndex]
 
 		gc, ok := em.prep.target.CalleeFeedback.GlobalConsts[ci.icIndex]
-		if ok && gc.Value < RefCountThreshold {
+		if ok && gc.Value < rtabi.RefCountThreshold {
 			// The variable still holds gc.Value while its guard cell is valid.
 			if gc.CellAddr != 0 {
 				fc.mod.needMemory = true
@@ -978,7 +981,7 @@ func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {
 
 	if fb.HolderPtr != 0 {
 		fc.c.localGet(fc.tmpRes)
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.op(opI64Eq)
 		fc.c.brIf(abort)
 	}
@@ -1009,7 +1012,7 @@ func (em *inlineEmitter) emitInlineGetVarRef(ci *cfgInst) {
 		abort := em.frameDepth(ctrlInlineAbort, -1)
 
 		fc.c.localGet(fc.tmpRes)
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.op(opI64Eq)
 		fc.c.brIf(abort)
 	}
@@ -1036,7 +1039,7 @@ func (em *inlineEmitter) emitUnboxNumberInline(valLocal uint32) {
 	fc.emitIsFloat64(valLocal)
 	fc.c.ifOpen(tF64)
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.elseOp()
@@ -1289,7 +1292,7 @@ func (em *inlineEmitter) emitBinaryBitOp(ci *cfgInst) {
 		fc.c.localGet(fc.tmpI0)
 		fc.c.op(opF64ConvertI32U)
 		fc.c.op(opI64ReinterpretF64)
-		fc.c.u64Const(Float64TagAddend << 32)
+		fc.c.u64Const(rtabi.Float64TagAddend << 32)
 		fc.c.op(opI64Sub)
 		fc.c.elseOp()
 		fc.c.localGet(fc.tmpI0)
@@ -1326,7 +1329,7 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 	switch ci.inst.Op {
 	case qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull:
 		if em.curBorrow.kind != inlineBorrowNone && em.isVirtualIsNullAt(em.curInstIdx) {
-			fc.c.u64Const(JSFalse)
+			fc.c.u64Const(rtabi.JSFalse)
 			fc.c.localSet(s[d-1])
 
 			return
@@ -1337,18 +1340,18 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 		switch ci.inst.Op {
 		case qjsbc.OpIsUndefined:
 			fc.c.localGet(s[d-1])
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.op(opI64Eq)
 		case qjsbc.OpIsNull:
 			fc.c.localGet(s[d-1])
-			fc.c.u64Const(JSNull)
+			fc.c.u64Const(rtabi.JSNull)
 			fc.c.op(opI64Eq)
 		case qjsbc.OpIsUndefinedOrNull:
 			fc.c.localGet(s[d-1])
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.op(opI64Eq)
 			fc.c.localGet(s[d-1])
-			fc.c.u64Const(JSNull)
+			fc.c.u64Const(rtabi.JSNull)
 			fc.c.op(opI64Eq)
 			fc.c.op(opI32Or)
 		}
@@ -1360,7 +1363,7 @@ func (em *inlineEmitter) emitUnaryAndMutOp(ci *cfgInst) {
 		fc.c.localSet(s[d-1])
 	case qjsbc.OpLnot:
 		if em.curBorrow.kind != inlineBorrowNone && em.isVirtualTruthyAt(em.curInstIdx) {
-			fc.c.u64Const(JSFalse)
+			fc.c.u64Const(rtabi.JSFalse)
 			fc.c.localSet(s[d-1])
 
 			return
@@ -1665,7 +1668,7 @@ func (em *inlineEmitter) emitInlineInstanceof(ci *cfgInst) {
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
 	fc.c.localTee(fc.tmpRes)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(abort)
 
@@ -1675,7 +1678,7 @@ func (em *inlineEmitter) emitInlineInstanceof(ci *cfgInst) {
 
 	// Primitive LHS fast path -> JSFalse.
 	fc.c.localGet(aReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.ifOpen(tVoid)
 	em.pushFrame(ctrlIf, -1)
@@ -1685,7 +1688,7 @@ func (em *inlineEmitter) emitInlineInstanceof(ci *cfgInst) {
 	}
 
 	fc.emitFreeKnownRC(rhsSlot, 0, false)
-	fc.c.u64Const(JSFalse)
+	fc.c.u64Const(rtabi.JSFalse)
 	fc.c.localSet(lhsSlot)
 	em.clearSlot(rhsSlot)
 
@@ -1825,12 +1828,12 @@ func (em *inlineEmitter) emitInlineEqCmp(ci *cfgInst) {
 	fc.c.localGet(a)
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
-	fc.c.u64Const(uint64(TagBool))
+	fc.c.u64Const(uint64(rtabi.TagBool))
 	fc.c.op(opI64Eq)
 	fc.c.localGet(b)
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
-	fc.c.u64Const(uint64(TagBool))
+	fc.c.u64Const(uint64(rtabi.TagBool))
 	fc.c.op(opI64Eq)
 	fc.c.op(opI32And)
 	fc.c.ifOpen(tVoid)
@@ -1872,7 +1875,7 @@ func (em *inlineEmitter) emitReturnOp(ci *cfgInst) {
 
 	if em.vobjOut != nil {
 		// Virtual-object producer: result fields are already in vobjFields[vobjOut.id].
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fc.tmpRes)
 
 		for k := range d {
@@ -1907,7 +1910,7 @@ func (em *inlineEmitter) emitReturnOp(ci *cfgInst) {
 			}
 		}
 	} else {
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fc.tmpRes)
 
 		for k := range d {

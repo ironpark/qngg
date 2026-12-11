@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,7 +61,7 @@ func TestUnifiedInlineGetLengthValidatesWithAndWithoutStrLenABI(t *testing.T) {
 				ShapeID:       55,
 				SlotOffset:    16,
 				ProtoEpoch:    3,
-				ExpectedFunc:  ObjectTagThreshold | 0x4000,
+				ExpectedFunc:  rtabi.ObjectTagThreshold | 0x4000,
 				CalleeBC:      0x5000,
 				Callee:        callee,
 			}},
@@ -71,7 +72,7 @@ func TestUnifiedInlineGetLengthValidatesWithAndWithoutStrLenABI(t *testing.T) {
 	t.Run("with primitive string length ABI", func(t *testing.T) {
 		t.Parallel()
 
-		abi := DefaultABI()
+		abi := rtabi.DefaultABI()
 		require.NotZero(t, abi.StrLenMask)
 
 		out, err := CompileSpeculative(caller, abi, Options{
@@ -86,7 +87,7 @@ func TestUnifiedInlineGetLengthValidatesWithAndWithoutStrLenABI(t *testing.T) {
 	t.Run("without primitive string length ABI", func(t *testing.T) {
 		t.Parallel()
 
-		abi := DefaultABI()
+		abi := rtabi.DefaultABI()
 		abi.StrLenMask = 0
 
 		out, err := CompileSpeculative(caller, abi, Options{
@@ -147,7 +148,7 @@ func TestUnifiedInlineInstanceofAndEqCmpValidate(t *testing.T) {
 				ShapeID:       77,
 				SlotOffset:    32,
 				ProtoEpoch:    4,
-				ExpectedFunc:  ObjectTagThreshold | 0x4100,
+				ExpectedFunc:  rtabi.ObjectTagThreshold | 0x4100,
 				CalleeBC:      0x5100,
 				Callee:        callee,
 				CalleeFeedback: &SpecFeedback{
@@ -161,7 +162,7 @@ func TestUnifiedInlineInstanceofAndEqCmpValidate(t *testing.T) {
 		ProtoEpoch: 4,
 	}
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, spec)
@@ -210,7 +211,7 @@ func TestUnifiedInlineRelCmpValidate(t *testing.T) {
 				},
 			}
 
-			out, err := CompileSpeculative(caller, DefaultABI(), Options{
+			out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 				EnableArrayFastPath: true,
 				EnableICFastPath:    true,
 			}, &SpecFeedback{
@@ -222,7 +223,7 @@ func TestUnifiedInlineRelCmpValidate(t *testing.T) {
 						ShapeID:       91,
 						SlotOffset:    0,
 						ProtoEpoch:    2,
-						ExpectedFunc:  ObjectTagThreshold | 0x4200,
+						ExpectedFunc:  rtabi.ObjectTagThreshold | 0x4200,
 						CalleeBC:      0x5200,
 						Callee:        callee,
 					}},
@@ -248,7 +249,7 @@ func inlineGlobalCallSpec(callIdx int, callee *qjsbc.Func, calleeFB *SpecFeedbac
 				ShapeID:        93,
 				SlotOffset:     8,
 				ProtoEpoch:     2,
-				ExpectedFunc:   ObjectTagThreshold | 0x4300,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x4300,
 				CalleeBC:       0x5300,
 				Callee:         callee,
 				CalleeFeedback: calleeFB,
@@ -354,8 +355,8 @@ func TestUnifiedInlinePutArrayElValidates(t *testing.T) {
 				calleeFB = &SpecFeedback{Fields: tc.fields, ProtoEpoch: 2}
 			}
 
-			abi := DefaultABI()
-			require.True(t, abi.hasFastArrayIntrinsic())
+			abi := rtabi.DefaultABI()
+			require.True(t, abi.HasFastArrayIntrinsic())
 
 			if tc.noTA {
 				abi.ClassUint8CArray = 0
@@ -408,7 +409,7 @@ func TestCFuncF64IntrinsicValidates(t *testing.T) {
 				ShapeID:       71,
 				SlotOffset:    24,
 				ProtoEpoch:    2,
-				ExpectedFunc:  ObjectTagThreshold | 0x6100,
+				ExpectedFunc:  rtabi.ObjectTagThreshold | 0x6100,
 				ExpectedCFunc: sig,
 			},
 		}
@@ -431,7 +432,7 @@ func TestCFuncF64IntrinsicValidates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			out, err := CompileSpeculative(methodCaller(tc.argc), DefaultABI(), Options{
+			out, err := CompileSpeculative(methodCaller(tc.argc), rtabi.DefaultABI(), Options{
 				EnableArrayFastPath: true,
 				EnableICFastPath:    true,
 			}, &SpecFeedback{Intrinsics: intrSpec(tc.kind, 2+tc.argc, 1, tc.sig), ProtoEpoch: 2})
@@ -482,13 +483,13 @@ func TestCFuncF64IntrinsicValidates(t *testing.T) {
 			ProtoEpoch: 2,
 		}
 
-		abi := DefaultABI()
+		abi := rtabi.DefaultABI()
 		prep, ok := validateInlineTargetWithABI(&inlineGlobalCallSpec(2, callee, calleeFB).Inlines[2][0], 0, 2, &abi)
 		require.True(t, ok)
 		require.Contains(t, prep.intrinsics, 5)
 		assert.False(t, prep.hasMutation)
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 			EnableArrayFastPath: true,
 			EnableICFastPath:    true,
 		}, inlineGlobalCallSpec(2, callee, calleeFB))

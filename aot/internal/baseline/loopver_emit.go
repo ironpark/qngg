@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // assignLoopVerLocals allocates Wasm locals for all versioned loops in fc.
@@ -404,10 +405,10 @@ func (fc *funcCompiler) emitLoopGuardPromotedLocal(pv *promotedVar, bailDepth ui
 		// Dead-out local: ensure canonical slot holds neither an RC value
 		// (so epilogue free is a no-op) nor JSUninitialized (preserving TDZ).
 		fc.c.localGet(fc.tmpA)
-		fc.c.u64Const(RefCountThreshold)
+		fc.c.u64Const(rtabi.RefCountThreshold)
 		fc.c.op(opI64GeU)
 		fc.c.localGet(fc.tmpA)
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.op(opI64Eq)
 		fc.c.op(opI32Or)
 		fc.c.brIf(bailDepth)
@@ -469,7 +470,7 @@ func (fc *funcCompiler) emitGuardDenseArray(lp *versionedLoop, a *hoistedArray, 
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(bailDepth)
 
@@ -525,7 +526,7 @@ func (fc *funcCompiler) emitGuardTypedArray(lp *versionedLoop, a *hoistedArray, 
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(bailDepth)
 
@@ -614,7 +615,7 @@ func (fc *funcCompiler) emitGuardHoistedObj(o *hoistedObj, bailDepth uint32) {
 	fc.emitLoadInvSource(o.src, fc.tmpA)
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(bailDepth)
 
@@ -650,16 +651,16 @@ func (fc *funcCompiler) emitGuardHoistedObj(o *hoistedObj, bailDepth uint32) {
 			}
 
 			fc.c.localTee(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICShapeID)
+			fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
 			fc.c.localGet(o.sidLocal)
 			fc.c.op(opI32Ne)
 			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICHolderPtr)
+			fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
 			fc.c.op(opI32Or)
 			fc.c.brIf(bailDepth)
 
 			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICSlotOffset)
+			fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 			fc.c.localSet(s.slotOffLocal)
 		}
 	}
@@ -736,7 +737,7 @@ func (fc *funcCompiler) emitFlushLoopInterruptCounter(lp *versionedLoop) {
 
 func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
 	fc.mod.needMemory = true
-	fc.mod.useRT(rtPollInterrupt)
+	fc.mod.useRT(rtabi.PollInterrupt)
 
 	fc.c.localGet(lp.intCntLocal)
 	fc.c.i32Const(1)
@@ -756,7 +757,7 @@ func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
 	fc.curPC = fc.cfg.insts[fc.cfg.blocks[lp.header].start].inst.PC
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
-	fc.c.callRT(rtPollInterrupt)
+	fc.c.callRT(rtabi.PollInterrupt)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitLoopExitSync()
@@ -773,7 +774,7 @@ func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
 }
 
 func (fc *funcCompiler) emitLoopSpecBudgetAccelerate() {
-	if !fc.opt.EnableSpeculate || fc.spec != nil || fc.cfg.icCount <= 0 || !fc.abi.hasSpeculate() {
+	if !fc.opt.EnableSpeculate || fc.spec != nil || fc.cfg.icCount <= 0 || !fc.abi.HasSpeculate() {
 		return
 	}
 
@@ -876,16 +877,16 @@ func (fc *funcCompiler) emitLoopGuardSunkFields(lp *versionedLoop, bailDepth uin
 			}
 
 			fc.c.localTee(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICShapeID)
+			fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
 			fc.c.localGet(o.sidLocal)
 			fc.c.op(opI32Ne)
 			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICHolderPtr)
+			fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
 			fc.c.op(opI32Or)
 			fc.c.brIf(bailDepth)
 
 			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, offICSlotOffset)
+			fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 			fc.c.localSet(sf.slotOffLocal)
 
 			fc.c.localGet(o.propPtrLocal)
@@ -1019,7 +1020,7 @@ func (fc *funcCompiler) emitRefreshDenseArray(a *hoistedArray) {
 	fc.c.block(tVoid) // $invalid
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(0)
 
@@ -1072,7 +1073,7 @@ func (fc *funcCompiler) emitRefreshTypedArray(a *hoistedArray) {
 	fc.c.block(tVoid) // $invalid
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(0)
 
@@ -1137,7 +1138,7 @@ func (fc *funcCompiler) emitRefreshHoistedObj(o *hoistedObj) {
 	fc.c.block(tVoid) // $invalid
 
 	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(0)
 
@@ -1215,7 +1216,7 @@ func (fc *funcCompiler) emitLoopL1PreCheck(ci *cfgInst) bool {
 
 	emitCheckObj := func(reg uint32) {
 		fc.c.localGet(reg)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64GeU)
 
 		if !first {

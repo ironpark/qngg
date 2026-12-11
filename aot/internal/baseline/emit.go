@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
 )
 
@@ -280,7 +281,7 @@ func (c *wasmCode) mem(o byte, align, offset uint32) {
 	c.u32(offset)
 }
 
-func (c *wasmCode) callRT(rt rtImport) {
+func (c *wasmCode) callRT(rt rtabi.Import) {
 	c.op(opCall)
 	c.fixups = append(c.fixups, callFixup{at: len(c.b), kind: fixupRT, idx: uint32(rt)})
 }
@@ -333,8 +334,8 @@ func (c *wasmCode) resolve(rtIndex, helperIndex []uint32, funcBase, extraBase ui
 // wasmFunc is one compiled baseline function or internal helper in a module.
 type wasmFunc struct {
 	name   string
-	debug  string  // names an internal helper in Output.FuncNames; not encoded
-	sig    FuncSig // non-empty only for internal helpers; exported funcs use AOTFuncSig
+	debug  string        // names an internal helper in Output.FuncNames; not encoded
+	sig    rtabi.FuncSig // non-empty only for internal helpers; exported funcs use AOTFuncSig
 	locals []byte
 	body   *wasmCode
 }
@@ -354,14 +355,14 @@ type wasmModule struct {
 	needSP         bool
 	needTable      bool
 	needCFuncTypes bool
-	rtUsed         [rtImportCount]bool
+	rtUsed         [rtabi.ImportCount]bool
 	helperUsed     [helperCount]bool
 	helperFuncs    [helperCount]wasmFunc
 	extraHelpers   []wasmFunc
 	funcs          []wasmFunc
 }
 
-func (m *wasmModule) useRT(rt rtImport) {
+func (m *wasmModule) useRT(rt rtabi.Import) {
 	m.rtUsed[rt] = true
 }
 
@@ -386,13 +387,13 @@ func (m *wasmModule) addExtraHelper(wf wasmFunc) uint32 {
 // of the functions the module defines (see Output.FuncNames).
 func (m *wasmModule) encode() ([]byte, []string, []string) {
 	var (
-		types       []FuncSig
-		funcImports []rtImport
-		rtIndex     = make([]uint32, rtImportCount)
+		types       []rtabi.FuncSig
+		funcImports []rtabi.Import
+		rtIndex     = make([]uint32, rtabi.ImportCount)
 		helperIndex = make([]uint32, helperCount)
 	)
 
-	internType := func(sig FuncSig) uint32 {
+	internType := func(sig rtabi.FuncSig) uint32 {
 		for i, t := range types {
 			if slices.Equal(t.Params, sig.Params) && slices.Equal(t.Results, sig.Results) {
 				return uint32(i)
@@ -404,12 +405,12 @@ func (m *wasmModule) encode() ([]byte, []string, []string) {
 		return uint32(len(types) - 1)
 	}
 
-	aotTypeIdx := internType(AOTFuncSig())
+	aotTypeIdx := internType(rtabi.AOTFuncSig())
 
 	if m.needCFuncTypes {
 		// Fixed indices referenced by call_indirect in emitCallCFuncF64.
-		_ = internType(FuncSig{Params: []ValType{F64}, Results: []ValType{F64}})
-		_ = internType(FuncSig{Params: []ValType{F64, F64}, Results: []ValType{F64}})
+		_ = internType(rtabi.FuncSig{Params: []rtabi.ValType{rtabi.F64}, Results: []rtabi.ValType{rtabi.F64}})
+		_ = internType(rtabi.FuncSig{Params: []rtabi.ValType{rtabi.F64, rtabi.F64}, Results: []rtabi.ValType{rtabi.F64}})
 	}
 
 	var (
@@ -417,15 +418,15 @@ func (m *wasmModule) encode() ([]byte, []string, []string) {
 		importNames []string
 	)
 
-	for rt := range rtImportCount {
+	for rt := range rtabi.ImportCount {
 		if !m.rtUsed[rt] {
 			continue
 		}
 
 		rtIndex[rt] = uint32(len(funcImports))
 		funcImports = append(funcImports, rt)
-		importTypes = append(importTypes, internType(rtSpecs[rt].sig))
-		importNames = append(importNames, rtSpecs[rt].name)
+		importTypes = append(importTypes, internType(rt.Sig()))
+		importNames = append(importNames, rt.Name())
 	}
 
 	allFuncs := make([]wasmFunc, 0, len(m.funcs)+int(helperCount)+len(m.extraHelpers))
@@ -500,31 +501,31 @@ func (m *wasmModule) encode() ([]byte, []string, []string) {
 	return out, importNames, names
 }
 
-func (m *wasmModule) encodeImports(funcImports []rtImport, importTypes []uint32, total int) []byte {
+func (m *wasmModule) encodeImports(funcImports []rtabi.Import, importTypes []uint32, total int) []byte {
 	sec := wasmenc.AppendULEB(nil, uint64(total))
 
 	if m.needMemory {
-		sec = wasmenc.AppendName(sec, ImportModule)
-		sec = wasmenc.AppendName(sec, ImportMemory)
+		sec = wasmenc.AppendName(sec, rtabi.ImportModule)
+		sec = wasmenc.AppendName(sec, rtabi.ImportMemory)
 		sec = append(sec, externMemory, 0x00) // limits: min only, no max
 		sec = wasmenc.AppendULEB(sec, 1)
 	}
 
 	if m.needSP {
-		sec = wasmenc.AppendName(sec, ImportModule)
-		sec = wasmenc.AppendName(sec, ImportStackPointer)
+		sec = wasmenc.AppendName(sec, rtabi.ImportModule)
+		sec = wasmenc.AppendName(sec, rtabi.ImportStackPointer)
 		sec = append(sec, externGlobal, tI32, 0x01) // mutable i32
 	}
 
 	if m.needTable {
-		sec = wasmenc.AppendName(sec, ImportModule)
-		sec = wasmenc.AppendName(sec, ImportTable)
+		sec = wasmenc.AppendName(sec, rtabi.ImportModule)
+		sec = wasmenc.AppendName(sec, rtabi.ImportTable)
 		sec = append(sec, externTable, elemFuncRef, 0x00, 0x00) // funcref, min 0, no max
 	}
 
 	for i, rt := range funcImports {
-		sec = wasmenc.AppendName(sec, ImportModule)
-		sec = wasmenc.AppendName(sec, rtSpecs[rt].name)
+		sec = wasmenc.AppendName(sec, rtabi.ImportModule)
+		sec = wasmenc.AppendName(sec, rt.Name())
 		sec = append(sec, externFunc)
 		sec = wasmenc.AppendULEB(sec, uint64(importTypes[i]))
 	}
@@ -558,26 +559,26 @@ func encodeCodeList(funcs []wasmFunc, rtIndex, helperIndex []uint32, funcBase, e
 	return sec
 }
 
-func encodeTypes(types []FuncSig) []byte {
-	return wasmenc.AppendVector(nil, types, func(dst []byte, t FuncSig) []byte {
+func encodeTypes(types []rtabi.FuncSig) []byte {
+	return wasmenc.AppendVector(nil, types, func(dst []byte, t rtabi.FuncSig) []byte {
 		dst = append(dst, wasmenc.TypeFunc)
-		dst = wasmenc.AppendVector(dst, t.Params, func(d []byte, p ValType) []byte {
+		dst = wasmenc.AppendVector(dst, t.Params, func(d []byte, p rtabi.ValType) []byte {
 			return append(d, valTypeByte(p))
 		})
 
-		return wasmenc.AppendVector(dst, t.Results, func(d []byte, r ValType) []byte {
+		return wasmenc.AppendVector(dst, t.Results, func(d []byte, r rtabi.ValType) []byte {
 			return append(d, valTypeByte(r))
 		})
 	})
 }
 
-func valTypeByte(t ValType) byte {
+func valTypeByte(t rtabi.ValType) byte {
 	switch t {
-	case I32:
+	case rtabi.I32:
 		return tI32
-	case I64:
+	case rtabi.I64:
 		return tI64
-	case F32:
+	case rtabi.F32:
 		return tF32
 	default:
 		return tF64

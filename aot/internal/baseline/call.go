@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // Direct AOT -> AOT call_indirect dispatch (bypassing qjs_rt_call* ->
 // JS_CallInternal -> qjs_aot_dispatch).
@@ -14,32 +17,8 @@ import "github.com/ironpark/qngg/aot/internal/qjsbc"
 // JS_UNINITIALIZED), the helper returns JS_UNINITIALIZED so the caller falls
 // back cleanly to qjs_rt_call*.
 
-func (a *ABI) hasInlineStackCheck() bool {
-	return a.OffCtxRuntime != 0 && a.OffRTStackLimit != 0
-}
-
-func (a *ABI) hasDirectCall() bool {
-	return a.OffRTCurStackFrame != 0 &&
-		a.OffRTStackLimit != 0 &&
-		a.OffRTAOTNewTarget != 0 &&
-		a.OffObjFuncBytecode != 0 &&
-		a.OffFuncBCAOTSlot != 0 &&
-		a.OffFuncBCAOTIC != 0 &&
-		a.OffFuncBCRealm != 0 &&
-		a.OffFuncBCVarRefCount != 0 &&
-		a.OffFuncBCByteCodeBuf != 0 &&
-		a.MaskFuncBCIsStrict != 0 &&
-		a.SizeofStackFrame >= 32 &&
-		a.OffStackFrameCurFunc != 0 &&
-		a.OffStackFrameArgBuf != 0 &&
-		a.OffStackFrameArgCount != 0 &&
-		a.OffStackFrameCurPC != 0 &&
-		a.MaskStackFrameIsStrict != 0 &&
-		a.ClassBytecodeFunction != 0
-}
-
 func (fc *funcCompiler) directCallEnabled() bool {
-	return fc.abi.hasDirectCall()
+	return fc.abi.HasDirectCall()
 }
 
 func directCallHelperID(argc int) helperID {
@@ -69,13 +48,13 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 	fc.mod.needMemory = true
 	fc.mod.needSP = true
 	fc.mod.needTable = true
-	fc.mod.useRT(rtOnCallException)
+	fc.mod.useRT(rtabi.OnCallException)
 
-	params := make([]ValType, 0, 5+argc)
-	params = append(params, I32, I32, I32, I64, I64)
+	params := make([]rtabi.ValType, 0, 5+argc)
+	params = append(params, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64)
 
 	for range argc {
-		params = append(params, I64)
+		params = append(params, rtabi.I64)
 	}
 
 	const (
@@ -107,7 +86,7 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 
 	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
 
-	if abi.hasPackedStackFrameLayout() {
+	if abi.HasPackedStackFrameLayout() {
 		c.localGet(lNewSP)
 		c.globalSet(0)
 
@@ -185,10 +164,10 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmFunc {
 		})
 
 	c.end() // $decline
-	c.u64Const(JSUninitialized)
+	c.u64Const(rtabi.JSUninitialized)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: params, Results: []ValType{I64}},
+		sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},
 		locals: locals,
 		body:   c,
 	}
@@ -204,7 +183,7 @@ func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
 	fc.mod.needMemory = true
 	fc.mod.needSP = true
 	fc.mod.needTable = true
-	fc.mod.useRT(rtOnCallException)
+	fc.mod.useRT(rtabi.OnCallException)
 
 	const (
 		pCtx      uint32 = 0
@@ -233,7 +212,7 @@ func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
 
 	emitDirectCallGuards(c, abi, pCtx, pCallerRT, pFn, lPtr, lBC, lSlot, lSavedSP, lNewSP, frameBytes)
 
-	if abi.hasPackedStackFrameLayout() {
+	if abi.HasPackedStackFrameLayout() {
 		c.localGet(lNewSP)
 		c.globalSet(0)
 
@@ -296,10 +275,13 @@ func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
 		})
 
 	c.end() // $decline
-	c.u64Const(JSUninitialized)
+	c.u64Const(rtabi.JSUninitialized)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64, I64, I32, I32}, Results: []ValType{I64}},
+		sig: rtabi.FuncSig{
+			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64, rtabi.I32, rtabi.I32},
+			Results: []rtabi.ValType{rtabi.I64},
+		},
 		locals: locals,
 		body:   c,
 	}
@@ -307,14 +289,14 @@ func (fc *funcCompiler) buildDirectCallVarHelper() wasmFunc {
 
 func emitDirectCallGuards(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	pCtx, pCallerRT, pFn uint32,
 	lPtr, lBC, lSlot, lSavedSP, lNewSP uint32,
 	frameBytes uint32,
 ) {
 	// 1. fn must be JS_TAG_OBJECT.
 	c.localGet(pFn)
-	c.u64Const(ObjectTagThreshold)
+	c.u64Const(rtabi.ObjectTagThreshold)
 	c.op(opI64LtU)
 	c.brIf(0)
 
@@ -364,7 +346,7 @@ func emitDirectCallGuards(
 
 func emitDirectCallSetupFrame(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	pCallerSF, pFn uint32,
 	lPtr, lBC, lNewSP uint32,
 ) {
@@ -426,7 +408,7 @@ func emitDirectCallSetupFrame(
 
 func emitDirectCallLinkAndInvoke(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,
 	lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet uint32,
 	pushArgcArgv func(),
@@ -440,11 +422,11 @@ func emitDirectCallLinkAndInvoke(
 	c.localGet(pCallerRT)
 	c.mem(opI64Load, 3, abi.OffRTAOTNewTarget)
 	c.localTee(lPrevNT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.op(opI64Ne)
 	c.ifOpen(tVoid)
 	c.localGet(pCallerRT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
 	c.end()
 
@@ -461,16 +443,16 @@ func emitDirectCallLinkAndInvoke(
 
 	// On exception, build backtrace while sf is still linked in rt->current_stack_frame.
 	c.localGet(lRet)
-	c.u64Const(JSException)
+	c.u64Const(rtabi.JSException)
 	c.op(opI64Eq)
 	c.ifOpen(tVoid)
 	c.localGet(pCtx)
-	c.callRT(rtOnCallException)
+	c.callRT(rtabi.OnCallException)
 	c.end()
 
 	// Restore rt->aot_cur_new_target, rt->current_stack_frame, __stack_pointer.
 	c.localGet(lPrevNT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.op(opI64Ne)
 	c.ifOpen(tVoid)
 	c.localGet(pCallerRT)
@@ -548,7 +530,7 @@ func (fc *funcCompiler) emitCallDirect(
 	fc.emitCallDirectInvoke(invokeCall, funcSlot, thisSlot, hasThis, argc, argSlots, &info)
 
 	// Check if direct call declined (JSUninitialized -> fallback to qjs_rt_call*).
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -567,7 +549,7 @@ func (fc *funcCompiler) emitCallDirect(
 
 func (fc *funcCompiler) emitPushThisBorrowed(thisSlot uint32, hasThis bool, info *borrowedCallInfo) {
 	if !hasThis {
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 
 		return
 	}
@@ -589,7 +571,7 @@ func (fc *funcCompiler) emitPushThisBorrowed(thisSlot uint32, hasThis bool, info
 	fc.c.localGet(paramThisVal)
 	fc.c.localGet(thisSlot)
 	fc.c.localGet(paramThisVal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.op(opSelect)
 }
@@ -735,7 +717,7 @@ func (fc *funcCompiler) emitMaterializeCallThis(thisSlot uint32, src borrowedSou
 	// as JSUndefined so dup paramThisVal now; otherwise thisSlot already holds
 	// the owned boxed receiver from OpGetField2.
 	fc.c.localGet(paramThisVal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(paramThisVal)
@@ -756,44 +738,44 @@ func (fc *funcCompiler) emitCallSlow(
 		if hasThis {
 			fc.c.localGet(thisSlot)
 		} else {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 		}
 	}
 
 	switch argc {
 	case 0:
-		fc.mod.useRT(rtCall0)
+		fc.mod.useRT(rtabi.Call0)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		pushThis()
-		fc.c.callRT(rtCall0)
+		fc.c.callRT(rtabi.Call0)
 		fc.c.localSet(fc.tmpRes)
 	case 1:
-		fc.mod.useRT(rtCall1)
+		fc.mod.useRT(rtabi.Call1)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		pushThis()
 		fc.c.localGet(argSlots[0])
-		fc.c.callRT(rtCall1)
+		fc.c.callRT(rtabi.Call1)
 		fc.c.localSet(fc.tmpRes)
 	case 2:
-		fc.mod.useRT(rtCall2)
+		fc.mod.useRT(rtabi.Call2)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		pushThis()
 		fc.c.localGet(argSlots[0])
 		fc.c.localGet(argSlots[1])
-		fc.c.callRT(rtCall2)
+		fc.c.callRT(rtabi.Call2)
 		fc.c.localSet(fc.tmpRes)
 	case 3:
-		fc.mod.useRT(rtCall3)
+		fc.mod.useRT(rtabi.Call3)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		pushThis()
 		fc.c.localGet(argSlots[0])
 		fc.c.localGet(argSlots[1])
 		fc.c.localGet(argSlots[2])
-		fc.c.callRT(rtCall3)
+		fc.c.callRT(rtabi.Call3)
 		fc.c.localSet(fc.tmpRes)
 	default:
 		fc.emitAllocTempSP(argc)
@@ -804,13 +786,13 @@ func (fc *funcCompiler) emitCallSlow(
 			fc.c.mem(opI64Store, 3, uint32(i)*8)
 		}
 
-		fc.mod.useRT(rtCall)
+		fc.mod.useRT(rtabi.Call)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		pushThis()
 		fc.c.i32Const(int32(argc))
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtCall)
+		fc.c.callRT(rtabi.Call)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitRestoreTempSP()
 	}
@@ -823,7 +805,7 @@ func isDirectCallOp(op qjsbc.Op) bool {
 
 func emitDirectCallStoreArgs(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	lNewSP, lPtr, sfAligned, pArgBase uint32,
 	argc int,
 ) {
@@ -896,13 +878,13 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 
 	fc.mod.needMemory = true
 	fc.mod.needSP = true
-	fc.mod.useRT(rtOnCallException)
+	fc.mod.useRT(rtabi.OnCallException)
 
-	params := make([]ValType, 0, 5+argc)
-	params = append(params, I32, I32, I32, I64, I64)
+	params := make([]rtabi.ValType, 0, 5+argc)
+	params = append(params, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64)
 
 	for range argc {
-		params = append(params, I64)
+		params = append(params, rtabi.I64)
 	}
 
 	const (
@@ -966,7 +948,7 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 	c.callHelper(fallbackHID)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: params, Results: []ValType{I64}},
+		sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},
 		locals: locals,
 		body:   c,
 	}
@@ -980,7 +962,7 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 
 	fc.mod.needMemory = true
 	fc.mod.needSP = true
-	fc.mod.useRT(rtOnCallException)
+	fc.mod.useRT(rtabi.OnCallException)
 
 	const (
 		pCtx      uint32 = 0
@@ -1036,7 +1018,10 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 	c.callHelper(fallbackHID)
 
 	return wasmFunc{
-		sig:    FuncSig{Params: []ValType{I32, I32, I32, I64, I64, I32, I32}, Results: []ValType{I64}},
+		sig: rtabi.FuncSig{
+			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64, rtabi.I32, rtabi.I32},
+			Results: []rtabi.ValType{rtabi.I64},
+		},
 		locals: locals,
 		body:   c,
 	}
@@ -1044,7 +1029,7 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 
 func emitBatchDirectCallGuards(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCtx, pCallerRT, pFn uint32,
 	lSlot, lSavedSP, lNewSP uint32,
@@ -1103,7 +1088,7 @@ func emitBatchDirectCallGuards(
 
 func emitBatchDirectCallSetupFrame(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCallerSF, pFn uint32,
 	lPtr, lNewSP uint32,
@@ -1156,7 +1141,7 @@ func emitBatchDirectCallSetupFrame(
 
 func emitBatchDirectCallLinkAndInvoke(
 	c *wasmCode,
-	abi *ABI,
+	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,
 	lSavedSP, lNewSP, lPrevNT, lRet uint32,
@@ -1169,11 +1154,11 @@ func emitBatchDirectCallLinkAndInvoke(
 	c.localGet(pCallerRT)
 	c.mem(opI64Load, 3, abi.OffRTAOTNewTarget)
 	c.localTee(lPrevNT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.op(opI64Ne)
 	c.ifOpen(tVoid)
 	c.localGet(pCallerRT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.mem(opI64Store, 3, abi.OffRTAOTNewTarget)
 	c.end()
 
@@ -1188,15 +1173,15 @@ func emitBatchDirectCallLinkAndInvoke(
 	c.localSet(lRet)
 
 	c.localGet(lRet)
-	c.u64Const(JSException)
+	c.u64Const(rtabi.JSException)
 	c.op(opI64Eq)
 	c.ifOpen(tVoid)
 	c.localGet(pCtx)
-	c.callRT(rtOnCallException)
+	c.callRT(rtabi.OnCallException)
 	c.end()
 
 	c.localGet(lPrevNT)
-	c.u64Const(JSUndefined)
+	c.u64Const(rtabi.JSUndefined)
 	c.op(opI64Ne)
 	c.ifOpen(tVoid)
 	c.localGet(pCallerRT)

@@ -12,6 +12,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -637,7 +638,7 @@ function kernelManyCaptured(a) {
 	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
 	require.NoError(t, err)
 
-	out, err := baseline.Compile(file, baseline.DefaultABI(), baseline.Options{
+	out, err := baseline.Compile(file, rtabi.DefaultABI(), baseline.Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 		EnableSpeculate:     true,

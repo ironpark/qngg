@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // ============================================================================
@@ -67,7 +68,7 @@ func (em *inlineEmitter) emitVirtualCallCtor(
 	}
 
 	// Mark the virtual object slot with non-RC JSUndefined (value lives in vobjFields).
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(s[base])
 }
 
@@ -87,7 +88,7 @@ func (em *inlineEmitter) emitVirtualCtorFieldInit(
 		fc.c.localSet(fieldLocal)
 	case CtorFieldArg:
 		if f.ArgIdx >= argc {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fieldLocal)
 
 			return
@@ -156,7 +157,7 @@ func heldVirtualProto(prod *virtualProducer) uint64 {
 	}
 
 	ct := &prod.ctorTarget
-	if ct.CtorShapeID == 0 || ct.ExpectedProto < ObjectTagThreshold {
+	if ct.CtorShapeID == 0 || ct.ExpectedProto < rtabi.ObjectTagThreshold {
 		return 0
 	}
 
@@ -227,7 +228,7 @@ func (fc *funcCompiler) emitFreeVirtualObjFields(vobj *virtualObjSpec) {
 	if !vobj.prod.allFieldsNum {
 		for i := range len(vobj.prod.template.Fields) {
 			fc.emitFreeIfRC(fields[i])
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fields[i])
 		}
 	}
@@ -262,7 +263,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	argc := len(tmpl.Fields)
 
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtCallCtor)
+	fc.mod.useRT(rtabi.CallCtor)
 
 	// Pass ExpectedCtor as owned (dup) + new.target as owned (dup) + fields as owned args.
 	fc.c.u64Const(ct.ExpectedCtor)
@@ -276,7 +277,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 		fc.c.localGet(fc.tmpA)
 		fc.c.i32Const(0)
 		fc.c.i32Const(0)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 	} else {
 		fc.emitAllocTempSP(argc)
@@ -285,7 +286,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 			fc.c.localGet(fc.tmpPtr)
 			fc.c.localGet(fields[i])
 			fc.c.mem(opI64Store, 3, uint32(i)*8)
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fields[i])
 		}
 
@@ -294,7 +295,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 		fc.c.localGet(fc.tmpA)
 		fc.c.i32Const(int32(argc))
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitRestoreTempSP()
 	}
@@ -322,19 +323,19 @@ func (fc *funcCompiler) emitMaterializeVirtualObjFromProto(
 	nFields := len(tmpl.Fields)
 
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtNewObjectProto)
-	fc.mod.useRT(rtDefineField)
+	fc.mod.useRT(rtabi.NewObjectProto)
+	fc.mod.useRT(rtabi.DefineField)
 
 	fc.c.localGet(paramCtx)
 	fc.c.u64Const(proto)
-	fc.c.callRT(rtNewObjectProto)
+	fc.c.callRT(rtabi.NewObjectProto)
 	fc.c.localSet(fc.tmpRes)
 
 	// The object holds its own reference to proto now (or was not made).
 	fc.emitReleaseVirtualProto(vobj.id)
 
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -348,10 +349,10 @@ func (fc *funcCompiler) emitMaterializeVirtualObjFromProto(
 		fc.c.localGet(fc.tmpRes)
 		fc.c.i32Const(int32(tmpl.LiveAtoms[i]))
 		fc.c.localGet(fields[i])
-		fc.c.callRT(rtDefineField)
+		fc.c.callRT(rtabi.DefineField)
 		fc.c.localSet(fc.tmpI0)
 
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fields[i])
 
 		fc.c.localGet(fc.tmpI0)
@@ -363,13 +364,13 @@ func (fc *funcCompiler) emitMaterializeVirtualObjFromProto(
 		if !vobj.prod.allFieldsNum {
 			for j := i + 1; j < nFields; j++ {
 				fc.emitFreeIfRC(fields[j])
-				fc.c.u64Const(JSUndefined)
+				fc.c.u64Const(rtabi.JSUndefined)
 				fc.c.localSet(fields[j])
 			}
 		}
 
 		fc.emitFreeIfRC(fc.tmpRes)
-		fc.c.u64Const(JSException)
+		fc.c.u64Const(rtabi.JSException)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitOnException(unwindDepth, catches)
 		fc.popFrame()
@@ -396,8 +397,8 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 	nFields := len(tmpl.Fields)
 
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtCallCtor)
-	fc.mod.useRT(rtPutFieldIC)
+	fc.mod.useRT(rtabi.CallCtor)
+	fc.mod.useRT(rtabi.PutFieldIC)
 	fc.mod.needMemory = true
 
 	fc.c.u64Const(ct.ExpectedCtor)
@@ -410,12 +411,12 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 	fc.c.localGet(fc.tmpA)
 	fc.c.i32Const(0)
 	fc.c.i32Const(0)
-	fc.c.callRT(rtCallCtor)
+	fc.c.callRT(rtabi.CallCtor)
 	fc.c.localSet(fc.tmpRes)
 
 	// On OOM/exception from zero-arg ctor, free remaining virtual fields first.
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(JSException)
+	fc.c.u64Const(rtabi.JSException)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -436,7 +437,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 	// Fast path: returned object has exact expected ResultShapeID -> overwrite
 	// prop[0..nFields-1] in place, preserving -0.0 / NaN / arbitrary values.
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tI32)
 	fc.c.localGet(fc.tmpRes)
@@ -466,7 +467,7 @@ func (fc *funcCompiler) emitMaterializeVirtualObjPatch(
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.localGet(fields[i])
 		fc.c.mem(opI64Store, 3, off)
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fields[i])
 
 		fc.emitFreeIfRC(fc.tmpOld)
@@ -502,10 +503,10 @@ func (fc *funcCompiler) emitMaterializePutFields(
 		fc.c.i32Const(int32(tmpl.LiveAtoms[i]))
 		fc.c.localGet(fields[i])
 		fc.c.i32Const(0)
-		fc.c.callRT(rtPutFieldIC)
+		fc.c.callRT(rtabi.PutFieldIC)
 		fc.c.localSet(fc.tmpI0)
 
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fields[i])
 
 		fc.c.localGet(fc.tmpI0)
@@ -517,13 +518,13 @@ func (fc *funcCompiler) emitMaterializePutFields(
 		if !vobj.prod.allFieldsNum {
 			for j := i + 1; j < nFields; j++ {
 				fc.emitFreeIfRC(fields[j])
-				fc.c.u64Const(JSUndefined)
+				fc.c.u64Const(rtabi.JSUndefined)
 				fc.c.localSet(fields[j])
 			}
 		}
 
 		fc.emitFreeIfRC(fc.tmpRes)
-		fc.c.u64Const(JSException)
+		fc.c.u64Const(rtabi.JSException)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitOnException(unwindDepth, catches)
 		fc.popFrame()
@@ -622,7 +623,7 @@ func (fc *funcCompiler) emitVirtualFusedReturnTail(
 
 	// Ensure inlinePool.stack[0] is large enough (guaranteed by ensureInlinePool).
 	for k := range tailMaxStack {
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[k])
 	}
 
@@ -690,7 +691,7 @@ func (fc *funcCompiler) emitFusedTailUnboxF64(s, f64s []uint32, slotF64 []bool, 
 	fc.emitIsFloat64(s[slot])
 	fc.c.ifOpen(tF64)
 	fc.c.localGet(s[slot])
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.elseOp()
@@ -724,7 +725,7 @@ func (fc *funcCompiler) emitFusedTailInst(
 		fc.emitFreeIfRC(fields[fIdx])
 		fc.c.localGet(s[d-1])
 		fc.c.localSet(fields[fIdx])
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[d-1])
 
 		return
@@ -739,23 +740,23 @@ func (fc *funcCompiler) emitFusedTailInst(
 		fc.emitDupIfRC(s[d])
 		slotF64[d] = false
 	case qjsbc.OpPushI32:
-		fc.c.u64Const(BoxInt32(in.A))
+		fc.c.u64Const(rtabi.BoxInt32(in.A))
 		fc.c.localSet(s[d])
 		slotF64[d] = false
 	case qjsbc.OpUndefined:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[d])
 		slotF64[d] = false
 	case qjsbc.OpNull:
-		fc.c.u64Const(JSNull)
+		fc.c.u64Const(rtabi.JSNull)
 		fc.c.localSet(s[d])
 		slotF64[d] = false
 	case qjsbc.OpPushFalse:
-		fc.c.u64Const(JSFalse)
+		fc.c.u64Const(rtabi.JSFalse)
 		fc.c.localSet(s[d])
 		slotF64[d] = false
 	case qjsbc.OpPushTrue:
-		fc.c.u64Const(JSTrue)
+		fc.c.u64Const(rtabi.JSTrue)
 		fc.c.localSet(s[d])
 		slotF64[d] = false
 	case qjsbc.OpPushConst:
@@ -786,7 +787,7 @@ func (fc *funcCompiler) emitFusedTailInst(
 	case qjsbc.OpDrop:
 		if !slotF64[d-1] {
 			fc.emitFreeIfRC(s[d-1])
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(s[d-1])
 		}
 
@@ -841,9 +842,9 @@ func (fc *funcCompiler) emitFusedTailBinaryArith(
 	slotF64[d-2] = true
 	slotF64[d-1] = false
 
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(s[d-2])
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(s[d-1])
 }
 
@@ -869,7 +870,7 @@ func (fc *funcCompiler) emitFusedTailUnaryArith(
 	fc.c.localSet(f64s[d-1])
 	slotF64[d-1] = true
 
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(s[d-1])
 }
 
@@ -902,6 +903,6 @@ func (fc *funcCompiler) emitFusedTailCmp(
 	slotF64[d-2] = false
 	slotF64[d-1] = false
 
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(s[d-1])
 }

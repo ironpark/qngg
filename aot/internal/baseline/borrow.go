@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // borrowedUnaryInfo describes a borrowed non-captured local/arg operand for a
 // unary consumer (OpIfTrue, OpIfFalse, OpLnot, OpIsUndefined, OpIsNull,
@@ -169,7 +172,7 @@ func (fc *funcCompiler) emitToBoolBorrowed(valLocal uint32) {
 	fc.c.elseOp()
 	// Fast path 2: JS_TAG_OBJECT is always truthy (zero refcount traffic!).
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tI32)
 	fc.c.i32Const(1)
@@ -178,7 +181,7 @@ func (fc *funcCompiler) emitToBoolBorrowed(valLocal uint32) {
 	fc.emitIsFloat64(valLocal)
 	fc.c.ifOpen(tI32)
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.localTee(fc.tmpF0)
@@ -193,10 +196,10 @@ func (fc *funcCompiler) emitToBoolBorrowed(valLocal uint32) {
 	fc.c.localGet(valLocal)
 	fc.c.localSet(fc.tmpA)
 	fc.emitDupIfRC(fc.tmpA)
-	fc.mod.useRT(rtToBool)
+	fc.mod.useRT(rtabi.ToBool)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fc.tmpA)
-	fc.c.callRT(rtToBool)
+	fc.c.callRT(rtabi.ToBool)
 	fc.c.end()
 	fc.c.end()
 	fc.c.end()

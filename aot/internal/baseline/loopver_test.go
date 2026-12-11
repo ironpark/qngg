@@ -8,6 +8,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +38,7 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 			mod: &wasmModule{},
 			cfg: cfg,
 			fn:  cfg.fn,
-			abi: new(DefaultABI()),
+			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
 			c:   &wasmCode{},
 		}
@@ -162,8 +163,8 @@ function objPropLoop(obj, n) {
 	// Tier 1.5 hoisted monomorphic object property loop with ValHint -> specUnbox!
 	fb := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: 77, SlotOffset: 0, ValHint: ValHintInt},
-			1: {ShapeID: 77, SlotOffset: 8, ValHint: ValHintFloat64},
+			0: {ShapeID: 77, SlotOffset: 0, ValHint: rtabi.ValHintInt},
+			1: {ShapeID: 77, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
 		},
 	}
 	fcObjSpec := compileJSFuncForLoopVerTest(t, src, "objPropLoop", fb)
@@ -211,7 +212,7 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 				mod: &wasmModule{},
 				cfg: cfg,
 				fn:  cfg.fn,
-				abi: new(DefaultABI()),
+				abi: new(rtabi.DefaultABI()),
 				opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
 				c:   &wasmCode{},
 			}
@@ -1366,9 +1367,9 @@ function nonInvPutField(arr) {
 
 	fbTwo := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: 55, SlotOffset: 0, ValHint: ValHintInt},
-			1: {ShapeID: 55, SlotOffset: 8, ValHint: ValHintInt},
-			2: {ShapeID: 55, SlotOffset: 0, ValHint: ValHintInt},
+			0: {ShapeID: 55, SlotOffset: 0, ValHint: rtabi.ValHintInt},
+			1: {ShapeID: 55, SlotOffset: 8, ValHint: rtabi.ValHintInt},
+			2: {ShapeID: 55, SlotOffset: 0, ValHint: rtabi.ValHintInt},
 		},
 	}
 	fcTwo := compileJSFuncForLoopVerTest(t, src, "twoObjSunk", fbTwo)
@@ -1469,7 +1470,7 @@ function loopWithMut(a, o) {
 			mod: &wasmModule{},
 			cfg: callerCFG,
 			fn:  callerCFG.fn,
-			abi: new(DefaultABI()),
+			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
 			c:   &wasmCode{},
 		}

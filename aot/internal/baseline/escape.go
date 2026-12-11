@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 const (
@@ -124,15 +125,15 @@ func isCtorReturnTail(insts []qjsbc.Inst, idx, thisLoc int) bool {
 func decodeNonRCConstInst(fn *qjsbc.Func, in qjsbc.Inst) (uint64, bool) {
 	switch in.Op {
 	case qjsbc.OpPushI32:
-		return BoxInt32(in.A), true
+		return rtabi.BoxInt32(in.A), true
 	case qjsbc.OpUndefined:
-		return JSUndefined, true
+		return rtabi.JSUndefined, true
 	case qjsbc.OpNull:
-		return JSNull, true
+		return rtabi.JSNull, true
 	case qjsbc.OpPushFalse:
-		return JSFalse, true
+		return rtabi.JSFalse, true
 	case qjsbc.OpPushTrue:
-		return JSTrue, true
+		return rtabi.JSTrue, true
 	case qjsbc.OpPushConst:
 		if int(in.A) < 0 || int(in.A) >= len(fn.CPool) {
 			return 0, false
@@ -141,19 +142,19 @@ func decodeNonRCConstInst(fn *qjsbc.Func, in qjsbc.Inst) (uint64, bool) {
 		c := fn.CPool[in.A]
 		switch c.Kind {
 		case qjsbc.ConstInt32:
-			return BoxInt32(c.Int), true
+			return rtabi.BoxInt32(c.Int), true
 		case qjsbc.ConstFloat64:
-			return BoxFloat64(c.Num), true
+			return rtabi.BoxFloat64(c.Num), true
 		case qjsbc.ConstBool:
 			if c.Bool {
-				return JSTrue, true
+				return rtabi.JSTrue, true
 			}
 
-			return JSFalse, true
+			return rtabi.JSFalse, true
 		case qjsbc.ConstNull:
-			return JSNull, true
+			return rtabi.JSNull, true
 		case qjsbc.ConstUndefined:
-			return JSUndefined, true
+			return rtabi.JSUndefined, true
 		default:
 			return 0, false
 		}
@@ -1054,7 +1055,7 @@ func checkCtorArgsGuaranteedNumeric(cfg *funcCFG, ctorIdx int, tmpl *CtorTemplat
 	for _, f := range tmpl.Fields {
 		switch f.SrcKind {
 		case CtorFieldConst:
-			if f.ConstVal >= RefCountThreshold {
+			if f.ConstVal >= rtabi.RefCountThreshold {
 				return false
 			}
 		case CtorFieldArg, CtorFieldArgOrConst:

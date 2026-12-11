@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // emitGuardedInlineCall emits a guarded inline expansion for prep at the
@@ -36,7 +37,7 @@ func (fc *funcCompiler) emitGuardedInlineCall(
 				fc.c.localGet(argSlots[i])
 			}
 		} else {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 		}
 
 		fc.c.localSet(argRegs[i])
@@ -222,7 +223,7 @@ func (fc *funcCompiler) emitVirtualProducerCompletion(
 		fc.c.br(1) // -> $inline_done
 	case vobj.isDeadDrop:
 		fc.emitFreeVirtualObjFields(vobj)
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
 		fc.c.br(1) // -> $inline_done
@@ -230,7 +231,7 @@ func (fc *funcCompiler) emitVirtualProducerCompletion(
 		fc.emitDupVirtualProto(vobj.id)
 		fc.c.i32Const(1)
 		fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
 		fc.c.br(1) // -> $inline_done
@@ -258,7 +259,7 @@ func (fc *funcCompiler) emitInlinePreGuardArgs(
 		}
 
 		fc.c.localGet(argRegs[argIdx])
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(bailDepth)
 
@@ -325,7 +326,7 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 
 	// Single shared receiver object check + JSObject* + shape_id load for all arms.
 	fc.c.localGet(thisReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(0) // -> $inline_bailout
 
@@ -513,7 +514,7 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		// *(HolderPtr->prop + SlotOffset) == ExpectedFunc.
 		if !skipThisShape {
 			fc.c.localGet(thisReg)
-			fc.c.u64Const(ObjectTagThreshold)
+			fc.c.u64Const(rtabi.ObjectTagThreshold)
 			fc.c.op(opI64LtU)
 			fc.c.brIf(0)
 
@@ -553,7 +554,7 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 
 	case InlineOwnMethod:
 		fc.c.localGet(thisReg)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.brIf(0)
 
@@ -794,7 +795,7 @@ func (em *inlineEmitter) emit(abortBailDepth uint32) {
 
 		fields := fc.inlinePool.vobjFields[em.vobjOut.id]
 		for i := range len(em.vobjOut.prod.template.Fields) {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fields[i])
 		}
 
@@ -817,12 +818,12 @@ func (em *inlineEmitter) emit(abortBailDepth uint32) {
 			continue
 		}
 
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(em.vars[i])
 	}
 
 	for i := range cfg.maxStack {
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(em.stack[i])
 	}
 
@@ -837,7 +838,7 @@ func (em *inlineEmitter) emit(abortBailDepth uint32) {
 	em.emitTree(0)
 
 	// Implicit fallthrough returns JSUndefined.
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(fc.tmpRes)
 	em.emitFreeVars()
 	fc.c.br(em.frameDepth(ctrlInlineExit, -1))
@@ -1209,7 +1210,7 @@ func (em *inlineEmitter) emitBranch(b *cfgBlock, ci *cfgInst) {
 		condSlot := s[condIdx]
 		em.emitToBoolInline(condSlot)
 		fc.emitFreeIfRC(condSlot)
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(condSlot)
 	}
 
@@ -1268,7 +1269,7 @@ func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
 	fc.c.elseOp()
 	// JS_TAG_OBJECT -> always truthy.
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tI32)
 	fc.c.i32Const(1)
@@ -1277,7 +1278,7 @@ func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
 	fc.emitIsFloat64(valLocal)
 	fc.c.ifOpen(tI32)
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.localTee(fc.tmpF0)
@@ -1318,7 +1319,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 	if hasThis {
 		fc.c.localGet(s[base])
 	} else {
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 	}
 
 	fc.c.localSet(nThisReg)
@@ -1327,7 +1328,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 		if i < argc {
 			fc.c.localGet(s[argBase+i])
 		} else {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 		}
 
 		fc.c.localSet(nArgRegs[i])
@@ -1384,14 +1385,14 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 	// Free consumed receiver & argument slots on outer inline stack, place result at s[base].
 	for k := base; k < d; k++ {
 		fc.emitFreeIfRC(s[k])
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[k])
 	}
 
 	if ci.inst.Op == qjsbc.OpTailCall || ci.inst.Op == qjsbc.OpTailCallMethod {
 		for k := range base {
 			fc.emitFreeIfRC(s[k])
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(s[k])
 		}
 
@@ -1422,7 +1423,7 @@ func (em *inlineEmitter) emitNestedPolyArms(
 	outerAbort := em.frameDepth(ctrlInlineAbort, -1)
 
 	fc.c.localGet(nThisReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(outerAbort)
 
@@ -1506,7 +1507,7 @@ func (em *inlineEmitter) emitNestedObjShapeGuard(
 	fc := em.fc
 
 	fc.c.localGet(thisReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.brIf(abort)
 

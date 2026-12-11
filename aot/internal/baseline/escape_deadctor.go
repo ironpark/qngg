@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 var deadCtorElidedCount atomic.Int64
@@ -86,13 +87,13 @@ func isDeadCtorCandidate(cfg *funcCFG, idx int, ct *SpecCtorTarget) bool {
 		return false
 	}
 
-	if ct.ExpectedCtor < ObjectTagThreshold || ct.CtorBC == 0 || (ct.Delegated && ct.InitBC == 0) {
+	if ct.ExpectedCtor < rtabi.ObjectTagThreshold || ct.CtorBC == 0 || (ct.Delegated && ct.InitBC == 0) {
 		return false
 	}
 
 	// The constructor shape + `.prototype` guards pin the prototype chain that
 	// the template's field stores were verified against (no setters).
-	if ct.CtorShapeID == 0 || ct.ExpectedProto < ObjectTagThreshold {
+	if ct.CtorShapeID == 0 || ct.ExpectedProto < rtabi.ObjectTagThreshold {
 		return false
 	}
 
@@ -201,11 +202,11 @@ func (fc *funcCompiler) emitElidedDeadCtor(
 
 	for k := base; k < base+2+argc; k++ {
 		fc.emitFreeIfRC(s[k])
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(s[k])
 	}
 
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.localSet(fc.tmpRes)
 	fc.c.br(1) // -> $done
 

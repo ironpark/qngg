@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // emitSlotToBoolI32 converts stack slot idx (of abstract type typ) into an
 // i32 boolean (0 or 1) on the Wasm stack, consuming any owned RC value.
@@ -36,7 +39,7 @@ func (fc *funcCompiler) emitSlotToBoolI32(slot int, typ valType) {
 		fc.c.op(opI32Ne)
 		fc.c.elseOp()
 		fc.c.localGet(valLocal)
-		fc.c.u64Const(Float64TagAddend << 32)
+		fc.c.u64Const(rtabi.Float64TagAddend << 32)
 		fc.c.op(opI64Add)
 		fc.c.op(opF64ReinterpretI64)
 		fc.c.localTee(fc.tmpF0)
@@ -93,7 +96,7 @@ func (fc *funcCompiler) emitBinaryF64Mixed(ci *cfgInst, f64Op byte, qjsOp qjsbc.
 	fc.c.end() // $slow
 
 	fc.emitMaterializeBinInputs(aIdx, bIdx, aT, bT, borrowA, borrowB)
-	fc.emitBinarySlow(ci, rtBinaryArith, int32(qjsOp))
+	fc.emitBinarySlow(ci, rtabi.BinaryArith, int32(qjsOp))
 	fc.emitUnboxKnownNumberToF64(fc.stackSlot[aIdx], fc.stackF64[aIdx])
 
 	fc.popFrame()
@@ -174,7 +177,7 @@ func (fc *funcCompiler) emitSlotToInt32OrSlow(
 		fc.c.op(opI32Eqz)
 		fc.c.brIf(1) // inside else -> label 1 is $slow
 		fc.c.localGet(valSlot)
-		fc.c.u64Const(Float64TagAddend << 32)
+		fc.c.u64Const(rtabi.Float64TagAddend << 32)
 		fc.c.op(opI64Add)
 		fc.c.op(opF64ReinterpretI64)
 		fc.c.localTee(fc.tmpF0)
@@ -242,7 +245,7 @@ func (fc *funcCompiler) emitBitOpUnboxedMixed(ci *cfgInst) {
 	fc.c.end() // $bit_slow
 
 	fc.emitMaterializeBinInputs(aIdx, bIdx, aT, bT, borrowA, borrowB)
-	fc.emitBinarySlow(ci, rtBinaryBit, int32(op))
+	fc.emitBinarySlow(ci, rtabi.BinaryBit, int32(op))
 
 	if op == qjsbc.OpShr {
 		fc.emitUnboxKnownNumberToF64(fc.stackSlot[aIdx], fc.stackF64[aIdx])
@@ -329,12 +332,12 @@ func (fc *funcCompiler) emitCmpMixedNum(ci *cfgInst, aIdx, bIdx int, aT, bT valT
 	} else {
 		fc.emitMaterializeBinInputs(aIdx, bIdx, aT, bT, borrowA, borrowB)
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtCmp)
+		fc.mod.useRT(rtabi.Cmp)
 		fc.c.localGet(paramCtx)
 		fc.c.i32Const(int32(op))
 		fc.c.localGet(fc.stackSlot[aIdx])
 		fc.c.localGet(fc.stackSlot[bIdx])
-		fc.c.callRT(rtCmp)
+		fc.c.callRT(rtabi.Cmp)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitCheckException(fc.tmpRes, ci.depth-2, ci.catches)
 		fc.c.localGet(fc.tmpRes)
@@ -347,7 +350,7 @@ func (fc *funcCompiler) emitCmpMixedNum(ci *cfgInst, aIdx, bIdx int, aT, bT valT
 
 func (fc *funcCompiler) emitIsExactConst(top uint32, topT valType, want uint64) {
 	if topT.isNum() {
-		fc.c.u64Const(JSFalse)
+		fc.c.u64Const(rtabi.JSFalse)
 		fc.c.localSet(top)
 
 		return
@@ -362,7 +365,7 @@ func (fc *funcCompiler) emitIsExactConst(top uint32, topT valType, want uint64) 
 	fc.c.u64Const(want)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
-	fc.c.u64Const(JSTrue)
+	fc.c.u64Const(rtabi.JSTrue)
 	fc.c.localSet(top)
 	fc.c.elseOp()
 
@@ -370,7 +373,7 @@ func (fc *funcCompiler) emitIsExactConst(top uint32, topT valType, want uint64) 
 		fc.emitFreeIfRC(top)
 	}
 
-	fc.c.u64Const(JSFalse)
+	fc.c.u64Const(rtabi.JSFalse)
 	fc.c.localSet(top)
 	fc.c.end()
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Limits on baseline compilation of a single function. Functions exceeding
@@ -1442,7 +1443,7 @@ func (c *funcCFG) pairedCallForLookup(b *cfgBlock, i int) (int, bool) {
 
 	switch ci.inst.Op {
 	case qjsbc.OpSpecialObject:
-		if ci.inst.A != SpecialObjectThisFunc {
+		if ci.inst.A != rtabi.SpecialObjectThisFunc {
 			return -1, false
 		}
 

@@ -1,5 +1,7 @@
 package baseline
 
+import "github.com/ironpark/qngg/aot/internal/rtabi"
+
 // ownState describes the static reference-count ownership state of one value
 // slot during abstract verification.
 type ownState uint8
@@ -29,7 +31,7 @@ type rcContract struct {
 // in shared linear memory with zero C calls; otherwise calls qjs_rt_dup_value.
 func (fc *funcCompiler) emitDupIfRC(valLocal uint32) {
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(RefCountThreshold)
+	fc.c.u64Const(rtabi.RefCountThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 
@@ -46,9 +48,9 @@ func (fc *funcCompiler) emitDupIfRC(valLocal uint32) {
 		fc.c.op(opI32Add)
 		fc.c.mem(opI32Store, 2, 0)
 	} else {
-		fc.mod.useRT(rtDupValue)
+		fc.mod.useRT(rtabi.DupValue)
 		fc.c.localGet(valLocal)
-		fc.c.callRT(rtDupValue)
+		fc.c.callRT(rtabi.DupValue)
 	}
 
 	fc.c.end()
@@ -59,7 +61,7 @@ func (fc *funcCompiler) emitDupIfRC(valLocal uint32) {
 // when ref_count > 1 and calls qjs_rt_free_value only on the final reference (rc <= 1).
 func (fc *funcCompiler) emitFreeIfRC(valLocal uint32) {
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(RefCountThreshold)
+	fc.c.u64Const(rtabi.RefCountThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 	fc.emitFreeKnownRC(valLocal, 0, false)
@@ -73,12 +75,12 @@ func (fc *funcCompiler) emitFreeKnownObj(objLocal, objPtrLocal uint32) {
 }
 
 func (fc *funcCompiler) emitFreeKnownRC(valLocal, ptrLocal uint32, hasPtr bool) {
-	fc.mod.useRT(rtFreeValue)
+	fc.mod.useRT(rtabi.FreeValue)
 
 	if fc.abi.RefcountNegOffset == 0 {
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(valLocal)
-		fc.c.callRT(rtFreeValue)
+		fc.c.callRT(rtabi.FreeValue)
 
 		return
 	}
@@ -108,7 +110,7 @@ func (fc *funcCompiler) emitFreeKnownRC(valLocal, ptrLocal uint32, hasPtr bool) 
 	fc.c.elseOp()
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(valLocal)
-	fc.c.callRT(rtFreeValue)
+	fc.c.callRT(rtabi.FreeValue)
 	fc.c.end()
 }
 

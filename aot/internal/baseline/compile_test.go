@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/wasmnames"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -24,7 +25,7 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 		t.Fatalf("qjsbc.Decode(%s): %v", name, err)
 	}
 
-	out, err := Compile(file, DefaultABI(), Options{
+	out, err := Compile(file, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	})
@@ -435,7 +436,7 @@ func TestCompileIrreducibleCFG(t *testing.T) {
 		t.Fatalf("VerifyRefcount: %v", err)
 	}
 
-	abi := DefaultABI()
+	abi := rtabi.DefaultABI()
 	mod := &wasmModule{}
 
 	wf, err := compileFunc(mod, cfg, &abi, Options{}, "f0")

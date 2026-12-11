@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+)
 
 // emitInst lowers one non-branching instruction ci.
 func (fc *funcCompiler) emitInst(ci *cfgInst) {
@@ -79,11 +82,11 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 
 		dst2 := fc.stackSlot[ci.depth-2]
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtRegexp)
+		fc.mod.useRT(rtabi.Regexp)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(dst2)
 		fc.c.localGet(fc.stackSlot[ci.depth-1])
-		fc.c.callRT(rtRegexp)
+		fc.c.callRT(rtabi.Regexp)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst2)
 		fc.emitCheckException(fc.tmpRes, ci.depth-2, ci.catches)
@@ -99,47 +102,47 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 			fc.c.i32Const(in.A)
 			fc.c.localSet(fc.stackI32[ci.depth])
 		} else {
-			fc.c.u64Const(BoxInt32(in.A))
+			fc.c.u64Const(rtabi.BoxInt32(in.A))
 			fc.c.localSet(dst)
 		}
 	case qjsbc.OpPushBigintI32:
-		fc.c.u64Const(BoxShortBigInt(in.A))
+		fc.c.u64Const(rtabi.BoxShortBigInt(in.A))
 		fc.c.localSet(dst)
 	case qjsbc.OpUndefined:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(dst)
 	case qjsbc.OpNull:
-		fc.c.u64Const(JSNull)
+		fc.c.u64Const(rtabi.JSNull)
 		fc.c.localSet(dst)
 	case qjsbc.OpPushFalse:
-		fc.c.u64Const(JSFalse)
+		fc.c.u64Const(rtabi.JSFalse)
 		fc.c.localSet(dst)
 	case qjsbc.OpPushTrue:
-		fc.c.u64Const(JSTrue)
+		fc.c.u64Const(rtabi.JSTrue)
 		fc.c.localSet(dst)
 	case qjsbc.OpPushConst:
 		fc.emitPushConst(in.A, ci.depth)
 	case qjsbc.OpPushEmptyString:
-		fc.mod.useRT(rtAtomToValue)
+		fc.mod.useRT(rtabi.AtomToValue)
 		fc.c.localGet(paramCtx)
-		fc.c.i32Const(int32(AtomEmptyString))
-		fc.c.callRT(rtAtomToValue)
+		fc.c.i32Const(int32(rtabi.AtomEmptyString))
+		fc.c.callRT(rtabi.AtomToValue)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	case qjsbc.OpPushAtomValue:
-		fc.mod.useRT(rtAtomToValue)
+		fc.mod.useRT(rtabi.AtomToValue)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
-		fc.c.callRT(rtAtomToValue)
+		fc.c.callRT(rtabi.AtomToValue)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	case qjsbc.OpPrivateSymbol:
-		fc.mod.useRT(rtPrivateSymbol)
+		fc.mod.useRT(rtabi.PrivateSymbol)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
-		fc.c.callRT(rtPrivateSymbol)
+		fc.c.callRT(rtabi.PrivateSymbol)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
@@ -157,9 +160,9 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 		}
 
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtNewObject)
+		fc.mod.useRT(rtabi.NewObject)
 		fc.c.localGet(paramCtx)
-		fc.c.callRT(rtNewObject)
+		fc.c.callRT(rtabi.NewObject)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
@@ -167,21 +170,21 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 		fc.emitSpecialObject(ci, dst)
 	case qjsbc.OpRest:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtRest)
+		fc.mod.useRT(rtabi.Rest)
 		fc.c.localGet(paramCtx)
 		fc.c.i32Const(in.A)
 		fc.c.localGet(paramArgc)
 		fc.c.localGet(paramArgv)
-		fc.c.callRT(rtRest)
+		fc.c.callRT(rtabi.Rest)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	case qjsbc.OpFclosure:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtFclosure)
+		fc.mod.useRT(rtabi.Fclosure)
 		fc.c.localGet(paramCtx)
 		fc.c.i32Const(in.A)
-		fc.c.callRT(rtFclosure)
+		fc.c.callRT(rtabi.Fclosure)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
@@ -200,12 +203,12 @@ func (fc *funcCompiler) emitFusedObjLiteral(ci *cfgInst, dst uint32) {
 		fc.c.mem(opI32Store, 2, uint32(j)*4)
 	}
 
-	fc.mod.useRT(rtNewLitObj)
+	fc.mod.useRT(rtabi.NewLitObj)
 	fc.c.localGet(paramCtx)
 	fc.emitICPtr(ci)
 	fc.c.i32Const(int32(k))
 	fc.c.localGet(fc.tmpPtr)
-	fc.c.callRT(rtNewLitObj)
+	fc.c.callRT(rtabi.NewLitObj)
 	fc.c.localTee(fc.tmpRes)
 	fc.c.localSet(dst)
 	fc.emitRestoreTempSP()
@@ -219,16 +222,16 @@ func (fc *funcCompiler) emitPushConst(idx int32, depth int) {
 
 	switch c.Kind {
 	case qjsbc.ConstUndefined:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(dst)
 	case qjsbc.ConstNull:
-		fc.c.u64Const(JSNull)
+		fc.c.u64Const(rtabi.JSNull)
 		fc.c.localSet(dst)
 	case qjsbc.ConstBool:
 		if c.Bool {
-			fc.c.u64Const(JSTrue)
+			fc.c.u64Const(rtabi.JSTrue)
 		} else {
-			fc.c.u64Const(JSFalse)
+			fc.c.u64Const(rtabi.JSFalse)
 		}
 
 		fc.c.localSet(dst)
@@ -237,7 +240,7 @@ func (fc *funcCompiler) emitPushConst(idx int32, depth int) {
 			fc.c.i32Const(c.Int)
 			fc.c.localSet(fc.stackI32[depth])
 		} else {
-			fc.c.u64Const(BoxInt32(c.Int))
+			fc.c.u64Const(rtabi.BoxInt32(c.Int))
 			fc.c.localSet(dst)
 		}
 	case qjsbc.ConstFloat64:
@@ -245,7 +248,7 @@ func (fc *funcCompiler) emitPushConst(idx int32, depth int) {
 			fc.c.f64Const(c.Num)
 			fc.c.localSet(fc.stackF64[depth])
 		} else {
-			fc.c.u64Const(BoxFloat64(c.Num))
+			fc.c.u64Const(rtabi.BoxFloat64(c.Num))
 			fc.c.localSet(dst)
 		}
 	default:
@@ -268,12 +271,12 @@ func (fc *funcCompiler) emitPushThis(ci *cfgInst, dst uint32) {
 
 	// Non-strict fast path: if thisVal is already JS_TAG_OBJECT (upper 32 bits == -1),
 	// just dup it; otherwise call qjs_rt_push_this(ctx, thisVal).
-	fc.mod.useRT(rtPushThis)
+	fc.mod.useRT(rtabi.PushThis)
 	fc.c.localGet(paramThisVal)
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
 	fc.c.op(opI32WrapI64)
-	fc.c.i32Const(TagObject)
+	fc.c.i32Const(rtabi.TagObject)
 	fc.c.op(opI32Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
@@ -284,7 +287,7 @@ func (fc *funcCompiler) emitPushThis(ci *cfgInst, dst uint32) {
 	fc.emitUpdateCurPC()
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramThisVal)
-	fc.c.callRT(rtPushThis)
+	fc.c.callRT(rtabi.PushThis)
 	fc.c.localTee(fc.tmpRes)
 	fc.c.localSet(dst)
 	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
@@ -294,7 +297,7 @@ func (fc *funcCompiler) emitPushThis(ci *cfgInst, dst uint32) {
 
 func (fc *funcCompiler) emitSpecialObject(ci *cfgInst, dst uint32) {
 	kind := ci.inst.A
-	if kind == SpecialObjectThisFunc {
+	if kind == rtabi.SpecialObjectThisFunc {
 		fc.c.localGet(paramFuncObj)
 		fc.c.localSet(dst)
 		fc.emitDupIfRC(dst)
@@ -303,12 +306,12 @@ func (fc *funcCompiler) emitSpecialObject(ci *cfgInst, dst uint32) {
 	}
 
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtSpecialObject)
+	fc.mod.useRT(rtabi.SpecialObject)
 	fc.c.localGet(paramCtx)
 	fc.c.i32Const(kind)
 	fc.c.localGet(paramArgc)
 	fc.c.localGet(paramArgv)
-	fc.c.callRT(rtSpecialObject)
+	fc.c.callRT(rtabi.SpecialObject)
 	fc.c.localTee(fc.tmpRes)
 	fc.c.localSet(dst)
 	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
@@ -448,12 +451,12 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 
 		fc.emitStoreArg(idx, fc.tmpA)
 	case qjsbc.OpSetLocUninitialized:
-		fc.c.u64Const(JSUninitialized)
+		fc.c.u64Const(rtabi.JSUninitialized)
 		fc.c.localSet(fc.tmpA)
 		fc.emitStoreVar(idx, fc.tmpA)
 	case qjsbc.OpGetLocCheck:
 		fc.emitLoadVarBorrowed(idx, fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitLocal, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), rtabi.ThrowUninitLocal, d, ci.catches)
 		fc.c.localGet(fc.tmpA)
 		fc.c.localSet(fc.stackSlot[d])
 
@@ -462,12 +465,12 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		}
 	case qjsbc.OpPutLocCheck:
 		fc.emitLoadVarBorrowed(idx, fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitLocal, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), rtabi.ThrowUninitLocal, d, ci.catches)
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreVar(idx, fc.stackSlot[d-1])
 	case qjsbc.OpPutLocCheckInit:
 		fc.emitLoadVarBorrowed(idx, fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, false, 0, ThrowThisInitOnce, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, false, 0, rtabi.ThrowThisInitOnce, d, ci.catches)
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreVar(idx, fc.stackSlot[d-1])
 	case qjsbc.OpGetVarRef:
@@ -495,7 +498,7 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitVarRef, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), rtabi.ThrowUninitVarRef, d, ci.catches)
 		fc.c.localGet(fc.tmpA)
 		fc.c.localSet(fc.stackSlot[d])
 		fc.emitDupIfRC(fc.stackSlot[d])
@@ -504,7 +507,7 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), ThrowUninitVarRef, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, true, int32(idx), rtabi.ThrowUninitVarRef, d, ci.catches)
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreOuterVarRef(idx, fc.stackSlot[d-1])
 	case qjsbc.OpPutVarRefCheckInit:
@@ -512,15 +515,15 @@ func (fc *funcCompiler) emitLocalOp(ci *cfgInst) {
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpA)
-		fc.emitCheckTDZ(fc.tmpA, false, int32(idx), ThrowUninitVarRef, d, ci.catches)
+		fc.emitCheckTDZ(fc.tmpA, false, int32(idx), rtabi.ThrowUninitVarRef, d, ci.catches)
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitStoreOuterVarRef(idx, fc.stackSlot[d-1])
 	case qjsbc.OpCloseLoc:
 		if vrIdx, ok := fc.locVarRef[idx]; ok {
-			fc.mod.useRT(rtCloseLoc)
+			fc.mod.useRT(rtabi.CloseLoc)
 			fc.c.localGet(paramCtx)
 			fc.c.i32Const(int32(vrIdx))
-			fc.c.callRT(rtCloseLoc)
+			fc.c.callRT(rtabi.CloseLoc)
 			fc.emitTeeVarRefPtr(vrIdx)
 			fc.c.op(opI32Eqz)
 			fc.c.ifOpen(tVoid)
@@ -651,9 +654,9 @@ func (fc *funcCompiler) emitCheckTDZ(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-	fc.mod.useRT(rtThrowError)
+	fc.mod.useRT(rtabi.ThrowError)
 	fc.c.localGet(valLocal)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 
 	if throwIfUninit {
 		fc.c.op(opI64Eq)
@@ -667,7 +670,7 @@ func (fc *funcCompiler) emitCheckTDZ(
 	fc.c.localGet(paramCtx)
 	fc.c.i32Const(atomOrIdx)
 	fc.c.i32Const(errCode)
-	fc.c.callRT(rtThrowError)
+	fc.c.callRT(rtabi.ThrowError)
 	fc.c.op(opDrop)
 	fc.emitOnException(unwindDepth, catches)
 	fc.popFrame()
@@ -697,7 +700,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 			fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		}
 
-		fc.emitGetField(ci, false, AtomLength)
+		fc.emitGetField(ci, false, rtabi.AtomLength)
 	case qjsbc.OpPutField:
 		if !fc.hasBorrowedObj {
 			fc.emitEnsureStackBoxed(d-2, fc.inType(d-2))
@@ -718,7 +721,7 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 		fc.emitPutVar(ci, in.Op == qjsbc.OpPutVarInit)
 	case qjsbc.OpDefineVar, qjsbc.OpCheckDefineVar:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineVar)
+		fc.mod.useRT(rtabi.DefineVar)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
 		fc.c.i32Const(in.B)
@@ -729,58 +732,58 @@ func (fc *funcCompiler) emitPropOrGlobalOp(ci *cfgInst) {
 			fc.c.i32Const(0)
 		}
 
-		fc.c.callRT(rtDefineVar)
+		fc.c.callRT(rtabi.DefineVar)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpDefineFunc:
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineFunc)
+		fc.mod.useRT(rtabi.DefineFunc)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
 		fc.c.localGet(s[d-1])
 		fc.c.i32Const(in.B)
-		fc.c.callRT(rtDefineFunc)
+		fc.c.callRT(rtabi.DefineFunc)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpDelete:
 		fc.emitEnsureRangeBoxed(d-2, d)
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDelete)
+		fc.mod.useRT(rtabi.Delete)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtDelete)
+		fc.c.callRT(rtabi.Delete)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-2])
 		fc.emitCheckException(fc.tmpRes, d-2, ci.catches)
 	case qjsbc.OpDeleteVar:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDeleteVar)
+		fc.mod.useRT(rtabi.DeleteVar)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
-		fc.c.callRT(rtDeleteVar)
+		fc.c.callRT(rtabi.DeleteVar)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d])
 		fc.emitCheckException(fc.tmpRes, d, ci.catches)
 	case qjsbc.OpGetRefValue:
 		fc.emitEnsureRangeBoxed(d-2, d)
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetRefValue)
+		fc.mod.useRT(rtabi.GetRefValue)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtGetRefValue)
+		fc.c.callRT(rtabi.GetRefValue)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d])
 		fc.emitCheckException(fc.tmpRes, d, ci.catches)
 	case qjsbc.OpPutRefValue:
 		fc.emitEnsureRangeBoxed(d-3, d)
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtPutRefValue)
+		fc.mod.useRT(rtabi.PutRefValue)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtPutRefValue)
+		fc.c.callRT(rtabi.PutRefValue)
 		fc.emitCheckStatus(d-3, ci.catches)
 	case qjsbc.OpMakeVarRef, qjsbc.OpMakeLocRef, qjsbc.OpMakeArgRef, qjsbc.OpMakeVarRefRef:
 		fc.emitMakeRef(ci)
@@ -796,11 +799,11 @@ func (fc *funcCompiler) emitMakeRef(ci *cfgInst) {
 	fc.emitAllocTempSP(1)
 
 	if in.Op == qjsbc.OpMakeVarRef {
-		fc.mod.useRT(rtMakeVarRef)
+		fc.mod.useRT(rtabi.MakeVarRef)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtMakeVarRef)
+		fc.c.callRT(rtabi.MakeVarRef)
 	} else {
 		var kind int32
 
@@ -813,13 +816,13 @@ func (fc *funcCompiler) emitMakeRef(ci *cfgInst) {
 			kind = 2
 		}
 
-		fc.mod.useRT(rtMakeLocalRef)
+		fc.mod.useRT(rtabi.MakeLocalRef)
 		fc.c.localGet(paramCtx)
 		fc.c.i32Const(kind)
 		fc.emitLoadAtom(ci)
 		fc.c.i32Const(in.B)
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtMakeLocalRef)
+		fc.c.callRT(rtabi.MakeLocalRef)
 	}
 
 	fc.c.localSet(fc.tmpRes)
@@ -867,21 +870,21 @@ func (fc *funcCompiler) emitObjPropOp(ci *cfgInst) {
 		}
 
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineField)
+		fc.mod.useRT(rtabi.DefineField)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.emitLoadAtom(ci)
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtDefineField)
+		fc.c.callRT(rtabi.DefineField)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpDefineArrayEl:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineArrayEl)
+		fc.mod.useRT(rtabi.DefineArrayEl)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtDefineArrayEl)
+		fc.c.callRT(rtabi.DefineArrayEl)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpAppend:
 		fc.emitUpdateCurPC()
@@ -895,10 +898,10 @@ func (fc *funcCompiler) emitObjPropOp(ci *cfgInst) {
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.localGet(s[d-1])
 		fc.c.mem(opI64Store, 3, 16)
-		fc.mod.useRT(rtAppend)
+		fc.mod.useRT(rtabi.Append)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtAppend)
+		fc.c.callRT(rtabi.Append)
 		fc.c.localSet(fc.tmpI0)
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 8)
@@ -910,62 +913,62 @@ func (fc *funcCompiler) emitObjPropOp(ci *cfgInst) {
 		mask := in.A
 
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtCopyDataProperties)
+		fc.mod.useRT(rtabi.CopyDataProperties)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1-int(mask&3)])
 		fc.c.localGet(s[d-1-int((mask>>2)&7)])
 		fc.c.localGet(s[d-1-int((mask>>5)&7)])
-		fc.c.callRT(rtCopyDataProperties)
+		fc.c.callRT(rtabi.CopyDataProperties)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpSetName:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtSetName)
+		fc.mod.useRT(rtabi.SetName)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
 		fc.emitLoadAtom(ci)
-		fc.c.callRT(rtSetName)
+		fc.c.callRT(rtabi.SetName)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpSetNameComputed:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtSetNameComputed)
+		fc.mod.useRT(rtabi.SetNameComputed)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
 		fc.c.localGet(s[d-2])
-		fc.c.callRT(rtSetNameComputed)
+		fc.c.callRT(rtabi.SetNameComputed)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpSetProto:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtSetProto)
+		fc.mod.useRT(rtabi.SetProto)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtSetProto)
+		fc.c.callRT(rtabi.SetProto)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpSetHomeObject:
-		fc.mod.useRT(rtSetHomeObject)
+		fc.mod.useRT(rtabi.SetHomeObject)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtSetHomeObject)
+		fc.c.callRT(rtabi.SetHomeObject)
 	case qjsbc.OpDefineMethod:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineMethod)
+		fc.mod.useRT(rtabi.DefineMethod)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.emitLoadAtom(ci)
 		fc.c.localGet(s[d-1])
 		fc.c.i32Const(in.B)
-		fc.c.callRT(rtDefineMethod)
+		fc.c.callRT(rtabi.DefineMethod)
 		fc.emitCheckStatus(d-1, ci.catches)
 	case qjsbc.OpDefineMethodComputed:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefineMethodComputed)
+		fc.mod.useRT(rtabi.DefineMethodComputed)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
 		fc.c.i32Const(in.A)
-		fc.c.callRT(rtDefineMethodComputed)
+		fc.c.callRT(rtabi.DefineMethodComputed)
 		fc.emitCheckStatus(d-2, ci.catches)
 	}
 }
@@ -984,79 +987,79 @@ func (fc *funcCompiler) emitClassPrivateOp(ci *cfgInst) {
 		fc.emitDefineClass(ci)
 	case qjsbc.OpGetSuper:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetSuper)
+		fc.mod.useRT(rtabi.GetSuper)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtGetSuper)
+		fc.c.callRT(rtabi.GetSuper)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-1])
 		fc.emitCheckException(fc.tmpRes, d-1, ci.catches)
 	case qjsbc.OpGetSuperValue:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetSuperValue)
+		fc.mod.useRT(rtabi.GetSuperValue)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtGetSuperValue)
+		fc.c.callRT(rtabi.GetSuperValue)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-3])
 		fc.emitCheckException(fc.tmpRes, d-3, ci.catches)
 	case qjsbc.OpPutSuperValue:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtPutSuperValue)
+		fc.mod.useRT(rtabi.PutSuperValue)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-4])
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtPutSuperValue)
+		fc.c.callRT(rtabi.PutSuperValue)
 		fc.emitCheckStatus(d-4, ci.catches)
 	case qjsbc.OpGetPrivateField:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtGetPrivateField)
+		fc.mod.useRT(rtabi.GetPrivateField)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtGetPrivateField)
+		fc.c.callRT(rtabi.GetPrivateField)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-2])
 		fc.emitCheckException(fc.tmpRes, d-2, ci.catches)
 	case qjsbc.OpPutPrivateField:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtPutPrivateField)
+		fc.mod.useRT(rtabi.PutPrivateField)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtPutPrivateField)
+		fc.c.callRT(rtabi.PutPrivateField)
 		fc.emitCheckStatus(d-3, ci.catches)
 	case qjsbc.OpDefinePrivateField:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtDefinePrivateField)
+		fc.mod.useRT(rtabi.DefinePrivateField)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtDefinePrivateField)
+		fc.c.callRT(rtabi.DefinePrivateField)
 		fc.emitCheckStatus(d-2, ci.catches)
 	case qjsbc.OpCheckCtorReturn:
 		fc.emitCheckCtorReturn(ci)
 	case qjsbc.OpCheckCtor:
-		fc.mod.useRT(rtGetNewTarget)
-		fc.mod.useRT(rtThrowError)
+		fc.mod.useRT(rtabi.GetNewTarget)
+		fc.mod.useRT(rtabi.ThrowError)
 		fc.c.localGet(paramCtx)
-		fc.c.callRT(rtGetNewTarget)
+		fc.c.callRT(rtabi.GetNewTarget)
 		fc.c.localTee(fc.tmpA)
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.op(opI64Eq)
 		fc.c.ifOpen(tVoid)
 		fc.pushFrame(ctrlIf, -1)
 		fc.emitUpdateCurPC()
 		fc.c.localGet(paramCtx)
 		fc.c.i32Const(0)
-		fc.c.i32Const(ThrowClassCtorNoNew)
-		fc.c.callRT(rtThrowError)
+		fc.c.i32Const(rtabi.ThrowClassCtorNoNew)
+		fc.c.callRT(rtabi.ThrowError)
 		fc.c.op(opDrop)
 		fc.emitOnException(d, ci.catches)
 		fc.popFrame()
@@ -1064,30 +1067,30 @@ func (fc *funcCompiler) emitClassPrivateOp(ci *cfgInst) {
 		fc.emitFreeIfRC(fc.tmpA)
 	case qjsbc.OpInitCtor:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtInitCtor)
+		fc.mod.useRT(rtabi.InitCtor)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(paramFuncObj)
 		fc.c.localGet(paramArgc)
 		fc.c.localGet(paramArgv)
-		fc.c.callRT(rtInitCtor)
+		fc.c.callRT(rtabi.InitCtor)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d])
 		fc.emitCheckException(fc.tmpRes, d, ci.catches)
 	case qjsbc.OpCheckBrand:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtCheckBrand)
+		fc.mod.useRT(rtabi.CheckBrand)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtCheckBrand)
+		fc.c.callRT(rtabi.CheckBrand)
 		fc.emitCheckStatus(d, ci.catches)
 	case qjsbc.OpAddBrand:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtAddBrand)
+		fc.mod.useRT(rtabi.AddBrand)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-2])
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtAddBrand)
+		fc.c.callRT(rtabi.AddBrand)
 		fc.emitCheckStatus(d-2, ci.catches)
 	}
 }
@@ -1112,7 +1115,7 @@ func (fc *funcCompiler) emitDefineClass(ci *cfgInst) {
 		fc.c.mem(opI64Store, 3, uint32(i)*8)
 	}
 
-	fc.mod.useRT(rtDefineClass)
+	fc.mod.useRT(rtabi.DefineClass)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fc.tmpPtr)
 	fc.emitLoadAtom(ci)
@@ -1124,7 +1127,7 @@ func (fc *funcCompiler) emitDefineClass(ci *cfgInst) {
 		fc.c.i32Const(0)
 	}
 
-	fc.c.callRT(rtDefineClass)
+	fc.c.callRT(rtabi.DefineClass)
 	fc.c.localSet(fc.tmpI0)
 
 	// Load resulting (ctor, proto) from the last 2 slots of tmpPtr.
@@ -1161,27 +1164,27 @@ func (fc *funcCompiler) emitCheckCtorReturn(ci *cfgInst) {
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
 	fc.c.op(opI32WrapI64)
-	fc.c.i32Const(TagObject)
+	fc.c.i32Const(rtabi.TagObject)
 	fc.c.op(opI32Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
-	fc.c.u64Const(JSFalse)
+	fc.c.u64Const(rtabi.JSFalse)
 	fc.c.localSet(s[d])
 	fc.c.elseOp()
 	fc.c.localGet(top)
-	fc.c.u64Const(JSUndefined)
+	fc.c.u64Const(rtabi.JSUndefined)
 	fc.c.op(opI64Eq)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
-	fc.c.u64Const(JSTrue)
+	fc.c.u64Const(rtabi.JSTrue)
 	fc.c.localSet(s[d])
 	fc.c.elseOp()
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtThrowError)
+	fc.mod.useRT(rtabi.ThrowError)
 	fc.c.localGet(paramCtx)
 	fc.c.i32Const(0)
-	fc.c.i32Const(ThrowDerivedCtorReturn)
-	fc.c.callRT(rtThrowError)
+	fc.c.i32Const(rtabi.ThrowDerivedCtorReturn)
+	fc.c.callRT(rtabi.ThrowError)
 	fc.c.op(opDrop)
 	fc.emitOnException(d, ci.catches)
 	fc.popFrame()
@@ -1207,7 +1210,7 @@ func (fc *funcCompiler) emitPlainCallOp(ci *cfgInst) {
 		}
 	}
 
-	if fc.opt.EnableSpeculate && fc.spec == nil && ci.icIndex >= 0 && fc.abi.hasPropIC() {
+	if fc.opt.EnableSpeculate && fc.spec == nil && ci.icIndex >= 0 && fc.abi.HasPropIC() {
 		fnReg := s[base]
 		if fc.activeCallBorrow.hasFunc {
 			fnReg = fc.activeCallBorrow.funcReg
@@ -1293,9 +1296,9 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		fc.emitUpdateCurPC()
 
 		if argc == 0 {
-			fc.mod.useRT(rtNewArray)
+			fc.mod.useRT(rtabi.NewArray)
 			fc.c.localGet(paramCtx)
-			fc.c.callRT(rtNewArray)
+			fc.c.callRT(rtabi.NewArray)
 			fc.c.localSet(fc.tmpRes)
 		} else {
 			fc.emitAllocTempSP(argc)
@@ -1306,11 +1309,11 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 				fc.c.mem(opI64Store, 3, uint32(i)*8)
 			}
 
-			fc.mod.useRT(rtArrayFrom)
+			fc.mod.useRT(rtabi.ArrayFrom)
 			fc.c.localGet(paramCtx)
 			fc.c.i32Const(int32(argc))
 			fc.c.localGet(fc.tmpPtr)
-			fc.c.callRT(rtArrayFrom)
+			fc.c.callRT(rtabi.ArrayFrom)
 			fc.c.localSet(fc.tmpRes)
 			fc.emitRestoreTempSP()
 		}
@@ -1323,13 +1326,13 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		fc.emitEnsureRangeBoxed(base, d)
 
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtApply)
+		fc.mod.useRT(rtabi.Apply)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[base])
 		fc.c.localGet(s[base+1])
 		fc.c.localGet(s[base+2])
 		fc.c.i32Const(in.A)
-		fc.c.callRT(rtApply)
+		fc.c.callRT(rtabi.Apply)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[base])
 		fc.emitCheckException(fc.tmpRes, base, ci.catches)
@@ -1388,13 +1391,13 @@ func (fc *funcCompiler) emitCallCtor(
 	fc.emitUpdateCurPC()
 
 	if argc == 0 {
-		fc.mod.useRT(rtCallCtor)
+		fc.mod.useRT(rtabi.CallCtor)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		fc.c.localGet(newTargetSlot)
 		fc.c.i32Const(0)
 		fc.c.i32Const(0)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 	} else {
 		fc.emitAllocTempSP(argc)
@@ -1405,13 +1408,13 @@ func (fc *funcCompiler) emitCallCtor(
 			fc.c.mem(opI64Store, 3, uint32(i)*8)
 		}
 
-		fc.mod.useRT(rtCallCtor)
+		fc.mod.useRT(rtabi.CallCtor)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(funcSlot)
 		fc.c.localGet(newTargetSlot)
 		fc.c.i32Const(int32(argc))
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtCallCtor)
+		fc.c.callRT(rtabi.CallCtor)
 		fc.c.localSet(fc.tmpRes)
 		fc.emitRestoreTempSP()
 	}
@@ -1433,7 +1436,7 @@ func (fc *funcCompiler) emitControlOp(ci *cfgInst) {
 		fc.c.localSet(fc.errDepth)
 		fc.c.br(fc.frameDepth(ctrlReturn, -1))
 	case qjsbc.OpReturnUndef:
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.localSet(fc.retVal)
 		fc.emitClearUnboxedStackSlots(d, fc.curInTypes)
 		fc.c.i32Const(int32(d))
@@ -1442,24 +1445,24 @@ func (fc *funcCompiler) emitControlOp(ci *cfgInst) {
 	case qjsbc.OpThrow:
 		fc.emitEnsureStackBoxed(d-1, fc.inType(d-1))
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtThrow)
+		fc.mod.useRT(rtabi.Throw)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtThrow)
+		fc.c.callRT(rtabi.Throw)
 		fc.c.op(opDrop)
 		fc.emitOnException(d-1, ci.catches)
 	case qjsbc.OpThrowError:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtThrowError)
+		fc.mod.useRT(rtabi.ThrowError)
 		fc.c.localGet(paramCtx)
 		fc.emitLoadAtom(ci)
 		fc.c.i32Const(in.B)
-		fc.c.callRT(rtThrowError)
+		fc.c.callRT(rtabi.ThrowError)
 		fc.c.op(opDrop)
 		fc.emitOnException(d, ci.catches)
 	case qjsbc.OpCatch:
 		// Non-RC catch marker keeps stack slot valid and non-refcounted.
-		fc.c.u64Const(uint64(uint32(TagCatchOffset)) << 32)
+		fc.c.u64Const(uint64(uint32(rtabi.TagCatchOffset)) << 32)
 		fc.c.localSet(s[d])
 	case qjsbc.OpNipCatch:
 		// Move top ret_val aside, free intermediate slots down to nipSlot+1,
@@ -1487,21 +1490,21 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 	switch in.Op {
 	case qjsbc.OpForInStart:
 		fc.emitUpdateCurPC()
-		fc.mod.useRT(rtForInStart)
+		fc.mod.useRT(rtabi.ForInStart)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtForInStart)
+		fc.c.callRT(rtabi.ForInStart)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-1])
 		fc.emitCheckException(fc.tmpRes, d-1, ci.catches)
 	case qjsbc.OpForInNext:
 		fc.emitUpdateCurPC()
 		fc.emitAllocTempSP(1)
-		fc.mod.useRT(rtForInNext)
+		fc.mod.useRT(rtabi.ForInNext)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtForInNext)
+		fc.c.callRT(rtabi.ForInNext)
 		fc.c.localSet(fc.tmpRes)
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
@@ -1515,11 +1518,11 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 	case qjsbc.OpForOfStart:
 		fc.emitUpdateCurPC()
 		fc.emitAllocTempSP(1)
-		fc.mod.useRT(rtForOfStart)
+		fc.mod.useRT(rtabi.ForOfStart)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtForOfStart)
+		fc.c.callRT(rtabi.ForOfStart)
 		fc.c.localSet(fc.tmpRes)
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
@@ -1530,18 +1533,18 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 		fc.c.localSet(s[d-1])
 		fc.c.localGet(fc.tmpB)
 		fc.c.localSet(s[d])
-		fc.c.u64Const(uint64(uint32(TagCatchOffset)) << 32)
+		fc.c.u64Const(uint64(uint32(rtabi.TagCatchOffset)) << 32)
 		fc.c.localSet(s[d+1])
 	case qjsbc.OpForOfNext:
 		fc.emitForOfNext(ci)
 	case qjsbc.OpIteratorGetValueDone:
 		fc.emitUpdateCurPC()
 		fc.emitAllocTempSP(1)
-		fc.mod.useRT(rtIteratorGetValueDone)
+		fc.mod.useRT(rtabi.IteratorGetValueDone)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-1])
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtIteratorGetValueDone)
+		fc.c.callRT(rtabi.IteratorGetValueDone)
 		fc.c.localSet(fc.tmpRes)
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
@@ -1557,11 +1560,11 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 		// Note: catch_offset is popped first so closing errors escape to outer catch!
 		fc.emitUpdateCurPC()
 		fc.emitFreeIfRC(s[d-2])
-		fc.mod.useRT(rtIteratorClose)
+		fc.mod.useRT(rtabi.IteratorClose)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-3])
 		fc.c.i32Const(0)
-		fc.c.callRT(rtIteratorClose)
+		fc.c.callRT(rtabi.IteratorClose)
 		// Outer catch stack is ci.catches without the closed iterator marker.
 		outerCatches := ci.catches[:len(ci.catches)-1]
 		fc.emitCheckStatus(d-3, outerCatches)
@@ -1574,25 +1577,25 @@ func (fc *funcCompiler) emitIterOp(ci *cfgInst) {
 		fc.c.localGet(s[d-4])
 		fc.c.localSet(fc.tmpB)
 		fc.emitDupIfRC(fc.tmpB)
-		fc.mod.useRT(rtCall1)
+		fc.mod.useRT(rtabi.Call1)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(fc.tmpA)
 		fc.c.localGet(fc.tmpB)
 		fc.c.localGet(s[d-1])
-		fc.c.callRT(rtCall1)
+		fc.c.callRT(rtabi.Call1)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(s[d-1])
 		fc.emitCheckException(fc.tmpRes, d-1, ci.catches)
 	case qjsbc.OpIteratorCall:
 		fc.emitUpdateCurPC()
 		fc.emitAllocTempSP(1)
-		fc.mod.useRT(rtIteratorCall)
+		fc.mod.useRT(rtabi.IteratorCall)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(s[d-4])
 		fc.c.localGet(s[d-1])
 		fc.c.i32Const(in.A)
 		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtIteratorCall)
+		fc.c.callRT(rtabi.IteratorCall)
 		fc.c.localSet(fc.tmpRes)
 		fc.c.localGet(fc.tmpPtr)
 		fc.c.mem(opI64Load, 3, 0)
@@ -1622,13 +1625,13 @@ func (fc *funcCompiler) emitForOfNext(ci *cfgInst) {
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.localGet(s[base+2])
 	fc.c.mem(opI64Store, 3, 16)
-	fc.mod.useRT(rtForOfNext)
+	fc.mod.useRT(rtabi.ForOfNext)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.i32Const(24)
 	fc.c.op(opI32Add)
-	fc.c.callRT(rtForOfNext)
+	fc.c.callRT(rtabi.ForOfNext)
 	fc.c.localSet(fc.tmpRes)
 	// Write back possibly updated iter (set to JS_UNDEFINED when done/error).
 	fc.c.localGet(fc.tmpPtr)

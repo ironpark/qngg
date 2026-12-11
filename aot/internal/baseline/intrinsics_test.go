@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +38,7 @@ func TestCheckInlineColdICUncommonTrapRules(t *testing.T) {
 		SlotOffset:   0,
 		ProtoEpoch:   1,
 		HolderPtr:    0x2000,
-		ExpectedFunc: ObjectTagThreshold | 0x3000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
 		CalleeFeedback: &SpecFeedback{
@@ -82,7 +83,7 @@ func TestCheckInlineColdICRejectedAfterMutation(t *testing.T) {
 		SlotOffset:   0,
 		ProtoEpoch:   1,
 		HolderPtr:    0x2000,
-		ExpectedFunc: ObjectTagThreshold | 0x3000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
 		CalleeFeedback: &SpecFeedback{
@@ -113,8 +114,8 @@ func TestInspectFuncSitesIncludesInstanceof(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, sm.ICCount)
 	require.Len(t, sm.Sites, 2)
-	assert.Equal(t, SiteGetVar, sm.Sites[0].Kind)
-	assert.Equal(t, SiteInstanceof, sm.Sites[1].Kind)
+	assert.Equal(t, rtabi.SiteGetVar, sm.Sites[0].Kind)
+	assert.Equal(t, rtabi.SiteInstanceof, sm.Sites[1].Kind)
 }
 
 func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
@@ -142,7 +143,7 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 		SlotOffset:   0,
 		ProtoEpoch:   1,
 		HolderPtr:    0x2000,
-		ExpectedFunc: ObjectTagThreshold | 0x3000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
 		CalleeFeedback: &SpecFeedback{
@@ -160,7 +161,7 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 					SlotOffset:    8,
 					ProtoEpoch:    1,
 					HolderPtr:     0x5000,
-					ExpectedFunc:  ObjectTagThreshold | 0x6000,
+					ExpectedFunc:  rtabi.ObjectTagThreshold | 0x6000,
 					ExpectedCFunc: 0x1122334455667788,
 				},
 			},
@@ -197,7 +198,7 @@ func TestCheckInlinePutArrayElFirstMutationOnly(t *testing.T) {
 			ShapeID:      42,
 			ProtoEpoch:   1,
 			HolderPtr:    0x2000,
-			ExpectedFunc: ObjectTagThreshold | 0x3000,
+			ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 			CalleeBC:     0x4000,
 			Callee:       &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 2, Insts: insts},
 			CalleeFeedback: &SpecFeedback{
@@ -214,7 +215,7 @@ func TestCheckInlinePutArrayElFirstMutationOnly(t *testing.T) {
 	assert.True(t, prep.hasMutation)
 	assert.False(t, prep.mutatesOnlyThis, "an indexed store mutates the array, not only `this`")
 
-	abi := DefaultABI()
+	abi := rtabi.DefaultABI()
 	_, ok = validateInlineTargetWithABI(newTarget(setInsts), 0, 2, &abi)
 	assert.True(t, ok)
 

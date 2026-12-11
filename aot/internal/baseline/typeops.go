@@ -1,5 +1,7 @@
 package baseline
 
+import "github.com/ironpark/qngg/aot/internal/rtabi"
+
 // Typed stack and unboxed local codegen helpers used by compile.go, ops.go,
 // ops_arith.go, array.go, ic.go, and call.go.
 
@@ -82,7 +84,7 @@ func (fc *funcCompiler) emitUnboxKnownNumberToF64(srcI64, dstF64 uint32) {
 	fc.c.op(opF64ConvertI32S)
 	fc.c.elseOp()
 	fc.c.localGet(srcI64)
-	fc.c.u64Const(Float64TagAddend << 32)
+	fc.c.u64Const(rtabi.Float64TagAddend << 32)
 	fc.c.op(opI64Add)
 	fc.c.op(opF64ReinterpretI64)
 	fc.c.end()
@@ -151,7 +153,7 @@ func (fc *funcCompiler) emitClearUnboxedStackSlots(depth int, slotTypes []valTyp
 	n := min(depth, len(slotTypes))
 	for s := range n {
 		if !slotTypes[s].isBoxed() {
-			fc.c.u64Const(JSUndefined)
+			fc.c.u64Const(rtabi.JSUndefined)
 			fc.c.localSet(fc.stackSlot[s])
 		}
 	}

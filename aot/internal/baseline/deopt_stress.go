@@ -1,12 +1,12 @@
 package baseline
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"maps"
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Deopt stress mode (Options.DeoptStress).
@@ -148,35 +148,6 @@ func (r *DeoptStressReport) exclude(reason string) {
 	r.Excluded[reason]++
 }
 
-// DeoptStressManifestHash covers the names and signatures of the imports
-// only the deopt stress mode uses, for cache keys of code compiled with it.
-func DeoptStressManifestHash() [sha256.Size]byte {
-	h := sha256.New()
-
-	for _, spec := range rtSpecs[rtFirstStressImport:] {
-		var n [8]byte
-
-		binary.LittleEndian.PutUint64(n[:], uint64(len(spec.name)))
-		h.Write(n[:])
-		h.Write([]byte(spec.name))
-
-		for _, p := range spec.sig.Params {
-			h.Write([]byte{byte(p)})
-		}
-
-		h.Write([]byte{0xff})
-
-		for _, r := range spec.sig.Results {
-			h.Write([]byte{byte(r)})
-		}
-	}
-
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-
-	return sum
-}
-
 // deoptStressState is the per-function state of the stress mode.
 type deoptStressState struct {
 	report    *DeoptStressReport
@@ -248,7 +219,7 @@ func (fc *funcCompiler) assignDeoptStressLocals() {
 
 	for i := range fc.cfg.insts {
 		in := fc.cfg.insts[i].inst
-		if in.Op == qjsbc.OpSpecialObject && in.A == SpecialObjectMappedArguments {
+		if in.Op == qjsbc.OpSpecialObject && in.A == rtabi.SpecialObjectMappedArguments {
 			ds.fnFlags |= deoptFlagMappedArgs
 		}
 	}
@@ -363,10 +334,10 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 
 	start := len(fc.c.b)
 
-	fc.mod.useRT(rtDeoptStressCheck)
+	fc.mod.useRT(rtabi.DeoptStressCheck)
 	fc.c.localGet(paramCtx)
 	fc.c.i32Const(int32(ci.inst.PC))
-	fc.c.callRT(rtDeoptStressCheck)
+	fc.c.callRT(rtabi.DeoptStressCheck)
 	fc.c.ifOpen(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 
@@ -498,7 +469,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		if cf, ok := catchFrameAt(ci.catches, k); ok && !cf.isIter {
 			handlerPC := fc.cfg.insts[cf.targetInst].inst.PC
 
-			store(slot, func() { fc.c.u64Const(uint64(uint32(TagCatchOffset))<<32 | uint64(uint32(handlerPC))) })
+			store(slot, func() { fc.c.u64Const(uint64(uint32(rtabi.TagCatchOffset))<<32 | uint64(uint32(handlerPC))) })
 
 			continue
 		}
@@ -506,7 +477,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		if idx := slices.IndexFunc(rets, func(r gosubRet) bool { return r.slot == k }); idx >= 0 {
 			retPC := rets[idx].retPC
 
-			store(slot, func() { fc.c.u64Const(BoxInt32(int32(retPC))) })
+			store(slot, func() { fc.c.u64Const(rtabi.BoxInt32(int32(retPC))) })
 
 			continue
 		}
@@ -544,7 +515,7 @@ func (fc *funcCompiler) emitDeoptStressExit() {
 	ds := &fc.stress
 	start := len(fc.c.b)
 
-	fc.mod.useRT(rtDeoptResume)
+	fc.mod.useRT(rtabi.DeoptResume)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(paramFuncObj)
 	fc.c.localGet(paramThisVal)
@@ -552,7 +523,7 @@ func (fc *funcCompiler) emitDeoptStressExit() {
 	if fc.fastABI != nil {
 		// Fast-ABI bodies are never constructors, and use neither argc nor
 		// argv: hand the interpreter the spilled arguments.
-		fc.c.u64Const(JSUndefined)
+		fc.c.u64Const(rtabi.JSUndefined)
 		fc.c.i32Const(int32(fc.fn.ArgCount))
 		fc.c.localGet(ds.buf)
 	} else {
@@ -580,7 +551,7 @@ func (fc *funcCompiler) emitDeoptStressExit() {
 	}
 
 	fc.c.localGet(ds.flags)
-	fc.c.callRT(rtDeoptResume)
+	fc.c.callRT(rtabi.DeoptResume)
 	fc.c.localSet(fc.retVal)
 
 	fc.c.localGet(ds.savedSP)
@@ -588,7 +559,7 @@ func (fc *funcCompiler) emitDeoptStressExit() {
 
 	if fc.fastABI != nil && (fc.lazyFrame || fc.eagerFastFrame || fc.lazyReserveSP) {
 		fc.c.localGet(fc.retVal)
-		fc.c.u64Const(JSException)
+		fc.c.u64Const(rtabi.JSException)
 		fc.c.op(opI64Eq)
 		fc.c.ifOpen(tVoid)
 		fc.emitLazyFrameEpilogue(true)

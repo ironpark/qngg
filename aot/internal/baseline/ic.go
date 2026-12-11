@@ -1,62 +1,16 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
-
-// Phase 3 / v2.2 inline property and global caches (QJSAOTPropIC, 4-way
-// polymorphic, 64 bytes per site = four 16-byte QJSAOTPropICEntry records at
-// +0, +16, +32, +48):
-//
-//	+0  shape_id    (u32): 0 = empty, 0xFFFFFFFF = megamorphic, 1..0xFFFFFFFE = valid
-//	                       (or global_var_obj shape_id for global IC)
-//	+4  slot_offset (u32): byte offset into holder->prop
-//	+8  proto_epoch (u32): JSRuntime.proto_epoch at fill (0 for own overwrite;
-//	                       global_obj shape_id for global_obj IC)
-//	+12 holder_ptr  (u32): 0 = own data property / global_obj IC;
-//	                       1 = global_var_obj IC;
-//	                       JSObject* proto holder for get_field proto IC
-//
-// ABA & GC safety:
-//   - sid == 0 always misses (cannot match empty slot 0 or post-overflow shapes).
-//   - Valid sid in 1..0xFFFFFFFE never matches megamorphic 0xFFFFFFFF.
-//   - Prototype hits verify both sid and rt->proto_epoch before dereferencing holder_ptr.
-//   - Global IC hits verify both global_var_obj and global_obj shape_ids plus TDZ
-//     (JS_UNINITIALIZED) on lexical global_var_obj entries.
-
-// PropICSize is the per-site QJSAOTPropIC size in bytes (4-way × 16 bytes).
-const PropICSize uint32 = 64
-
-// StringICShapeID is the sentinel QJSAOTPropICEntry.shape_id cached by
-// qjs_rt_get_field_ic for primitive string/rope method lookups on
-// String.prototype (aligned with QJS_AOT_IC_STRING_SHAPE in aot_rt_abi.c).
-const StringICShapeID uint32 = 0xFFFFFFFE
-
-const (
-	propICSize      uint32 = PropICSize
-	propICEntrySize uint32 = 16
-	offICShapeID    uint32 = 0
-	offICSlotOffset uint32 = 4
-	offICProtoEpoch uint32 = 8
-	offICHolderPtr  uint32 = 12
+import (
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
-func (a *ABI) hasPropIC() bool {
-	return a.SizeofPropIC == propICSize &&
-		a.OffShapeID != 0 &&
-		a.OffRTProtoEpoch != 0
-}
-
-func (a *ABI) hasGlobalIC() bool {
-	return a.hasPropIC() &&
-		a.OffCtxGlobalObj != 0 &&
-		a.OffCtxGlobalVarObj != 0
-}
-
 func (fc *funcCompiler) icFastEnabled(ci *cfgInst) bool {
-	return fc.opt.EnableICFastPath && ci.icIndex >= 0 && fc.abi.hasPropIC()
+	return fc.opt.EnableICFastPath && ci.icIndex >= 0 && fc.abi.HasPropIC()
 }
 
 func (fc *funcCompiler) globalICEnabled(ci *cfgInst) bool {
-	return fc.opt.EnableICFastPath && ci.icIndex >= 0 && fc.abi.hasGlobalIC()
+	return fc.opt.EnableICFastPath && ci.icIndex >= 0 && fc.abi.HasGlobalIC()
 }
 
 func (fc *funcCompiler) emitICPtr(ci *cfgInst) {
@@ -82,7 +36,7 @@ func (fc *funcCompiler) emitICPtr(ci *cfgInst) {
 }
 
 func (fc *funcCompiler) emitGetField(ci *cfgInst, keepObj bool, forcedAtom uint32) {
-	if forcedAtom == AtomLength && !keepObj && fc.opt.EnableArrayFastPath {
+	if forcedAtom == rtabi.AtomLength && !keepObj && fc.opt.EnableArrayFastPath {
 		fc.emitGetLengthFast(ci)
 
 		return
@@ -119,13 +73,13 @@ func (fc *funcCompiler) emitIC4WayMatch() {
 	// Entry 0 (monomorphic fast path: 1 compare + branch taken).
 	fc.c.localGet(fc.tmpI0)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICShapeID)
+	fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
 	fc.c.op(opI32Eq)
 	fc.c.brIf(0) // -> $hit (entry 0)
 
 	// Entry 1 (early exit to $slow if uninitialized == 0).
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, propICEntrySize+offICShapeID)
+	fc.c.mem(opI32Load, 2, rtabi.PropICEntrySize+rtabi.OffICShapeID)
 	fc.c.localTee(fc.rcCnt)
 	fc.c.op(opI32Eqz)
 	fc.c.brIf(1) // -> $slow (monomorphic miss)
@@ -135,7 +89,7 @@ func (fc *funcCompiler) emitIC4WayMatch() {
 	fc.c.op(opI32Eq)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.i32Const(int32(propICEntrySize))
+	fc.c.i32Const(int32(rtabi.PropICEntrySize))
 	fc.c.op(opI32Add)
 	fc.c.localSet(fc.tmpI1)
 	fc.c.br(1) // -> $hit (entry 1)
@@ -143,7 +97,7 @@ func (fc *funcCompiler) emitIC4WayMatch() {
 
 	// Entry 2.
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, 2*propICEntrySize+offICShapeID)
+	fc.c.mem(opI32Load, 2, 2*rtabi.PropICEntrySize+rtabi.OffICShapeID)
 	fc.c.localTee(fc.rcCnt)
 	fc.c.op(opI32Eqz)
 	fc.c.brIf(1) // -> $slow
@@ -153,7 +107,7 @@ func (fc *funcCompiler) emitIC4WayMatch() {
 	fc.c.op(opI32Eq)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.i32Const(int32(2 * propICEntrySize))
+	fc.c.i32Const(int32(2 * rtabi.PropICEntrySize))
 	fc.c.op(opI32Add)
 	fc.c.localSet(fc.tmpI1)
 	fc.c.br(1) // -> $hit (entry 2)
@@ -162,12 +116,12 @@ func (fc *funcCompiler) emitIC4WayMatch() {
 	// Entry 3.
 	fc.c.localGet(fc.tmpI0)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, 3*propICEntrySize+offICShapeID)
+	fc.c.mem(opI32Load, 2, 3*rtabi.PropICEntrySize+rtabi.OffICShapeID)
 	fc.c.op(opI32Ne)
 	fc.c.brIf(1) // -> $slow (miss or megamorphic)
 
 	fc.c.localGet(fc.tmpI1)
-	fc.c.i32Const(int32(3 * propICEntrySize))
+	fc.c.i32Const(int32(3 * rtabi.PropICEntrySize))
 	fc.c.op(opI32Add)
 	fc.c.localSet(fc.tmpI1)
 
@@ -197,7 +151,7 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 
 	// Shared property load for entry 0..3.
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICHolderPtr)
+	fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
 	fc.c.localTee(fc.tmpI0)
 	fc.c.op(opI32Eqz)
 	fc.c.ifOpen(tI64)
@@ -205,7 +159,7 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 	fc.c.op(opI32Add)
 	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
 	fc.c.elseOp()
@@ -213,13 +167,13 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.localGet(fc.fnRT)
 	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICProtoEpoch)
+	fc.c.mem(opI32Load, 2, rtabi.OffICProtoEpoch)
 	fc.c.op(opI32Ne)
 	fc.c.brIf(1) // inside else of if(tI64) -> label 1 is $slow
 	fc.c.localGet(fc.tmpI0)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 	fc.c.op(opI32Add)
 	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
 	fc.c.end()
@@ -268,7 +222,7 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 // paired with a downstream OpCallMethod without duping an already-object receiver.
 func (fc *funcCompiler) emitGetField2SlowBorrowed(ci *cfgInst, stackObjSlot uint32, forcedAtom uint32) {
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtGetFieldIC)
+	fc.mod.useRT(rtabi.GetFieldIC)
 
 	if !fc.borrowedIsThis || fc.fn.Strict {
 		fc.c.localGet(paramCtx)
@@ -276,15 +230,15 @@ func (fc *funcCompiler) emitGetField2SlowBorrowed(ci *cfgInst, stackObjSlot uint
 	} else {
 		// Sloppy `this`: if already JS_TAG_OBJECT, pass paramThisVal directly
 		// (leaving stackObjSlot = JSUndefined); otherwise box once into stackObjSlot.
-		fc.mod.useRT(rtPushThis)
+		fc.mod.useRT(rtabi.PushThis)
 		fc.c.localGet(paramThisVal)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64LtU)
 		fc.c.ifOpen(tVoid)
 		fc.pushFrame(ctrlIf, -1)
 		fc.c.localGet(paramCtx)
 		fc.c.localGet(paramThisVal)
-		fc.c.callRT(rtPushThis)
+		fc.c.callRT(rtabi.PushThis)
 		fc.c.localTee(fc.tmpRes)
 		fc.c.localSet(stackObjSlot)
 		fc.emitCheckException(fc.tmpRes, ci.depth-1, ci.catches)
@@ -295,7 +249,7 @@ func (fc *funcCompiler) emitGetField2SlowBorrowed(ci *cfgInst, stackObjSlot uint
 		fc.c.localGet(paramThisVal)
 		fc.c.localGet(stackObjSlot)
 		fc.c.localGet(paramThisVal)
-		fc.c.u64Const(ObjectTagThreshold)
+		fc.c.u64Const(rtabi.ObjectTagThreshold)
 		fc.c.op(opI64GeU)
 		fc.c.op(opSelect)
 	}
@@ -307,7 +261,7 @@ func (fc *funcCompiler) emitGetField2SlowBorrowed(ci *cfgInst, stackObjSlot uint
 	}
 
 	fc.emitICPtr(ci)
-	fc.c.callRT(rtGetFieldIC)
+	fc.c.callRT(rtabi.GetFieldIC)
 	fc.c.localSet(fc.tmpRes)
 	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 
@@ -321,7 +275,7 @@ func (fc *funcCompiler) emitGetFieldSlow(ci *cfgInst, keepObj bool, forcedAtom u
 	// qjs_rt_get_field_ic(ctx, obj, atom, ic) borrows obj.
 	// On exception, obj remains owned at stack[depth-1], so unwindDepth = depth.
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtGetFieldIC)
+	fc.mod.useRT(rtabi.GetFieldIC)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(objSlot)
 
@@ -332,7 +286,7 @@ func (fc *funcCompiler) emitGetFieldSlow(ci *cfgInst, keepObj bool, forcedAtom u
 	}
 
 	fc.emitICPtr(ci)
-	fc.c.callRT(rtGetFieldIC)
+	fc.c.callRT(rtabi.GetFieldIC)
 	fc.c.localSet(fc.tmpRes)
 	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 
@@ -377,7 +331,7 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 	fc.c.op(opI32Add)
 	fc.c.localTee(fc.tmpI1)
 	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
@@ -418,7 +372,7 @@ func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *c
 	fc.c.brIf(0) // -> $slow
 
 	fc.c.localGet(objReadSlot)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid) // inside if/else: label 1 = $slow
 
@@ -438,7 +392,7 @@ func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *c
 	fc.c.i64Const(32)
 	fc.c.op(opI64ShrU)
 	fc.c.op(opI32WrapI64)
-	fc.c.i32Const(TagString)
+	fc.c.i32Const(rtabi.TagString)
 	fc.c.op(opI32Sub)
 	fc.c.i32Const(1)
 	fc.c.op(opI32GtU)
@@ -470,7 +424,7 @@ func (fc *funcCompiler) emitRecordCallIC(ci *cfgInst, fnReg uint32) {
 	fc.c.localGet(paramICData)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fnReg)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64GeU)
 	fc.c.ifOpen(tVoid)
 
@@ -482,7 +436,7 @@ func (fc *funcCompiler) emitRecordCallIC(ci *cfgInst, fnReg uint32) {
 	}
 
 	fc.c.localTee(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICShapeID)
+	fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
 	fc.c.localTee(fc.tmpI0)
 	fc.c.localGet(fnReg)
 	fc.c.op(opI32WrapI64)
@@ -493,11 +447,11 @@ func (fc *funcCompiler) emitRecordCallIC(ci *cfgInst, fnReg uint32) {
 	fc.c.op(opI32And)
 	fc.c.ifOpen(tVoid)
 
-	fc.mod.useRT(rtRecordCallIC)
+	fc.mod.useRT(rtabi.RecordCallIC)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(fnReg)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.callRT(rtRecordCallIC)
+	fc.c.callRT(rtabi.RecordCallIC)
 
 	fc.c.end()
 	fc.c.end()
@@ -511,7 +465,7 @@ func (fc *funcCompiler) emitGuardICObjAndShape(objReadSlot uint32, ci *cfgInst) 
 	fc.c.localGet(paramICData)
 	fc.c.op(opI32Eqz)
 	fc.c.localGet(objReadSlot)
-	fc.c.u64Const(ObjectTagThreshold)
+	fc.c.u64Const(rtabi.ObjectTagThreshold)
 	fc.c.op(opI64LtU)
 	fc.c.op(opI32Or)
 	fc.c.brIf(0) // -> $slow
@@ -541,13 +495,13 @@ func (fc *funcCompiler) emitPutFieldSlow(ci *cfgInst) {
 
 	// qjs_rt_put_field_ic(ctx, obj, atom, val, ic) consumes obj and val.
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtPutFieldIC)
+	fc.mod.useRT(rtabi.PutFieldIC)
 	fc.c.localGet(paramCtx)
 	fc.c.localGet(objSlot)
 	fc.emitLoadAtom(ci)
 	fc.c.localGet(valSlot)
 	fc.emitICPtr(ci)
-	fc.c.callRT(rtPutFieldIC)
+	fc.c.callRT(rtabi.PutFieldIC)
 	fc.emitCheckStatus(ci.depth-2, ci.catches)
 }
 
@@ -602,7 +556,7 @@ func (fc *funcCompiler) specGlobalConst(ci *cfgInst) (SpecGlobalConst, bool) {
 	}
 
 	gc, ok := fc.spec.GlobalConsts[ci.icIndex]
-	if !ok || gc.Value >= RefCountThreshold {
+	if !ok || gc.Value >= rtabi.RefCountThreshold {
 		return SpecGlobalConst{}, false
 	}
 
@@ -624,7 +578,7 @@ func countGlobalConstSites(cfg *funcCFG, spec *SpecFeedback) int {
 			continue
 		}
 
-		if gc, ok := spec.GlobalConsts[ci.icIndex]; ok && gc.Value < RefCountThreshold {
+		if gc, ok := spec.GlobalConsts[ci.icIndex]; ok && gc.Value < rtabi.RefCountThreshold {
 			n++
 		}
 	}
@@ -656,7 +610,7 @@ func (fc *funcCompiler) emitGetVarIC(ci *cfgInst, undefOK bool) {
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 	fc.c.op(opI32Add)
 	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
 	fc.c.localSet(fc.tmpRes)
@@ -665,7 +619,7 @@ func (fc *funcCompiler) emitGetVarIC(ci *cfgInst, undefOK bool) {
 	fc.c.localGet(fc.tmpI0)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(1) // -> $slow (throws ReferenceError)
 	fc.c.end()
@@ -696,12 +650,12 @@ func (fc *funcCompiler) emitGetVarSlow(ci *cfgInst, undefOK bool, dst uint32, us
 	}
 
 	if useIC {
-		fc.mod.useRT(rtGetVarIC)
+		fc.mod.useRT(rtabi.GetVarIC)
 		fc.emitICPtr(ci)
-		fc.c.callRT(rtGetVarIC)
+		fc.c.callRT(rtabi.GetVarIC)
 	} else {
-		fc.mod.useRT(rtGetVar)
-		fc.c.callRT(rtGetVar)
+		fc.mod.useRT(rtabi.GetVar)
+		fc.c.callRT(rtabi.GetVar)
 	}
 
 	fc.c.localTee(fc.tmpRes)
@@ -732,7 +686,7 @@ func (fc *funcCompiler) emitPutVar(ci *cfgInst, isInit bool) {
 	fc.c.localGet(fc.tmpPtr)
 	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICSlotOffset)
+	fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
 	fc.c.op(opI32Add)
 	fc.c.localTee(fc.rcPtr)
 	fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
@@ -742,7 +696,7 @@ func (fc *funcCompiler) emitPutVar(ci *cfgInst, isInit bool) {
 	fc.c.localGet(fc.tmpI0)
 	fc.c.ifOpen(tVoid)
 	fc.c.localGet(fc.tmpOld)
-	fc.c.u64Const(JSUninitialized)
+	fc.c.u64Const(rtabi.JSUninitialized)
 	fc.c.op(opI64Eq)
 	fc.c.brIf(1) // -> $slow (throws ReferenceError)
 	fc.c.end()
@@ -776,12 +730,12 @@ func (fc *funcCompiler) emitPutVarSlow(ci *cfgInst, isInit bool, valSlot uint32,
 	}
 
 	if useIC {
-		fc.mod.useRT(rtPutVarIC)
+		fc.mod.useRT(rtabi.PutVarIC)
 		fc.emitICPtr(ci)
-		fc.c.callRT(rtPutVarIC)
+		fc.c.callRT(rtabi.PutVarIC)
 	} else {
-		fc.mod.useRT(rtPutVar)
-		fc.c.callRT(rtPutVar)
+		fc.mod.useRT(rtabi.PutVar)
+		fc.c.callRT(rtabi.PutVar)
 	}
 
 	fc.emitCheckStatus(ci.depth-1, ci.catches)
@@ -818,14 +772,14 @@ func (fc *funcCompiler) emitGuardGlobalICTarget(ci *cfgInst) {
 
 	fc.c.localGet(fc.tmpI0)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICShapeID)
+	fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
 	fc.c.op(opI32Ne)
 	fc.c.brIf(0) // -> $slow
 
 	// holder_ptr == 0 -> target is ctx->global_obj (must also check its shape_id).
 	// holder_ptr == 1 -> target is ctx->global_var_obj (already in tmpPtr).
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICHolderPtr)
+	fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
 	fc.c.localTee(fc.tmpI0)
 	fc.c.op(opI32Eqz)
 	fc.c.ifOpen(tVoid) // inside if: label 1 is $slow
@@ -839,7 +793,7 @@ func (fc *funcCompiler) emitGuardGlobalICTarget(ci *cfgInst) {
 	fc.c.brIf(1) // -> $slow
 	fc.c.localGet(fc.rcCnt)
 	fc.c.localGet(fc.tmpI1)
-	fc.c.mem(opI32Load, 2, offICProtoEpoch)
+	fc.c.mem(opI32Load, 2, rtabi.OffICProtoEpoch)
 	fc.c.op(opI32Ne)
 	fc.c.brIf(1) // -> $slow
 	fc.c.end()
