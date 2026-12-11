@@ -9,10 +9,6 @@ import (
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
-// jsPropWritableShift is the bit offset of JS_PROP_WRITABLE (bit 1 of the
-// 6-bit flags field at bits 26..31) inside JSShapeProperty word 0.
-const jsPropWritableMask int32 = 2 << 26
-
 // IsMath reports whether k is one of the pure numeric Math.* intrinsics
 // (including direct f_f / f_f_f C function calls such as Math.pow).
 func (k SpecIntrinsicKind) IsMath() bool {
@@ -598,7 +594,7 @@ func (fc *funcCompiler) emitOuterArrayPushIntrinsic(
 	argSlots []uint32,
 	info *borrowedCallInfo,
 ) {
-	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return buildIntrArrPushHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return wasmmod.BuildIntrArrPush(fc.abi) })
 
 	arg0 := fc.callArgReg(0, argSlots, info)
 
@@ -627,7 +623,7 @@ func (fc *funcCompiler) emitOuterArrayPopIntrinsic(
 	argStackBase int,
 	info *borrowedCallInfo,
 ) {
-	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return buildIntrArrPopHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return wasmmod.BuildIntrArrPop(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
@@ -652,12 +648,12 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 	catches []catchFrame,
 ) {
 	newArgc := max(0, argc-1)
-	hid := directCallHelperID(newArgc)
+	hid := wasmmod.DirectCallHelperID(newArgc)
 
 	if newArgc <= 3 {
-		fc.mod.UseHelper(hid, func() wasmmod.Func { return fc.buildDirectCallFixedHelper(newArgc) })
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return wasmmod.BuildDirectCallFixed(&fc.mod.Module, fc.abi, newArgc) })
 	} else {
-		fc.mod.UseHelper(hid, fc.buildDirectCallVarHelper)
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return wasmmod.BuildDirectCallVar(&fc.mod.Module, fc.abi) })
 	}
 
 	pushNewThis := func() {
@@ -712,232 +708,6 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 	fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
 	fc.c.Br(1) // -> $intr_done
-}
-
-// buildIntrArrPushHelper emits shared helper $intr_arr_push(ctx i32, thisVal i64, val i64) -> i64.
-// Returns BoxInt32(newLen) on fast-path dense append (caller handles RC ownership of val),
-// or JSUninitialized on any guard miss (including full capacity) with zero side effects.
-func buildIntrArrPushHelper(abi *rtabi.ABI) wasmmod.Func {
-	const (
-		pCtx   uint32 = 0
-		pThis  uint32 = 1
-		pVal   uint32 = 2
-		lPtr   uint32 = 3 // i32
-		lShape uint32 = 4 // i32
-		lCount uint32 = 5 // i32
-		lProp  uint32 = 6 // i32
-		lLen   uint32 = 7 // i64
-	)
-
-	c := &wasmmod.Code{}
-	c.Block(tVoid) // $miss
-
-	emitFastArrayCommonGuards(c, abi, pCtx, pThis, lPtr, lShape, lCount, lProp, lLen, true)
-
-	// Guard count < maxFastArrayAppendIdx && count < u.array.u1.size.
-	c.LocalGet(lCount)
-	c.I32Const(maxFastArrayAppendIdx)
-	c.Op(opI32GeU)
-	c.LocalGet(lCount)
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjArraySize)
-	c.Op(opI32GeU)
-	c.Op(opI32Or)
-	c.BrIf(0)
-
-	// Store val into values[count], bump count and logical prop[0].u.value.
-	emitClearNumElemsUnlessNumber(c, abi, lPtr, pVal)
-
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjArrayValues)
-	c.LocalGet(lCount)
-	c.I32Const(3)
-	c.Op(opI32Shl)
-	c.Op(opI32Add)
-	c.LocalGet(pVal)
-	c.Mem(opI64Store, 3, 0)
-
-	c.LocalGet(lCount)
-	c.I32Const(1)
-	c.Op(opI32Add)
-	c.LocalSet(lCount)
-
-	c.LocalGet(lPtr)
-	c.LocalGet(lCount)
-	c.Mem(opI32Store, 2, abi.OffObjArrayCount)
-
-	c.LocalGet(lProp)
-	c.LocalGet(lCount)
-	c.Op(opI64ExtendI32U)
-	c.Mem(opI64Store, 3, abi.OffPropValue)
-
-	c.LocalGet(lCount)
-	c.Op(opI64ExtendI32U)
-	c.Op(opReturn)
-
-	c.End() // $miss
-	c.U64Const(rtabi.JSUninitialized)
-
-	return wasmmod.Func{
-		Sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
-		Locals: []byte{tI32, tI32, tI32, tI32, tI64},
-		Body:   c,
-	}
-}
-
-// buildIntrArrPopHelper emits shared helper $intr_arr_pop(ctx i32, thisVal i64) -> i64.
-// Returns the popped element (with transferred RC ownership) or JSUndefined when empty,
-// or JSUninitialized on any guard miss with zero side effects.
-func buildIntrArrPopHelper(abi *rtabi.ABI) wasmmod.Func {
-	const (
-		pCtx   uint32 = 0
-		pThis  uint32 = 1
-		lPtr   uint32 = 2 // i32
-		lShape uint32 = 3 // i32
-		lCount uint32 = 4 // i32
-		lProp  uint32 = 5 // i32
-		lLen   uint32 = 6 // i64
-	)
-
-	c := &wasmmod.Code{}
-	c.Block(tVoid) // $miss
-
-	emitFastArrayCommonGuards(c, abi, pCtx, pThis, lPtr, lShape, lCount, lProp, lLen, false)
-
-	// Empty fast array with writable length & std_array_prototype -> JSUndefined.
-	c.LocalGet(lCount)
-	c.Op(opI32Eqz)
-	c.If(tVoid)
-	c.U64Const(rtabi.JSUndefined)
-	c.Op(opReturn)
-	c.End()
-
-	// Non-empty dense array: decrement count, update prop[0], transfer values[count-1].
-	c.LocalGet(lCount)
-	c.I32Const(1)
-	c.Op(opI32Sub)
-	c.LocalSet(lCount)
-
-	c.LocalGet(lPtr)
-	c.LocalGet(lCount)
-	c.Mem(opI32Store, 2, abi.OffObjArrayCount)
-
-	c.LocalGet(lProp)
-	c.LocalGet(lCount)
-	c.Op(opI64ExtendI32U)
-	c.Mem(opI64Store, 3, abi.OffPropValue)
-
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjArrayValues)
-	c.LocalGet(lCount)
-	c.I32Const(3)
-	c.Op(opI32Shl)
-	c.Op(opI32Add)
-	c.Mem(opI64Load, 3, 0)
-	c.Op(opReturn)
-
-	c.End() // $miss
-	c.U64Const(rtabi.JSUninitialized)
-
-	return wasmmod.Func{
-		Sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
-		Locals: []byte{tI32, tI32, tI32, tI32, tI64},
-		Body:   c,
-	}
-}
-
-// emitFastArrayCommonGuards validates that pThis is a dense fast JS_CLASS_ARRAY
-// with standard Array.prototype, writable `length`, and boxed int32 `length == count`,
-// branching to label 0 ($miss) otherwise.
-func emitFastArrayCommonGuards(
-	c *wasmmod.Code,
-	abi *rtabi.ABI,
-	pCtx, pThis, lPtr, lShape, lCount, lProp, lLen uint32,
-	requireExtensible bool,
-) {
-	// 1. JS_TAG_OBJECT.
-	c.LocalGet(pThis)
-	c.U64Const(rtabi.ObjectTagThreshold)
-	c.Op(opI64LtU)
-	c.BrIf(0)
-
-	// 2. class_id == JS_CLASS_ARRAY.
-	c.LocalGet(pThis)
-	c.Op(opI32WrapI64)
-	c.LocalTee(lPtr)
-	c.Mem(opI32Load16U, 1, abi.OffObjClassID)
-	c.I32Const(int32(abi.ClassArray))
-	c.Op(opI32Ne)
-	c.BrIf(0)
-
-	// 3. fast_array == 1 (and extensible == 1 for push).
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load8U, 0, abi.OffObjFastArrayByte)
-	c.I32Const(int32(abi.MaskObjFastArray))
-	c.Op(opI32And)
-	c.Op(opI32Eqz)
-	c.BrIf(0)
-
-	if requireExtensible {
-		c.LocalGet(lPtr)
-		c.Mem(opI32Load8U, 0, abi.OffObjExtensibleByte)
-		c.I32Const(int32(abi.MaskObjExtensible))
-		c.Op(opI32And)
-		c.Op(opI32Eqz)
-		c.BrIf(0)
-	}
-
-	// 4. ctx->std_array_prototype == 1.
-	c.LocalGet(pCtx)
-	c.Mem(opI32Load8U, 0, abi.OffCtxStdArrayProtoByte)
-	c.I32Const(int32(abi.MaskCtxStdArrayProto))
-	c.Op(opI32And)
-	c.Op(opI32Eqz)
-	c.BrIf(0)
-
-	// 5. shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]).
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjShape)
-	c.LocalTee(lShape)
-	c.Mem(opI32Load, 2, abi.OffShapeProto)
-	c.LocalGet(pCtx)
-	c.Mem(opI32Load, 2, abi.OffCtxClassProto)
-	c.Mem(opI32Load, 2, abi.ClassArray*8)
-	c.Op(opI32Ne)
-	c.BrIf(0)
-
-	// 6. get_shape_prop(shape)[0].flags & JS_PROP_WRITABLE (writable `length`).
-	c.LocalGet(lShape)
-	c.LocalGet(lShape)
-	c.Mem(opI32Load, 2, abi.OffShapeProto-20) // prop_hash_mask
-	c.I32Const(1)
-	c.Op(opI32Add)
-	c.I32Const(2)
-	c.Op(opI32Shl)
-	c.Op(opI32Add)
-	c.Mem(opI32Load, 2, abi.OffShapeID+4) // prop[0] word 0 (hash_next:26 | flags:6)
-	c.I32Const(jsPropWritableMask)
-	c.Op(opI32And)
-	c.Op(opI32Eqz)
-	c.BrIf(0)
-
-	// 7. prop[0].u.value is JS_TAG_INT and equals u.array.count (no holes / extended length).
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjProp)
-	c.LocalTee(lProp)
-	c.Mem(opI64Load, 3, abi.OffPropValue)
-	c.LocalTee(lLen)
-	c.U64Const(1 << 32)
-	c.Op(opI64GeU)
-	c.BrIf(0)
-
-	c.LocalGet(lPtr)
-	c.Mem(opI32Load, 2, abi.OffObjArrayCount)
-	c.LocalTee(lCount)
-	c.LocalGet(lLen)
-	c.Op(opI32WrapI64)
-	c.Op(opI32Ne)
-	c.BrIf(0)
 }
 
 // emitDeferredLookupByTarget materializes a skipped OpGetField2 or OpGetVar
@@ -1354,7 +1124,7 @@ func (em *inlineEmitter) emitInlineArrayPushIntrinsic(
 	s := em.stack
 
 	em.ensureSlotBoxed(argBase)
-	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return buildIntrArrPushHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return wasmmod.BuildIntrArrPush(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(s[base])
@@ -1378,7 +1148,7 @@ func (em *inlineEmitter) emitInlineArrayPopIntrinsic(
 	fc := em.fc
 	s := em.stack
 
-	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return buildIntrArrPopHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return wasmmod.BuildIntrArrPop(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(s[base])

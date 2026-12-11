@@ -871,7 +871,7 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	fc.c.Mem(opI64Load, 3, 0)
 	fc.c.LocalSet(fc.tmpOld)
 
-	emitClearNumElemsUnlessNumber(fc.c, fc.abi, fc.tmpPtr, valSlot)
+	wasmmod.EmitClearNumElemsUnlessNumber(fc.c, fc.abi, fc.tmpPtr, valSlot)
 
 	fc.c.LocalGet(fc.tmpI1)
 	fc.c.LocalGet(valSlot)
@@ -883,7 +883,7 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	em.popFrame()
 	fc.c.End()
 
-	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return buildArrAppendHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return wasmmod.BuildArrAppend(fc.abi) })
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(fc.tmpPtr)
 	fc.c.LocalGet(fc.tmpI0)
@@ -899,7 +899,7 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	if fc.abi.HasContiguousTypedArrays() {
 		// $ta_put stores only numeric (non-RC) values and leaves the
 		// TypedArray untouched when it returns 0.
-		fc.mod.UseHelper(wasmmod.HelperTAPut, func() wasmmod.Func { return buildTAPutHelper(fc.abi) })
+		fc.mod.UseHelper(wasmmod.HelperTAPut, func() wasmmod.Func { return wasmmod.BuildTAPut(fc.abi) })
 		fc.c.LocalGet(fc.tmpPtr)
 		fc.c.LocalGet(fc.tmpI0)
 		fc.c.LocalGet(fc.tmpI1)

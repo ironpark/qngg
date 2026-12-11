@@ -3,6 +3,7 @@ package baseline
 import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // emitLoopVerInst intercepts local/arg/VarRef/step/propkey ops promoted inside
@@ -1000,7 +1001,7 @@ func (fc *funcCompiler) emitLoopFastArrayStore(a *hoistedArray, valIdx int, valT
 		fc.c.LocalSet(fc.tmpOld)
 
 		if !valT.isNum() {
-			emitClearNumElemsUnlessNumber(fc.c, fc.abi, a.objPtrLocal, fc.stackSlot[valIdx])
+			wasmmod.EmitClearNumElemsUnlessNumber(fc.c, fc.abi, a.objPtrLocal, fc.stackSlot[valIdx])
 		}
 
 		fc.c.LocalGet(fc.tmpI1)

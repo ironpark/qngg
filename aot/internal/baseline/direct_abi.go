@@ -13,17 +13,6 @@ const (
 	// lightweight direct Wasm call ABI (arguments passed directly as Wasm i64
 	// parameters instead of spilling through linear-memory arg_buf).
 	maxFastABIArgs = 8
-
-	// fastABIStackStep is the minimum __stack_pointer reservation (bytes,
-	// 16-byte aligned) held by a non-leaf fast-ABI function. It enforces
-	// QuickJS's rt->stack_limit recursion guard while pre-reserving space for
-	// lazy JSStackFrame materialization without a second SP adjustment.
-	fastABIStackStep uint32 = 96
-
-	// fastABILeafFrameBytes is the minimum 16-byte aligned __stack_pointer
-	// allocation used when a leaf fast-ABI function lazily materializes a
-	// JSStackFrame on a cold throwing/slow path.
-	fastABILeafFrameBytes uint32 = 64
 )
 
 // fastABISpec describes the lightweight direct-ABI Wasm entrypoint metadata
@@ -209,17 +198,9 @@ func (s *fastABISpec) wasmSig() rtabi.FuncSig {
 	return rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}}
 }
 
-func fastABIStackStepSize(abi *rtabi.ABI) uint32 {
-	return max((abi.SizeofStackFrame+15)&^15, fastABIStackStep)
-}
-
-func fastABILeafFrameSize(abi *rtabi.ABI) uint32 {
-	return max((abi.SizeofStackFrame+15)&^15, fastABILeafFrameBytes)
-}
-
 func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
 	helper := func() wasmmod.Func {
-		wf := buildLazyFrameEnterHelper(fc.mod, fc.abi)
+		wf := wasmmod.BuildLazyFrameEnter(&fc.mod.Module, fc.abi)
 		wf.Debug = "$lazy_frame_enter"
 
 		return wf
@@ -237,18 +218,6 @@ func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
 	}
 
 	return cache.extraIdx
-}
-
-// packedSFSource supplies the field emitters for emitPackedStackFrame.
-// Each non-nil push* callback pushes an i64 (already zero-extended / masked to
-// its field width) onto the Wasm stack.
-type packedSFSource struct {
-	pushPrevFrame func() // u32 zero-extended to i64
-	pushCurFunc   func() // u64 JSValue
-	pushArgBuf    func() // u32 zero-extended to i64 (nil -> 0)
-	pushCurPC     func() // u32 zero-extended to i64 (nil -> 0)
-	pushArgCount  func() // u16 zero-extended to i64 (nil -> 0)
-	pushStrict    func() // u8 (0 or MaskStackFrameIsStrict) zero-extended to i64 (nil -> 0)
 }
 
 // blockHasNonInlinedCall reports whether b executes a JS call that is neither
@@ -321,204 +290,22 @@ func (fc *funcCompiler) nonInlinedCallPostDominatesEntry() bool {
 	return true
 }
 
-// emitPackedStackFrame writes every 8-byte word of JSStackFrame at baseLocal
-// exactly once with zero overlapping stores and zero branches.
-func emitPackedStackFrame(c *wasmmod.Code, abi *rtabi.ABI, baseLocal uint32, src packedSFSource) {
-	type fieldSpec struct {
-		off  uint32
-		push func()
-	}
-
-	fields := []fieldSpec{
-		{abi.OffStackFramePrevFrame, src.pushPrevFrame},
-		{abi.OffStackFrameArgBuf, src.pushArgBuf},
-		{abi.OffStackFrameCurPC, src.pushCurPC},
-		{abi.OffStackFrameArgCount, src.pushArgCount},
-		{abi.OffStackFrameIsStrictByte, src.pushStrict},
-	}
-
-	for off := uint32(0); off < abi.SizeofStackFrame; off += 8 {
-		c.LocalGet(baseLocal)
-
-		if off == abi.OffStackFrameCurFunc && src.pushCurFunc != nil {
-			src.pushCurFunc()
-			c.Mem(opI64Store, 3, off)
-
-			continue
-		}
-
-		pushed := false
-
-		for _, f := range fields {
-			if f.push == nil || f.off < off || f.off >= off+8 {
-				continue
-			}
-
-			f.push()
-
-			if shift := (f.off - off) * 8; shift != 0 {
-				c.I64Const(int64(shift))
-				c.Op(opI64Shl)
-			}
-
-			if pushed {
-				c.Op(opI64Or)
-			}
-
-			pushed = true
-		}
-
-		if !pushed {
-			c.I64Const(0)
-		}
-
-		c.Mem(opI64Store, 3, off)
-	}
-}
-
-// buildLazyFrameEnterHelper emits the shared per-module helper invoked once on
-// the first slow path or JS call inside a fast-ABI function to lazily allocate
-// (for leaf functions) and link a JSStackFrame into rt->current_stack_frame:
-//
-//	(rt i32, funcObj i64, bcBuf i32, pcOff i32, strict i32, preallocSF i32) -> (sf i32)
-func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) wasmmod.Func {
-	mod.NeedMemory = true
-	mod.NeedSP = true
-
-	const (
-		pRT         uint32 = 0
-		pFuncObj    uint32 = 1
-		pBCBuf      uint32 = 2
-		pPCOff      uint32 = 3
-		pStrict     uint32 = 4
-		pPreallocSF uint32 = 5
-
-		lSF uint32 = 6
-	)
-
-	c := &wasmmod.Code{}
-	leafBytes := fastABILeafFrameSize(abi)
-
-	// If preallocSF == 0 (leaf fast-ABI), reserve leafBytes on __stack_pointer;
-	// otherwise use the stack slot already reserved by the non-leaf prologue.
-	c.LocalGet(pPreallocSF)
-	c.If(tI32)
-	c.LocalGet(pPreallocSF)
-	c.Else()
-	c.GlobalGet(0)
-	c.I32Const(int32(leafBytes))
-	c.Op(opI32Sub)
-	c.LocalTee(lSF)
-	c.GlobalSet(0)
-	c.LocalGet(lSF)
-	c.End()
-	c.LocalSet(lSF)
-
-	if abi.HasPackedStackFrameLayout() {
-		emitPackedStackFrame(c, abi, lSF, packedSFSource{
-			pushPrevFrame: func() {
-				c.LocalGet(pRT)
-				c.Mem(opI32Load, 2, abi.OffRTCurStackFrame)
-				c.Op(opI64ExtendI32U)
-			},
-			pushCurFunc: func() {
-				c.LocalGet(pFuncObj)
-			},
-			pushCurPC: func() {
-				// select(bcBuf + pcOff, 0, bcBuf)
-				c.LocalGet(pBCBuf)
-				c.LocalGet(pPCOff)
-				c.Op(opI32Add)
-				c.I32Const(0)
-				c.LocalGet(pBCBuf)
-				c.Op(opSelect)
-				c.Op(opI64ExtendI32U)
-			},
-			pushStrict: func() {
-				// select(MaskStackFrameIsStrict, 0, strict)
-				c.I64Const(int64(abi.MaskStackFrameIsStrict))
-				c.I64Const(0)
-				c.LocalGet(pStrict)
-				c.Op(opSelect)
-			},
-		})
-	} else {
-		var off uint32
-		for ; off+8 <= abi.SizeofStackFrame; off += 8 {
-			if off == abi.OffStackFrameCurFunc {
-				continue
-			}
-
-			c.LocalGet(lSF)
-			c.I64Const(0)
-			c.Mem(opI64Store, 3, off)
-		}
-
-		if off+4 <= abi.SizeofStackFrame {
-			c.LocalGet(lSF)
-			c.I32Const(0)
-			c.Mem(opI32Store, 2, off)
-		}
-
-		c.LocalGet(lSF)
-		c.LocalGet(pRT)
-		c.Mem(opI32Load, 2, abi.OffRTCurStackFrame)
-		c.Mem(opI32Store, 2, abi.OffStackFramePrevFrame)
-
-		c.LocalGet(lSF)
-		c.LocalGet(pFuncObj)
-		c.Mem(opI64Store, 3, abi.OffStackFrameCurFunc)
-
-		c.LocalGet(pBCBuf)
-		c.If(tVoid)
-		c.LocalGet(lSF)
-		c.LocalGet(pBCBuf)
-		c.LocalGet(pPCOff)
-		c.Op(opI32Add)
-		c.Mem(opI32Store, 2, abi.OffStackFrameCurPC)
-		c.End()
-
-		c.LocalGet(pStrict)
-		c.If(tVoid)
-		c.LocalGet(lSF)
-		c.I32Const(int32(abi.MaskStackFrameIsStrict))
-		c.Mem(opI32Store8, 0, abi.OffStackFrameIsStrictByte)
-		c.End()
-	}
-
-	// Link rt->current_stack_frame = sf
-	c.LocalGet(pRT)
-	c.LocalGet(lSF)
-	c.Mem(opI32Store, 2, abi.OffRTCurStackFrame)
-
-	c.LocalGet(lSF)
-
-	return wasmmod.Func{
-		Sig: rtabi.FuncSig{
-			Params:  []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I32},
-			Results: []rtabi.ValType{rtabi.I32},
-		},
-		Locals: []byte{tI32},
-		Body:   c,
-	}
-}
-
 func (fc *funcCompiler) emitEagerFastFrameInit() {
 	fc.mod.NeedMemory = true
 	fc.c.LocalGet(fc.lazyBaseSP)
 	fc.c.LocalSet(fc.fnStackFrame)
 
 	if fc.abi.HasPackedStackFrameLayout() {
-		emitPackedStackFrame(fc.c, fc.abi, fc.fnStackFrame, packedSFSource{
-			pushPrevFrame: func() {
+		wasmmod.EmitPackedStackFrame(fc.c, fc.abi, fc.fnStackFrame, wasmmod.PackedSFSource{
+			PushPrevFrame: func() {
 				fc.c.LocalGet(fc.fnRT)
 				fc.c.Mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
 				fc.c.Op(opI64ExtendI32U)
 			},
-			pushCurFunc: func() {
+			PushCurFunc: func() {
 				fc.c.LocalGet(paramFuncObj)
 			},
-			pushCurPC: func() {
+			PushCurPC: func() {
 				fc.c.LocalGet(fc.fnBCBuf)
 				fc.c.I32Const(1)
 				fc.c.Op(opI32Add)
@@ -527,7 +314,7 @@ func (fc *funcCompiler) emitEagerFastFrameInit() {
 				fc.c.Op(opSelect)
 				fc.c.Op(opI64ExtendI32U)
 			},
-			pushStrict: func() {
+			PushStrict: func() {
 				if fc.fn.Strict {
 					fc.c.I64Const(int64(fc.abi.MaskStackFrameIsStrict))
 				} else {
@@ -757,7 +544,7 @@ func (fc *funcCompiler) emitFastABINonLeafStackGuard() {
 	fc.mod.NeedSP = true
 	fc.mod.NeedMemory = true
 
-	step := fastABIStackStepSize(fc.abi)
+	step := wasmmod.FastABIStackStepSize(fc.abi)
 
 	// savedSP = global 0; newSP = savedSP - step.
 	fc.c.GlobalGet(0)
@@ -883,7 +670,7 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 
 		// Restore __stack_pointer = lazyBaseSP + stackStep.
 		fc.c.LocalGet(fc.lazyBaseSP)
-		fc.c.I32Const(int32(fastABIStackStepSize(fc.abi)))
+		fc.c.I32Const(int32(wasmmod.FastABIStackStepSize(fc.abi)))
 		fc.c.Op(opI32Add)
 		fc.c.GlobalSet(0)
 
@@ -910,7 +697,7 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 		if !fc.lazyReserveSP {
 			fc.mod.NeedSP = true
 			fc.c.LocalGet(fc.fnStackFrame)
-			fc.c.I32Const(int32(fastABILeafFrameSize(fc.abi)))
+			fc.c.I32Const(int32(wasmmod.FastABILeafFrameSize(fc.abi)))
 			fc.c.Op(opI32Add)
 			fc.c.GlobalSet(0)
 		}
@@ -921,7 +708,7 @@ func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
 	if fc.lazyReserveSP {
 		fc.mod.NeedSP = true
 		fc.c.LocalGet(fc.lazyBaseSP)
-		fc.c.I32Const(int32(fastABIStackStepSize(fc.abi)))
+		fc.c.I32Const(int32(wasmmod.FastABIStackStepSize(fc.abi)))
 		fc.c.Op(opI32Add)
 		fc.c.GlobalSet(0)
 	}
@@ -991,12 +778,12 @@ func (fc *funcCompiler) emitCallFastDirect(
 	catches []catchFrame,
 ) {
 	info := fc.activeCallBorrow
-	hid := directCallHelperID(argc)
+	hid := wasmmod.DirectCallHelperID(argc)
 
 	if argc <= 3 {
-		fc.mod.UseHelper(hid, func() wasmmod.Func { return fc.buildDirectCallFixedHelper(argc) })
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return wasmmod.BuildDirectCallFixed(&fc.mod.Module, fc.abi, argc) })
 	} else {
-		fc.mod.UseHelper(hid, fc.buildDirectCallVarHelper)
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return wasmmod.BuildDirectCallVar(&fc.mod.Module, fc.abi) })
 	}
 
 	fc.mod.NeedMemory = true

@@ -74,6 +74,10 @@ const (
 	AtomLength      uint32 = 51
 )
 
+// JSPropWritableMask is JS_PROP_WRITABLE (bit 1 of the 6-bit flags field at
+// bits 26..31) inside JSShapeProperty word 0.
+const JSPropWritableMask int32 = 2 << 26
+
 // QuickJS OP_throw_error and baseline extended error codes for qjs_rt_throw_error.
 const (
 	ThrowVarRO              int32 = 0

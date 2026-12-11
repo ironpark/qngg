@@ -1094,7 +1094,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 	}
 
 	// Grow in ascending order k = a.cntLocal .. iters-1 using $arr_append + rtPutArrayEl on realloc.
-	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return buildArrAppendHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return wasmmod.BuildArrAppend(fc.abi) })
 	fc.mod.UseRT(rtabi.PutArrayEl)
 
 	fc.c.LocalGet(a.cntLocal)
