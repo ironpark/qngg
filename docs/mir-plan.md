@@ -17,8 +17,9 @@
 | baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | 진행 중 | |
 | M0 E7 | M3로 연기 | |
 | M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
-| M2a (mir 핵심 + builder) | 진행 중 | |
-| M1 ~ M4 | 대기 (M0 결과로 브리프 작성) | |
+| M2a (mir 핵심 + builder) | 완료: 함수 99.4%, 명령어 94.4% 수용, IC 사이트와 frame state가 baseline과 일치 | `2473971`, 결정 사항은 `aot/internal/mir/doc.go` |
+| M2b-1 (RC 삽입 + VerifyOwnership) | 진행 중 | |
+| M2b-2 (하강, out-of-SSA, 구조화, 방출, O0 연결) | 진행 중 | |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 
