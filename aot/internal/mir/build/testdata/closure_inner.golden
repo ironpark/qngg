@@ -1,0 +1,25 @@
+func inc args=0 vars=0 stack=2
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = undef : undef tagged
+  stackcheck @0 s0
+  jump -> b1
+b1: <- b0 pc=0
+  v6 = loadclosure[closure0] @0 : any tagged
+  v7 = checkinit[closure0] v6 @0 s1 : js tagged
+  v8 = loadclosure[closure1] @3 : any tagged
+  v9 = binary[add] v7 v8 @4 s2 : int32|double|string|bigint tagged
+  v10 = loadclosure[closure0] @6 : any tagged
+  v11 = checkinit[closure0] v10 @6 s3 : js tagged
+  storeclosure[closure0] v9 @6
+  v13 = loadclosure[closure0] @10 : any tagged
+  v14 = checkinit[closure0] v13 @10 s4 : js tagged
+  return v14 @13
+s0 pc=0 at entry args=[] vars=[] stack=[] this=v0 nt=v1
+s1 pc=0 at args=[] vars=[] stack=[] this=v0 nt=v1
+s2 pc=4 at args=[] vars=[] stack=[v7 v8] this=v0 nt=v1
+s3 pc=6 at args=[] vars=[] stack=[v9 v9] this=v0 nt=v1
+s4 pc=10 at args=[] vars=[] stack=[] this=v0 nt=v1

@@ -1,0 +1,80 @@
+func f args=1 vars=2 stack=6
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  v7 = uninit : uninit tagged
+  jump -> b1
+b1: <- b0 pc=0
+  jump -> b2
+b2: <- b1 pc=5
+  v8 = forofstart v4 @9 s1 : js tagged
+  try -> b3 b17 @9
+b3: <- b2
+  v9 = proj[1] v8 @9 : js tagged
+  jump -> b4
+b4: <- b3 b12 pc=23
+  v10 = phi v8 v13 : any tagged
+  interruptpoll @23 s2
+  v12 = forofnext v10 v9 @23 s2 : js tagged
+  try -> b5 b16 @23
+b5: <- b4
+  v13 = proj[2] v12 @23 : js tagged
+  v14 = proj[1] v12 @23 : bool tagged
+  v15 = tobool v14 @25 : bool bool
+  branch v15 -> b6 b9 @25
+b6: <- b5 pc=27
+  iteratorclose v13 @28 s3
+  try -> b7 b8 @28
+b7: <- b6
+  return v5 @30
+b8: <- b6
+  v17 = catch @28 : js tagged
+  jump -> b18
+b9: <- b5 pc=12
+  v18 = getglobal["g"] ic0 @13 s4 : js tagged
+  try -> b10 b15 @13
+b10: <- b9
+  v19 = checkinit[var0] v12 @18 s5 : js tagged
+  try -> b11 b14 @18
+b11: <- b10
+  v20 = call[1] v18 v19 @21 s6 : js tagged
+  try -> b12 b13 @21
+b12: <- b11
+  jump -> b4
+b13: <- b11
+  v21 = catch @21 : js tagged
+  iteratorclosethrow v13 @21
+  jump -> b18
+b14: <- b10
+  v23 = catch @18 : js tagged
+  iteratorclosethrow v13 @18
+  jump -> b18
+b15: <- b9
+  v25 = catch @13 : js tagged
+  iteratorclosethrow v13 @13
+  jump -> b18
+b16: <- b4
+  v27 = catch @23 : js tagged
+  iteratorclosethrow v5 @23
+  jump -> b18
+b17: <- b2
+  v29 = catch @9 : js tagged
+  jump -> b18
+b18: <- b17 b16 b8 b15 b14 b13 pc=31
+  v30 = phi v29 v27 v17 v25 v23 v21 : any tagged
+  jump -> b19
+b19: <- b18 pc=37
+  return v30 @39
+s0 pc=0 at entry args=[v4] vars=[dead dead] stack=[] this=v0 nt=v1
+s1 pc=9 at args=[dead] vars=[dead dead] stack=[catch:31 v4] this=v0 nt=v1
+s2 pc=23 at args=[dead] vars=[dead dead] stack=[catch:31 v10 v9 catch:0] this=v0 nt=v1
+s3 pc=28 after args=[dead] vars=[dead dead] stack=[catch:31] this=v0 nt=v1
+s4 pc=13 at args=[dead] vars=[v12 dead] stack=[catch:31 v13 v9 catch:0] this=v0 nt=v1
+s5 pc=18 at args=[dead] vars=[v12 dead] stack=[catch:31 v13 v9 catch:0 v18] this=v0 nt=v1
+s6 pc=21 at args=[dead] vars=[dead dead] stack=[catch:31 v13 v9 catch:0 v18 v19] this=v0 nt=v1
+site 0 getvar pc=13 copy=0 inst=6
