@@ -121,7 +121,59 @@ function Field(w, h) {
 		return h;
 	}
 
+	function advect(b, d, d0, u, v, dt) {
+		var Wdt0 = dt * width;
+		var Hdt0 = dt * height;
+		var Wp5 = width + 0.5;
+		var Hp5 = height + 0.5;
+		for (var j = 1; j <= height; j++) {
+			var pos = j * rowSize;
+			for (var i = 1; i <= width; i++) {
+				var x = i - Wdt0 * u[++pos];
+				var y = j - Hdt0 * v[pos];
+				if (x < 0.5)
+					x = 0.5;
+				else if (x > Wp5)
+					x = Wp5;
+				var i0 = x | 0;
+				var i1 = i0 + 1;
+				if (y < 0.5)
+					y = 0.5;
+				else if (y > Hp5)
+					y = Hp5;
+				var j0 = y | 0;
+				var j1 = j0 + 1;
+				var s1 = x - i0;
+				var s0 = 1 - s1;
+				var t1 = y - j0;
+				var t0 = 1 - t1;
+				var row1 = j0 * rowSize;
+				var row2 = j1 * rowSize;
+				d[pos] = s0 * (t0 * d0[i0 + row1] + t1 * d0[i0 + row2]) + s1 * (t0 * d0[i1 + row1] + t1 * d0[i1 + row2]);
+			}
+		}
+		set_bnd(b, d);
+	}
+
+	// Like advect, but clamped one cell too far: i1 can index past the row.
+	function advectWide(d, d0, u, dt) {
+		var Wdt0 = dt * width;
+		var Wp5 = width + 1.5;
+		for (var j = 1; j <= height; j++) {
+			var pos = j * rowSize;
+			for (var i = 1; i <= width; i++) {
+				var x = i - Wdt0 * u[++pos];
+				if (x < 0.5) x = 0.5;
+				else if (x > Wp5) x = Wp5;
+				var i0 = x | 0;
+				d[pos] = d0[i0 + 1 + (height + 1) * rowSize];
+			}
+		}
+	}
+
 	return {
+		advect: advect,
+		advectWide: advectWide,
 		addFields: addFields,
 		set_bnd: set_bnd,
 		lin_solve: lin_solve,
@@ -159,6 +211,8 @@ function step(f, u, v, p, div, dens) {
 	f.lin_solve(1, u, p, 0.5, 3);
 	f.lin_solve(0, dens, u, 0, 1);
 	var h = f.project(u, v, p, div);
+	f.advect(1, p, u, u, v, 0.1);
+	f.advect(0, dens, p, u, v, 0.25);
 	return h;
 }
 `
@@ -275,6 +329,22 @@ var tier2PlainCases = []tier2PlainCase{
 		f.resize(4, 4);
 		f.lin_solve(2, short, s, 0.5, 3);
 		[u.length, dump(u), short.length, dump(short)].join('|');
+	`},
+	{name: "AdvectSpecialVelocities", native: true, body: `
+		var f = Field(6, 5), n = f.size();
+		var u = nums(n, 1), v = nums(n, 2), d = nums(n, 3), d0 = nums(n, 4);
+		u[9] = NaN; v[9] = -Infinity; u[10] = 1e300; v[11] = -1e300; u[12] = 2147483648; v[13] = -0;
+		u[17] = Infinity; v[17] = NaN; u[20] = -2147483649; v[20] = 4294967296.5;
+		f.advect(0, d, d0, u, v, 0.7);
+		f.advect(2, d0, d, v, u, -3.5);
+		[dump(d), dump(d0)].join('|');
+	`},
+	{name: "AdvectTooWide", declines: true, body: `
+		var f = Field(5, 4), n = f.size();
+		var u = nums(n, 1), d = nums(n, 3), d0 = nums(n, 4);
+		for (var i = 0; i < n; i++) u[i] = -100; // every x clamps to width + 1.5
+		f.advectWide(d, d0, u, 1);
+		[dump(d), d.length, d0.length].join('|');
 	`},
 	{name: "NegativeIndex", declines: true, body: `
 		var f = Field(4, 4), n = f.size();
@@ -409,12 +479,70 @@ function inner(x, off, n) { for (var i = 0; i < n; i++) x[off + i] -= 1; }
 function outer(x, n) { inner(x, 0, n); inner(x, 1, n - 1); return x.length; }
 function swap(x, y, n) { for (var i = 0; i < n; i++) { var t = x[i]; x[i] = y[n - 1 - i]; y[n - 1 - i] = t; } }
 
+function gatherElse(d, d0, u, n) {
+	for (var i = 0; i < n; i++) {
+		var x = u[i];
+		if (x < 0) d[i] = -1;
+		else if (x >= n) d[i] = -2;
+		else d[i] = d0[x | 0];
+	}
+}
+// NaN passes both tests and x | 0 is then 0: index -3.
+function gatherNaN(d, d0, u, n) {
+	for (var i = 0; i < n; i++) {
+		var x = u[i];
+		if (x < 3) d[i] = -1;
+		else if (x >= n) d[i] = -2;
+		else d[i] = d0[(x | 0) - 3];
+	}
+}
+function gatherThen(d, d0, u, n) {
+	for (var i = 0; i < n; i++) {
+		var x = u[i];
+		d[i] = 0;
+		if (x >= 0 && x < n) d[i] = d0[x | 0];
+	}
+}
+
 function arr(n) { var a = []; for (var i = 0; i < n; i++) a.push(i * 1.25 - 3); return a; }
 function show(a) { return a.length + ':' + a.join(','); }
 `
 
 func TestTier2PlainEntryRangeGuard(t *testing.T) {
 	t.Parallel()
+
+	// Indexes bounded by branch conditions (x | 0 of a clamped x): the
+	// guard needs d0.length > n (x < n bounds x | 0 by n), and must decline
+	// a one-element d0.
+	for _, kernel := range []string{"gatherElse", "gatherThen", "gatherNaN"} {
+		for _, d0Len := range []string{"n + 1", "n", "1"} {
+			t.Run(kernel+"/"+d0Len, func(t *testing.T) {
+				t.Parallel()
+
+				src := tier2ERGKernels + `
+					var n = 12, d = arr(n), d0 = arr(` + d0Len + `), u = arr(n);
+					u[0] = NaN; u[1] = -0.5; u[2] = 11.999; u[3] = 12; u[4] = -1e300; u[5] = Infinity; u[6] = 0.25;
+					u[7] = 2147483648; u[8] = -2147483649; u[9] = 5.5;
+					` + kernel + `(d, d0, u, n);
+					show(d);
+				`
+
+				_, _, native, declines := runTier2PlainParity(t, src, "erg_"+kernel+".js", BaselineConfig{})
+				if kernel == "gatherNaN" {
+					assert.Positive(t, declines, "index -3 for NaN")
+
+					return
+				}
+
+				if d0Len == "n + 1" {
+					assert.Positive(t, native)
+					assert.Zero(t, declines)
+				} else {
+					assert.Positive(t, declines)
+				}
+			})
+		}
+	}
 
 	cases := []struct{ name, call string }{
 		{"Up", "up(a, n)"},

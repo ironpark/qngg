@@ -767,7 +767,7 @@ func appendERGFuncs(
 			collectERGFuncs(an, spec.PlainIndex, func(i int) {
 				if _, ok := ergIdx[i]; !ok {
 					ergIdx[i] = uint32(len(funcs))
-					funcs = append(funcs, buildERGFunc(mod.Funcs[i], an.ergs[i]))
+					funcs = append(funcs, buildERGFunc(mod, mod.Funcs[i], an.ergs[i]))
 				}
 			})
 		}
