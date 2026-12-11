@@ -16,6 +16,7 @@ import (
 
 	"github.com/ironpark/qngg/internal/hoststack"
 	"github.com/ironpark/qngg/internal/wasmcache"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -137,7 +138,7 @@ var (
 func getEngine(kind engineKind) *wasmtime.Engine {
 	idx := kind
 	if engines[idx] == nil {
-		config := wasmtime.NewConfig()
+		config := wasmengine.NewConfig()
 		config.SetEpochInterruption(kind.interruptible())
 
 		if kind&enginePerfMap != 0 {
@@ -362,6 +363,7 @@ func qjsCacheKey(qjsBytes []byte, interruptible bool) wasmcache.Key {
 	writeField([]byte(wasmtime.Version))
 	writeField([]byte(runtime.GOOS))
 	writeField([]byte(runtime.GOARCH))
+	writeField([]byte(wasmengine.Profile))
 
 	var flags [9]byte
 	if interruptible {
