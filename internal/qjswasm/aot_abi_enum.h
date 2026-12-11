@@ -144,5 +144,8 @@ enum {
     QJS_ABI_STR_KIND_MASK          = 118,
     QJS_ABI_STR_OFF_BUF8           = 119,
 
-    QJS_ABI_NUM_FIELDS             = 120
+    /* Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst) */
+    QJS_ABI_RT_OFF_AOT_GCONST      = 120,
+
+    QJS_ABI_NUM_FIELDS             = 121
 };

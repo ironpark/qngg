@@ -147,6 +147,9 @@ type ABI struct {
 	OffStrKindByte   uint32
 	MaskStrKind      uint32
 	OffStrBuf8       uint32
+
+	// Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst).
+	OffRTAOTGConst uint32
 }
 
 func populateABI(abi *ABI, raw []uint32) {
@@ -286,5 +289,9 @@ func populateABI(abi *ABI, raw []uint32) {
 		abi.OffStrKindByte = raw[117]
 		abi.MaskStrKind = raw[118]
 		abi.OffStrBuf8 = raw[119]
+	}
+
+	if len(raw) > 120 {
+		abi.OffRTAOTGConst = raw[120]
 	}
 }

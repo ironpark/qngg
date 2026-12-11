@@ -146,6 +146,9 @@ type ABIOffsets struct {
 	StrKindOff    uint32
 	StrKindMask   uint32
 	StrBuf8       uint32
+
+	// Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst).
+	RuntimeAOTGConst uint32
 }
 
 const (
@@ -267,6 +270,7 @@ const (
 	abiStrKindOff              = 117
 	abiStrKindMask             = 118
 	abiStrBuf8                 = 119
+	abiRuntimeAOTGConst        = 120
 )
 
 func populateABIOffsets(out *ABIOffsets, raw []uint32) {
@@ -406,5 +410,9 @@ func populateABIOffsets(out *ABIOffsets, raw []uint32) {
 		out.StrKindOff = raw[abiStrKindOff]
 		out.StrKindMask = raw[abiStrKindMask]
 		out.StrBuf8 = raw[abiStrBuf8]
+	}
+
+	if len(raw) > 120 {
+		out.RuntimeAOTGConst = raw[abiRuntimeAOTGConst]
 	}
 }

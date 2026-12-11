@@ -820,6 +820,116 @@ QJS_AOT_EXPORT JSValue qjs_rt_delete_var(JSContext *ctx, JSAtom atom)
     return js_bool(ret);
 }
 
+/*
+ * Global constant speculation. Tier 1.5 code embeds the value of a watched
+ * global `var` (QJS_PROP_AOT_WATCH) and guards it with a cell of
+ * rt->aot_gconst: it uses the embedded value while cell.valid is 1 and runs
+ * the ordinary global variable IC otherwise. Go allocates cells (reusing a
+ * valid one for the same holder and atom) while it reads IC feedback; C only
+ * clears them. A cell is never revalidated, so a stale one can only send
+ * compiled code to its slow path.
+ *
+ * Every write to a watched var passes qjs_gconst_store: a write that changes
+ * the value clears the var's cells and stops watching it. Tier 1 and Tier 1.5
+ * ICs never cache a watched property for writing (they skip JS_PROP_LENGTH),
+ * so a var that changes value pays one slow write and is cached after that.
+ * The first store into a var that still holds `undefined` and has no valid
+ * cell (`var x = 1` runs define_var, then put_var) keeps it watched.
+ */
+#define QJS_AOT_GCONST_CAP 1024
+
+typedef struct QJSAOTGConstCell {
+    uint32_t valid; /* 1 until the property's value changes */
+    JSAtom atom;
+    uint32_t holder; /* JSObject* of the global object */
+} QJSAOTGConstCell;
+
+typedef struct QJSAOTGConstTable {
+    uint32_t count;
+    uint32_t cap;
+    QJSAOTGConstCell cells[QJS_AOT_GCONST_CAP];
+} QJSAOTGConstTable;
+
+static void qjs_gconst_ensure(JSRuntime *rt)
+{
+    if (likely(rt->aot_gconst != NULL))
+        return;
+    QJSAOTGConstTable *t = js_mallocz_rt(rt, sizeof(*t));
+    if (t) {
+        t->cap = QJS_AOT_GCONST_CAP;
+        rt->aot_gconst = t;
+    }
+}
+
+static void qjs_free_gconst(JSRuntime *rt)
+{
+    if (rt->aot_gconst) {
+        js_free_rt(rt, rt->aot_gconst);
+        rt->aot_gconst = NULL;
+    }
+}
+
+/* Clears the cells of holder's atom. Returns true if one was valid. */
+static bool qjs_gconst_clear(JSRuntime *rt, JSObject *holder, JSAtom atom)
+{
+    QJSAOTGConstTable *t = rt->aot_gconst;
+    bool hit = false;
+    if (!t)
+        return false;
+    uint32_t h = (uint32_t)(uintptr_t)holder;
+    for (uint32_t i = 0; i < t->count; i++) {
+        QJSAOTGConstCell *c = &t->cells[i];
+        if (c->valid && c->atom == atom && c->holder == h) {
+            c->valid = 0;
+            hit = true;
+        }
+    }
+    return hit;
+}
+
+static void qjs_gconst_invalidate(JSRuntime *rt, JSObject *holder, JSAtom atom)
+{
+    qjs_gconst_clear(rt, holder, atom);
+}
+
+/* Called when a context releases its global object: an object allocated
+   later at the same address must not match its cells. */
+static void qjs_gconst_invalidate_holder(JSRuntime *rt, JSObject *holder)
+{
+    QJSAOTGConstTable *t = rt->aot_gconst;
+    if (!t)
+        return;
+    uint32_t h = (uint32_t)(uintptr_t)holder;
+    for (uint32_t i = 0; i < t->count; i++) {
+        if (t->cells[i].holder == h)
+            t->cells[i].valid = 0;
+    }
+}
+
+/* Stops watching *pprs of p and clears its cells. */
+static int qjs_gconst_unwatch(JSContext *ctx, JSObject *p, JSShapeProperty **pprs)
+{
+    qjs_gconst_clear(ctx->rt, p, (*pprs)->atom);
+    if (js_shape_prepare_update(ctx, p, pprs))
+        return -1;
+    (*pprs)->flags &= ~QJS_PROP_AOT_WATCH;
+    return 0;
+}
+
+/* Write barrier of a watched var about to change from old_val to new_val. */
+static int qjs_gconst_store(JSContext *ctx, JSObject *p, JSShapeProperty *prs,
+                            JSValueConst old_val, JSValueConst new_val)
+{
+    if (memcmp(&old_val, &new_val, sizeof(JSValue)) == 0)
+        return 0;
+    if (!qjs_gconst_clear(ctx->rt, p, prs->atom) && JS_IsUndefined(old_val))
+        return 0; /* initializing store */
+    if (js_shape_prepare_update(ctx, p, &prs))
+        return -1;
+    prs->flags &= ~QJS_PROP_AOT_WATCH;
+    return 0;
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,
                                       int32_t undef_ok)
 {
