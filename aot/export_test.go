@@ -83,6 +83,20 @@ func ConfigureDeoptStress(rt *qngg.Runtime, seed uint64, rate float64, fireAt ui
 // the next resume poll an interrupt at entry.
 const DeoptStressKnobEntryInterrupt = deoptStressKnobEntryInterrupt
 
+// DeoptStressKnobNested is the ConfigureDeoptStress knob that makes every
+// resume nested (qjs_rt_deopt_resume's own JS_CallInternal), never direct.
+const DeoptStressKnobNested = deoptStressKnobNested
+
+// DeoptSiteCounts reads rt's per-site deopt counts.
+func DeoptSiteCounts(rt *qngg.Runtime) ([]DeoptSiteCount, error) {
+	host, addr, err := deoptStressHost(rt)
+	if err != nil {
+		return nil, err
+	}
+
+	return deoptSiteCounts(host, addr)
+}
+
 // deoptStressAddrs caches the stress state address of each runtime, which
 // stays readable after an interrupt (when calls into qjs.wasm fail).
 var deoptStressAddrs sync.Map // *qngg.Runtime -> uint32

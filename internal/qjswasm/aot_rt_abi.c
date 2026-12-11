@@ -643,7 +643,16 @@ static void qjs_mega_insert(JSRuntime *rt, uint32_t shape_id, JSAtom atom,
     e->flags = flags;
 }
 
-/* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect. */
+/* The frame of the innermost qjs_aot_dispatch call in progress: a compiled
+   activation whose frame this is was entered by dispatch, so it can deopt by
+   returning QJS_AOT_DEOPT_SENTINEL to the JS_CallInternal that called
+   dispatch (aot_rt_deopt.c). */
+static JSStackFrame *qjs_aot_dispatch_frame;
+
+/* Dispatches a bytecode function with aot_slot != 0 via Wasm call_indirect.
+ * Returns the call's result, JS_UNINITIALIZED if the compiled code declined
+ * the call, or QJS_AOT_DEOPT_SENTINEL if it deopted with its state in
+ * qjs_deopt_pending. */
 static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags)
@@ -652,6 +661,7 @@ static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
     JSRuntime *rt = ctx->rt;
     JSStackFrame sf;
     JSValue prev_nt, ret;
+    JSStackFrame *prev_dispatch;
     JSVarRef **vr = NULL;
     uint16_t vr_count = b->var_ref_count;
     size_t alloca_size = sizeof(JSVarRef *) * vr_count;
@@ -683,8 +693,11 @@ static JSValue qjs_aot_dispatch(JSFunctionBytecode *b, JSValueConst func_obj,
     prev_nt = rt->aot_cur_new_target;
     rt->aot_cur_new_target = unsafe_unconst(new_target);
 
+    prev_dispatch = qjs_aot_dispatch_frame;
+    qjs_aot_dispatch_frame = &sf;
     ret = ((JSAOTFunc)(uintptr_t)b->aot_slot)(
         ctx, func_obj, this_obj, argc, argv, b->aot_ic);
+    qjs_aot_dispatch_frame = prev_dispatch;
 
     rt->aot_cur_new_target = prev_nt;
 

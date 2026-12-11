@@ -79,7 +79,9 @@ func activeDeoptStress() *deoptStressConfig {
 	return deoptStressEnvCfg
 }
 
-// QJSDeoptStress layout (internal/qjswasm/aot_rt_deopt.c, wasm32).
+// QJSDeoptStress layout (internal/qjswasm/aot_rt_deopt.c, wasm32): the
+// header, stats and mir_stats (deoptStressBaseStats counters each), then the
+// per-site count table.
 const (
 	deoptStateOffPRNG      = 0
 	deoptStateOffThreshold = 8
@@ -88,10 +90,11 @@ const (
 	deoptStateOffDepth     = 28
 	deoptStateOffStats     = 32
 	deoptStateHeaderSize   = deoptStateOffStats
+	deoptStateOffSites     = deoptStateOffStats + 8*2*uint32(deoptStressNumStats) // sites, sites_cap
 )
 
-// Deopt stress counters, in QJS_DEOPT_STAT_* order.
-var deoptStressStatNames = []string{
+// deoptStressBaseStats are the deopt counters, in QJS_DEOPT_STAT_* order.
+var deoptStressBaseStats = [...]string{
 	"checks",
 	"resumes",
 	"varrefs",
@@ -114,12 +117,31 @@ var deoptStressStatNames = []string{
 	"goto",
 	"extra_args",
 	"stack_overflow",
+	"direct",
+	"entry_state",
 }
 
-// QJSDeoptStress.flags bits: QJS_DEOPT_KNOB_ENTRY_INTERRUPT, and a bit the
+const deoptStressNumStats = len(deoptStressBaseStats)
+
+// deoptStressStatNames names QJSDeoptStress.stats then mir_stats (the
+// resumes from MIR code, prefixed "mir_").
+var deoptStressStatNames = func() []string {
+	names := make([]string, 0, 2*deoptStressNumStats)
+	names = append(names, deoptStressBaseStats[:]...)
+
+	for _, n := range deoptStressBaseStats {
+		names = append(names, "mir_"+n)
+	}
+
+	return names
+}()
+
+// QJSDeoptStress.flags bits: QJS_DEOPT_KNOB_ENTRY_INTERRUPT and
+// QJS_DEOPT_KNOB_NESTED, and a bit the
 // runtime helpers ignore that marks the state enabled (seeded or configured).
 const (
 	deoptStressKnobEntryInterrupt = 1 << 0
+	deoptStressKnobNested         = 1 << 1
 	deoptStressKnobEnabled        = 1 << 31
 )
 
