@@ -26,6 +26,8 @@ func compile(f *qjsbc.File, opts Options) (res *Result, err error) {
 
 	r := newResolver(f)
 	r.captureReads = opts.CaptureReads
+	r.staticClosures = opts.StaticClosures
+	r.captureKeys = opts.CaptureKeys
 	r.resolve()
 
 	s := &solver{r: r, opts: opts}
@@ -39,6 +41,7 @@ func compile(f *qjsbc.File, opts Options) (res *Result, err error) {
 // facts are the direct (non-transitive) properties of one built function.
 type facts struct {
 	calls       map[int]bool // candidate ids called
+	namedCalls  map[int]bool // the ones called through a global or module name
 	globals     map[string]bool
 	mathProps   map[string]bool
 	numberProps map[string]bool
@@ -49,6 +52,7 @@ type facts struct {
 func newFacts() facts {
 	return facts{
 		calls:       make(map[int]bool),
+		namedCalls:  make(map[int]bool),
 		globals:     make(map[string]bool),
 		mathProps:   make(map[string]bool),
 		numberProps: make(map[string]bool),
@@ -125,7 +129,7 @@ func (s *solver) summarize(scc []*candidate) {
 
 			for id := range c.facts.calls {
 				callee := s.r.cands[id]
-				if callee.binding == BindGlobalFunc && !sum.funcs[callee.name] {
+				if callee.binding == BindGlobalFunc && c.facts.namedCalls[id] && !sum.funcs[callee.name] {
 					sum.funcs[callee.name] = true
 					changed = true
 				}
@@ -280,8 +284,9 @@ func (s *solver) meta(c *candidate) FuncMeta {
 		m.Name = ""
 	}
 
-	if len(c.captures) > 0 {
-		m.Captures = slices.Clone(c.captures)
+	for _, cp := range c.captures {
+		m.Captures = append(m.Captures, cp.path[0])
+		m.CapturePaths = append(m.CapturePaths, slices.Clone(cp.path))
 	}
 
 	for i := range m.Params {

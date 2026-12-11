@@ -1,6 +1,7 @@
 package unit
 
 import (
+	"maps"
 	"math"
 	"slices"
 
@@ -80,7 +81,21 @@ type ref struct {
 	num  float64
 	elem ir.Elem
 	name string // global name, for Deps
+
+	// closure reports a reference through Options.StaticClosures: closure
+	// variable closureVar holds cand.
+	closure    bool
+	closureVar int
 }
+
+// capture is one trailing number parameter read from a closure variable.
+type capture struct {
+	path []int  // var_refs chain (FuncMeta.CapturePaths)
+	key  uint64 // variable identity (Options.CaptureKeys), 0 if unknown
+}
+
+// maxCapturePath bounds the var_refs chains of captures.
+const maxCapturePath = 4
 
 // candidate is one top-level function bound to a name.
 type candidate struct {
@@ -95,9 +110,11 @@ type candidate struct {
 	binding BindingKind
 	skip    *Skip
 
-	// captures are the closure-variable indexes read as extra trailing
-	// number parameters (Options.CaptureReads), in ascending order.
-	captures []int
+	// captures are the closure variables read as extra trailing number
+	// parameters (Options.CaptureReads): first the ones the function reads,
+	// by ascending index, then the ones only its static closure callees
+	// read.
+	captures []capture
 
 	// Inference state (infer.go).
 	group []int   // union-find parent per parameter
@@ -120,6 +137,9 @@ type resolver struct {
 	// captureReads turns non-static closure-variable reads into trailing
 	// number parameters instead of skipping the function.
 	captureReads bool
+
+	staticClosures map[*qjsbc.Func]map[int]*qjsbc.Func
+	captureKeys    map[*qjsbc.Func][]uint64
 
 	globals map[qjsbc.AtomID]*binding // global names touched by this file
 	modVars []binding                 // one per root closure variable
@@ -185,6 +205,107 @@ func (r *resolver) resolve() {
 
 	r.validateScriptBindings()
 	r.collectCandidates(events)
+	r.closeCaptures()
+}
+
+// staticClosure returns the function closure variable idx of fn always
+// holds (Options.StaticClosures), or nil.
+func (r *resolver) staticClosure(fn *qjsbc.Func, idx int) *qjsbc.Func {
+	if !r.captureReads {
+		return nil
+	}
+
+	return r.staticClosures[fn][idx]
+}
+
+func (r *resolver) captureKey(fn *qjsbc.Func, idx int) uint64 {
+	if keys := r.captureKeys[fn]; idx >= 0 && idx < len(keys) {
+		return keys[idx]
+	}
+
+	return 0
+}
+
+// captureIndex returns the position of the capture of c whose path is
+// path, or else (key != 0) whose variable is key, or -1.
+func (c *candidate) captureIndex(path []int, key uint64) int {
+	for k, cp := range c.captures {
+		if slices.Equal(cp.path, path) || (key != 0 && cp.key == key) {
+			return k
+		}
+	}
+
+	return -1
+}
+
+// closeCaptures adds to every candidate the captures of the static closures
+// it calls, which it passes as extra arguments: from its own closure
+// variable of the same variable when it has one, else through the callee's
+// function object. It iterates to a fixed point over call chains.
+func (r *resolver) closeCaptures() {
+	if !r.captureReads || len(r.staticClosures) == 0 {
+		return
+	}
+
+	for changed := true; changed; {
+		changed = false
+
+		for _, c := range r.cands {
+			if c.skip != nil {
+				continue
+			}
+
+			for _, idx := range slices.Sorted(maps.Keys(r.staticClosures[c.fn])) {
+				callee := r.byFunc[r.staticClosures[c.fn][idx]]
+				if callee == nil || callee.skip != nil || callee == c {
+					continue
+				}
+
+				for _, cp := range callee.captures {
+					if r.addCalleeCapture(c, idx, cp) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+}
+
+// addCalleeCapture makes sure c can supply capture cp of the static closure
+// held by its closure variable idx, and reports whether c changed.
+func (r *resolver) addCalleeCapture(c *candidate, idx int, cp capture) bool {
+	hop := append([]int{idx}, cp.path...)
+
+	if c.captureIndex(hop, cp.key) >= 0 {
+		return false
+	}
+
+	if cp.key != 0 {
+		for j := range c.fn.ClosureVars {
+			if r.captureKey(c.fn, j) == cp.key && r.staticClosure(c.fn, j) == nil {
+				if c.captureIndex([]int{j}, cp.key) >= 0 {
+					return false
+				}
+
+				c.captures = append(c.captures, capture{path: []int{j}, key: cp.key})
+
+				return true
+			}
+		}
+	}
+
+	if len(hop) > maxCapturePath {
+		c.skip = &Skip{
+			Name: c.debug, Code: SkipClosureCapture, PC: -1,
+			Detail: "captured variables are reached through too many closures",
+		}
+
+		return true
+	}
+
+	c.captures = append(c.captures, capture{path: hop, key: cp.key})
+
+	return true
 }
 
 func (r *resolver) linkParents(fn *qjsbc.Func) {
@@ -590,7 +711,9 @@ func (r *resolver) classify(c *candidate, multiBound bool) {
 	}
 
 	if c.skip == nil && r.captureReads {
-		c.captures = r.captureIndexes(fn)
+		for _, idx := range r.captureIndexes(fn) {
+			c.captures = append(c.captures, capture{path: []int{idx}, key: r.captureKey(fn, idx)})
+		}
 	}
 }
 
@@ -627,7 +750,7 @@ func (r *resolver) captureIndexes(fn *qjsbc.Func) []int {
 // lowered to a capture parameter: the variable exists and does not resolve
 // to a statically known module binding.
 func (r *resolver) isCaptureRead(fn *qjsbc.Func, idx int) bool {
-	if !r.captureReads || idx < 0 || idx >= len(fn.ClosureVars) {
+	if !r.captureReads || idx < 0 || idx >= len(fn.ClosureVars) || r.staticClosure(fn, idx) != nil {
 		return false
 	}
 
@@ -727,6 +850,14 @@ func (r *resolver) lookupGlobal(atom qjsbc.AtomID) ref {
 // lookupVarRef resolves a read of closure variable idx of candidate fn.
 func (r *resolver) lookupVarRef(fn *qjsbc.Func, idx int) ref {
 	if idx < 0 || idx >= len(fn.ClosureVars) {
+		return ref{}
+	}
+
+	if g := r.staticClosure(fn, idx); g != nil {
+		if c := r.byFunc[g]; c != nil && !r.dynamicAll {
+			return ref{kind: refFunc, cand: c, closure: true, closureVar: idx}
+		}
+
 		return ref{}
 	}
 

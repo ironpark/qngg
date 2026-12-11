@@ -126,7 +126,7 @@ func (b *builder) updateLoc(in *qjsbc.Inst, op ir.Op, operand *ir.Value) {
 func (b *builder) pushRef(rf ref, atom qjsbc.AtomID) {
 	switch rf.kind {
 	case refFunc:
-		b.push(b.sym(symbol{kind: symFunc, aux: int64(rf.cand.id)}))
+		b.push(b.sym(symbol{kind: symFunc, aux: int64(rf.cand.id), closure: rf.closure, closureVar: rf.closureVar}))
 	case refConst:
 		if rf.name != "" && !builtinConst(rf.name) {
 			b.facts.consts[rf.name] = rf.num

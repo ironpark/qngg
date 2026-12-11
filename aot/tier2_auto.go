@@ -89,17 +89,21 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
+	statics, keys := tier2ClosureInfo(file)
+
 	cands := collectTier2Candidates(file, opt)
 	if len(cands) == 0 {
 		return nil, false
 	}
+
+	cands = addStaticCallees(file, cands, statics, opt)
 
 	synth, byBindName := buildTier2SynthFile(file, cands)
 	if len(byBindName) == 0 {
 		return nil, false
 	}
 
-	res, err := unit.Compile(synth, unit.Options{CaptureReads: true})
+	res, err := unit.Compile(synth, unit.Options{CaptureReads: true, StaticClosures: statics, CaptureKeys: keys})
 	if err != nil || res == nil || res.Module == nil || len(res.Funcs) == 0 {
 		return nil, false
 	}
@@ -212,7 +216,53 @@ func collectTier2Candidates(file *qjsbc.File, opt tier2AutoOptions) []tier2Candi
 // unit.Compile. Functions that only read captured variables stay eligible:
 // unit.Options.CaptureReads lowers each read to a trailing number parameter
 // that the shared guard reloads from the closure's var_refs on every entry.
-func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bool {
+// addStaticCallees adds to cands the functions they call through static
+// closures (tier2ClosureInfo) that have no loop: Tier 2 compiles them for
+// their callers (selectTier2Specs does not bind them).
+func addStaticCallees(
+	file *qjsbc.File, cands []tier2Candidate, statics map[*qjsbc.Func]map[int]*qjsbc.Func, opt tier2AutoOptions,
+) []tier2Candidate {
+	if len(statics) == 0 {
+		return cands
+	}
+
+	funcs := file.Funcs()
+	preIdx := make(map[*qjsbc.Func]int, len(funcs))
+
+	for i, fn := range funcs {
+		preIdx[fn] = i
+	}
+
+	have := make(map[*qjsbc.Func]bool, len(cands))
+	for _, c := range cands {
+		have[c.fn] = true
+	}
+
+	for k := 0; k < len(cands); k++ {
+		for _, g := range statics[cands[k].fn] {
+			i, ok := preIdx[g]
+			if !ok || have[g] || opt.skipPreorder[i] || !isTier2FuncShapeCandidate(g) {
+				continue
+			}
+
+			have[g] = true
+			name := ""
+
+			if g.Name != qjsbc.AtomNull {
+				name = file.AtomString(g.Name)
+			}
+
+			cands = append(cands, tier2Candidate{preIdx: i, fn: g, debug: name})
+		}
+	}
+
+	return cands
+}
+
+// isTier2FuncShapeCandidate reports whether unit.Compile may compile fn:
+// a normal function with simple parameters that assigns no closure
+// variable.
+func isTier2FuncShapeCandidate(fn *qjsbc.Func) bool {
 	if fn == nil ||
 		fn.Kind != qjsbc.FuncNormal ||
 		fn.IsDerivedCtor ||
@@ -223,23 +273,30 @@ func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bo
 		return false
 	}
 
-	hot := false
-
 	for i := range fn.Insts {
-		in := &fn.Insts[i]
-
-		switch in.Op {
+		switch fn.Insts[i].Op {
 		case qjsbc.OpPutVarRef, qjsbc.OpSetVarRef, qjsbc.OpPutVarRefCheck,
 			qjsbc.OpPutVarRefCheckInit, qjsbc.OpMakeVarRefRef:
 			return false
 		}
+	}
 
+	return true
+}
+
+func isTier2FuncPreCandidate(file *qjsbc.File, fn *qjsbc.Func, fastMath bool) bool {
+	if !isTier2FuncShapeCandidate(fn) {
+		return false
+	}
+
+	for i := range fn.Insts {
+		in := &fn.Insts[i]
 		if (in.Target >= 0 && in.Target <= i) || (fastMath && isFastMathBytecodeOp(file, in)) {
-			hot = true
+			return true
 		}
 	}
 
-	return hot
+	return false
 }
 
 func isFastMathBytecodeOp(file *qjsbc.File, in *qjsbc.Inst) bool {
@@ -405,11 +462,17 @@ func selectTier2Specs(
 			mut[j] = p.Mutated
 		}
 
-		specs = append(specs, wasmgen.SharedFuncSpec{
+		spec := wasmgen.SharedFuncSpec{
 			FuncIndex: fm.Index,
 			Mutated:   mut,
 			Captures:  fm.Captures,
-		})
+		}
+
+		if slices.ContainsFunc(fm.CapturePaths, func(p []int) bool { return len(p) > 1 }) {
+			spec.CapturePaths = fm.CapturePaths
+		}
+
+		specs = append(specs, spec)
 		candByIdx[fm.Index] = cand
 	}
 
