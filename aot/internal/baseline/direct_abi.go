@@ -755,7 +755,8 @@ func polyDirectSharedEpoch(arms []resolvedFastArm) (uint32, bool) {
 
 	ep := arms[0].dc.target.ProtoEpoch
 	for _, arm := range arms {
-		if arm.isSelf || arm.dc.target.ProtoEpoch != ep {
+		// Arms with epoch cells revalidate one by one.
+		if arm.isSelf || arm.dc.target.ProtoEpoch != ep || arm.dc.target.EpochCell != 0 {
 			return 0, false
 		}
 	}
@@ -922,11 +923,9 @@ func (fc *funcCompiler) emitFastDirectArmBodyGuards(
 	}
 
 	if !epochAlreadyChecked {
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(arm.dc.target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(missDepth)
+		// The caller has compared the callee with ExpectedFunc.
+		t := &arm.dc.target
+		fc.emitEpochGuard(funcIdentityGuard(t.EpochCell, t.ProtoEpoch, t.ExpectedFunc, t.CalleeBC), missDepth)
 	}
 
 	fc.emitFastDirectSlotGuard(arm.dc.target.CalleeBC, arm.dc.tier1Slot, arm.dc.isCompanion, missDepth)
@@ -992,12 +991,9 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 	fc.c.Op(opI64Ne)
 	fc.c.BrIf(0)
 
-	// 2. rt->proto_epoch == ProtoEpoch (GC/ABA guard via aot_inlined = 1)
-	fc.c.LocalGet(fc.fnRT)
-	fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-	fc.c.I32Const(int32(dc.target.ProtoEpoch))
-	fc.c.Op(opI32Ne)
-	fc.c.BrIf(0)
+	// 2. rt->proto_epoch == ProtoEpoch, or the epoch cell (GC/ABA guard)
+	t := &dc.target
+	fc.emitEpochGuard(funcIdentityGuard(t.EpochCell, t.ProtoEpoch, t.ExpectedFunc, t.CalleeBC), 0)
 
 	// 3. CalleeBC->aot_slot active check
 	fc.emitFastDirectSlotGuard(dc.target.CalleeBC, dc.tier1Slot, dc.isCompanion, 0)

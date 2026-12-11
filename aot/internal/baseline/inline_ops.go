@@ -486,6 +486,12 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 
 	// Cold-IC uncommon trap: unexecuted GetField site aborts cleanly to Tier 1.
 	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		if arms := em.polyOwnFields(ci); arms != nil {
+			em.emitInlinePolyGetField(ci, arms, keepObj, borrowed)
+
+			return
+		}
+
 		fc.c.Br(abort)
 
 		return
@@ -525,11 +531,9 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 
 		fc.c.Mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
 	} else {
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(fb.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
+		fc.emitEpochGuard(protoLookupGuard(
+			fb.EpochCell, fb.ProtoEpoch, readReg, em.prep.target.CalleeBC, ci.inst.PC, fb.HolderPtr, fb.SlotOffset,
+		), abort)
 
 		fc.c.I32Const(int32(fb.HolderPtr))
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
@@ -564,6 +568,109 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 	}
 
 	fc.emitDupIfRC(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
+}
+
+// polyOwnFields returns the 2..4 (shape, own slot) arms the callee's IC saw
+// for the field load ci, or nil.
+func (em *inlineEmitter) polyOwnFields(ci *cfgInst) []SpecFieldFeedback {
+	cfb := em.prep.target.CalleeFeedback
+	if cfb == nil || ci.icIndex < 0 {
+		return nil
+	}
+
+	arms := cfb.PolyFields[ci.icIndex]
+	if len(arms) < 2 || len(arms) > 4 {
+		return nil
+	}
+
+	return arms
+}
+
+// emitInlinePolyGetField loads an own data property of a receiver of one of
+// the arms' shapes, and aborts the inlined body for any other receiver.
+func (em *inlineEmitter) emitInlinePolyGetField(ci *cfgInst, arms []SpecFieldFeedback, keepObj, borrowed bool) {
+	fc := em.fc
+	d := ci.depth
+	s := em.stack
+	objSlot := s[d-1]
+	readReg := em.borrowReadReg(objSlot)
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(readReg)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.LocalSet(fc.tmpI0)
+
+	sameSlot := true
+	for _, a := range arms[1:] {
+		sameSlot = sameSlot && a.SlotOffset == arms[0].SlotOffset
+	}
+
+	countInlinePath(InlinePathPolyOwnField)
+
+	if !sameSlot {
+		countInlinePath(InlinePathPolyOwnFieldSlots)
+	}
+
+	fc.c.Block(tVoid) // $found
+	em.pushFrame(ctrlBlock, -1)
+
+	for _, a := range arms {
+		fc.c.LocalGet(fc.tmpI0)
+		fc.c.I32Const(int32(a.ShapeID))
+		fc.c.Op(opI32Eq)
+
+		if sameSlot {
+			fc.c.BrIf(0)
+
+			continue
+		}
+
+		fc.c.If(tVoid)
+		fc.c.I32Const(int32(a.SlotOffset))
+		fc.c.LocalSet(fc.tmpI1)
+		fc.c.Br(1)
+		fc.c.End()
+	}
+
+	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1))
+	em.popFrame()
+	fc.c.End() // $found
+
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+
+	if sameSlot {
+		fc.c.Mem(opI64Load, 3, arms[0].SlotOffset+fc.abi.OffPropValue)
+	} else {
+		fc.c.LocalGet(fc.tmpI1)
+		fc.c.Op(opI32Add)
+		fc.c.Mem(opI64Load, 3, fc.abi.OffPropValue)
+	}
+
+	fc.c.LocalSet(fc.tmpRes)
+	fc.emitDupIfRC(fc.tmpRes)
+
+	if keepObj {
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.LocalSet(s[d])
+
+		return
+	}
 
 	if !borrowed {
 		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
@@ -719,18 +826,81 @@ func (em *inlineEmitter) emitInlineGetLength(ci *cfgInst) {
 	fc.c.Block(tVoid) // $len_done
 	em.pushFrame(ctrlBlock, -1)
 
+	own, hasOwn := em.ownLengthFeedback(ci)
+	if !hasOwn {
+		abort := em.frameDepth(ctrlInlineAbort, -1)
+		fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, abort, 0)
+
+		em.popFrame()
+		fc.c.End() // $len_done
+
+		return
+	}
+
+	fc.c.Block(tVoid) // $len_own
+	em.pushFrame(ctrlBlock, -1)
+	fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, 0, 1)
+	em.popFrame()
+	fc.c.End() // $len_own
+
+	// Neither a fast array nor a string: an object of the one shape the
+	// callee's IC saw, with an own data property `length` (esprima's
+	// Scanner, for one). Any other receiver aborts the inlined body.
 	abort := em.frameDepth(ctrlInlineAbort, -1)
-	fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, abort, 0)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(readReg)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.I32Const(int32(own.ShapeID))
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.Mem(opI64Load, 3, own.SlotOffset+fc.abi.OffPropValue)
+	fc.c.LocalSet(fc.tmpRes)
+	fc.emitDupIfRC(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
 
 	em.popFrame()
 	fc.c.End() // $len_done
+
+	countInlinePath(InlinePathOwnLength)
+}
+
+// ownLengthFeedback returns the callee feedback of the OpGetLength ci when
+// its IC saw a single object shape with an own `length` data property.
+func (em *inlineEmitter) ownLengthFeedback(ci *cfgInst) (SpecFieldFeedback, bool) {
+	cfb := em.prep.target.CalleeFeedback
+	if cfb == nil || ci.icIndex < 0 {
+		return SpecFieldFeedback{}, false
+	}
+
+	f, ok := cfb.LengthFields[ci.icIndex]
+	if !ok || f.HolderPtr != 0 || f.ShapeID == 0 || f.ShapeID >= rtabi.StringICShapeID {
+		return SpecFieldFeedback{}, false
+	}
+
+	return f, true
 }
 
 func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	fc := em.fc
 	d := ci.depth
 	s := em.stack
-	abort := em.frameDepth(ctrlInlineAbort, -1)
 	borrowed := em.curBorrow.kind != inlineBorrowNone
 
 	if !borrowed {
@@ -743,13 +913,57 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	keySlot := s[d-1]
 	readReg := em.borrowReadReg(objSlot)
 
-	fc.c.LocalGet(readReg)
-	fc.c.U64Const(rtabi.ObjectTagThreshold)
-	fc.c.Op(opI64LtU)
+	// An int key indexes a fast array below; any other key leaves the
+	// lookup to qjs_rt_get_str_el, which answers for a string key on a chain
+	// of ordinary objects holding data properties (dictionary reads such as
+	// babel's `this.bindings[name]`) and aborts the inlined body otherwise.
 	fc.c.LocalGet(keySlot)
 	fc.c.U64Const(1 << 32)
 	fc.c.Op(opI64GeU)
-	fc.c.Op(opI32Or)
+	fc.c.If(tVoid)
+	em.pushFrame(ctrlIf, -1)
+	em.emitInlineGetStrEl(readReg, objSlot, keySlot, borrowed)
+	fc.c.Else()
+	em.emitInlineGetIntEl(readReg, objSlot, keySlot, borrowed)
+	em.popFrame()
+	fc.c.End()
+
+	em.clearSlot(keySlot)
+}
+
+func (em *inlineEmitter) emitInlineGetStrEl(readReg, objSlot, keySlot uint32, borrowed bool) {
+	fc := em.fc
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	countInlinePath(InlinePathStringKeyGet)
+
+	fc.mod.UseRT(rtabi.GetStrEl)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(readReg)
+	fc.c.LocalGet(keySlot)
+	fc.c.CallRT(rtabi.GetStrEl)
+	fc.c.LocalTee(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSUninitialized)
+	fc.c.Op(opI64Eq)
+	fc.c.BrIf(abort)
+
+	fc.emitFreeIfRC(keySlot)
+
+	if !borrowed {
+		fc.emitFreeIfRC(objSlot)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
+}
+
+func (em *inlineEmitter) emitInlineGetIntEl(readReg, objSlot, keySlot uint32, borrowed bool) {
+	fc := em.fc
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
 	fc.c.BrIf(abort)
 
 	fc.c.LocalGet(readReg)
@@ -792,7 +1006,6 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 
 	fc.c.LocalGet(fc.tmpRes)
 	fc.c.LocalSet(objSlot)
-	em.clearSlot(keySlot)
 }
 
 // emitInlinePutArrayEl lowers OpPutArrayEl (obj, idx, val ->) inside an
@@ -1159,6 +1372,10 @@ func (em *inlineEmitter) emitBinaryArithOp(ci *cfgInst) {
 		fc.c.End()
 	}
 
+	if op == qjsbc.OpAdd {
+		em.emitInlineStringConcat(s[d-2], s[d-1])
+	}
+
 	// Number (int32/float64) f64 path; bails out on non-number.
 	em.emitUnboxNumberInline(s[d-2])
 	fc.c.LocalSet(fc.tmpF0)
@@ -1188,6 +1405,53 @@ func (em *inlineEmitter) emitBinaryArithOp(ci *cfgInst) {
 	fc.c.End() // $arith_done
 }
 
+// emitInlineStringConcat stores a + b in a and branches to the enclosing
+// $arith_done when a and b are both strings (flat or ropes), and falls
+// through otherwise. The concatenation is qjs_rt_str_concat's; if it fails
+// (a too long result, out of memory) the body aborts before changing
+// anything.
+func (em *inlineEmitter) emitInlineStringConcat(a, b uint32) {
+	fc := em.fc
+
+	// tag - TagString is 0 for a flat string and 1 for a rope; their OR is
+	// at most 1 only when both are strings.
+	for _, v := range []uint32{a, b} {
+		fc.c.LocalGet(v)
+		fc.c.I64Const(32)
+		fc.c.Op(opI64ShrU)
+		fc.c.Op(opI32WrapI64)
+		fc.c.I32Const(rtabi.TagString)
+		fc.c.Op(opI32Sub)
+	}
+
+	fc.c.Op(opI32Or)
+	fc.c.I32Const(rtabi.TagStringRope - rtabi.TagString)
+	fc.c.Op(opI32LeU)
+	fc.c.If(tVoid)
+	em.pushFrame(ctrlIf, -1)
+
+	countInlinePath(InlinePathStringConcat)
+	fc.mod.UseRT(rtabi.StrConcat)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(a)
+	fc.c.LocalGet(b)
+	fc.c.CallRT(rtabi.StrConcat)
+	fc.c.LocalTee(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSUninitialized)
+	fc.c.Op(opI64Eq)
+	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
+
+	fc.emitFreeIfRC(a)
+	fc.emitFreeIfRC(b)
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(a)
+	em.clearSlot(b)
+	fc.c.Br(1) // -> $arith_done
+
+	em.popFrame()
+	fc.c.End()
+}
+
 func (em *inlineEmitter) emitBinaryModOp(d int) {
 	fc := em.fc
 	s := em.stack
@@ -1195,23 +1459,55 @@ func (em *inlineEmitter) emitBinaryModOp(d int) {
 	em.ensureSlotBoxed(d - 2)
 	em.ensureSlotBoxed(d - 1)
 
-	// Bail out on mod if non-int32 or divisor <= 0 or INT32_MIN % -1.
-	em.emitToInt32Inline(s[d-2])
-	fc.c.LocalSet(fc.tmpI0)
-	em.emitToInt32Inline(s[d-1])
+	fc.c.Block(tVoid) // $mod_done
+	em.pushFrame(ctrlBlock, -1)
+
+	// Two int32s with a >= 0 and b > 0: i32.rem_s (no -0, no division by
+	// zero, no INT32_MIN % -1).
+	fc.c.LocalGet(s[d-2])
+	fc.c.LocalGet(s[d-1])
+	fc.c.Op(opI64Or)
+	fc.c.U64Const(1 << 32)
+	fc.c.Op(opI64LtU)
+	fc.c.If(tVoid)
+	fc.c.LocalGet(s[d-2])
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32GeS)
+	fc.c.LocalGet(s[d-1])
+	fc.c.Op(opI32WrapI64)
 	fc.c.LocalTee(fc.tmpI1)
 	fc.c.I32Const(0)
-	fc.c.Op(opI32LeS)
-	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.I32Const(0)
-	fc.c.Op(opI32LtS)
-	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
+	fc.c.Op(opI32GtS)
+	fc.c.Op(opI32And)
+	fc.c.If(tVoid)
 	fc.c.LocalGet(fc.tmpI0)
 	fc.c.LocalGet(fc.tmpI1)
 	fc.c.Op(opI32RemS)
 	fc.c.Op(opI64ExtendI32U)
 	fc.c.LocalSet(s[d-2])
+	fc.c.Br(2) // -> $mod_done
+	fc.c.End()
+	fc.c.End()
+
+	// Any other two numbers: fmod, as OP_mod computes it. A non-number
+	// aborts the body.
+	em.emitUnboxNumberInline(s[d-2])
+	fc.c.LocalSet(fc.tmpF0)
+	em.emitUnboxNumberInline(s[d-1])
+	fc.c.LocalSet(fc.tmpF1)
+	countInlinePath(InlinePathFloatMod)
+	fc.mod.UseRT(rtabi.Fmod)
+	fc.c.LocalGet(fc.tmpF0)
+	fc.c.LocalGet(fc.tmpF1)
+	fc.c.CallRT(rtabi.Fmod)
+	fc.c.LocalSet(fc.tmpF0)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.LocalSet(s[d-2])
+
+	em.popFrame()
+	fc.c.End() // $mod_done
 	em.clearSlot(s[d-1])
 }
 
@@ -1823,7 +2119,7 @@ func (em *inlineEmitter) emitInlineEqCmp(ci *cfgInst) {
 
 	// Fast paths 2-3: shared object identity, null/undefined, and string equality.
 	fc.emitEqObjAndNullishFast(a, b, true, true, op, 0)
-	fc.emitEqStringFast(a, b, true, true, op, em.frameDepth(ctrlInlineAbort, -1), 0)
+	em.emitInlineEqString(a, b, isNeq, op)
 
 	// Fast path 4: both JS_TAG_BOOL -> value identity.
 	fc.c.LocalGet(a)
@@ -1867,6 +2163,42 @@ func (em *inlineEmitter) emitInlineEqCmp(ci *cfgInst) {
 	fc.emitBoxBool()
 	fc.c.LocalSet(a)
 	em.clearSlot(b)
+}
+
+// emitInlineEqString answers a == b, a != b, a === b or a !== b of two
+// JS_TAG_STRING values by branching to the enclosing $eq_done with the
+// result, and falls through for any other operands. emitEqStringFast
+// settles identical strings, different lengths and two different atoms; any
+// other pair of strings is compared by qjs_rt_str_eq instead of aborting
+// the body.
+func (em *inlineEmitter) emitInlineEqString(a, b uint32, isNeq bool, op qjsbc.Op) {
+	fc := em.fc
+
+	fc.c.Block(tVoid) // $not_str
+	em.pushFrame(ctrlBlock, -1)
+	fc.c.Block(tVoid) // $str_cmp
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.emitEqStringFast(a, b, true, true, op, 0, 2)
+	fc.c.Br(1) // -> $not_str: not two strings
+
+	em.popFrame()
+	fc.c.End() // $str_cmp
+
+	countInlinePath(InlinePathStringEq)
+	fc.mod.UseRT(rtabi.StrEq)
+	fc.c.LocalGet(a)
+	fc.c.LocalGet(b)
+	fc.c.CallRT(rtabi.StrEq)
+
+	if isNeq {
+		fc.c.Op(opI32Eqz)
+	}
+
+	fc.c.Br(1) // -> $eq_done
+
+	em.popFrame()
+	fc.c.End() // $not_str
 }
 
 func (em *inlineEmitter) emitReturnOp(ci *cfgInst) {

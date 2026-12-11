@@ -134,9 +134,21 @@ const (
 	IteratorClose
 	IteratorCall
 
-	// Speculate through Deopt: speculative Tier 1.5 recompilation & deopt.
+	// Speculate through SpecRevalidate: speculative Tier 1.5 recompilation,
+	// deopt, and epoch cell revalidation (baseline epoch_cell.go).
 	Speculate
 	Deopt
+	SpecRevalidate
+	// ArrReserve: room for an inlined Array.prototype.push.
+	ArrReserve
+	// GetStrEl: obj[string] inside an inlined body.
+	GetStrEl
+	// Fmod: % of two numbers inside an inlined body.
+	Fmod
+	// StrEq: content equality of two strings inside an inlined body.
+	StrEq
+	// StrConcat: + of two strings inside an inlined body.
+	StrConcat
 
 	// NewObjectProto: escape analysis.
 	NewObjectProto
@@ -200,6 +212,12 @@ var (
 	sigValIIL    = FuncSig{Params: []ValType{I32, I32, I64}, Results: []ValType{I64}}
 	sigValIILI   = FuncSig{Params: []ValType{I32, I32, I64, I32}, Results: []ValType{I64}}
 	sigValIILL   = FuncSig{Params: []ValType{I32, I32, I64, I64}, Results: []ValType{I64}}
+	sigF64FF     = FuncSig{Params: []ValType{F64, F64}, Results: []ValType{F64}}
+	sigIntLL     = FuncSig{Params: []ValType{I64, I64}, Results: []ValType{I32}}
+
+	// qjs_rt_spec_revalidate(ctx, cell, v, bc, pc, holder, slot_off,
+	// expected_func, callee_bc) -> int32.
+	sigSpecRevalidate = FuncSig{Params: []ValType{I32, I32, I64, I32, I32, I32, I32, I64, I32}, Results: []ValType{I32}}
 )
 
 var specs = [ImportCount]funcSpec{
@@ -291,6 +309,12 @@ var specs = [ImportCount]funcSpec{
 	IteratorCall:         {name: "qjs_rt_iterator_call", sig: sigValILLII},
 	Speculate:            {name: "qjs_rt_speculate", sig: sigVoidII},
 	Deopt:                {name: "qjs_rt_deopt", sig: sigVoidIL},
+	SpecRevalidate:       {name: "qjs_rt_spec_revalidate", sig: sigSpecRevalidate},
+	ArrReserve:           {name: "qjs_rt_arr_reserve", sig: sigIntIL},
+	GetStrEl:             {name: "qjs_rt_get_str_el", sig: sigValILL},
+	Fmod:                 {name: "qjs_rt_fmod", sig: sigF64FF},
+	StrEq:                {name: "qjs_rt_str_eq", sig: sigIntLL},
+	StrConcat:            {name: "qjs_rt_str_concat", sig: sigValILL},
 	DeoptStressCheck:     {name: "qjs_rt_deopt_stress_check", sig: sigIntII},
 	DeoptResume: {name: "qjs_rt_deopt_resume", sig: FuncSig{
 		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},

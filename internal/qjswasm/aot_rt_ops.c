@@ -845,10 +845,32 @@ typedef struct QJSAOTGConstCell {
     uint32_t holder; /* JSObject* of the global object */
 } QJSAOTGConstCell;
 
+#define QJS_AOT_ECELL_CAP 4096
+
+/* An epoch cell of Tier 1.5 code; see "Epoch cells" below. */
+typedef struct QJSAOTEpochCell {
+    uint32_t epoch;  /* rt->proto_epoch the site's assumptions hold at; 0 = none */
+    uint32_t fail;   /* rt->proto_epoch at which revalidation last failed */
+    uint32_t gen;    /* QJSAOTGConstTable.target_gen when Go allocated the cell */
+    uint32_t budget; /* functions revalidation may still pin */
+} QJSAOTEpochCell;
+
+/* The gconst cells, then the epoch cells. Go reads both regions (layout in
+   aot/speculate_gconst.go and aot/speculate_epoch.go). */
 typedef struct QJSAOTGConstTable {
     uint32_t count;
     uint32_t cap;
     QJSAOTGConstCell cells[QJS_AOT_GCONST_CAP];
+    uint32_t target_gen; /* bumped when a QJS_AOT_BC_TARGET bytecode is freed */
+    uint32_t ecount;
+    uint32_t ecap;
+    /* qjs_rt_spec_revalidate outcomes (test diagnostics): assumptions found
+       to hold, found broken, and calls answered from the cell alone. */
+    uint32_t reval_ok;
+    uint32_t reval_fail;
+    uint32_t reval_skip;
+    uint32_t ereserved[2];
+    QJSAOTEpochCell ecells[QJS_AOT_ECELL_CAP];
 } QJSAOTGConstTable;
 
 static void qjs_gconst_ensure(JSRuntime *rt)
@@ -858,6 +880,7 @@ static void qjs_gconst_ensure(JSRuntime *rt)
     QJSAOTGConstTable *t = js_mallocz_rt(rt, sizeof(*t));
     if (t) {
         t->cap = QJS_AOT_GCONST_CAP;
+        t->ecap = QJS_AOT_ECELL_CAP;
         rt->aot_gconst = t;
     }
 }
@@ -944,6 +967,324 @@ static int qjs_gconst_store(JSContext *ctx, JSObject *p, JSShapeProperty *prs,
     }
     prs->flags &= ~QJS_PROP_AOT_WATCH;
     return 0;
+}
+
+/*
+ * Epoch cells.
+ *
+ * A guard of Tier 1.5 code that trusts addresses it was compiled against --
+ * the prototype holding an inlined method, the function object an inline or
+ * direct call compares its callee with -- is valid while rt->proto_epoch has
+ * not changed since the assumptions were checked: every change to a
+ * prototype (property added, reconfigured or deleted, prototype set, object
+ * freed) bumps it, and so does freeing a function such code compares
+ * against (aot_pinned, or QJS_AOT_BC_SPEC on its bytecode). Tier 1.5 code is
+ * never recompiled, so a guard comparing with the epoch it was compiled at
+ * would fail forever after one unrelated bump. Such a guard compares with an
+ * epoch cell instead, and on a mismatch calls qjs_rt_spec_revalidate, which
+ * checks the site's assumptions again from live objects and, if they still
+ * hold, stores the current epoch in the cell.
+ *
+ * What the site assumes, while cell.epoch == rt->proto_epoch:
+ *  (H) holder != 0: for every receiver whose shape_id is the one the site
+ *      compared, `atom` is not an own property and is found, as a data
+ *      property, at byte offset slot_off of the properties of the prototype
+ *      at address holder, with every object up to it passing
+ *      qjs_ic_obj_allows_atom. The receiver's own properties and prototype
+ *      are fixed by its shape_id, which names one layout for the whole life of
+ *      the runtime (qjs_assign_shape_id). The rest of the chain is made of
+ *      is_prototype objects (js_new_shape_nohash marks them), whose changes
+ *      and death bump proto_epoch. This is the per-site IC's own argument for
+ *      its prototype entries (qjs_aot_proto_entry_valid), and revalidation
+ *      performs the same lookup qjs_rt_get_field_ic does, from a live
+ *      receiver, so a holder freed and reallocated at the same address is
+ *      never trusted: the walk only follows live pointers.
+ *  (F) callee_bc != 0: the object at address expected_func is a bytecode
+ *      function whose function_bytecode is callee_bc, the bytecode the code
+ *      was compiled from. Revalidation reads it from a value the compiled
+ *      code holds (it compared equal to expected_func), so the object is
+ *      live; it then pins the object, so that its death bumps proto_epoch
+ *      and fails the cell again. The bytecode pointer itself cannot be a
+ *      different bytecode at a reused address: installing Tier 1.5 code
+ *      marks every bytecode it inlines or calls directly QJS_AOT_BC_TARGET,
+ *      freeing such a bytecode bumps target_gen, and a cell revalidates only
+ *      while target_gen is the value it had when Go allocated the cell, as
+ *      it read the feedback. Between that read and the mark, nothing the
+ *      code trusts can have been freed: the install re-verifies every
+ *      target live and drops the code if proto_epoch moved since the read
+ *      (verifyLiveTargets), and marks the targets in the same call. So
+ *      callee_bc names the compiled bytecode, and an object allocated later at expected_func
+ *      passes only if it is another closure of that bytecode, which the
+ *      inlined body serves correctly: it reads var_refs through the callee
+ *      it was given.
+ *
+ * Pinning the object only makes its own death bump the epoch. A bytecode
+ * marked QJS_AOT_BC_CHURN (a pinned closure of it died: likely one closure
+ * per call) is not pinned again, as qjs_rt_record_call_ic decides, and each
+ * cell may pin at most `budget` objects: a site whose function keeps dying
+ * would otherwise bump proto_epoch, and fail every prototype IC of the
+ * runtime, once per death. A failed revalidation records the epoch in the
+ * cell, and compiled code compares with it before calling, so the site takes
+ * its slow path without calling again until the epoch moves.
+ *
+ * Revalidation does not allocate, run JS or throw. Cells live in
+ * rt->aot_gconst (linear memory, so Snapshot/Restore keep them with the
+ * code), Go allocates them while it reads feedback, and C clears them when
+ * proto_epoch wraps (qjs_spec_cells_reset), so an old epoch value can never
+ * match again.
+ */
+
+/* Clears every epoch cell: called when proto_epoch wraps. */
+static void qjs_spec_cells_reset(JSRuntime *rt)
+{
+    QJSAOTGConstTable *t = rt->aot_gconst;
+    if (!t)
+        return;
+    for (uint32_t i = 0; i < t->ecount && i < QJS_AOT_ECELL_CAP; i++) {
+        t->ecells[i].epoch = 0;
+        t->ecells[i].fail = 0;
+    }
+}
+
+/* Called by QJS_UnbindAllAOT, which clears QJS_AOT_BC_TARGET. */
+static void qjs_spec_targets_reset(JSRuntime *rt)
+{
+    if (rt->aot_gconst)
+        ((QJSAOTGConstTable *)rt->aot_gconst)->target_gen++;
+}
+
+/* Called by free_function_bytecode for a bytecode with any aot_inlined flag. */
+static void qjs_aot_bytecode_freed(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    if ((b->aot_inlined & QJS_AOT_BC_TARGET) && rt->aot_gconst)
+        ((QJSAOTGConstTable *)rt->aot_gconst)->target_gen++;
+    qjs_bump_proto_epoch(rt);
+}
+
+/* Marks the bytecodes installed Tier 1.5 code inlines or calls directly. */
+static void qjs_spec_mark_target(JSFunctionBytecode *b)
+{
+    b->aot_inlined |= QJS_AOT_BC_SPEC | QJS_AOT_BC_TARGET;
+}
+
+/* (H): looks atom up from recv exactly as qjs_rt_get_field_ic does when it
+   fills a prototype IC entry: a data property, not own, found with every
+   object passing qjs_ic_obj_allows_atom. */
+static bool qjs_spec_proto_holder_valid(JSObject *recv, JSAtom atom,
+                                        uint32_t holder, uint32_t slot_off,
+                                        JSValue *pval)
+{
+    JSObject *p = recv;
+    if (!qjs_ic_obj_allows_atom(p, atom))
+        return false;
+    for (;;) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, atom);
+        if (prs) {
+            if (p == recv || (prs->flags & JS_PROP_TMASK) != 0)
+                return false;
+            if ((uint32_t)(uintptr_t)p != holder ||
+                (uint32_t)((uintptr_t)pr - (uintptr_t)p->prop) != slot_off)
+                return false;
+            *pval = pr->u.value;
+            return true;
+        }
+        p = p->shape->proto;
+        if (!p || !qjs_ic_obj_allows_atom(p, atom))
+            return false;
+    }
+}
+
+/* (F) for the live value fn. Pins it, charging the cell's budget. */
+static bool qjs_spec_func_valid(QJSAOTEpochCell *c, JSValueConst fn,
+                                JSValueConst expected_func, uint32_t callee_bc)
+{
+    if (JS_VALUE_GET_TAG(fn) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_TAG(expected_func) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_OBJ(fn) != JS_VALUE_GET_OBJ(expected_func))
+        return false;
+    JSObject *p = JS_VALUE_GET_OBJ(fn);
+    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return false;
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    if (!b || (uint32_t)(uintptr_t)b != callee_bc ||
+        !(b->aot_inlined & QJS_AOT_BC_TARGET))
+        return false;
+    if (!p->aot_pinned) {
+        if ((b->aot_inlined & QJS_AOT_BC_CHURN) || c->budget == 0)
+            return false;
+        c->budget--;
+        p->aot_pinned = 1;
+    }
+    return true;
+}
+
+/*
+ * Revalidates the epoch cell at cell_addr of a Tier 1.5 site whose guard
+ * found it stale. v is the receiver when holder != 0 (its shape_id already
+ * compared equal), else the callee (already compared equal to
+ * expected_func). The atom of (H) is read from the get_field / get_field2
+ * instruction at pc of bc, so no atom is embedded in compiled code. callee_bc
+ * is 0 for a site without (F). Returns 1, with cell.epoch = rt->proto_epoch,
+ * if the site may use its fast path.
+ */
+QJS_AOT_EXPORT int32_t qjs_rt_spec_revalidate(JSContext *ctx, uint32_t cell_addr,
+                                              JSValueConst v, uint32_t bc_ptr,
+                                              uint32_t pc, uint32_t holder,
+                                              uint32_t slot_off,
+                                              JSValueConst expected_func,
+                                              uint32_t callee_bc)
+{
+    JSRuntime *rt = ctx->rt;
+    QJSAOTGConstTable *t = rt->aot_gconst;
+    QJSAOTEpochCell *c = (QJSAOTEpochCell *)(uintptr_t)cell_addr;
+    uint32_t epoch = rt->proto_epoch;
+
+    if (unlikely(!t || !c || epoch == 0))
+        return 0;
+    if (c->fail == epoch || c->gen != t->target_gen) {
+        t->reval_skip++;
+        return 0;
+    }
+
+    JSValue fn = v;
+    if (holder != 0) {
+        const JSFunctionBytecode *b = (const JSFunctionBytecode *)(uintptr_t)bc_ptr;
+        if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || !b ||
+            pc + 5 > (uint32_t)b->byte_code_len ||
+            (b->byte_code_buf[pc] != OP_get_field &&
+             b->byte_code_buf[pc] != OP_get_field2))
+            goto fail;
+        JSAtom atom = get_u32(b->byte_code_buf + pc + 1);
+        if (!qjs_spec_proto_holder_valid(JS_VALUE_GET_OBJ(v), atom, holder,
+                                         slot_off, &fn))
+            goto fail;
+    }
+    if (callee_bc != 0 && !qjs_spec_func_valid(c, fn, expected_func, callee_bc))
+        goto fail;
+    c->epoch = epoch;
+    t->reval_ok++;
+    return 1;
+ fail:
+    c->fail = epoch;
+    t->reval_fail++;
+    return 0;
+}
+
+/* Makes room for one more element in the fast array this_val, for an
+   Array.prototype.push inlined by Tier 1.5 code that found it full. Growing
+   the capacity is not observable. Returns 1 when there is room, 0 when
+   this_val is not a fast array or the allocation failed (the exception is
+   dropped: the caller then takes the generic push, which fails again and
+   throws it). Runs no JS. */
+QJS_AOT_EXPORT int32_t qjs_rt_arr_reserve(JSContext *ctx, JSValueConst this_val)
+{
+    if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
+        return 0;
+    JSObject *p = JS_VALUE_GET_OBJ(this_val);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
+        return 0;
+    uint32_t n = p->u.array.count;
+    if (n < p->u.array.u1.size)
+        return 1;
+    if (n >= INT32_MAX)
+        return 0;
+    if (expand_fast_array(ctx, p, n + 1)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    return 1;
+}
+
+/* a % b of two numbers (OP_mod's float case), for Tier 1.5 code inlining a
+   body that takes the remainder of a non-integer (RayTrace's wrapUp:
+   t % 2.0). */
+QJS_AOT_EXPORT double qjs_rt_fmod(double a, double b)
+{
+    return fmod(a, b);
+}
+
+/* Whether two JS_TAG_STRING values have the same contents, for Tier 1.5
+   code inlining a body that compares strings of the same length that are
+   not both atoms (esprima's Parser.match: a scanned punctuator against a
+   literal). Reads only. */
+QJS_AOT_EXPORT int32_t qjs_rt_str_eq(JSValueConst a, JSValueConst b)
+{
+    return js_string_eq(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b));
+}
+
+/* a + b of two strings (flat or ropes), for Tier 1.5 code inlining a body
+   that concatenates strings (buble's Chunk.toString: this.intro +
+   this.content + this.outro). Does not consume a or b; returns the new
+   string, or JS_UNINITIALIZED (the exception, a RangeError or an
+   out-of-memory error, dropped) when a or b is not a string or the
+   concatenation failed, and the caller takes the generic path, which
+   fails again and throws. Runs no JS. */
+QJS_AOT_EXPORT JSValue qjs_rt_str_concat(JSContext *ctx, JSValueConst a,
+                                         JSValueConst b)
+{
+    if (!tag_is_string(JS_VALUE_GET_TAG(a)) ||
+        !tag_is_string(JS_VALUE_GET_TAG(b)))
+        return JS_UNINITIALIZED;
+    JSValue r = JS_ConcatString(ctx, js_dup(a), js_dup(b));
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNINITIALIZED;
+    }
+    return r;
+}
+
+/* obj[key] for a flat 8-bit string key, for Tier 1.5 code inlining a body
+   that reads a dictionary-like object (babel's Scope.getOwnBinding:
+   `this.bindings[name]`). It answers only when the lookup is a walk of data
+   properties: every object on the prototype chain is ordinary (not exotic,
+   not a fast array) and the property, if found, is a plain data property.
+   Otherwise it returns JS_UNINITIALIZED and the caller takes the generic
+   path. A key that is not an atom yet names no property of an ordinary
+   object. Never runs JS, allocates or throws. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_str_el(JSContext *ctx, JSValueConst obj,
+                                         JSValueConst key)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_TAG(key) != JS_TAG_STRING)
+        return JS_UNINITIALIZED;
+    JSString *s = JS_VALUE_GET_STRING(key);
+    JSAtom atom;
+    uint32_t n;
+    bool free_atom = false;
+    if (is_num_string(&n, s) && n <= JS_ATOM_MAX_INT) {
+        atom = __JS_AtomFromUInt32(n);
+    } else {
+        if (s->is_wide_char)
+            return JS_UNINITIALIZED;
+        atom = __JS_FindAtom(ctx->rt, (const char *)str8(s), s->len,
+                             JS_ATOM_TYPE_STRING);
+        free_atom = atom != JS_ATOM_NULL;
+    }
+
+    JSValue ret = JS_UNINITIALIZED;
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    for (;;) {
+        if (p->is_exotic || p->fast_array)
+            break;
+        if (atom != JS_ATOM_NULL) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs) {
+                if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+                    ret = js_dup(pr->u.value);
+                break;
+            }
+        }
+        p = p->shape->proto;
+        if (!p) {
+            ret = JS_UNDEFINED;
+            break;
+        }
+    }
+    if (free_atom)
+        JS_FreeAtom(ctx, atom);
+    return ret;
 }
 
 QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,

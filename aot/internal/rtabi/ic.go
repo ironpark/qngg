@@ -57,4 +57,5 @@ const (
 	SitePutVar
 	SiteInstanceof
 	SiteCall
+	SiteGetLength
 )

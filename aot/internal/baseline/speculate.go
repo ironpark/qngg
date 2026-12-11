@@ -16,6 +16,9 @@ type SpecFieldFeedback struct {
 	ProtoEpoch uint32 // rt->proto_epoch (proto GetField) or global_obj shape_id (GetVar)
 	HolderPtr  uint32 // 0 = own / global_obj, 1 = global_var_obj, >1 = prototype JSObject*
 	ValHint    uint8  // own GetField observed tag bitmask (ValHint*)
+	// EpochCell is the address of the epoch cell of a prototype GetField
+	// (HolderPtr > 1), or 0 to compare with ProtoEpoch (see epoch_cell.go).
+	EpochCell uint32
 }
 
 // SpecInlineKind distinguishes how a guarded inline call site validates its target.
@@ -51,6 +54,7 @@ type SpecInlineTarget struct {
 	CalleeBC       uint32        // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
 	Callee         *qjsbc.Func   // decoded callee bytecode
 	CalleeFeedback *SpecFeedback // callee's own monomorphic IC feedback (optional)
+	EpochCell      uint32        // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
 // SpecIntrinsicKind identifies a verified realm-standard C builtin function.
@@ -107,6 +111,7 @@ type SpecIntrinsicTarget struct {
 	GlobalObjShape uint32         // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
 	ExpectedFunc   uint64         // expected NaN-boxed JSValue of canonical C builtin
 	ExpectedCFunc  uint64         // 8-byte u.cfunc.{c_function, length, cproto, magic} signature
+	EpochCell      uint32         // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
 // SpecGlobalConst describes an OpGetVar / OpGetVarUndef site whose global
@@ -133,6 +138,16 @@ type SpecFeedback struct {
 	PolyDirectCalls map[int][]SpecDirectCallTarget // CallInstIdx -> 2..4 AOT callees for poly direct call
 	ProtoEpoch      uint32                         // live rt->proto_epoch when feedback was sampled
 	MaxDepth        int                            // max nested inline depth (<=0 selects defaultMaxInlineDepth)
+
+	// LengthFields maps the icIndex of an OpGetLength whose IC saw one
+	// receiver shape with an own `length` data property (not an array or
+	// string) to that shape and slot. Only inlined bodies use it.
+	LengthFields map[int]SpecFieldFeedback
+
+	// PolyFields maps the icIndex of an OpGetField or OpGetField2 whose IC
+	// saw 2..4 receiver shapes, each holding the property as an own data
+	// property, to those shapes and slots. Only inlined bodies use it.
+	PolyFields map[int][]SpecFieldFeedback
 }
 
 // FuncSite describes one IC site inside a decoded function.
@@ -237,6 +252,8 @@ func siteKindForOp(op qjsbc.Op) (rtabi.SiteKind, bool) {
 		return rtabi.SitePutVar, true
 	case qjsbc.OpInstanceof:
 		return rtabi.SiteInstanceof, true
+	case qjsbc.OpGetLength:
+		return rtabi.SiteGetLength, true
 	case qjsbc.OpCall, qjsbc.OpTailCall:
 		return rtabi.SiteCall, true
 	default:

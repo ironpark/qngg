@@ -354,7 +354,7 @@ func (fc *funcCompiler) emitPolyGuardedInlineArms(
 		fc.pushFrame(ctrlIf, -1)
 
 		// Inside `if`: depth 1 = $inline_bailout, depth 2 = $inline_done.
-		fc.emitPolyArmFuncGuard(&arm.target, thisPtr, funcSlot, prep.deferLookup, hasSharedEpoch, 1)
+		fc.emitPolyArmFuncGuard(&arm.target, thisReg, thisPtr, funcSlot, prep.deferLookup, hasSharedEpoch, 0, fc.cfg, 1)
 		fc.emitInlinePreGuardArgs(arm, argRegs, fc.inlinePool.argProp[0], 1)
 
 		fc.c.LocalGet(thisPtr)
@@ -429,11 +429,7 @@ func (fc *funcCompiler) emitPolyDirectInlineArms(
 
 		// Inside `if`: depth 1 = $inline_bailout, depth 2 = $inline_done.
 		if !hasSharedEpoch {
-			fc.c.LocalGet(fc.fnRT)
-			fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-			fc.c.I32Const(int32(arm.target.ProtoEpoch))
-			fc.c.Op(opI32Ne)
-			fc.c.BrIf(1)
+			fc.emitEpochGuard(funcGuardOf(&arm.target), 1)
 		}
 
 		fc.emitInlinePreGuardArgs(arm, argRegs, fc.inlinePool.argProp[0], 1)
@@ -467,18 +463,20 @@ func (fc *funcCompiler) emitPolyDirectInlineArms(
 	}
 }
 
+// emitPolyArmFuncGuard guards one arm of a polymorphic method dispatch whose
+// receiver (recv, an i64 local, and thisPtrLocal, its JSObject*) has the
+// arm's shape_id. lookupBC and lookupCFG locate the lookup instruction (see
+// protoMethodGuard).
 func (fc *funcCompiler) emitPolyArmFuncGuard(
 	target *SpecInlineTarget,
-	thisPtrLocal, funcSlot uint32,
+	recv, thisPtrLocal, funcSlot uint32,
 	deferLookup, epochAlreadyChecked bool,
+	lookupBC uint32,
+	lookupCFG *funcCFG,
 	bailDepth uint32,
 ) {
-	if !epochAlreadyChecked {
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(bailDepth)
+	if !epochAlreadyChecked && target.Kind == InlineProtoMethod {
+		fc.emitEpochGuard(protoMethodGuard(target, recv, lookupBC, lookupCFG), bailDepth)
 	}
 
 	switch {
@@ -497,6 +495,10 @@ func (fc *funcCompiler) emitPolyArmFuncGuard(
 	fc.c.U64Const(target.ExpectedFunc)
 	fc.c.Op(opI64Ne)
 	fc.c.BrIf(bailDepth)
+
+	if !epochAlreadyChecked && target.Kind != InlineProtoMethod {
+		fc.emitEpochGuard(funcGuardOf(target), bailDepth)
+	}
 }
 
 func (fc *funcCompiler) emitInlineTargetGuard(
@@ -528,11 +530,13 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 			fc.c.BrIf(0)
 		}
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(0)
+		// A virtual receiver is no object to look the method up from.
+		g := protoMethodGuard(target, thisReg, 0, fc.cfg)
+		if skipThisShape {
+			g.cell = 0
+		}
+
+		fc.emitEpochGuard(g, 0)
 
 		if deferLookup {
 			fc.c.I32Const(int32(target.HolderPtr))
@@ -567,12 +571,6 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.Op(opI32Ne)
 		fc.c.BrIf(0)
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(0)
-
 		fc.c.LocalGet(thisPtrLocal)
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
 		fc.c.LocalSet(thisPropLocal)
@@ -588,13 +586,9 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.Op(opI64Ne)
 		fc.c.BrIf(0)
 
-	case InlineGlobalFunc:
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(0)
+		fc.emitEpochGuard(funcGuardOf(target), 0)
 
+	case InlineGlobalFunc:
 		switch {
 		case deferLookup:
 			fc.c.LocalGet(paramCtx)
@@ -630,13 +624,9 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.Op(opI64Ne)
 		fc.c.BrIf(0)
 
-	case InlineDirectFunc:
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(0)
+		fc.emitEpochGuard(funcGuardOf(target), 0)
 
+	case InlineDirectFunc:
 		if info != nil && info.hasFunc {
 			fc.c.LocalGet(info.funcReg)
 		} else {
@@ -646,7 +636,47 @@ func (fc *funcCompiler) emitInlineTargetGuard(
 		fc.c.U64Const(target.ExpectedFunc)
 		fc.c.Op(opI64Ne)
 		fc.c.BrIf(0)
+
+		fc.emitEpochGuard(funcGuardOf(target), 0)
 	}
+}
+
+// funcGuardOf returns the epoch guard of an inline target whose callee the
+// code has already compared with ExpectedFunc.
+func funcGuardOf(target *SpecInlineTarget) epochGuard {
+	return funcIdentityGuard(target.EpochCell, target.ProtoEpoch, target.ExpectedFunc, target.CalleeBC)
+}
+
+// protoMethodGuard returns the epoch guard of an InlineProtoMethod target
+// whose receiver, in the i64 local recv, has the target's shape_id. lookupBC
+// is the bytecode holding the lookup instruction: 0 for the compiled
+// function, the enclosing callee's for a nested inline.
+func protoMethodGuard(target *SpecInlineTarget, recv, lookupBC uint32, lookupCFG *funcCFG) epochGuard {
+	return protoGuardAt(
+		target.EpochCell, target.ProtoEpoch, recv, lookupBC, lookupCFG, target.LookupInstIdx,
+		target.HolderPtr, target.SlotOffset,
+	).withFunc(target.ExpectedFunc, target.CalleeBC)
+}
+
+// protoGuardAt returns the epoch guard of a prototype lookup made by
+// instruction lookupIdx of lookupCFG, falling back to the baked epoch when
+// the instruction is unknown.
+func protoGuardAt(
+	cell, epoch, recv, lookupBC uint32,
+	lookupCFG *funcCFG,
+	lookupIdx int,
+	holder, slotOff uint32,
+) epochGuard {
+	if lookupCFG == nil || lookupIdx < 0 || lookupIdx >= len(lookupCFG.insts) {
+		cell = 0
+	}
+
+	pc := 0
+	if cell != 0 {
+		pc = lookupCFG.insts[lookupIdx].inst.PC
+	}
+
+	return protoLookupGuard(cell, epoch, recv, lookupBC, pc, holder, slotOff)
 }
 
 func (fc *funcCompiler) emitInlineCallerCleanup(
@@ -1289,10 +1319,88 @@ func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
 	fc.c.Op(opF64Ne)
 	fc.c.Op(opI32And)
 	fc.c.Else()
-	// String/symbol/BigInt: bail out to real call (inside 3 nested if blocks).
-	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + 3)
-	fc.c.I32Const(0)
+
+	if fc.abi.StrLenMask == 0 {
+		// String/symbol/BigInt: bail out to real call (inside 3 nested if blocks).
+		fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + 3)
+		fc.c.I32Const(0)
+	} else {
+		em.emitToBoolStringSymbol(valLocal, 3)
+	}
+
 	fc.c.End()
+	fc.c.End()
+	fc.c.End()
+}
+
+// emitToBoolStringSymbol pushes the truthiness of valLocal, a string (length
+// != 0) or a symbol (true); anything else (BigInt) aborts the inlined body.
+// depth is the number of blocks the caller has opened inside the inline
+// body's innermost frame.
+func (em *inlineEmitter) emitToBoolStringSymbol(valLocal uint32, depth uint32) {
+	fc := em.fc
+
+	countInlinePath(InlinePathStringTruthy)
+
+	pushTag := func() {
+		fc.c.LocalGet(valLocal)
+		fc.c.I64Const(32)
+		fc.c.Op(opI64ShrU)
+		fc.c.Op(opI32WrapI64)
+	}
+
+	// TagString (-7) and TagStringRope (-6) form a contiguous 2-tag range.
+	pushTag()
+	fc.c.I32Const(rtabi.TagString)
+	fc.c.Op(opI32Sub)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32LeU)
+	fc.c.If(tI32)
+
+	if fc.abi.OffStrLen == fc.abi.OffRopeLen && fc.abi.StrLenShift == 0 && fc.abi.StrLenMask == 0x7fffffff {
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffStrLen)
+		fc.c.I32Const(0x7fffffff)
+		fc.c.Op(opI32And)
+	} else {
+		pushTag()
+		fc.c.I32Const(rtabi.TagString)
+		fc.c.Op(opI32Eq)
+		fc.c.If(tI32)
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffStrLen)
+
+		if fc.abi.StrLenShift != 0 {
+			fc.c.I32Const(int32(fc.abi.StrLenShift))
+			fc.c.Op(opI32ShrU)
+		}
+
+		if fc.abi.StrLenMask != 0xffffffff {
+			fc.c.I32Const(int32(fc.abi.StrLenMask))
+			fc.c.Op(opI32And)
+		}
+
+		fc.c.Else()
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffRopeLen)
+		fc.c.End()
+	}
+
+	fc.c.I32Const(0)
+	fc.c.Op(opI32Ne)
+	fc.c.Else()
+	pushTag()
+	fc.c.I32Const(rtabi.TagSymbol)
+	fc.c.Op(opI32Eq)
+	fc.c.If(tI32)
+	fc.c.I32Const(1)
+	fc.c.Else()
+	// BigInt: bail out to the real call.
+	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + depth + 2)
+	fc.c.I32Const(0)
 	fc.c.End()
 	fc.c.End()
 }
@@ -1339,6 +1447,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 	} else {
 		// Check if nested receiver's shape & prop pointer are already verified by outer frame.
 		skipNestedShape := false
+		virtualRecv := false
 		knownProp := uint32(0)
 		lkIdx := nPrep.target.LookupInstIdx
 
@@ -1347,6 +1456,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 			// nested target's ShapeID and every `this` access maps to a
 			// virtual field local, so thisP/thisProp are never dereferenced.
 			skipNestedShape = true
+			virtualRecv = true
 			knownProp = em.thisProp
 		} else if hasThis && lkIdx > 0 && (nPrep.target.Kind == InlineProtoMethod || nPrep.target.Kind == InlineOwnMethod) {
 			prevIn := em.prep.cfg.insts[lkIdx-1].inst
@@ -1372,7 +1482,7 @@ func (em *inlineEmitter) emitNestedInline(ci *cfgInst, nPrep *preparedInline) {
 		abortDepth := em.frameDepth(ctrlInlineAbort, -1)
 		em.emitNestedTargetGuard(
 			&nPrep.target, nThisReg, fc.inlinePool.thisP[nd],
-			fc.inlinePool.thisProp[nd], knownProp, skipNestedShape,
+			fc.inlinePool.thisProp[nd], knownProp, skipNestedShape, virtualRecv,
 		)
 		fc.emitInlinePreGuardArgs(nPrep, nArgRegs, fc.inlinePool.argProp[nd], abortDepth)
 		fc.emitInlinePreGuardThisNumSlots(nPrep, fc.inlinePool.thisProp[nd], abortDepth)
@@ -1451,7 +1561,10 @@ func (em *inlineEmitter) emitNestedPolyArms(
 		em.pushFrame(ctrlIf, -1)
 
 		armAbort := em.frameDepth(ctrlInlineAbort, -1)
-		fc.emitPolyArmFuncGuard(&arm.target, nThisPtr, 0, true, hasSharedEpoch, armAbort)
+		fc.emitPolyArmFuncGuard(
+			&arm.target, nThisReg, nThisPtr, 0, true, hasSharedEpoch,
+			em.prep.target.CalleeBC, em.prep.cfg, armAbort,
+		)
 		fc.emitInlinePreGuardArgs(arm, nArgRegs, fc.inlinePool.argProp[nd], armAbort)
 
 		fc.c.LocalGet(nThisPtr)
@@ -1524,7 +1637,7 @@ func (em *inlineEmitter) emitNestedObjShapeGuard(
 func (em *inlineEmitter) emitNestedTargetGuard(
 	target *SpecInlineTarget,
 	thisReg, thisPtrLocal, thisPropLocal, knownProp uint32,
-	skipShapeCheck bool,
+	skipShapeCheck, virtualRecv bool,
 ) {
 	fc := em.fc
 	abort := em.frameDepth(ctrlInlineAbort, -1)
@@ -1535,11 +1648,12 @@ func (em *inlineEmitter) emitNestedTargetGuard(
 			em.emitNestedObjShapeGuard(thisReg, thisPtrLocal, target.ShapeID, abort)
 		}
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
+		g := protoMethodGuard(target, thisReg, em.prep.target.CalleeBC, em.prep.cfg)
+		if virtualRecv {
+			g.cell = 0
+		}
+
+		fc.emitEpochGuard(g, abort)
 
 		fc.c.I32Const(int32(target.HolderPtr))
 		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
@@ -1562,12 +1676,6 @@ func (em *inlineEmitter) emitNestedTargetGuard(
 			em.emitNestedObjShapeGuard(thisReg, thisPtrLocal, target.ShapeID, abort)
 		}
 
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
-
 		if skipShapeCheck {
 			fc.c.LocalGet(knownProp)
 			fc.c.LocalSet(thisPropLocal)
@@ -1583,13 +1691,9 @@ func (em *inlineEmitter) emitNestedTargetGuard(
 		fc.c.Op(opI64Ne)
 		fc.c.BrIf(abort)
 
-	case InlineGlobalFunc:
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(target.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(abort)
+		fc.emitEpochGuard(funcGuardOf(target), abort)
 
+	case InlineGlobalFunc:
 		fc.c.LocalGet(paramCtx)
 		fc.c.Mem(opI32Load, 2, fc.abi.OffCtxGlobalVarObj)
 		fc.c.LocalTee(fc.tmpPtr)
@@ -1616,5 +1720,7 @@ func (em *inlineEmitter) emitNestedTargetGuard(
 		fc.c.U64Const(target.ExpectedFunc)
 		fc.c.Op(opI64Ne)
 		fc.c.BrIf(abort)
+
+		fc.emitEpochGuard(funcGuardOf(target), abort)
 	}
 }

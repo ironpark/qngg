@@ -364,6 +364,7 @@ func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
 		calleeBC:      dc.target.CalleeBC,
 		tier1Slot:     dc.tier1Slot,
 		protoEpoch:    dc.target.ProtoEpoch,
+		epochCell:     dc.target.EpochCell,
 		argcKey:       argcKey,
 	}
 
@@ -395,6 +396,10 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 	fc.mod.NeedMemory = true
 	fc.mod.NeedSP = true
 	fc.mod.UseRT(rtabi.OnCallException)
+
+	if dc.target.EpochCell != 0 {
+		fc.mod.UseRT(rtabi.SpecRevalidate)
+	}
 
 	params := make([]rtabi.ValType, 0, 5+argc)
 	params = append(params, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64)
@@ -480,6 +485,10 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 	fc.mod.NeedSP = true
 	fc.mod.UseRT(rtabi.OnCallException)
 
+	if dc.target.EpochCell != 0 {
+		fc.mod.UseRT(rtabi.SpecRevalidate)
+	}
+
 	const (
 		pCtx      uint32 = 0
 		pCallerSF uint32 = 1
@@ -559,12 +568,11 @@ func emitBatchDirectCallGuards(
 	c.BrIf(0)
 
 	// 2. rt->proto_epoch == ProtoEpoch (CalleeBC has aot_inlined = 1 so freeing
-	//    either fn or CalleeBC bumps proto_epoch before any memory reuse).
-	c.LocalGet(pCallerRT)
-	c.Mem(opI32Load, 2, abi.OffRTProtoEpoch)
-	c.I32Const(int32(dc.target.ProtoEpoch))
-	c.Op(opI32Ne)
-	c.BrIf(0)
+	//    either fn or CalleeBC bumps proto_epoch before any memory reuse), or
+	//    the epoch cell, revalidated when it is stale (epoch_cell.go).
+	t := &dc.target
+	emitEpochGuardCode(c, abi, funcIdentityGuard(t.EpochCell, t.ProtoEpoch, t.ExpectedFunc, t.CalleeBC),
+		pCtx, pCallerRT, nil, 0)
 
 	// 3. slot = CalleeBC->aot_slot; require slot != 0 && slot != Tier1Slot
 	//    so we only bypass call_indirect once CalleeBC's Tier 1.5 slot is

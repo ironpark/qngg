@@ -56,11 +56,15 @@ typedef struct QJSAOTPropIC {
 static void qjs_clear_ctor_cache(void);
 
 static void qjs_clear_mega_cache(JSRuntime *rt);
+static void qjs_spec_cells_reset(JSRuntime *rt);
+static void qjs_spec_targets_reset(JSRuntime *rt);
+static void qjs_spec_mark_target(JSFunctionBytecode *b);
 
 static void qjs_invalidate_all_aot_ics(JSRuntime *rt)
 {
     qjs_clear_ctor_cache();
     qjs_clear_mega_cache(rt);
+    qjs_spec_cells_reset(rt);
     struct list_head *el;
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
@@ -1187,6 +1191,11 @@ QJS_AOT_EXPORT uint32_t QJS_UnbindAllAOT(JSContext *ctx)
     struct list_head *el;
     uint32_t count = 0;
 
+    /* Clearing aot_inlined drops QJS_AOT_BC_TARGET, after which freeing
+       those bytecodes would not bump target_gen: stop every existing epoch
+       cell from revalidating instead. */
+    qjs_spec_targets_reset(rt);
+
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
@@ -1563,7 +1572,7 @@ QJS_AOT_EXPORT void qjs_rt_speculate(JSContext *ctx, uint32_t bc_ptr)
             uint32_t cb_ptr = inlined_buf[1 + i];
             if (cb_ptr != 0) {
                 JSFunctionBytecode *cb = (JSFunctionBytecode *)(uintptr_t)cb_ptr;
-                cb->aot_inlined |= QJS_AOT_BC_SPEC;
+                qjs_spec_mark_target(cb);
             }
         }
         b->aot_fallback_slot = b->aot_slot;

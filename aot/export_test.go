@@ -156,3 +156,55 @@ func ActiveDeoptStress() (seed uint64, rate float64, ok bool) {
 
 	return cfg.seed, cfg.rate, true
 }
+
+// EpochCellStats summarizes rt's Tier 1.5 epoch cells (speculate_epoch.go).
+type EpochCellStats struct {
+	Cells   int // cells allocated
+	Current int // cells valid at rt->proto_epoch now
+	OK      int // revalidations that found the assumptions holding
+	Fail    int // revalidations that found them broken
+	Skip    int // revalidation calls answered from the cell alone
+	Epoch   uint32
+}
+
+// SpecEpochCellStats reads rt's epoch cells.
+func SpecEpochCellStats(rt *qngg.Runtime) (EpochCellStats, error) {
+	host, err := aotbridge.HostFor(rt)
+	if err != nil {
+		return EpochCellStats{}, err
+	}
+
+	specManagersMu.Lock()
+	m := specManagers[host.Table()]
+	specManagersMu.Unlock()
+
+	var st EpochCellStats
+
+	if m == nil {
+		return st, nil
+	}
+
+	for _, pool := range m.epochPools {
+		hdr, err := host.Memory().Read(pool.base, ecellHdrSize)
+		if err != nil {
+			return st, err
+		}
+
+		epoch, _ := m.readU32(pool.rtPtr + m.abi.OffRTProtoEpoch)
+		st.Epoch = epoch
+		st.OK += int(binary.LittleEndian.Uint32(hdr[12:]))
+		st.Fail += int(binary.LittleEndian.Uint32(hdr[16:]))
+		st.Skip += int(binary.LittleEndian.Uint32(hdr[20:]))
+
+		count := binary.LittleEndian.Uint32(hdr[4:])
+		st.Cells += int(count)
+
+		for i := range count {
+			if e, ok := m.readU32(pool.base + ecellHdrSize + i*ecellSize); ok && e == epoch {
+				st.Current++
+			}
+		}
+	}
+
+	return st, nil
+}

@@ -206,6 +206,9 @@ func (rc *specReadCtx) recordSiteFeedback(
 			rc.recordGlobalConst(fb, site.ICIndex, e0)
 		}
 
+	case rtabi.SiteGetLength:
+		recordOwnLength(fb, site.ICIndex, e0)
+
 	case rtabi.SiteInstanceof:
 		if e0.holderPtr == 0 && e0.protoEpoch == rc.curEpoch {
 			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
@@ -217,6 +220,24 @@ func (rc *specReadCtx) recordSiteFeedback(
 	}
 
 	return nil
+}
+
+// recordOwnLength records a get_length site whose IC saw an object with an
+// own `length` data property. Arrays and strings take get_length's inline
+// fast paths and do not reach the IC.
+func recordOwnLength(fb *baseline.SpecFeedback, icIndex int, e0 rawICEntry) {
+	if e0.holderPtr != 0 || e0.shapeID == rtabi.StringICShapeID {
+		return
+	}
+
+	if fb.LengthFields == nil {
+		fb.LengthFields = make(map[int]baseline.SpecFieldFeedback)
+	}
+
+	fb.LengthFields[icIndex] = baseline.SpecFieldFeedback{
+		ShapeID:    e0.shapeID,
+		SlotOffset: e0.slotOffset,
+	}
 }
 
 type resolvedCallee struct {
@@ -619,10 +640,42 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 
 	e0, ok := readFieldICEntry(icBytes, site.ICIndex, receiverShapeID)
 	if !ok {
+		if site.Kind == rtabi.SiteGetField && depth > 0 {
+			if entries, ok := readPolyICEntries(icBytes, site.ICIndex); ok {
+				recordPolyOwnFields(fb, site.ICIndex, entries)
+			}
+		}
+
 		return nil
 	}
 
 	return rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
+}
+
+// recordPolyOwnFields records a field load whose IC saw several receiver
+// shapes when every one holds the property as an own data property, for
+// inlined bodies to dispatch on the shape (esprima's Parser.match reads
+// the type of tokens of several shapes).
+func recordPolyOwnFields(fb *baseline.SpecFeedback, icIndex int, entries []rawICEntry) {
+	if len(entries) < 2 {
+		return
+	}
+
+	arms := make([]baseline.SpecFieldFeedback, 0, len(entries))
+
+	for _, e := range entries {
+		if e.holderPtr != 0 || e.shapeID == 0 || e.shapeID >= rtabi.StringICShapeID {
+			return
+		}
+
+		arms = append(arms, baseline.SpecFieldFeedback{ShapeID: e.shapeID, SlotOffset: e.slotOffset})
+	}
+
+	if fb.PolyFields == nil {
+		fb.PolyFields = make(map[int][]baseline.SpecFieldFeedback)
+	}
+
+	fb.PolyFields[icIndex] = arms
 }
 
 func (rc *specReadCtx) recordGetField2Poly(
@@ -815,7 +868,13 @@ func (rc *specReadCtx) recordGetField2Field(
 	receiverShapeID uint32,
 ) {
 	eField, match := selectFieldEntry(entries, receiverShapeID)
-	if !match || eField.shapeID == rtabi.StringICShapeID {
+	if !match {
+		recordPolyOwnFields(fb, icIndex, entries)
+
+		return
+	}
+
+	if eField.shapeID == rtabi.StringICShapeID {
 		return
 	}
 
@@ -1172,6 +1231,10 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	if len(fb.Fields) == 0 && len(fb.GlobalConsts) == 0 && len(fb.Inlines) == 0 && len(fb.Intrinsics) == 0 &&
 		len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 && len(fb.PolyDirectCalls) == 0 {
 		return nil, nil
+	}
+
+	if depth == 0 {
+		rc.assignEpochCells(fb, false)
 	}
 
 	return fb, checks
