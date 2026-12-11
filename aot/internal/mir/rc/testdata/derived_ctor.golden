@@ -1,0 +1,65 @@
+func anonymous args=1 vars=3 stack=3
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  v7 = uninit : uninit tagged
+  v8 = int[1] : int32 tagged
+  jump -> b1
+b1: <- b0 pc=0
+  checkctor v1 @9 s1
+  v10 = dup v2 : object tagged
+  v11 = getsuper v10 @11 s2 : null|object tagged
+  v12 = dup v1 : undef|object tagged
+  v13 = dup v4 : js tagged
+  v14 = construct[1] v11 v12 v13 @14 s3 : object tagged
+  checknotinit[var2] v7 @18 s4
+  v16 = loadclosure[closure0] @21 : any tagged
+  v17 = checkinit[closure0] v16 @21 s5 : js tagged
+  v18 = tobool v17 @25 : bool bool
+  v19 = dup v17 @21 : js tagged
+  branch v18 -> b2 b3 @25
+b2: <- b1 pc=27
+  v20 = checkinit[var2] v14 @27 s6 : js tagged
+  v21 = dup v20 @27 : js tagged
+  v22 = callmethod[0] v19 v21 @31 s7 : js tagged
+  jump -> b3
+b3: <- b1 b2 pc=34
+  v23 = phi v19 v22 : any tagged
+  free v23
+  v25 = checkinit[var2] v14 @36 s8 : js tagged
+  v26 = dup v4 : js tagged
+  v27 = binary[add] v26 v8 @41 s9 : int32|double|string|bigint tagged
+  v28 = dup v25 @36 : js tagged
+  putfield["y"] v28 v27 ic0 @42 s10
+  v30 = checkinit[var2] v14 @47 s11 : js tagged
+  return v30 @50
+s0 pc=0 at entry args=[v4] vars=[dead dead dead] stack=[] this=v0 nt=v1
+s1 pc=9 at args=[v4] vars=[v2 v1 =v7] stack=[] this=v0 nt=v1
+s2 pc=11 at args=[v4] vars=[v2 v1 =v7] stack=[v2] this=v0 nt=v1
+s3 pc=14 at args=[v4] vars=[v2 v1 =v7] stack=[v11 v1 v4] this=v0 nt=v1
+s4 pc=18 at args=[v4] vars=[v2 v1 =v7] stack=[v14 v14] this=v0 nt=v1
+s5 pc=21 at args=[v4] vars=[v2 v1 v14] stack=[v14] this=v0 nt=v1
+s6 pc=27 at args=[v4] vars=[v2 v1 v14] stack=[v14 v19] this=v0 nt=v1
+s7 pc=31 at args=[v4] vars=[v2 v1 v14] stack=[v14 v20 v19] this=v0 nt=v1
+s8 pc=36 at args=[v4] vars=[v2 v1 v14] stack=[] this=v0 nt=v1
+s9 pc=41 at args=[v4] vars=[v2 v1 v14] stack=[v25 v4 =v8] this=v0 nt=v1
+s10 pc=42 at args=[v4] vars=[v2 v1 v14] stack=[v25 v27] this=v0 nt=v1
+s11 pc=47 at args=[v4] vars=[v2 v1 v14] stack=[] this=v0 nt=v1
+site 0 putfield pc=42 copy=0 inst=25
+unwind v6 stackcheck: []
+unwind v9 checkctor: []
+unwind v11 getsuper: []
+unwind v14 construct: []
+unwind v15 checknotinit: [v14]
+unwind v17 checkinit: [v14]
+unwind v20 checkinit: [v19 v14]
+unwind v22 callmethod: [v14]
+unwind v25 checkinit: [v14]
+unwind v27 binary: [v14]
+unwind v29 putfield: [v14]
+unwind v30 checkinit: [v14]

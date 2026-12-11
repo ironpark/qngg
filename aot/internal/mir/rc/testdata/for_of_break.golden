@@ -1,0 +1,150 @@
+func f args=1 vars=2 stack=5
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  v7 = uninit : uninit tagged
+  v8 = int[0] : int32 tagged
+  jump -> b1
+b1: <- b0 pc=0
+  v9 = dup v4 : js tagged
+  v10 = forofstart v9 @9 s1 : js tagged
+  v11 = proj[1] v10 @9 : js tagged
+  jump -> b2
+b2: <- b1 b14 pc=32
+  v12 = phi v8 v32 : any tagged
+  v13 = phi v10 v16 : any tagged
+  interruptpoll @32 s2
+  v15 = forofnext v13 v11 @32 s2 : js tagged
+  try -> b3 b21 @32
+b3: <- b2
+  v16 = proj[2] v15 @32 : js tagged
+  v17 = proj[1] v15 @32 : bool tagged
+  v18 = tobool v17 @34 : bool bool
+  branch v18 -> b4 b5 @34
+b4: <- b3 pc=36
+  free v11 @9
+  free v15 @32
+  jump -> b9
+b5: <- b3 pc=12
+  v21 = checkinit[var1] v15 @13 s3 : js tagged
+  try -> b6 b20 @13
+b6: <- b5
+  v22 = dup v21 @13 : js tagged
+  v23 = compare[lt] v22 v8 @17 s4 : bool tagged
+  try -> b7 b19 @17
+b7: <- b6
+  v24 = tobool v23 @18 : bool bool
+  branch v24 -> b8 b10 @18
+b8: <- b7
+  free v11 @9
+  free v15 @32
+  jump -> b9
+b9: <- b4 b8 pc=37
+  iteratorclose v16 @37 s9
+  v28 = checkinit[var0] v12 @38 s10 : js tagged
+  return v28 @41
+b10: <- b7 pc=20
+  v29 = checkinit[var0] v12 @20 s5 : js tagged
+  try -> b11 b18 @20
+b11: <- b10
+  v30 = checkinit[var1] v15 @23 s6 : js tagged
+  try -> b12 b17 @23
+b12: <- b11
+  v31 = dup v29 @20 : js tagged
+  v32 = binary[add] v31 v30 @26 s7 : int32|double|string|bigint tagged
+  try -> b13 b16 @26
+b13: <- b12
+  v33 = checkinit[var0] v12 @28 s8 : js tagged
+  try -> b14 b15 @28
+b14: <- b13
+  free v12
+  jump -> b2
+b15: <- b13
+  v35 = catch @28 : js tagged
+  free v11 @9
+  free v12
+  free v32 @26
+  iteratorclosethrow v16 @28
+  throw v35 @28
+b16: <- b12
+  v40 = catch @26 : js tagged
+  free v11 @9
+  free v12
+  iteratorclosethrow v16 @26
+  throw v40 @26
+b17: <- b11
+  v44 = catch @23 : js tagged
+  free v11 @9
+  free v12
+  free v15 @32
+  iteratorclosethrow v16 @23
+  throw v44 @23
+b18: <- b10
+  v49 = catch @20 : js tagged
+  free v11 @9
+  free v12
+  free v15 @32
+  iteratorclosethrow v16 @20
+  throw v49 @20
+b19: <- b6
+  v54 = catch @17 : js tagged
+  free v11 @9
+  free v12
+  free v15 @32
+  iteratorclosethrow v16 @17
+  throw v54 @17
+b20: <- b5
+  v59 = catch @13 : js tagged
+  free v11 @9
+  free v12
+  free v15 @32
+  iteratorclosethrow v16 @13
+  throw v59 @13
+b21: <- b2
+  v64 = catch @32 : js tagged
+  free v11 @9
+  free v12
+  iteratorclosethrow v5 @32
+  throw v64 @32
+s0 pc=0 at entry args=[v4] vars=[dead dead] stack=[] this=v0 nt=v1
+s1 pc=9 at args=[dead] vars=[=v8 dead] stack=[v4] this=v0 nt=v1
+s2 pc=32 at args=[dead] vars=[v12 dead] stack=[v13 v11 catch:0] this=v0 nt=v1
+s3 pc=13 at args=[dead] vars=[v12 v15] stack=[v16 v11 catch:0] this=v0 nt=v1
+s4 pc=17 at args=[dead] vars=[v12 v15] stack=[v16 v11 catch:0 v21 =v8] this=v0 nt=v1
+s5 pc=20 at args=[dead] vars=[v12 v15] stack=[v16 v11 catch:0] this=v0 nt=v1
+s6 pc=23 at args=[dead] vars=[v12 v15] stack=[v16 v11 catch:0 v29] this=v0 nt=v1
+s7 pc=26 at args=[dead] vars=[v12 dead] stack=[v16 v11 catch:0 v29 v30] this=v0 nt=v1
+s8 pc=28 at args=[dead] vars=[v12 dead] stack=[v16 v11 catch:0 v32 v32] this=v0 nt=v1
+s9 pc=37 after args=[dead] vars=[v12 dead] stack=[] this=v0 nt=v1
+s10 pc=38 at args=[dead] vars=[v12 dead] stack=[] this=v0 nt=v1
+unwind v6 stackcheck: []
+unwind v10 forofstart: []
+unwind v14 interruptpoll: [v13 v12 v11]
+unwind v15 forofnext: [v12 v11]
+unwind v21 checkinit: [v16 v15 v12 v11]
+unwind v23 compare: [v16 v15 v12 v11]
+unwind v27 iteratorclose: [v12]
+unwind v28 checkinit: [v12]
+unwind v29 checkinit: [v16 v15 v12 v11]
+unwind v30 checkinit: [v16 v15 v12 v11]
+unwind v32 binary: [v16 v12 v11]
+unwind v33 checkinit: [v32 v16 v12 v11]
+unwind v35 catch: [v32 v16 v12 v11]
+unwind b15 throw: []
+unwind v40 catch: [v16 v12 v11]
+unwind b16 throw: []
+unwind v44 catch: [v16 v15 v12 v11]
+unwind b17 throw: []
+unwind v49 catch: [v16 v15 v12 v11]
+unwind b18 throw: []
+unwind v54 catch: [v16 v15 v12 v11]
+unwind b19 throw: []
+unwind v59 catch: [v16 v15 v12 v11]
+unwind b20 throw: []
+unwind v64 catch: [v12 v11]
+unwind b21 throw: []

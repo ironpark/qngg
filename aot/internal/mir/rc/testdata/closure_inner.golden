@@ -1,0 +1,47 @@
+func inc args=1 vars=0 stack=3
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  jump -> b1
+b1: <- b0 pc=0
+  v7 = loadclosure[closure0] @0 : any tagged
+  v8 = checkinit[closure0] v7 @0 s1 : js tagged
+  v9 = dup v8 @0 : js tagged
+  v10 = dup v4 : js tagged
+  v11 = binary[add] v9 v10 @4 s2 : int32|double|string|bigint tagged
+  v12 = loadclosure[closure0] @6 : any tagged
+  v13 = checkinit[closure0] v12 @6 s3 : js tagged
+  storeclosure[closure0] v11 @6
+  v15 = getglobal["g"] ic0 @10 s4 : js tagged
+  v16 = loadclosure[closure0] @15 : any tagged
+  v17 = checkinit[closure0] v16 @15 s5 : js tagged
+  v18 = dup v17 @15 : js tagged
+  v19 = dup v4 : js tagged
+  v20 = call[2] v15 v18 v19 @19 s6 : js tagged
+  free v20 @19
+  v22 = loadclosure[closure0] @21 : any tagged
+  v23 = checkinit[closure0] v22 @21 s7 : js tagged
+  v24 = dup v23 @21 : js tagged
+  return v24 @24
+s0 pc=0 at entry args=[v4] vars=[] stack=[] this=v0 nt=v1
+s1 pc=0 at args=[v4] vars=[] stack=[] this=v0 nt=v1
+s2 pc=4 at args=[v4] vars=[] stack=[v8 v4] this=v0 nt=v1
+s3 pc=6 at args=[v4] vars=[] stack=[v11 v11] this=v0 nt=v1
+s4 pc=10 at args=[v4] vars=[] stack=[] this=v0 nt=v1
+s5 pc=15 at args=[v4] vars=[] stack=[v15] this=v0 nt=v1
+s6 pc=19 at args=[dead] vars=[] stack=[v15 v17 v4] this=v0 nt=v1
+s7 pc=21 at args=[dead] vars=[] stack=[] this=v0 nt=v1
+site 0 getvar pc=10 copy=0 inst=6
+unwind v6 stackcheck: []
+unwind v8 checkinit: []
+unwind v11 binary: []
+unwind v13 checkinit: [v11]
+unwind v15 getglobal: []
+unwind v17 checkinit: [v15]
+unwind v20 call: []
+unwind v23 checkinit: []

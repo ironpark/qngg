@@ -1,0 +1,101 @@
+func f args=1 vars=2 stack=4
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  v7 = uninit : uninit tagged
+  v8 = int[0] : int32 tagged
+  jump -> b1
+b1: <- b0 pc=0
+  jump -> b2
+b2: <- b1 pc=10
+  v9 = getfield["x"] v4 ic0 @11 s1 : js tagged
+  try -> b3 b8 @11
+b3: <- b2
+  v10 = checkinit[var0] v8 @17 s2 : js tagged
+  try -> b4 b7 @17
+b4: <- b3
+  jump -> b5
+b5: <- b4 pc=59
+  v11 = checkinit[var0] v9 @60 s9 : js tagged
+  v12 = dup v4 : js tagged
+  v13 = dup v11 @60 : js tagged
+  putfield["done"] v12 v13 ic1 @63 s10
+  jump -> b6
+b6: <- b5 pc=28
+  jump -> b14
+b7: <- b3
+  v15 = catch @17 : js tagged
+  free v9 @11
+  jump -> b9
+b8: <- b2
+  v17 = catch @11 : js tagged
+  jump -> b9
+b9: <- b8 b7 pc=31
+  v18 = phi v17 v15 : any tagged
+  jump -> b10
+b10: <- b9 pc=37
+  v19 = checkinit[var0] v8 @39 s3 : js tagged
+  try -> b11 b15 @39
+b11: <- b10
+  jump -> b12
+b12: <- b11 pc=59
+  v20 = checkinit[var0] v18 @60 s7 : js tagged
+  v21 = dup v4 : js tagged
+  v22 = dup v20 @60 : js tagged
+  putfield["done"] v21 v22 ic2 @63 s8
+  jump -> b13
+b13: <- b12 pc=50
+  jump -> b14
+b14: <- b13 b6 pc=69
+  v24 = phi v18 v9 : any tagged
+  v25 = checkinit[var0] v24 @69 s11 : js tagged
+  return v25 @72
+b15: <- b10
+  v26 = catch @39 : js tagged
+  free v18
+  jump -> b16
+b16: <- b15 pc=53
+  jump -> b17
+b17: <- b16 pc=59
+  v28 = checkinit[var0] v8 @60 s4 : js tagged
+  v29 = dup v4 : js tagged
+  putfield["done"] v29 v28 ic3 @63 s5
+  jump -> b18
+b18: <- b17 pc=58
+  throw v26 @58 s6
+s0 pc=0 at entry args=[v4] vars=[dead dead] stack=[] this=v0 nt=v1
+s1 pc=11 at args=[v4] vars=[=v8 dead] stack=[catch:31 v4] this=v0 nt=v1
+s2 pc=17 at args=[v4] vars=[=v8 dead] stack=[catch:31 v9 v9] this=v0 nt=v1
+s3 pc=39 at args=[v4] vars=[=v8 dead] stack=[catch:53 v18 v18] this=v0 nt=v1
+s4 pc=60 at copy=1 args=[dead] vars=[=v8 dead] stack=[v26 ret:58 v4] this=v0 nt=v1
+s5 pc=63 at copy=1 args=[dead] vars=[dead dead] stack=[v26 ret:58 v4 v28] this=v0 nt=v1
+s6 pc=58 at args=[dead] vars=[dead dead] stack=[v26] this=v0 nt=v1
+s7 pc=60 at copy=2 args=[dead] vars=[v18 dead] stack=[=v5 ret:50 v4] this=v0 nt=v1
+s8 pc=63 at copy=2 args=[dead] vars=[v18 dead] stack=[=v5 ret:50 v4 v20] this=v0 nt=v1
+s9 pc=60 at copy=3 args=[dead] vars=[v9 dead] stack=[=v5 ret:28 v4] this=v0 nt=v1
+s10 pc=63 at copy=3 args=[dead] vars=[v9 dead] stack=[=v5 ret:28 v4 v11] this=v0 nt=v1
+s11 pc=69 at args=[dead] vars=[v24 dead] stack=[] this=v0 nt=v1
+site 0 getfield pc=11 copy=0 inst=5
+site 1 putfield pc=63 copy=3 inst=25
+site 2 putfield pc=63 copy=2 inst=32
+site 3 putfield pc=63 copy=1 inst=39
+unwind v6 stackcheck: []
+unwind v9 getfield: []
+unwind v10 checkinit: [v9]
+unwind v11 checkinit: [v9]
+unwind v14 putfield: [v9]
+unwind v15 catch: [v9]
+unwind v17 catch: []
+unwind v19 checkinit: [v18]
+unwind v20 checkinit: [v18]
+unwind v23 putfield: [v18]
+unwind v25 checkinit: [v24]
+unwind v26 catch: [v18]
+unwind v28 checkinit: [v26]
+unwind v30 putfield: [v26]
+unwind b18 throw: []
