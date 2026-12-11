@@ -1,6 +1,8 @@
 package baseline
 
 import (
+	"sync/atomic"
+
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -717,11 +719,81 @@ func (em *inlineEmitter) emitInlineGetLength(ci *cfgInst) {
 	fc.c.Block(tVoid) // $len_done
 	em.pushFrame(ctrlBlock, -1)
 
+	own, hasOwn := em.ownLengthFeedback(ci)
+	if !hasOwn {
+		abort := em.frameDepth(ctrlInlineAbort, -1)
+		fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, abort, 0)
+
+		em.popFrame()
+		fc.c.End() // $len_done
+
+		return
+	}
+
+	fc.c.Block(tVoid) // $len_own
+	em.pushFrame(ctrlBlock, -1)
+	fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, 0, 1)
+	em.popFrame()
+	fc.c.End() // $len_own
+
+	// Neither a fast array nor a string: an object of the one shape the
+	// callee's IC saw, with an own data property `length` (esprima's
+	// Scanner, for one). Any other receiver aborts the inlined body.
 	abort := em.frameDepth(ctrlInlineAbort, -1)
-	fc.emitGetLengthFastPaths(readReg, objSlot, borrowed, abort, 0)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(readReg)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.I32Const(int32(own.ShapeID))
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.Mem(opI64Load, 3, own.SlotOffset+fc.abi.OffPropValue)
+	fc.c.LocalSet(fc.tmpRes)
+	fc.emitDupIfRC(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
 
 	em.popFrame()
 	fc.c.End() // $len_done
+
+	inlineOwnLengthCount.Add(1)
+}
+
+var inlineOwnLengthCount atomic.Int64
+
+// InlineOwnLengthSites returns the cumulative number of get_length sites in
+// inlined bodies compiled with an own-property path (a test diagnostic).
+func InlineOwnLengthSites() int64 { return inlineOwnLengthCount.Load() }
+
+// ownLengthFeedback returns the callee feedback of the OpGetLength ci when
+// its IC saw a single object shape with an own `length` data property.
+func (em *inlineEmitter) ownLengthFeedback(ci *cfgInst) (SpecFieldFeedback, bool) {
+	cfb := em.prep.target.CalleeFeedback
+	if cfb == nil || ci.icIndex < 0 {
+		return SpecFieldFeedback{}, false
+	}
+
+	f, ok := cfb.LengthFields[ci.icIndex]
+	if !ok || f.HolderPtr != 0 || f.ShapeID == 0 || f.ShapeID >= rtabi.StringICShapeID {
+		return SpecFieldFeedback{}, false
+	}
+
+	return f, true
 }
 
 func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {

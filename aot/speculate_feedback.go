@@ -206,6 +206,9 @@ func (rc *specReadCtx) recordSiteFeedback(
 			rc.recordGlobalConst(fb, site.ICIndex, e0)
 		}
 
+	case rtabi.SiteGetLength:
+		recordOwnLength(fb, site.ICIndex, e0)
+
 	case rtabi.SiteInstanceof:
 		if e0.holderPtr == 0 && e0.protoEpoch == rc.curEpoch {
 			fb.Fields[site.ICIndex] = baseline.SpecFieldFeedback{
@@ -217,6 +220,24 @@ func (rc *specReadCtx) recordSiteFeedback(
 	}
 
 	return nil
+}
+
+// recordOwnLength records a get_length site whose IC saw an object with an
+// own `length` data property. Arrays and strings take get_length's inline
+// fast paths and do not reach the IC.
+func recordOwnLength(fb *baseline.SpecFeedback, icIndex int, e0 rawICEntry) {
+	if e0.holderPtr != 0 || e0.shapeID == rtabi.StringICShapeID {
+		return
+	}
+
+	if fb.LengthFields == nil {
+		fb.LengthFields = make(map[int]baseline.SpecFieldFeedback)
+	}
+
+	fb.LengthFields[icIndex] = baseline.SpecFieldFeedback{
+		ShapeID:    e0.shapeID,
+		SlotOffset: e0.slotOffset,
+	}
 }
 
 type resolvedCallee struct {

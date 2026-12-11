@@ -138,6 +138,11 @@ type SpecFeedback struct {
 	PolyDirectCalls map[int][]SpecDirectCallTarget // CallInstIdx -> 2..4 AOT callees for poly direct call
 	ProtoEpoch      uint32                         // live rt->proto_epoch when feedback was sampled
 	MaxDepth        int                            // max nested inline depth (<=0 selects defaultMaxInlineDepth)
+
+	// LengthFields maps the icIndex of an OpGetLength whose IC saw one
+	// receiver shape with an own `length` data property (not an array or
+	// string) to that shape and slot. Only inlined bodies use it.
+	LengthFields map[int]SpecFieldFeedback
 }
 
 // FuncSite describes one IC site inside a decoded function.
@@ -242,6 +247,8 @@ func siteKindForOp(op qjsbc.Op) (rtabi.SiteKind, bool) {
 		return rtabi.SitePutVar, true
 	case qjsbc.OpInstanceof:
 		return rtabi.SiteInstanceof, true
+	case qjsbc.OpGetLength:
+		return rtabi.SiteGetLength, true
 	case qjsbc.OpCall, qjsbc.OpTailCall:
 		return rtabi.SiteCall, true
 	default:
