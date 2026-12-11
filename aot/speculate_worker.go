@@ -230,7 +230,9 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	t0 := time.Now()
 	mod, err := wasmtime.NewModule(m.engine, batchOut.Wasm)
+
 	specCompiles.add(batchOut, time.Since(t0))
+
 	if err != nil {
 		return &specBatchResult{
 			owner:    owner,

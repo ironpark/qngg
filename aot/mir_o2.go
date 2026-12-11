@@ -435,7 +435,9 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 // o2Prepare prepares fn for O2, or returns nil when MIR does not take it
 // or it has nothing to speculate on (baseline's Tier 1.5 then compiles
 // it).
-func (m *specManager) o2Prepare(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options) *o2Prepared {
+func (m *specManager) o2Prepare(
+	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
+) *o2Prepared {
 	if in == nil || fn == nil || !o2Speculative(in.fb) {
 		return nil
 	}

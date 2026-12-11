@@ -799,7 +799,9 @@ func (m *specManager) compileSync(
 
 	t0 := time.Now()
 	mod, err := m.host.CompileModule(batchOut.Wasm)
+
 	specCompiles.add(batchOut, time.Since(t0))
+
 	if err != nil {
 		return 0, nil
 	}

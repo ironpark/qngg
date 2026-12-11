@@ -55,16 +55,13 @@ func TestMIRO2Measure(t *testing.T) {
 		t15 := o2MeasureLoad(t, w, -1, true)
 		o2 := o2MeasureLoad(t, w, mirO2, true)
 
-		reps := max(1, int(50*time.Millisecond/max(t1.once, time.Microsecond)))
+		reps := max(1, int(150*time.Millisecond/max(t1.once, time.Microsecond)))
 		ratiosO2, ratios15 := make([]float64, 0, rounds), make([]float64, 0, rounds)
 
 		for i := range rounds {
-			loads := []*o2Load{t1, t15, o2}
 			// Rotate the order between rounds.
-			for k := range i % 3 {
-				_ = k
-				loads = append(loads[1:], loads[0])
-			}
+			loads := []*o2Load{t1, t15, o2}
+			loads = append(loads[i%3:], loads[:i%3]...)
 
 			d := map[*o2Load]time.Duration{}
 
