@@ -153,3 +153,30 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// RayTrace's Material.wrapUp takes t % 2.0 of a float: the inlined % handled
+// only two non-negative int32s and aborted the body on every call.
+func TestSpecInlineFloatModParity(t *testing.T) {
+	const script = `
+		var M = { wrapUp: function (t) { t = t % 2.0; if (t < -1) t += 2.0; if (t >= 1) t -= 2.0; return t; } };
+		function mod(a, b) { return a % b; }
+		var O = { mod: mod };
+		function f(m, t) { return m.wrapUp(t); }
+		function g(a, b) { return O.mod(a, b); }
+
+		var s = 0;
+		for (var i = 0; i < 4000; i++) { s += f(M, i * 0.37 - 700) + g(i, 7) + g(i * 1.5, 2.25); }
+		var cases = [[5.5, 2], [-5.5, 2], [-4, 2], [4, -3], [-2147483648, -1], [1, 0], [0, 5], [-0, 5],
+			[Infinity, 2], [2, Infinity], [NaN, 1], [1e300, 3.7], [7, 2], [-7, 2], ["8", 3]];
+		var out = [];
+		for (var i = 0; i < cases.length; i++) {
+			var r = g(cases[i][0], cases[i][1]);
+			out.push(Object.is(r, -0) ? "-0" : String(r));
+		}
+		s.toFixed(6) + ":" + out.join(",");
+	`
+
+	_, st := evalDiffParity(t, script, "inline_float_mod.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}

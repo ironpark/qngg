@@ -1408,23 +1408,54 @@ func (em *inlineEmitter) emitBinaryModOp(d int) {
 	em.ensureSlotBoxed(d - 2)
 	em.ensureSlotBoxed(d - 1)
 
-	// Bail out on mod if non-int32 or divisor <= 0 or INT32_MIN % -1.
-	em.emitToInt32Inline(s[d-2])
-	fc.c.LocalSet(fc.tmpI0)
-	em.emitToInt32Inline(s[d-1])
+	fc.c.Block(tVoid) // $mod_done
+	em.pushFrame(ctrlBlock, -1)
+
+	// Two int32s with a >= 0 and b > 0: i32.rem_s (no -0, no division by
+	// zero, no INT32_MIN % -1).
+	fc.c.LocalGet(s[d-2])
+	fc.c.LocalGet(s[d-1])
+	fc.c.Op(opI64Or)
+	fc.c.U64Const(1 << 32)
+	fc.c.Op(opI64LtU)
+	fc.c.If(tVoid)
+	fc.c.LocalGet(s[d-2])
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32GeS)
+	fc.c.LocalGet(s[d-1])
+	fc.c.Op(opI32WrapI64)
 	fc.c.LocalTee(fc.tmpI1)
 	fc.c.I32Const(0)
-	fc.c.Op(opI32LeS)
-	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.I32Const(0)
-	fc.c.Op(opI32LtS)
-	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
+	fc.c.Op(opI32GtS)
+	fc.c.Op(opI32And)
+	fc.c.If(tVoid)
 	fc.c.LocalGet(fc.tmpI0)
 	fc.c.LocalGet(fc.tmpI1)
 	fc.c.Op(opI32RemS)
 	fc.c.Op(opI64ExtendI32U)
 	fc.c.LocalSet(s[d-2])
+	fc.c.Br(2) // -> $mod_done
+	fc.c.End()
+	fc.c.End()
+
+	// Any other two numbers: fmod, as OP_mod computes it. A non-number
+	// aborts the body.
+	em.emitUnboxNumberInline(s[d-2])
+	fc.c.LocalSet(fc.tmpF0)
+	em.emitUnboxNumberInline(s[d-1])
+	fc.c.LocalSet(fc.tmpF1)
+	fc.mod.UseRT(rtabi.Fmod)
+	fc.c.LocalGet(fc.tmpF0)
+	fc.c.LocalGet(fc.tmpF1)
+	fc.c.CallRT(rtabi.Fmod)
+	fc.c.LocalSet(fc.tmpF0)
+	fc.emitBoxNumberF64(fc.tmpF0)
+	fc.c.LocalSet(s[d-2])
+
+	em.popFrame()
+	fc.c.End() // $mod_done
 	em.clearSlot(s[d-1])
 }
 

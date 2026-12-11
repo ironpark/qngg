@@ -1196,6 +1196,14 @@ QJS_AOT_EXPORT int32_t qjs_rt_arr_reserve(JSContext *ctx, JSValueConst this_val)
     return 1;
 }
 
+/* a % b of two numbers (OP_mod's float case), for Tier 1.5 code inlining a
+   body that takes the remainder of a non-integer (RayTrace's wrapUp:
+   t % 2.0). */
+QJS_AOT_EXPORT double qjs_rt_fmod(double a, double b)
+{
+    return fmod(a, b);
+}
+
 /* obj[key] for a flat 8-bit string key, for Tier 1.5 code inlining a body
    that reads a dictionary-like object (babel's Scope.getOwnBinding:
    `this.bindings[name]`). It answers only when the lookup is a walk of data
