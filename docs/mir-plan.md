@@ -18,7 +18,7 @@
 | M0 E7 | M3로 연기 | |
 | M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
 | M2a (mir 핵심 + builder) | 완료: 함수 99.4%, 명령어 94.4% 수용, IC 사이트와 frame state가 baseline과 일치 | `2473971`, 결정 사항은 `aot/internal/mir/doc.go` |
-| M2b-1 (RC 삽입 + VerifyOwnership) | 완료: 전체 코퍼스 삽입/검증 통과, dup 81만·free 52만 (단순 dup-on-every-use 대비 dup 31%, free 26%) | 브랜치 `worktree-agent-a686132cc52ccd251`, 결정 사항은 `aot/internal/mir/rc/doc.go` |
+| M2b-1 (RC 삽입 + VerifyOwnership) | 완료: 전체 코퍼스 삽입/검증 통과, dup 81만·free 52만 (단순 dup-on-every-use 대비 dup 31%, free 26%) | `f13638d`, 결정 사항은 `aot/internal/mir/rc/doc.go`. 남은 과제(M5): dup 81만 중 약 53만은 helper가 fast path에서도 피연산자를 consume하는 규약 때문에 생긴다. O0 성능 동등성 작업에서 borrow 피연산자 변형 op로 줄인다 |
 | M2b-2 (하강, out-of-SSA, 구조화, 방출, O0 연결) | 진행 중 | |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
