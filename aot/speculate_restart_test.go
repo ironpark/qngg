@@ -116,7 +116,8 @@ func TestTier15RestartAfterEffect(t *testing.T) {
 // TestTier15PurePrefixRestartsCleanly checks the restart itself: a guard
 // failing after only restartable instructions ran (local and argument
 // writes, arithmetic and concatenation of primitives, typeof, strict
-// equality) deopts and gives the interpreter's result.
+// equality, copies and overwrites of an object argument) deopts and gives
+// the interpreter's result.
 func TestTier15PurePrefixRestartsCleanly(t *testing.T) {
 	mirOverride.Store(-1)
 	defer mirOverride.Store(0)
@@ -125,16 +126,18 @@ func TestTier15PurePrefixRestartsCleanly(t *testing.T) {
 function V() { this.a = 1; this.b = 2; }
 const v = new V();
 function f(o, w) {
-  let t = o.a + 1; w = t * 2; let u = "s"; u += t; t += u === "s2" ? 1 : 0;
   const k = typeof w === "number" && w !== 3 ? 1 : 0;
-  return t + w + k + o.b + u;
+  const keep = w;
+  let t = o.a + 1; w = t * 2; let u = "s"; u += t; t += u === "s2" ? 1 : 0;
+  return t + w + k + o.b + u + typeof keep + (keep === null ? "" : keep.x);
 }
 let r = 0;
 for (let i = 0; i < 40; i++) r += f(v, i);
 `
 	// v2 has v's shape, so the guard of o.a passes and that of o.b, after
-	// everything else, fails on its tag.
-	restartCase(t, setup, `r`, `(() => { const v2 = new V(); v2.b = "x"; return f(v2, 5); })()`)
+	// everything else, fails on its tag; the restart must still see the
+	// object argument the first run read, copied and overwrote.
+	restartCase(t, setup, `r`, `(() => { const v2 = new V(); v2.b = "x"; return f(v2, { x: "o" }); })()`)
 }
 
 // restartCase evaluates setup on the interpreter and on Tier 1.5 with

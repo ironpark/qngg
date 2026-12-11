@@ -335,7 +335,7 @@ func stepPureValueInst(cfg *funcCFG, i int, cur *prefixState, fb *SpecFeedback) 
 	case qjsbc.OpGetField:
 		// Only a load that is unboxed itself: it deopts before anything
 		// runs, and it yields a number.
-		if specFieldCandidate(cfg, i, fb) == vtBot {
+		if len(ci.catches) > 0 || specFieldCandidate(cfg, i, fb) == vtBot {
 			return false
 		}
 
