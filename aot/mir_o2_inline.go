@@ -556,3 +556,25 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 		o2Counters.mu.Unlock()
 	}
 }
+
+// o2DirectCallsLeft reports whether Tier 1.5 would call a function
+// directly at a site O2 does not inline: Tier 1.5 calls it through the
+// fast ABI, O2 through the generic one (step 0: Richards is 1.26x slower
+// without the fast ABI).
+func o2DirectCallsLeft(in *o2Input, fb *baseline.SpecFeedback) bool {
+	if fb == nil {
+		return false
+	}
+
+	if len(fb.PolyDirectCalls) > 0 {
+		return true
+	}
+
+	for idx := range fb.DirectCalls {
+		if in.callees[idx] == nil {
+			return true
+		}
+	}
+
+	return false
+}

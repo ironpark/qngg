@@ -212,8 +212,9 @@ var (
 // bytes.
 func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 	// As Tier 1.5's isBatchItemProfitable, when O2 does at the call
-	// sites what Tier 1.5 would.
-	if p.coversCalls() && (hasDirectTargets(p.bfb) || p.inl.Sites > 0 || p.topIntrinsics > 0) {
+	// sites what Tier 1.5 would. Not by policy: a function taken for its
+	// calls alone was 2-7% slower than Tier 1.5's (chai, babylon).
+	if in.all && p.coversCalls() && (hasDirectTargets(p.bfb) || p.inl.Sites > 0 || p.topIntrinsics > 0) {
 		return true
 	}
 
@@ -513,6 +514,10 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 
 	if why := tier15Only(fb); why != "" {
 		return why
+	}
+
+	if o2DirectCallsLeft(in, fb) {
+		return "tier 1.5 direct calls"
 	}
 
 	if baseline.HasVersionedLoops(fn, abi, bo) {
