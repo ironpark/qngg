@@ -1,16 +1,20 @@
 # MIR: baseline을 대체하는 최적화 IR — 설계와 단계별 이전 계획
 
-- 상태: 제안 (M0 측정 전)
+- 상태: 제안 (M0 측정 전). fable 검토(차단 이슈 B1~B6과 개선 제안) 반영.
 - 기준 커밋: `f0453ec` (v0.9.0 + Tier 2 plain-Array 커널)
 - 범위: `aot/internal/baseline`(Tier 1 / Tier 1.5)을 최종적으로 삭제하고, 바이트코드 → MIR → Wasm 단일 파이프라인으로 옮긴다.
 
 ## 0. 요약
 
 - **최종 구조.** 인터프리터 → **MIR O0**(Tier 1 대체: 빠른 컴파일, feedback 수집, speculation 없음) → **MIR O2**(Tier 1.5와 자동 Tier 2 대체: feedback 기반 speculation, 인라이닝, guard 이동). 두 단계는 같은 front end와 back end를 쓰고, pass 구성만 다르다.
-- **핵심 전제는 함수 중간 deopt.** O2의 guard가 실패하면 그 지점의 frame state로 **QuickJS 인터프리터 프레임을 재구성해 같은 pc에서 이어서 실행**한다. QuickJS의 generator resume 경로(`JS_CALL_FLAG_GENERATOR`)를 재사용하므로 `quickjs.c` 수정은 필요 없고, C 헬퍼만 추가하면 된다. baseline resume 진입점 방식은 baseline을 계속 살려 두어야 해서 목표와 충돌하므로 기각한다.
+- **핵심 전제는 함수 중간 deopt.** O2의 guard가 실패하면 그 지점의 frame state로 **QuickJS 인터프리터 프레임을 재구성해 같은 pc에서 이어서 실행**한다. QuickJS의 generator resume 경로(`JS_CALL_FLAG_GENERATOR`)를 재사용한다. 필요한 것은 C 헬퍼와 `quickjs.patch` 한 줄(derived constructor의 `OP_init_ctor`)이다. deopt 뒤 그 호출의 나머지가 인터프리터 속도로 도는 "성능 절벽"은 M0에서 측정하고, 크면 루프 헤더 한정 O0 OSR 진입을 M4c에 넣는다.
 - **참조 카운트는 IR의 일급 개념.** `Dup`/`Free`는 최적화가 끝난 뒤 Perceus식 pass가 삽입하고, 소유권 verifier가 검사한다. 지금 `borrow.go`, `this_borrow.go`, `refcount.go`에 흩어진 패턴 매칭을 대체한다.
 - **기존 Tier 2 `ir`은 확장하지 않고 새 패키지 `aot/internal/mir`를 만든다.** `ir`은 동결된 계약이고 공개 API(`aot.Compile`/`Bind`)가 기대고 있다. 대신 지배자 트리, 루프, 병렬 move, 구조화(Beyond Relooper), 테스트 오라클은 추출해서 같이 쓴다.
-- **단계는 M0~M7.** 각 단계는 따로 병합되고 측정 가능한 종료 조건이 있다. baseline은 M5 전환 게이트를 통과할 때까지 기본값으로 남는다. **M4(O2가 Tier 1.5를 대체) 이후에 멈춰도 그 자체로 가치가 있는 지점**이 되도록 순서를 짰다.
+- **단계는 M0~M7.** 각 단계는 따로 병합되고 측정 가능한 종료 조건이 있다.
+  - M0에서 baseline에 인위적 deopt를 넣어(baseline deopt stress) 재개 헬퍼를 MIR 없이 전체 테스트 코퍼스로 먼저 검증한다.
+  - M2는 opcode 일부로 시작하고, 미지원 op가 있는 함수는 baseline이 맡는다.
+  - **M4(O2가 Tier 1.5를 대체)가 1차 완료 지점**이다. 그 자체로 가치가 있고, baseline은 emitter 하나짜리 약 18k줄로 줄어든다.
+  - M5~M7(baseline 완전 삭제)은 최종 목표로 유지하되, M4 뒤 결정 지점(M4.5)에서 컴파일 시간과 유지보수 데이터로 착수를 확정한다.
 
 ---
 
@@ -54,7 +58,7 @@ Tier 2 IR은 SSA 골격, verifier, CFG 유틸, Braun SSA builder, 구조화 코�
 - generator, async, `with`, direct eval 컴파일. 지금처럼 인터프리터에 남긴다.
 - moving GC, tracing JIT. `perf-v2-roadmap.md` §4의 결론을 유지한다.
 - 공개 Tier 2 API(`aot.Compile`/`Load`/`Bind`, 격리된 `Instance`)의 계약 변경. 이 API는 계속 `ir`/`wasmgen`을 쓴다.
-- Wasm exception handling, GC, stack switching 같은 새 Wasm 기능 사용. wasmtime-pure-go에서 켜져 있지 않거나 바인딩이 없다. 모든 탈출은 협조적(cooperative)으로 구현한다.
+- Wasm exception handling, GC, stack switching 같은 새 Wasm 기능 사용. Wasm 예외는 wasmtime-pure-go에 바인딩(`SetWasmExceptions`, `config_feat_gc.go:24`)이 있지만 켜져 있지 않고, C 런타임도 EH 없이 빌드된다. stack switching은 바인딩이 없다. 모든 탈출은 협조적(cooperative)으로 구현한다.
 
 ---
 
@@ -99,20 +103,28 @@ Tier 2 IR은 SSA 골격, verifier, CFG 유틸, Braun SSA builder, 구조화 코�
 - 이유:
   - QuickJS는 이미 "임의 pc, 스택, 로컬에서 재개"를 할 수 있다: `JS_CallInternal(..., JS_CALL_FLAG_GENERATOR)` + `JSAsyncFunctionState`, `quickjs.c:18267-18287`.
   - `JS_FUNC_NORMAL` 함수도 `done:` 경로가 올바르게 정리한다. `throw_flag`로 "예외 상태로 재개"도 바로 된다.
-  - pc 매핑은 이미 정확하다. 컴파일된 코드가 `cur_pc`에 원래 바이트코드 오프셋을 쓴다.
+  - pc는 바이트코드 오프셋을 그대로 쓴다. 단, 지금 `cur_pc`는 backtrace용 규약이다(dispatch는 `byte_code_buf+1`을 쓴다). 재개에 필요한 "명령어 시작 오프셋"은 builder가 frame state에 따로 기록한다.
+- **필요한 `quickjs.patch` 수정:** `OP_init_ctor`가 `JS_GetPrototype(ctx, func_obj)`를 쓴다(`quickjs.c:18837`). generator 경로에서 `func_obj`는 `JSAsyncFunctionState` 포인터를 int 태그로 감싼 값이라, `super()` 이전에서 deopt하면 엉뚱한 prototype으로 super를 호출한다. `sf->cur_func`로 바꾼다. 본문에서 `func_obj`를 직접 쓰는 곳은 이 한 곳뿐이다.
 - 기각한 대안:
-  - **(a) baseline resume 진입점.** 함수마다 cold 사본이 필요하고, baseline을 영구히 남겨야 한다.
-  - **(c) Wasm stack switching.** 바인딩이 없다.
-- 비용: deopt 뒤 그 호출의 나머지는 인터프리터 속도로 돈다. 다음 호출부터는 O0나 재컴파일된 O2가 받는다. OSR 진입은 M8 이후 과제다.
+  - **(a) 재개 지점마다 O0 진입점.** 최종 구조에서 O0는 어차피 fallback 슬롯에 있으므로 "baseline을 남겨야 한다"는 기각 이유가 되지 않는다. 기각 이유는 진입점이 많으면 O0 본문이 dispatcher 형태가 되어 O0 품질과 컴파일 시간이 나빠진다는 것이다. 다만 **루프 헤더에 한정한 O0 OSR 진입**은 M0 E6 결과가 나쁘면 M4c에 넣는다.
+  - **(c) Wasm stack switching / 예외.** stack switching은 바인딩이 없고, 예외는 꺼져 있다(§1.3).
+- **비용(성능 절벽):** deopt 뒤 그 호출의 나머지는 인터프리터 속도로 돈다. 지금은 guard가 실패해도 Tier 1 속도(fallback 슬롯, loopver fallback 루프)로 떨어지므로, 한 번 호출되는 긴 루프에서 끌어올린 guard가 깨지면 지금보다 느려질 수 있다. M0 E6에서 측정한다.
 
 **D3. 예외: try 영역 안에서는 명시적 예외 edge, 밖에서는 암시적 반환.**
 - **try 밖:** throw 가능한 op가 예외를 내면, 살아 있는 소유 값을 정리하고 `JS_EXCEPTION`을 반환한다. 정리 코드는 liveness 순서로 공유되는 cleanup 체인으로 만든다(지금의 waterfall을 일반화).
 - **try 안:** throw 가능한 op가 블록을 끝내고, 종결자 `TermTry{Normal, Handler}`를 둔다. handler 블록은 `OpCatch`로 시작한다. handler의 phi는 throw 지점마다 로컬 상태를 받는다. Braun builder가 그대로 처리한다.
+  - handler edge는 먼저 `JS_IsUncatchableError`를 검사한다. interrupt 같은 잡을 수 없는 예외는 handler로 가지 않고 반환한다.
+  - for-of 표지(pos==0)를 지나는 unwinding은 `JS_IteratorClose`를 부른다(`quickjs.c:21114-21125`). 이것은 `MayRunJS`이므로 `TermTry`의 예외 경로에 명시한다.
 - **O2의 선택지:** feedback에서 catch가 실행된 적 없으면, 예외 edge를 "throw_flag로 deopt"로 바꿔 catch 블록을 컴파일하지 않는다(SpiderMonkey Warp 방식). O0는 항상 catch를 컴파일한다. baseline 대체 조건이기 때문이다.
 
 **D4. 참조 카운트: Perceus식 삽입 pass와 소유권 verifier.**
 - op마다 피연산자별로 **consume**(소유권을 가져감) 또는 **borrow**를 선언한다. 결과는 owned이거나, 특정 피연산자에서 빌린 borrowed다.
 - 최적화가 끝난 뒤 RC pass가 liveness 기반으로 `Dup`/`Free`를 넣는다(마지막 사용에서 해제, 분기마다 균형).
+- **borrow 규칙:**
+  - SSA 인자와 `this`에서 빌린 값은 `MayRunJS`를 넘어도 유효하다. 호출자가 소유하기 때문이다.
+  - 힙 위치(`LoadSlot`, `LoadElem`)에서 빌린 값은 owner가 살아 있는 것만으로는 유효하지 않다. 그 카테고리에 쓰기가 있거나 `MayRunJS`를 만나면 borrow가 끝난다. 그 너머에서 쓰려면 `Dup`해야 한다.
+  - frame state가 참조하는 값은 liveness를 늘리는 borrow 사용이다.
+- **해제 시점 차이(결정):** 마지막 사용에서 일찍 해제하면 `WeakRef.deref()`와 host finalizer가 실행되는 시점이 인터프리터와 달라질 수 있다. 언어 의미상 허용되는 범위로 보고 허용한다. 테스트는 GC 시점에 의존하지 않게 쓴다.
 - borrow 추론과 `Dup`/`Free` 상쇄로 baseline의 borrow 최적화를 대체한다.
 - `mir.VerifyOwnership`가 모든 경로(예외 경로와 deopt 경로 포함)에서 소유권의 형식 상태(typestate)가 균형인지 검사한다.
 
@@ -122,6 +134,14 @@ Tier 2 IR은 SSA 골격, verifier, CFG 유틸, Braun SSA builder, 구조화 코�
   - `MayThrow`, `MayDeopt`
   - `MayRunJS`: 모든 카테고리를 읽고 쓰며, 객체를 해제할 수 있다
   - `MayRelease`: 객체 해제를 일으킬 수 있다(`ShapesProto` 쓰기를 함의)
+  - `ObservesFrames`: 프레임 체인을 관측한다. `MayThrow`, `MayRunJS`, 인라인 루프 안의 `InterruptPoll`(interrupt 예외의 backtrace), `import.meta`, dynamic import가 해당한다. D9에서 쓴다.
+- **`Alloc`은 `MayRelease`를 함의한다.** 할당이 `js_trigger_gc` → `JS_RunGC`를 일으키고(`quickjs.c:1683-1701`, `6341`), cycle 수집이 prototype이나 pinned 함수를 해제하면 `proto_epoch`이 오른다(`quickjs.patch:752-772`).
+- **카테고리 세부:**
+  - `Elements`는 backing store 포인터와 `u.array.count`를 포함한다(append가 realloc한다).
+  - `TAData`는 base와 length를 포함한다(detach, resize).
+  - `cur_pc` 저장은 별도 카테고리로 둔다.
+  - 인라인 shape 비교는 포인터가 아니라 `shape_id`로 한다. QuickJS는 공유되지 않는 shape를 제자리에서 고친다.
+- **전제를 assert로 고정한다:** interrupt handler와 Go host class finalizer는 JS에 재진입하지 않는다. FinalizationRegistry 콜백은 job으로 미뤄진다(`quickjs.c:63863`).
 - GVN, LICM, guard 제거의 정당성은 전부 이 모델에서만 나온다. 효과 하드코딩은 금지하고, op 테이블에만 둔다.
 
 **D6. 타입과 표현을 분리한다.**
@@ -138,13 +158,17 @@ Tier 2 IR은 SSA 골격, verifier, CFG 유틸, Braun SSA builder, 구조화 코�
 - IC fast path 안의 shape 로드 공유, 같은 객체의 반복 untag 제거가 일반 pass로 된다.
 
 **D9. 인라인된 프레임과 `Error.stack`: slow path에서만 lazy 프레임을 만든다.**
-- 인라인된 코드가 `MayRunJS`나 `MayThrow` slow path를 부르기 직전에만 그 callee의 `JSStackFrame`을 shadow stack에 연결한다. fast-ABI의 `$lazy_frame_enter`를 일반화한 것이다.
+- 인라인된 코드가 `ObservesFrames` op(D5)를 실행하기 직전에만 그 callee의 `JSStackFrame`을 shadow stack에 연결한다. fast-ABI의 `$lazy_frame_enter`를 일반화한 것이다.
 - guard 실패는 deopt가 프레임을 재구성하므로 추가 작업이 없다.
 - 이로써 No-Throw-After-Mutation 규칙이 없어진다.
 
 **D10. 무효화는 사용 시점 검사를 유지하되, 검사를 끌어올린다.**
 - 코드 무효화(lazy deopt)는 M8 이후로 미룬다.
-- `proto_epoch`, gconst 셀, `aot_num_elems` 검사는 guard op로 표현한다. 효과 모델이 허락하는 범위(`MayRunJS`도 `MayRelease`도 없는 구간)에서만 GVN과 LICM으로 합치고 끌어올린다.
+- `proto_epoch`, gconst 셀, `aot_num_elems` 검사는 guard op로 표현한다.
+- **`proto_epoch`이 보호하는 것을 둘로 나눈다** (Q6의 답):
+  - **(a) prototype 변이.** 의미가 바뀐다. `MayRunJS`나 명시적 prototype 쓰기에서만 생긴다. 이 guard는 그런 op가 없는 구간에서만 합치고 끌어올린다.
+  - **(b) 해제 후 주소 재사용(ABA).** 컴파일 상수 포인터(`holder_ptr`, 기대 함수)를 소유하지 않아서 생긴다. guard의 anchor(receiver, callee SSA 값)가 구간 내내 살아 있으면 생길 수 없다. receiver의 shape가 proto chain을 잡고 있기 때문이다. 그래서 **끌어올린 guard에 의존하는 op는 anchor의 keepalive 사용으로 취급하고, RC pass가 이를 강제한다.** 이렇게 하면 `Free`와 `Alloc`은 (a) 종류의 guard를 죽이지 않는다.
+- 대안으로, 컴파일된 코드가 `JSFunctionBytecode*`를 소유하고 함수 객체 대신 `function_bytecode` 포인터로 비교하면 함수 해제 시의 epoch bump와 CHURN 문제가 없어진다. M4b에서 검토한다.
 
 ---
 
@@ -189,7 +213,7 @@ type Block struct {
 | 상수·매개변수 | `Param`, `Const`(int, f64, bool, undefined, null, 상수풀 atom), `This`, `NewTarget`, `FuncObj`, `ArgCount` | 없음 | O0 |
 | 일반 JS 연산 (런타임 헬퍼) | `GenericBinary`, `GenericCompare`, `ToNumber`, `GetProp`, `SetProp`, `GetElem`, `SetElem`, `DefineField`, `Delete`, `In`, `Instanceof`, `Typeof`, `Call`, `CallMethod`, `Construct`, `Apply`, `GetGlobal`, `PutGlobal`, iterator, closure, class, private field, spread, template, regexp, `SpecialObject`(arguments) | `MayRunJS`, `MayThrow` | O0 |
 | IC 연산 (feedback 기록) | `GetPropIC`, `SetPropIC`, `GetGlobalIC`, `InstanceofIC`, `CallIC` | 일반 연산과 같음. fast path는 하강 시 인라인된다 | O0 |
-| guard | `CheckShape`, `CheckProtoEpoch`, `CheckGConst`, `CheckTag`(int32/number/object/string), `CheckFunction(target)`, `CheckArrayFast`, `CheckNumElems`, `CheckBounds`, `CheckNotHole` | `MayDeopt` | O2 |
+| guard | `CheckShape`(shape_id 비교), `CheckProtoEpoch`, `CheckGConst`, `CheckTag`(int32/number/object/string), `CheckFunction(target)`, `CheckArrayFast`, `CheckNumElems`, `CheckBounds` | `MayDeopt` | O2 |
 | 구체 연산 | `LoadSlot`, `StoreSlot`, `LoadElem`, `StoreElem`(dense, TypedArray, `ElemValue`), `ArrayLength`, `AddI32Checked`, f64 산술, 비교, `StringEq`, Math intrinsic, `CallCFunc`(`f_f` 계열), `DirectCall(slot)`, `FastCall`, `NewObjectFromShape` | 카테고리별 | O2 |
 | 표현 | `Box`, `UnboxInt32`, `UnboxF64`, `ToBool` | 없음 | O0/O2 |
 | 제어·런타임 | `InterruptPoll`, `StackCheck`, `Catch`, `CloseLoc` | `MayThrow` 등 | O0 |
@@ -207,18 +231,22 @@ type FrameState struct {
     Args   []Slot
     Vars   []Slot
     Stack  []Slot       // catch offset 표지, iterator 3개 묶음, gosub 반환 pc(int)를 포함
+    NewTarget, This Slot
     Outer  *FrameState  // 인라인된 경우 호출자 상태 (callee 결과 자리는 비워 둠)
     Callee *Value       // 인라인된 함수 객체
 }
 type Slot struct {
     V    *Value
     Kind SlotKind // Value | Const | Dead(undefined로 채움) | Virtual(scalar-replaced 객체 → 재구성 시 할당)
+                  // | InVarRef(값이 SSA가 아니라 캡처용 JSVarRef 안에 있음)
 }
 ```
 
 - **builder가 모든 명령어 경계에서 만든다.** Braun builder는 변수 상태를 이미 들고 있다. 바이트코드 liveness로 죽은 var와 stack 슬롯은 `Dead`로 표시해 상태 크기를 줄인다.
-- **같은 pc의 상태는 하나만 만든다.** 여러 guard가 상태 하나와 exit 블록 하나를 공유한다.
+- **같은 (사본 id, pc)의 상태는 하나만 만든다.** 여러 guard가 상태 하나와 exit 블록 하나를 공유한다. gosub 복제, 루프 버전, 인라인 사본은 원본 pc가 같아도 반환 pc 상수 등이 다르므로 사본 id로 구분한다.
+- **캡처 변수가 있는 callee는 처음에는 인라인하지 않는다.** AOT의 `sf.var_refs`는 바깥 함수 크기라서 인라인된 callee의 var_ref를 담을 수 없다.
 - **verifier 규칙:**
+  - **checkpoint 불변식:** 상태가 찍힌 경계와 그 상태를 쓰는 guard 사이에 관측 가능한 쓰기(카테고리 쓰기, `MayRunJS`, `cur_pc` 이외의 store)가 없어야 한다. 없으면 `ResumeAt`이 이미 실행된 store나 call을 다시 실행한다. GVN, LICM, 하강이 guard를 옮긴 뒤에도 이 규칙을 지켜야 하고, 옮긴 guard는 새 위치의 상태를 받아야 한다(V8의 checkpoint와 같은 규칙).
   - frame state가 참조하는 값은 그 op를 지배해야 한다.
   - `ResumeAt` 상태의 스택 깊이는 해당 pc의 정적 스택 깊이(`funcCFG`가 이미 계산하는 값)와 같아야 한다.
   - `MayDeopt` op는 반드시 상태를 가진다.
@@ -230,7 +258,7 @@ type Slot struct {
 1. op 시그니처와 Rep 일치.
 2. frame state 규칙(§4.3).
 3. `TermTry` 규칙: handler 블록은 `Catch`로 시작하고, try 안의 throw 가능 op는 블록 끝에 있어야 한다.
-4. 효과 규칙: `MayRunJS` op 뒤에서 그 이전 guard의 사실을 재사용하는 값이 없어야 한다. GVN 결과의 사후 검사용이다.
+4. 효과 규칙: `MayRunJS` op 뒤에서 그 이전 guard의 사실을 재사용하는 값이 없어야 한다. GVN 결과의 사후 검사용이다. §4.3의 checkpoint 불변식도 여기서 검사한다.
 5. `VerifyOwnership`: RC pass 이후, 모든 경로(정상, 예외, deopt exit)에서 Tagged 값마다 소유권이 정확히 한 번씩 소비되는지 본다.
 
 모든 pass 뒤에 debug 빌드나 테스트에서 실행한다(`QNGG_MIR_VERIFY=all`).
@@ -262,27 +290,38 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 
 ### 6.1 exit 하강 (Wasm 쪽)
 
+인코딩은 세 후보를 M0 E7에서 비교해 정한다(Q1).
+- (i) 공용 `$deopt` 블록 + `br_table` + 상태별 spill(아래 초안). 모든 guard의 live 값을 한 함수의 cold 영역까지 끌고 가 Cranelift regalloc에 부담을 줄 수 있다.
+- (ii) 데이터 테이블 + 공용 spill 루틴.
+- (iii) live 값을 매개변수로 받는 상태별 cold stub 함수로 `return_call`. tail call은 이미 켜져 있다(`wasm.go:152`). 본 함수의 regalloc 부담이 가장 작다.
+
+초안 (i):
 1. guard가 실패하면 함수의 공용 `$deopt` 블록으로 분기하면서 `stateID`를 로컬에 둔다.
 2. `$deopt`는 `br_table`로 상태별 spill 시퀀스로 간다. 각 시퀀스는 다음을 한다:
    - 살아 있는 슬롯을 boxing해 shadow stack의 버퍼에 쓴다.
    - borrowed 값은 `Dup`한다. 버퍼가 소유한다.
    - `Virtual` 객체는 `NewObjectFromShape` + 필드 저장으로 재구성한다.
-3. `qjs_rt_deopt_resume(ctx, funcObj, this, argc, argv, buf, desc)`를 호출하고 결과를 그대로 반환한다. 반환하기 전에 함수의 나머지 소유 값을 정리한다.
+3. `qjs_rt_deopt_resume(ctx, funcObj, this, newTarget, argc, argv, buf, desc)`를 호출하고 결과를 그대로 반환한다. 반환하기 전에 함수의 나머지 소유 값을 정리한다. `new_target`은 direct call이 `rt->aot_cur_new_target`을 따로 관리하므로(`call.go:439`) 전역에서 읽지 않고 frame state로 넘긴다.
 4. `desc`는 상태당 몇 개의 i32다: pc, nargs, nvars, sp, mode, 인라인 깊이. 코드 안의 상수로 넘긴다. 처음에는 데이터 테이블을 두지 않는다(Q1).
 
 ### 6.2 C 헬퍼 `qjs_rt_deopt_resume` (`aot_rt_abi.c`)
 
+0. **AOT 프레임을 먼저 unlink한다.** `qjs_aot_dispatch`가 만든 `sf`가 `rt->current_stack_frame`에 남아 있으면(`aot_rt_abi.c:666-679`) 재개 프레임이 그 위에 쌓여 `Error.stack`에 같은 함수가 두 번 나온다. fast-ABI lazy frame도 같은 방식으로 처리한다.
 1. 인라인 깊이만큼 가장 안쪽 프레임부터 처리한다.
 2. 프레임마다 `async_func_init`과 같은 레이아웃의 블록(`args | vars | stack | var_refs`)을 할당하고 버퍼에서 채운다.
 3. `cur_pc`, `cur_sp`를 맞추고 `JS_CallInternal(ctx, JS_MKPTR(JS_TAG_INT, s), this, new_target, argc, argv, JS_CALL_FLAG_GENERATOR)`를 호출한다.
 4. 인라인된 프레임이면 그 결과를 호출자 상태의 스택 맨 위에 넣고, 호출자 프레임을 `ResumeAfter`로 재개한다.
 5. 안쪽 프레임을 재개하기 전에, `cur_pc`가 설정된 호출자 프레임을 `rt->current_stack_frame`에 연결해 backtrace가 맞도록 한다.
+6. **안쪽 프레임이 예외로 끝나면** 바깥 프레임을 `throw_flag=1`로 재개한다.
+7. **인라인된 `new`**는 `JS_CallConstructorInternal`의 후처리(반환값이 객체가 아니면 `this`)를 헬퍼가 재현한다(`quickjs.c:21285-21290`).
+8. `ResumeAfter`는 세 가지를 구분한다: 결과를 push, 결과를 버림(setter 등), tail 위치.
+9. **진입 poll 처리.** `JS_CallInternal`은 generator 분기보다 먼저 `js_poll_interrupts`를 부른다(`quickjs.c:18263-18264`). interrupt가 걸리면 `done:`을 거치지 않고 `JS_EXCEPTION`을 반환하므로, 재구성한 프레임(dup한 값, 연결 상태로 바꾼 var_ref)이 남는다. 헬퍼는 반환 뒤 `sf->cur_sp != NULL`이면 미진입으로 보고 `async_func_free`와 같은 정리(`close_var_refs` 포함)를 한다. 정상 경로는 `done:`이 값을 해제하므로(`quickjs.c:21145-21153`) 버퍼, `cur_func`, `this`만 해제한다.
 
 ### 6.3 변환해야 하는 상태 (조사에서 확인한 차이)
 
 | 항목 | AOT 쪽 | 인터프리터가 기대하는 것 | 처리 |
 |---|---|---|---|
-| 캡처된 변수 | prologue에서 만든 분리된(detached), GC 목록에 등록된 `JSVarRef` | `var_buf`를 가리키는 연결된 var_ref | 값을 `var_buf`로 복사하고, var_ref를 연결 상태로 바꾸고, `remove_gc_object`. 클로저가 공유하므로 포인터는 유지한다 |
+| 캡처된 변수 | prologue에서 만든 분리된(detached), GC 목록에 등록된 `JSVarRef`. AOT 프레임이 `sf.var_refs[i]`로 **소유**하고 epilogue에서 `free_var_ref`한다(`aot_rt_abi.c:698-702`, `aot_rt_ops.c:1603-1610`) | `var_buf`를 가리키는 연결된 var_ref. `sf->var_refs[]`는 **약한 포인터**다(`quickjs.c:7083-7085`) | 값을 먼저 `var_buf`로 옮긴다(union이라 순서가 중요, `quickjs.c:479-484`). refcount가 1이면 var_ref를 그냥 해제한다. 아니면 `remove_gc_object` → `is_detached=false`, `pvalue`, `var_ref_idx`, `stack_frame` 설정 → AOT 쪽 카운트를 내리고 AOT 슬롯을 NULL로 만든다. 역매핑은 `vardefs[].var_ref_idx`로 한다(`quickjs.c:17716`) |
 | try/finally | gosub를 반환 스택별로 복제 | 스택에 반환 pc(int) | builder가 복제 전 pc와 반환 pc 상수를 frame state에 기록한다 |
 | catch 표지, iterator | 표현이 제각각 | `JS_TAG_CATCH_OFFSET`, for-in/for-of 3개 묶음 | frame state의 `Const` 슬롯과 전용 SlotKind로 표현한다 |
 | mapped `arguments` | `arg_buf`를 var_ref로 별칭 | | 처음에는 이런 함수를 O2 대상에서 뺀다 |
@@ -292,6 +331,7 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 
 - **사이트별 deopt 카운터**는 Go 쪽에 두고, `qjs_rt_deopt_resume`이 사이트 id를 넘긴다. 임계값(기본 8)을 넘으면 그 O2를 무효화하고(`aot_slot = O0`) 예산을 재설정한다. 재컴파일할 때 그 사이트는 generic으로 둔다.
 - **함수당 재컴파일은 최대 3회.** 그 뒤에는 O0에 머문다. 지금의 `specDone`(첫 실패에 영구 포기)을 대체한다.
+- **코드 메모리 상한.** Wasmtime store는 인스턴스를 해제하지 못하고, 지금 Tier 1.5 table 슬롯도 회수하지 않는다. store당 재컴파일 총량 상한을 두고, 무효화된 함수의 table 슬롯을 회수한다.
 - `qjs_rt_deopt`의 "영구 되돌리기"는 이 정책으로 바뀐다.
 
 ### 6.5 roadmap §4.2의 반론에 대한 답
@@ -303,7 +343,11 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 3. **미도달 블록을 `Deopt`로 바꾼다.** cold 코드가 아예 생성되지 않는다.
 4. **baseline의 fallback 사본이 없어진다.** 지금 있는 loopver fallback 루프, 인라인 bailout 재호출, rollback 복사가 사라진다.
 
-그래도 숫자로 확인해야 한다. **M0 E3**(상태 크기 추정)과 **M4 게이트**(코드 크기 +30% 이하, Cranelift 시간 +25% 이하)로 확인한다.
+5. **O0는 deopt하지 않으므로** frame state를 stress 모드에서만 만든다.
+
+그래도 숫자로 확인해야 한다.
+- 총량이 아니라 **함수별 (블록 수 × 로컬 수 × 바이트) 대비 Cranelift 시간의 분포와 p99**를 본다. 큰 함수 몇 개가 컴파일 시간을 지배하기 때문이다.
+- **M0 E3/E7**(실측 상태 크기, exit 인코딩 비용)과 **M4 게이트**(코드 크기 +30% 이하, Cranelift 시간 +25% 이하)로 확인한다.
 
 ---
 
@@ -360,18 +404,22 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 결론이 바뀔 수 있는 질문만 측정한다. 산출물은 `docs/research/mir-m0.md`와 이 문서의 결정 갱신이다.
 
 - **E1 상한.** Richards, DeltaBlue, RayTrace hot 함수에서 같은 receiver의 중복 shape/epoch 검사와 불필요한 RC를 제거한 버전을 디버그 플래그로 만든다. 측정 전용이고 건전하지 않아도 된다. M4 성능 목표를 이 숫자로 정한다.
-- **E2 deopt resume PoC.** `qjs_rt_deopt_resume` 최소 구현과 Go 테스트로 확인한다:
-  - 손으로 만든 상태로 작은 함수를 중간에서 재개한다(var_ref, try/finally, for-of 포함).
+- **E2' baseline deopt stress.** 손으로 만든 상태 몇 개로는 go/no-go 근거가 약하다. baseline은 명령어 경계마다 슬롯과 Wasm 로컬의 대응이 자명하므로, baseline에 `DeoptIf(random)`을 넣고 `qjs_rt_deopt_resume`(§6.2, `OP_init_ctor` 패치 포함)으로 재개한다.
+  - MIR 없이 전체 parity, fuzz, leak 코퍼스로 헬퍼를 검증한다: var_ref, gosub, iterator, derived ctor, `arguments`, interrupt.
   - 재개 비용(µs)을 잰다.
-- **E3 상태 크기와 코드 크기.** dump된 Octane과 Web Tooling 함수에서 바이트코드 liveness로 다음을 추정한다:
+  - 부수 성과: loopver의 rollback 복사를 실제 deopt로 바꾸면 MIR 전에 첫 성능 성과가 나온다.
+- **E3 상태 크기와 코드 크기.** E2'의 baseline 구현으로 **실측**한다:
   - guard 후보 지점별 살아 있는 슬롯 수
   - 공유 후 상태 수
-  - 예상 spill 바이트
+  - spill 코드 바이트
 - **E4 컴파일 시간 분해.** baseline Go 코드 생성과 Cranelift 시간을 Web Tooling 번들과 cold start에서 나눠 잰다. O0 예산의 기준이 된다.
 - **E5 예외 빈도.** 벤치마크별 catch 실행 횟수를 센다. D3의 O2 선택지와 O0 catch 컴파일 우선순위를 정한다.
+- **E6 성능 절벽.** 현재 Tier 1.5 guard 실패와 loopver fallback 진입이 정상 상태에서 얼마나 자주 일어나는지(Octane, Web Tooling), 그리고 루프 본문의 인터프리터 대 Tier 1 속도비를 잰다.
+- **E7 exit 인코딩 비용.** §6.1의 세 안을 E2' 구현 위에서 Cranelift 시간과 코드 크기로 비교한다.
 - **go/no-go 판단:**
-  - E2가 실패하면 D2를 재검토한다(대안: O0 resume 진입점).
+  - E2'가 실패하면 D2를 재검토한다(대안: O0 resume 진입점).
   - E1 상한이 작으면(Octane geomean +5% 미만) M4 목표를 유지보수성 위주로 바꾸고 범위를 줄인다.
+  - E6 절벽이 크면 루프 헤더 한정 O0 OSR 진입을 M4c에 넣는다.
 
 ### M1. 공용 기반 추출 (M)
 
@@ -383,22 +431,25 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 
 **종료 조건:** `TestCompilerVersionMatchesCodegenFingerprint`의 **digest가 바뀌지 않는다.** baseline과 Tier 2가 낸 바이트가 동일하다는 뜻이다.
 
-### M2. MIR 핵심과 O0 (XL)
+### M2. MIR 핵심과 generic 파이프라인 (L, 부분 opcode)
+
+검토 반영: 전체 opcode를 갖춘 O0를 성과 없이 먼저 끝내는 대신, **opcode 일부로 시작**한다. 미지원 op가 있는 함수는 함수 단위로 거절하고 baseline이 맡는다. 전체 opcode 커버리지는 M5에서 요구한다.
 
 - `mir` 자료구조, op 테이블, verifier, printer, pass 관리자
-- builder: baseline 지원 바이트코드 전체, frame state 기록(이 단계에서는 소비자 없음)
+- builder: 먼저 Octane과 Web Tooling의 hot 함수가 쓰는 바이트코드 집합(실행 가중 커버리지로 우선순위), frame state 기록(이 단계에서는 소비자 없음)
 - `TermTry`, RC pass, `VerifyOwnership`
 - 하강, 로컬 할당, 구조화, 방출, 정리 체인
 - 캐시 artifact `QMR1`, `mir-v1` 지문 테스트
 - 진입: 내부 옵션과 `QNGG_AOT_MIR=o0`. 기본값은 바꾸지 않는다.
 
 **종료 조건:**
-1. `TestBaselineQuickJSSuites`, `TestBaselineTestdataParity`, `TestBaselineOctaneParityAndGCLeak`, `FuzzBaselineDifferential`(시간 제한 실행), tier-up, snapshot, interrupt 테스트가 **O0 모드로 전부 통과**한다.
-2. O0 성능과 컴파일 시간을 측정해 기록한다. 이 단계에서는 동등성을 요구하지 않는다.
+1. `TestBaselineQuickJSSuites`, `TestBaselineTestdataParity`, `TestBaselineOctaneParityAndGCLeak`, `FuzzBaselineDifferential`(시간 제한 실행), tier-up, snapshot, interrupt 테스트가 **MIR 모드로 전부 통과**한다(미지원 함수는 baseline).
+2. **실행 가중 커버리지**(실행 시간 기준으로 MIR가 맡은 비율)를 Octane과 Web Tooling에서 보고한다.
+3. 성능과 컴파일 시간을 측정해 기록한다. 이 단계에서는 동등성을 요구하지 않는다.
 
 ### M3. deopt 런타임 (L)
 
-- C 헬퍼(§6.2, §6.3), exit 하강, 사이트 카운터와 무효화 정책
+- exit 하강(M0 E7에서 정한 인코딩), 사이트 카운터와 무효화 정책. C 헬퍼(§6.2, §6.3)는 M0 E2'에서 이미 검증된 것을 쓴다.
 - **deopt stress 모드** `QNGG_MIR_DEOPT_STRESS=<seed>`: O0의 모든 frame state 지점에 인위적인 `DeoptIf(random)`를 넣는다.
 
 **종료 조건:**
@@ -416,16 +467,26 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 
 각 하위 단계는 `QNGG_AOT_MIR=o2`로 따로 병합한다. 이때 Tier 1은 baseline 그대로 두고, O2의 fallback 슬롯에 baseline Tier 1이 들어간다.
 
+**숨은 결합:** M4에서는 feedback을 baseline Tier 1이 기록하므로, MIR builder가 baseline의 IC 사이트 번호(`cfg.go:568`, `1255`, `1330`)와 gosub 복제 순서를 그대로 재현해야 한다. 두 번호 체계를 교차 검증하는 테스트를 M4a 종료 조건에 넣는다.
+
 **기본값 전환 조건 (Tier 1.5 → O2):**
-1. Octane 스위트마다 Tier 1.5 대비 −2% 이내이고, geomean은 E1에서 정한 목표 이상(가설: +10%).
+1. Octane 스위트마다 Tier 1.5 대비 −2% 이내이고, geomean은 E1에서 정한 목표 이상(가설: +10%). 벽시계 ±2%는 잡음에 묻히기 쉬우므로 **명령어 수(icount)**를 함께 본다.
 2. Web Tooling geomean이 느려지지 않는다.
 3. O2 코드 크기는 Tier 1.5 대비 +30% 이하, Cranelift 시간은 +25% 이하.
 4. Tier 1.5 기능 테스트(`speculate_*_test.go`)의 통계 단언(인라인된 사이트, unbox된 필드, 가상화된 객체 등)이 MIR 통계로 옮겨져 통과한다.
 
-**이 시점이 첫 번째 안정 정지점이다.** baseline은 Tier 1으로만 남고, Tier 1.5 코드(speculate, inline, escape, loopver, ctor_inline, 약 18k줄)를 삭제할 수 있다.
+**이 시점이 1차 완료 지점이다.** baseline은 Tier 1으로만 남고, Tier 1.5 코드(speculate, inline, escape, loopver, ctor_inline, 약 18k줄)를 삭제할 수 있다. 남은 baseline은 emitter 하나짜리 약 18k줄이 되어 §1.1의 중복 문제가 대부분 사라진다.
+
+### M4.5. 결정 지점
+
+M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
+- 근거 데이터: M2/M4의 MIR 컴파일 시간, 남은 baseline의 유지보수 비용, M5 게이트(컴파일 시간 1.1배)를 만족할 가능성.
+- 주요 엔진(V8, SpiderMonkey)도 baseline 계층은 템플릿 방식으로 따로 유지한다는 점을 감안한다. 최종 목표(baseline 삭제)는 유지하되, 데이터가 나쁘면 순서를 미룬다.
+- M6(자동 Tier 2 통합)는 M5와 독립이므로 이 결정과 무관하게 M4 직후에 진행할 수 있다.
 
 ### M5. O0가 Tier 1을 대체 (L)
 
+- **전체 opcode 커버리지:** M2에서 남긴 미지원 op를 모두 채운다.
 - **O0 성능 동등성 확보:** 간이 표현 선택, unboxed 산술 fast path, borrow 추론, fast ABI/direct call, IC fast path.
 - **컴파일 시간 동등성:** Go + Cranelift 합계가 baseline 대비 1.1배 이하. 측정은 Web Tooling 번들 전체와 `BenchmarkColdStart`.
 - **전환 조건:**
@@ -475,6 +536,7 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 | `VerifyOwnership` | 정상, 예외, deopt 경로의 RC 균형 | M2 |
 | 기존 parity, Octane leak, QuickJS 테스트 스위트 | 의미 동등성 | M2 (백엔드 매개변수화) |
 | `FuzzBaselineDifferential`(12개 시나리오), `FuzzDifferential`, `FuzzCompileMutated` | 무작위 동등성 | M2 |
+| baseline deopt stress (E2') | MIR 없이 재개 헬퍼를 전체 코퍼스로 검증 | M0 |
 | deopt stress 모드 | 모든 재개 지점의 상태 재구성 | M3 |
 | 인위적 feedback 오염 (feedback을 무작위로 바꿔 O2 컴파일) | speculation 실패 경로 | M4 |
 | pass mutation 테스트 (guard 하나를 지우면 테스트가 실패해야 함) | 테스트가 실제로 잡는지 확인 | M4 |
@@ -499,24 +561,27 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 | deopt 상태 재구성 버그 | 조용히 틀린 결과가 나온다 | stress 모드, 무작위 feedback, leak check, C 단위 테스트. 상태 종류(SlotKind)는 늘릴 때마다 테스트를 의무화한다 |
 | 코드 크기와 컴파일 시간 (roadmap §4.2) | cold start 악화 | §6.5의 축소 수단, E3/E4로 사전 측정, M4/M5 게이트 |
 | RC 누수나 이중 해제 | 메모리 오류 | `VerifyOwnership`, `WithLeakCheck`, refcount fuzz |
-| 끌어올린 epoch guard와 객체 해제 | 해제된 prototype을 사용할 수 있다 | `MayRelease` 효과로 hoisting을 제한한다. RC 삽입 뒤 verifier가 보호 구간 안의 `Free`를 검사한다(Q6) |
+| 끌어올린 epoch guard와 객체 해제 | 해제된 prototype을 사용할 수 있다 | D10의 두 갈래 규칙: prototype 변이는 효과 모델로, 주소 재사용은 anchor keepalive로 막는다. `Alloc`도 `MayRelease`로 본다 |
+| deopt 후 성능 절벽 | 한 번 호출되는 긴 루프가 지금보다 느려질 수 있다 | M0 E6 측정, 필요하면 루프 헤더 O0 OSR 진입 |
+| 재컴파일로 인한 코드 메모리 증가 | store당 메모리 증가 | 재컴파일 총량 상한, table 슬롯 회수(§6.4) |
 | 깊은 재귀 중 deopt | 인터프리터 프레임이 더 무거워 스택 한도에 먼저 닿는다 | resume 헬퍼에서 스택 검사, 재귀 테스트. 인터프리터와 같은 `RangeError`를 낸다 |
 | 이전 기간에 두 컴파일러를 유지보수 | 비용 증가, 동작 차이 | baseline 기능 동결, 테스트 매개변수화, M4 이후 Tier 1.5 코드 즉시 삭제 |
 | 범위가 XL | 중간에 멈출 수 있다 | M4 정지점 자체로 가치가 있게 설계했다(Tier 1.5 삭제 + 성능). M0 go/no-go |
 
 ## 14. 미결 질문 (M0에서 결정)
 
-- **Q1.** deopt exit 인코딩: 코드 기반 spill(초안)과 데이터 테이블 + 공용 spill 루틴 중 어느 쪽인가. 데이터 테이블은 Wasm 로컬에 접근할 수 없어서 어차피 로컬 → 버퍼 복사 코드가 필요하다. 테이블의 이점은 C 쪽 디코딩 단순화 정도다.
+- **Q1.** deopt exit 인코딩: §6.1의 (i) 공용 블록 + `br_table`, (ii) 데이터 테이블, (iii) cold stub 함수로 `return_call` 중 무엇인가. M0 E7로 정한다.
 - **Q2.** high/low op을 한 자료구조에 둘지(D8), 별도 LIR을 둘지. O0 컴파일 속도에 미치는 영향을 E4 뒤에 본다.
 - **Q3.** O0가 전체 MIR builder를 거칠지, 간소화된 빠른 경로를 둘지.
 - **Q4.** 산술 feedback 비용. slow path 기록만으로 충분한지 E1과 함께 본다.
 - **Q5.** O2에서 catch를 기본으로 컴파일할지 deopt로 둘지. E5 결과로 정한다.
-- **Q6.** epoch에 의존하는 guard를 끌어올리는 것과 `Free` 사이의 규칙을 정확히 어떻게 정의할지(§13). 후보는 "보호 구간 안의 `Free` 대상이 Object 타입일 수 있으면 다시 검사"다.
+- **Q6.** (답 후보 있음, D10) epoch이 보호하는 것을 prototype 변이와 해제 후 주소 재사용으로 나누고, 후자는 anchor keepalive로 막는다. M4a에서 테스트로 확정한다.
 - **Q7.** M6에서 SIMD와 unroll을 MIR로 포팅할지, MIR 루프를 `ir`로 하강해서 `wasmgen`을 재사용할지.
 
 ## 부록 A. 조사 근거
 
-- baseline 인벤토리: 진입점과 옵션(`compile.go:23-78`), 거절 목록(`cfg.go:118-166`), 프레임과 RC 모델(`compile.go:207-1100`), 4가지 speculation 실패 메커니즘(`speculate.go:430-619`, `inline_emit.go:782-860`, `loopver_emit.go:225-262`, `aot/speculate_gconst.go`).
+- baseline 인벤토리: 진입점과 옵션(`compile.go:23-78`), 함수 종류 거절(`cfg.go:118`), 지원 op 목록(`isSupportedOp`, `cfg.go:154`), 프레임과 RC 모델(`compile.go:207-1100`), 4가지 speculation 실패 메커니즘(`speculate.go:430-619`, `inline_emit.go:782-860`, `loopver_emit.go:225-262`, `aot/speculate_gconst.go`).
 - Tier 2 IR: 동결된 계약(`ir/ir.go:5-10`), 37개 op, `TermBail`은 코드만 가짐(`ir.go:354-407`), pass 관리자 없음, 최적화는 방출 중에 수행(`wasmgen/func.go`, `simd.go`, `unroll.go`, `erg.go`).
 - 런타임: dispatch 훅(`quickjs.patch:1027-1034`), `qjs_aot_dispatch`(`aot_rt_abi.c:643-706`), generator resume 경로(`quickjs.c:18267-18287`), `async_func_init` 레이아웃(`quickjs.c:21336-21376`), 켜진 Wasm 기능(`wasm.go:140-154`: bulk memory, tail call, SIMD; 예외·GC·stack switching 없음).
 - 이전 결정: `docs/perf-v2-roadmap.md` §4.2(함수 중간 deopt 기각)와 그에 대한 이 문서의 답(§6.5).
+- fable 검토에서 확인한 QuickJS 사실: `OP_init_ctor`의 `func_obj` 사용(`quickjs.c:18837`), 진입 poll이 generator 분기보다 앞(`quickjs.c:18263-18267`), 인터프리터 `sf->var_refs[]`는 약한 포인터(`quickjs.c:7083-7085`), for-of unwinding의 `JS_IteratorClose`(`quickjs.c:21114-21125`), 생성자 반환 후처리(`quickjs.c:21285-21290`).
