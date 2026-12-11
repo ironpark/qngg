@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -87,7 +88,7 @@ func TestCompressLocalsAndModuleEncode(t *testing.T) {
 	codeSec = AppendFuncBody(codeSec, nil, body)
 	mod = AppendSection(mod, SecCode, codeSec)
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	wm, err := wasmtime.NewModule(eng, mod)

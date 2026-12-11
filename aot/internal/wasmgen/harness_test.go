@@ -13,6 +13,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/ir"
 	"github.com/ironpark/qngg/aot/internal/irinterp"
 	"github.com/ironpark/qngg/aot/internal/wasmgen"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -41,7 +42,7 @@ func engine(t testing.TB) (*wasmtime.Engine, *wasmtime.Linker) {
 			return
 		}
 
-		cfg := wasmtime.NewConfig()
+		cfg := wasmengine.NewConfig()
 		cfg.SetEpochInterruption(true)
 		cfg.SetWasmBulkMemory(true)
 		cfg.SetWasmTailCall(true)

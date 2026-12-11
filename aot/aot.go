@@ -81,6 +81,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/unit"
 	"github.com/ironpark/qngg/aot/internal/wasmgen"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -704,7 +705,7 @@ func engineFor(key engineKey) (*engineEntry, error) {
 		return e, nil
 	}
 
-	cfg := wasmtime.NewConfig()
+	cfg := wasmengine.NewConfig()
 	cfg.SetEpochInterruption(key.interruptible)
 	cfg.SetWasmBulkMemory(true)
 	cfg.SetWasmTailCall(true)
@@ -727,7 +728,7 @@ func engineFor(key engineKey) (*engineEntry, error) {
 		engine: engine,
 		libm:   lm,
 		profile: "epoch=" + strconv.FormatBool(key.interruptible) +
-			";stack=" + strconv.Itoa(key.maxWasmStack) + ";bulk-memory;tail-call;simd",
+			";stack=" + strconv.Itoa(key.maxWasmStack) + ";bulk-memory;tail-call;simd;" + wasmengine.Profile,
 		bump: engine.IncrementEpoch,
 	}
 	engines[key] = e

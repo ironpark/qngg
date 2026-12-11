@@ -8,6 +8,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/internal/hoststack"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -29,7 +30,7 @@ var (
 // dedicated to guest WebAssembly modules.
 func getGuestEngine() *wasmtime.Engine {
 	guestEngineOnce.Do(func() {
-		cfg := wasmtime.NewConfig()
+		cfg := wasmengine.NewConfig()
 		cfg.SetEpochInterruption(true)
 		cfg.SetParallelCompilation(false)
 		cfg.SetMaxWasmStack(min(hoststack.ThreadStackSize()/2, 2<<20))
@@ -69,6 +70,8 @@ func moduleCacheKey(wasmBytes []byte) qngg.CacheKey {
 	_, _ = h.Write([]byte(runtime.GOARCH))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(guestEngineSpec))
+	_, _ = h.Write([]byte{';'})
+	_, _ = h.Write([]byte(wasmengine.Profile))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(wasmBytes)
 

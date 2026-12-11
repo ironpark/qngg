@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/ironpark/qngg/internal/aotbridge"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -1170,7 +1171,7 @@ func (l aotLoader) InterruptFlagAddr() uint32 { return l.rt.interruptFlagAddr }
 // Wasmtime engine settings for baseline native-code cache keying.
 func (l aotLoader) EngineProfile() string {
 	return "qngg-epoch=" + strconv.FormatBool(l.rt.config.epochInterruption()) +
-		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call"
+		";mem_move=false;stack=" + strconv.Itoa(maxWasmStack) + ";bulk-memory;tail-call;" + wasmengine.Profile
 }
 
 func (l aotLoader) setHotHook(exp export, threshold uint64, enabled bool, apply func(bool)) (err error) {

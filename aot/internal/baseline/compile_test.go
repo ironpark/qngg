@@ -8,6 +8,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	"github.com/ironpark/qngg/internal/wasmnames"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -145,7 +146,7 @@ func TestCompileAndValidateJSFeatures(t *testing.T) {
 	}
 	defer rt.Close()
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	cases := []struct {
@@ -368,7 +369,7 @@ func TestCompileAndValidateOctane2(t *testing.T) {
 	}
 	defer rt.Close()
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	totalCompiled := 0
@@ -447,7 +448,7 @@ func TestCompileIrreducibleCFG(t *testing.T) {
 	mod.Funcs = append(mod.Funcs, wf)
 	wasmBytes, _, _ := mod.Encode()
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	wm, err := wasmtime.NewModule(eng, wasmBytes)

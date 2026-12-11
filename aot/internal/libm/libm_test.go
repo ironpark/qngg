@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/libm"
 	"github.com/ironpark/qngg/aot/internal/wasmgen"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -19,7 +20,7 @@ func libmFuncs(t testing.TB) map[string]func(x, y float64) float64 {
 		t.Skip("wasmtime unavailable:", err)
 	}
 
-	engine := wasmtime.NewEngine()
+	engine := wasmengine.NewEngine()
 	t.Cleanup(engine.Close)
 
 	mod, err := wasmtime.NewModule(engine, libm.Wasm)
