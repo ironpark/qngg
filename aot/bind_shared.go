@@ -314,6 +314,13 @@ func sharedABIFromOffsets(a aotbridge.ABIOffsets) wasmgen.SharedABI {
 		ClassFloat64Array:        a.ClassFloat64Array,
 		OffObjFuncVarRefs:        a.ObjFuncVarRefs,
 		OffVarRefPValue:          a.VarRefPValue,
+		ClassArray:               a.ClassArray,
+		OffObjProp:               a.ObjProp,
+		OffObjNumElemsByte:       a.ObjNumElemsOff,
+		MaskObjNumElems:          a.ObjNumElemsMask,
+		OffObjFuncBytecode:       a.ObjFuncBytecode,
+		OffFuncBCAOTFallbackSlot: a.BytecodeAOTFallbackSlot,
+		ClassBytecodeFunction:    a.ClassBytecodeFunction,
 	}
 }
 
