@@ -15,7 +15,8 @@ import (
 
 // Version identifies the code MIR O0 emits. It goes into the cache keys of
 // modules compiled with MIR (and only those); bump it whenever the
-// generated code changes.
+// generated code changes, including through mir/build or mir/rc (the
+// aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
 const Version = "mir-v1"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
