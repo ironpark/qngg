@@ -598,41 +598,81 @@ func (g *gen) buildExits() {
 		}
 	}
 
+	// The locals are dense (below numParams+len(g.locals)): deduplicate
+	// each set with a stamp per local.
+	nloc := int(numParams) + len(g.locals)
 	sets := make([][]uint32, len(exits))
-	freq := map[uint32]int{}
+	stamp := make([]int, nloc)
 
 	for k, e := range exits {
 		for _, v := range e.vals {
-			if l := g.loc[v.ID]; l != noLocal && v.Rep == mir.RepTagged && v.Type&rcTypes != 0 &&
-				!slices.Contains(sets[k], l) {
+			if l := g.loc[v.ID]; l != noLocal && v.Rep == mir.RepTagged && v.Type&rcTypes != 0 && stamp[l] != k+1 {
+				stamp[l] = k + 1
 				sets[k] = append(sets[k], l)
 			}
 		}
-
-		for _, l := range sets[k] {
-			freq[l]++
-		}
 	}
+
+	orderExitSets(sets, nloc)
 
 	g.exits = newExitTrie()
 
 	for k, e := range exits {
-		s := sets[k]
-		slices.SortFunc(s, func(a, b uint32) int {
-			if freq[a] != freq[b] {
-				return freq[b] - freq[a]
-			}
-
-			return int(a) - int(b)
-		})
-
-		g.exitOf[e.key] = g.exits.insert(s)
+		g.exitOf[e.key] = g.exits.insert(sets[k])
 	}
 
 	g.exits.order()
 
 	for k, n := range g.exitOf {
 		g.exitOf[k] = g.exits.pos[n]
+	}
+}
+
+// orderExitSets sorts each set of locals (below nloc) most shared first:
+// by descending number of sets holding the local, then by local. It sorts
+// each set as the ranks of its locals in that order, which is cheaper
+// than comparing frequencies.
+func orderExitSets(sets [][]uint32, nloc int) {
+	freq := make([]int, nloc)
+
+	for _, s := range sets {
+		for _, l := range s {
+			freq[l]++
+		}
+	}
+
+	var byRank []uint32
+
+	for l, n := range freq {
+		if n > 0 {
+			byRank = append(byRank, uint32(l))
+		}
+	}
+
+	slices.SortFunc(byRank, func(a, b uint32) int {
+		if freq[a] != freq[b] {
+			return freq[b] - freq[a]
+		}
+
+		return int(a) - int(b)
+	})
+
+	rank := freq // reused: indexed by local
+
+	for r, l := range byRank {
+		rank[l] = r
+	}
+
+	for _, s := range sets {
+		for i, l := range s {
+			s[i] = uint32(rank[l])
+		}
+
+		slices.Sort(s)
+
+		for i, r := range s {
+			s[i] = byRank[r]
+		}
 	}
 }
 
