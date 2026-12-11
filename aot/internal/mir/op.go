@@ -177,23 +177,23 @@ type AuxKind uint8
 
 // Aux kinds.
 const (
-	AuxNone      AuxKind = iota
-	AuxInt               // a plain integer (argument index, count, kind, magic, flags)
-	AuxBool              // 0 or 1
-	AuxFloat             // float64 bits
-	AuxAtom              // an atom of the bytecode file
-	AuxAtomFlags         // atom | flags<<32
-	AuxCPool             // an index into the function's constant pool
-	AuxSlot              // a frame slot: argument i, or variable j as NumArgs+j
-	AuxClosure           // an index into the function object's var_refs
-	AuxVarCheck          // a TDZ check: slot (AuxSlot) or closure index | 1<<32 for closure variables
-	AuxBinary            // a BinaryOp
-	AuxCompare           // a CompareOp
-	AuxUnary             // a UnaryOp
-	AuxTest              // a TestOp
-	AuxTypes             // a TypeSet
-	AuxProj              // result index (>= 1)
-	AuxEpochGuard        // an index into Func.EpochGuards
+	AuxNone       AuxKind = iota
+	AuxInt                // a plain integer (argument index, count, kind, magic, flags)
+	AuxBool               // 0 or 1
+	AuxFloat              // float64 bits
+	AuxAtom               // an atom of the bytecode file
+	AuxAtomFlags          // atom | flags<<32
+	AuxCPool              // an index into the function's constant pool
+	AuxSlot               // a frame slot: argument i, or variable j as NumArgs+j
+	AuxClosure            // an index into the function object's var_refs
+	AuxVarCheck           // a TDZ check: slot (AuxSlot) or closure index | 1<<32 for closure variables
+	AuxBinary             // a BinaryOp
+	AuxCompare            // a CompareOp
+	AuxUnary              // a UnaryOp
+	AuxTest               // a TestOp
+	AuxTypes              // a TypeSet
+	AuxProj               // result index (>= 1)
+	AuxEpochGuard         // an index into Func.EpochGuards
 )
 
 // Op is a MIR operation. Its metadata is OpTable[op].
