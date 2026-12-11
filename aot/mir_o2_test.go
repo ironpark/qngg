@@ -162,8 +162,10 @@ func withO2(f func()) {
 	defer mirOverride.Store(0)
 
 	// The tests are about O2's code: it takes every function it can.
+	old := o2DeferToTier15
 	o2DeferToTier15 = false
-	defer func() { o2DeferToTier15 = true }()
+
+	defer func() { o2DeferToTier15 = old }()
 
 	f()
 }

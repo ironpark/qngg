@@ -43,8 +43,9 @@ func TestMIRO2Measure(t *testing.T) {
 
 	var logO2, logT1 []float64
 
-	t.Logf("%-14s %8s %8s | %9s %9s %7s %7s | %8s %8s | %6s %6s %6s %5s",
-		"workload", "O2/T1.5", "T1.5/T1", "bytes1.5", "bytesO2", "cl1.5", "clO2", "o2funcs", "go-O2", "deopts", "inval", "recomp", "guards")
+	t.Logf("%-14s %8s %8s | %9s %9s %7s %7s | %8s %8s | %6s %6s %6s %6s %5s",
+		"workload", "O2/T1.5", "T1.5/T1", "bytes1.5", "bytesO2", "cl1.5", "clO2", "o2funcs", "go-O2",
+		"deopts", "inval", "recomp", "capped", "guards")
 
 	for _, w := range mirMeasureWorkloads(t) {
 		if len(only) > 0 && !only[w.name] {
@@ -87,11 +88,11 @@ func TestMIRO2Measure(t *testing.T) {
 
 		deopts := o2.deopts()
 
-		t.Logf("%-14s %8.3f %8.3f | %9d %9d %7v %7v | %4d/%-3d %8v | %6d %6d %6d %5d",
+		t.Logf("%-14s %8.3f %8.3f | %9d %9d %7v %7v | %4d/%-3d %8v | %6d %6d %6d %6d %5d",
 			w.name, rO2, r15, t15.spec.WasmBytes, o2.spec.WasmBytes,
 			t15.spec.Cranelift.Round(time.Millisecond), o2.spec.Cranelift.Round(time.Millisecond),
 			o2.spec.AltFuncs, o2.spec.Funcs, (o2.o2.Build + o2.o2.Passes + o2.o2.Codegen).Round(time.Millisecond),
-			deopts, o2.o2.Invalidations, o2.o2.Recompiles, o2.o2.Spec.Deopting)
+			deopts, o2.o2.Invalidations, o2.o2.Recompiles, o2.o2.Capped, o2.o2.Spec.Deopting)
 	}
 
 	if len(logO2) > 0 {
@@ -179,6 +180,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 	l.o2 = o2Stats{
 		Build: oAfter.Build - oBefore.Build, Passes: oAfter.Passes - oBefore.Passes, Codegen: oAfter.Codegen - oBefore.Codegen,
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
+		Capped: oAfter.Capped - oBefore.Capped,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
 

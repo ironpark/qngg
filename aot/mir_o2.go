@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -111,6 +112,9 @@ type o2Stats struct {
 	// deopts, Recompiles those compiled again, NoSpec the instructions
 	// recompiles gave slow-path guards.
 	Invalidations, Recompiles, NoSpec int
+	// Capped counts functions left in Tier 1 after o2MaxRecompiles
+	// invalidations.
+	Capped int
 	Rejects                           map[string]int
 	Spec                              opt.SpecStats
 	GVN                               opt.GVNStats
@@ -398,7 +402,7 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 // 1.5 has what O2 lacks (o2Defer) and the functions where O2 gains too
 // little (o2Profitable); off, O2 takes every function it can speculate on
 // (tests, measurements).
-var o2DeferToTier15 = true
+var o2DeferToTier15 = os.Getenv("QNGG_MIR_O2_ALL") != "1"
 
 // o2Defer returns why baseline should compile fn instead of O2, or "":
 // Tier 1.5 inlines, calls directly or uses intrinsics at its sites (O2
@@ -517,8 +521,8 @@ func (s *o2Stats) report(w io.Writer) bool {
 	fmt.Fprintf(w, "MIR O2: %d/%d functions (%d site mismatches), %d wasm bytes; build %v, passes %v, codegen %v\n",
 		s.Compiled, s.Funcs, s.SiteMismatch, s.WasmBytes, s.Build, s.Passes, s.Codegen)
 	fmt.Fprintf(w, "  speculation %+v, gvn %+v\n", s.Spec, s.GVN)
-	fmt.Fprintf(w, "  invalidations %d, recompiles %d, instructions with slow guards %d\n",
-		s.Invalidations, s.Recompiles, s.NoSpec)
+	fmt.Fprintf(w, "  invalidations %d, recompiles %d, left in Tier 1 %d, instructions with slow guards %d\n",
+		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
 		fmt.Fprintf(w, "  reject %-40s %d\n", k, s.Rejects[k])
@@ -547,7 +551,15 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	s.Invalidations++
 	s.mu.Unlock()
 
-	if entry.o2.recompiles >= o2MaxRecompiles || m.deoptState == 0 {
+	if entry.o2.recompiles >= o2MaxRecompiles {
+		s.mu.Lock()
+		s.Capped++
+		s.mu.Unlock()
+
+		return
+	}
+
+	if m.deoptState == 0 {
 		return
 	}
 

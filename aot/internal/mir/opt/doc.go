@@ -65,8 +65,22 @@
 //
 // A get whose ways are all own and whose inline cache only saw numbers
 // (the value hints of qjs_rt_get_field_ic) checks the loaded value's tag
-// (OpCheckTag, deopting at the get), so type inference and the lowering
-// of its uses know it is an int32 or a double.
+// (OpTagIn branching to a counting deopt block, then OpAssume), so type
+// inference and the lowering of its uses know it is an int32 or a double,
+// and a failing check counts towards invalidation like a shape guard.
+//
+// # Which functions O2 takes (package aot)
+//
+// O2 replaces Tier 1.5 only where it does not lose what Tier 1.5 has:
+// a function whose Tier 1.5 feedback inlines, calls directly or uses
+// intrinsics stays on Tier 1.5 (inlining is M4b), and so does one where
+// baseline versions a loop (baseline.HasVersionedLoops; M4c). Of the
+// rest, O2 takes a function only when it gains over Tier 1 by Tier 1.5's
+// measure: GVN removed a guard or load, two constant global reads, two
+// typed numeric gets, or a pruned call. A lone speculated get is about as
+// fast as Tier 1's inline cache and costs a compile. Measured with O2
+// taking every function it can, Richards, DeltaBlue and Crypto ran
+// several times slower than Tier 1.5.
 //
 // # Effects and guard elimination
 //
