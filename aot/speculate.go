@@ -857,6 +857,7 @@ func (m *specManager) compileSync(
 	} else {
 		m.installedGen(entry, 0)
 	}
+
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
 	entry.owner.recordSpecFunc(itemStats(item, preps))

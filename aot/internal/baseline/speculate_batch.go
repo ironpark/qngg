@@ -403,6 +403,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 				out.Items = append(out.Items, SpecBatchFuncOutput{
 					ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount), Alt: true,
 					DirectBatchCalls: calls.Sites(), InlinedCalleeBCs: calls.Pinned(),
+					InlinedSites: calls.inlined, IntrinsicSites: calls.intrinsics,
 				})
 
 				continue

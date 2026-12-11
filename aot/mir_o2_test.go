@@ -70,8 +70,9 @@ function C0() { this.x = 1; this.y = 2; }
 function move(o) { delete o.x; o.z = 3; o.x = 4; }
 function rd(o, g) { const a = o.x; g(o); return a + o.x + o.y; }
 function t() {
-  const r = []; const n = [() => {}, () => 0]; // two callees: rd's call is not inlined
-  for (let i = 0; i < 40; i++) r.push(rd(new C0(), n[i & 1]));
+  // Five callees: rd's call is megamorphic, inlined by neither tier.
+  const r = []; const n = [() => {}, () => 0, () => 1, () => 2, () => 3];
+  for (let i = 0; i < 40; i++) r.push(rd(new C0(), n[i % 5]));
   for (let i = 0; i < 3; i++) r.push(rd(new C0(), move));
   return r.join();
 }

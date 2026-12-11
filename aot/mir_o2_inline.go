@@ -40,6 +40,7 @@ func captureSpecKnobs() specKnobs {
 // companions) as the manager's knobs say.
 func (rc *specReadCtx) stripCallSpec(fb *baseline.SpecFeedback) {
 	k := &rc.m.knobs
+
 	if fb == nil {
 		return
 	}
@@ -83,7 +84,7 @@ func (m *specManager) buildBatchItems(group []specJob) []baseline.SpecBatchItem 
 func (rc *specReadCtx) genCell(bcPtr uint32) uint32 {
 	rc.m.genCells++
 
-	addr := rc.epochCell(epochCellKey{calleeBC: bcPtr, expected: 1<<63 | uint64(rc.m.genCells)})
+	addr := rc.epochCell(epochCellKey{calleeBC: bcPtr, expected: 1<<63 | rc.m.genCells})
 	if addr == 0 || !rc.m.writeU32(addr, 1) {
 		return 0
 	}
@@ -111,7 +112,7 @@ func (m *specManager) dropGenCell(cell uint32) {
 }
 
 // installedGen records that entry's live code is now the code of
-// generation cell cell (0: not O2's), invalidating the previous one.
+// the generation cell at address cell (0: not O2's), invalidating the previous one.
 func (m *specManager) installedGen(entry *specEntry, cell uint32) {
 	if entry.o2.live {
 		o2Counters.mu.Lock()
@@ -331,17 +332,27 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 
 	var st opt.SpecStats
 
+	types := mir.Pass{Name: passTypes, Run: func(f *mir.Func) error {
+		opt.InferTypes(f, c.fn)
+
+		return nil
+	}}
+
 	err := mir.NewPipeline(
-		mir.Pass{Name: "untail", Run: func(f *mir.Func) error { opt.Untail(f); return nil }},
-		mir.Pass{Name: "dce", Run: opt.DCE},
-		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
+		mir.Pass{Name: "untail", Run: func(f *mir.Func) error {
+			opt.Untail(f, nil)
+
+			return nil
+		}},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
+		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
-			return opt.Speculate(f, c.fb, opt.SpecOptions{ //nolint:wrapcheck // the pipeline names the pass
+			return opt.Speculate(f, c.fb, opt.SpecOptions{
 				Mode: opt.GuardDeopt, SlowWays: o2SlowWays, Prune: true, Stats: &st,
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
-		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
+		types,
 		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error {
 			return p.intrinsicsIn(f, c.intr, in, depth)
 		}},
@@ -352,8 +363,12 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 
 			return p.inlineInto(f, c.callees, in, depth)
 		}},
-		mir.Pass{Name: "numeric", Run: func(f *mir.Func) error { opt.InlineNumericGuards(f, c.fn); return nil }},
-		mir.Pass{Name: "dce", Run: opt.DCE},
+		mir.Pass{Name: "numeric", Run: func(f *mir.Func) error {
+			opt.InlineNumericGuards(f, c.fn)
+
+			return nil
+		}},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
 	).Run(cf)
 	if err != nil {
 		o2Counters.reject("inline: passes")
@@ -502,3 +517,25 @@ func (p *o2Prepared) coversCalls() bool {
 
 	return fb == nil || tier15Only(fb) == "" && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
 }
+
+// coversInlines reports whether p inlines the calls Tier 1.5 would.
+func (p *o2Prepared) coversInlines() bool {
+	fb := p.bfb
+	if fb == nil {
+		return true
+	}
+
+	for _, arms := range fb.Inlines {
+		if len(arms) > 1 {
+			return false
+		}
+	}
+
+	return p.topInlined >= len(fb.Inlines)
+}
+
+// Pass names the O2 pipelines share.
+const (
+	passDCE   = "dce"
+	passTypes = "types"
+)

@@ -267,7 +267,8 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		job := group[outItem.ItemIndex]
 		compiled[outItem.ItemIndex] = true
 
-		keepIntr := outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0
+		// (O2 code guards its inlined and intrinsic callees itself.)
+		keepIntr := !outItem.Alt && (outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0)
 
 		results = append(results, specBatchItemResult{
 			entry:            job.entry,

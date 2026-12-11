@@ -182,7 +182,10 @@ type o2Prepared struct {
 // checks, tag-checked numeric gets its unboxed fields. O2 inlines nothing
 // yet (M4b).
 func (p *o2Prepared) funcStats() specFuncStats {
-	return specFuncStats{constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed}
+	return specFuncStats{
+		constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed,
+		inlined: p.inl.Sites,
+	}
 }
 
 // o2MinRemoved is the number of loads and guards GVN must remove for a
@@ -212,6 +215,15 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 	}
 
 	if in.all {
+		// Every function O2 speculates in, but not at the price of
+		// calls Tier 1.5 would inline (step 0: inlining is most of the
+		// gap; intrinsics and constructors little).
+		if !p.coversInlines() {
+			o2Counters.reject("all: tier 1.5 inlines more")
+
+			return false
+		}
+
 		return p.spec.Sites() > 0
 	}
 
@@ -303,13 +315,18 @@ func sitesMatch(f *mir.Func, sm *baseline.FuncSiteMap) bool {
 func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	f, fn := p.f, p.fn
 
-	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
+	types := mir.Pass{Name: passTypes, Run: func(f *mir.Func) error {
 		opt.InferTypes(f, fn)
 
 		return nil
 	}}
 
-	var passes []mir.Pass
+	// Tail calls O2 inlines or makes intrinsic become calls.
+	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
+		opt.Untail(f, func(idx int) bool { return in.callees[idx] != nil || in.intr[idx] != nil })
+
+		return nil
+	}}}
 
 	if in.mode != opt.GuardDeopt {
 		// Without deopt exits no state is resumed at.
@@ -317,7 +334,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	}
 
 	passes = append(passes,
-		mir.Pass{Name: "dce", Run: opt.DCE},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
 		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
@@ -386,6 +403,8 @@ func (p *o2Prepared) alt(
 
 			return wasmmod.Func{}, false
 		}
+
+		calls.NoteSpecialized(p.inl.Sites, p.intrinsicSites)
 
 		wf, err := codegen.Compile(codegen.Input{
 			Module: m, ABI: abi, Fn: p.fn, F: p.f, Unwind: p.res, Options: cgOpt, Name: exportName,
@@ -513,7 +532,8 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 func (m *specManager) o2Prepare(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
-	if in == nil || fn == nil || !o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
+	if in == nil || fn == nil ||
+		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
 		return nil
 	}
 

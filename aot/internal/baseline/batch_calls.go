@@ -27,6 +27,16 @@ type BatchCalls struct {
 	bcSet map[uint32]bool
 	// sites counts the call sites given a helper.
 	sites int
+	// inlined and intrinsics count the call sites the Alt code inlined
+	// and made intrinsic (its SpecBatchFuncOutput's InlinedSites and
+	// IntrinsicSites).
+	inlined, intrinsics int
+}
+
+// NoteSpecialized records how many call sites the Alt code inlined and
+// how many it made intrinsic calls.
+func (bc *BatchCalls) NoteSpecialized(inlined, intrinsics int) {
+	bc.inlined, bc.intrinsics = inlined, intrinsics
 }
 
 func newBatchCalls(mod *wasmModule, abi *rtabi.ABI, bctx *batchCompileCtx, self uint32, opt Options) *BatchCalls {
@@ -113,6 +123,7 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 		}
 
 		seen[dt.ExpectedFunc] = true
+
 		arms = append(arms, arm)
 	}
 
@@ -124,8 +135,8 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 	fallback := func(c *wasmmod.Code) { c.CallHelper(hid) }
 
 	// Build the chain from its end: each arm falls back to the next.
-	for i := len(arms) - 1; i >= 0; i-- {
-		wf := bc.armHelper(arms[i], argc, fallback)
+	for _, arm := range slices.Backward(arms) {
+		wf := bc.armHelper(arm, argc, fallback)
 		wf.Debug = "$o2_direct_call"
 		next := fc.mod.AddExtraHelper(wf)
 		idx = next
@@ -160,9 +171,9 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 		pArgBase  uint32 = 5
 	)
 
-	fixed := argc <= 3
-
 	params := []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64}
+
+	fixed := argc <= 3
 	if fixed {
 		for range argc {
 			params = append(params, rtabi.I64)

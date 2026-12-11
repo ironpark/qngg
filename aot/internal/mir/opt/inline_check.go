@@ -102,9 +102,11 @@ func atomIsLocal(a uint32) bool {
 
 // numericSafe reports whether v, a generic operator, can neither throw nor
 // run JavaScript given its operands' types: numbers, or for == and != a
-// nullish operand.
+// nullish operand; === and !== never do.
 func numericSafe(v *mir.Value) bool {
 	switch v.Op {
+	case mir.OpStrictEq:
+		return true
 	case mir.OpBinary, mir.OpUnary, mir.OpPostIncDec:
 		return allNumeric(v.Args)
 	case mir.OpCompare:
@@ -153,6 +155,7 @@ func InlineNumericGuards(cf *mir.Func, fn *qjsbc.Func) int {
 				g.Type, g.PC = a.Type&mir.TNumber, v.PC
 				g.State = cf.CopyState(v.State)
 				v.SetArg(k, g)
+
 				i++
 				n++
 			}

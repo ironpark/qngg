@@ -262,6 +262,8 @@ type inlineReturn struct {
 // clone copies the callee's blocks, values and states and returns the
 // copy of its entry block and its returns (each block ends without a
 // terminator, for the caller to jump to the join).
+//
+//nolint:gocognit,gocyclo // one pass over the callee's blocks
 func (sp *splicer) clone() (*mir.Block, []inlineReturn, error) {
 	f, cf := sp.f, sp.cf
 	sp.sm = map[*mir.FrameState]*mir.FrameState{}

@@ -156,7 +156,7 @@ func (p *stressPlacer) try(b *Block, i int, v *Value, s *FrameState, initRef boo
 	switch {
 	case s == nil || p.guarded[s.ID]:
 		return stressPos{}, false
-	case !guardable(s) && !(p.opt.Inlined && guardableInlined(s)):
+	case !guardable(s) && (!p.opt.Inlined || !guardableInlined(s)):
 		p.miss(s, &p.st.NotResumable)
 	case s.Entry && initRef:
 		p.miss(s, &p.st.EntryAfterInit)

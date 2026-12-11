@@ -2,11 +2,12 @@ package opt
 
 import "github.com/ironpark/qngg/aot/internal/mir"
 
-// Untail makes each tail call of f, as built, a call and a return (what
-// the interpreter does for tail_call), recording the call's instruction
-// in f.CallInst: an inlined body returns to its caller, and the call can
-// be inlined or made intrinsic in turn. It returns the count.
-func Untail(f *mir.Func) int {
+// Untail makes each tail call of f, as built, whose instruction index
+// want accepts (all if want is nil) a call and a return (what the
+// interpreter does for tail_call), recording the call's instruction in
+// f.CallInst: an inlined body returns to its caller, and the call can be
+// inlined or made intrinsic. It returns the count.
+func Untail(f *mir.Func, want func(idx int) bool) int {
 	n := 0
 
 	for _, b := range f.Blocks {
@@ -16,7 +17,7 @@ func Untail(f *mir.Func) int {
 		}
 
 		idx, ok := f.TailCallInst[b]
-		if !ok {
+		if !ok || want != nil && !want(idx) {
 			continue
 		}
 
@@ -34,6 +35,7 @@ func Untail(f *mir.Func) int {
 
 		f.CallInst[v] = idx
 		b.SetTerm(mir.Term{Kind: mir.TermReturn, Args: []*mir.Value{v}, PC: t.PC, Site: -1})
+
 		n++
 	}
 
