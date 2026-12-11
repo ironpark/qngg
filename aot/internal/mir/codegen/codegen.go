@@ -221,21 +221,7 @@ func newGen(in Input) (*gen, error) {
 
 	g.cfg = cfg
 
-	extra := g.exitUses()
-	uses := func(b *mir.Block, i int) []*mir.Value {
-		var base []*mir.Value
-		if i < len(b.Insts) {
-			base = b.Insts[i].Args
-		} else {
-			base = b.Term.Args
-		}
-
-		if x := extra[usePos{b, i}]; len(x) > 0 {
-			return append(slices.Clip(base), x...)
-		}
-
-		return base
-	}
+	uses := g.usesWithExits()
 
 	live := computeLiveness(f, uses)
 	alloc := allocate(f, in.Fn, dom, live, uses)
@@ -250,6 +236,41 @@ func newGen(in Input) (*gen, error) {
 type usePos struct {
 	b *mir.Block
 	i int
+}
+
+// usesWithExits returns the uses at each position: the operands, and for
+// an exception exit the owned values it frees (built once per position).
+func (g *gen) usesWithExits() usesFunc {
+	withExits := make([][][]*mir.Value, len(g.f.Blocks))
+
+	for p, x := range g.exitUses() {
+		if len(x) == 0 {
+			continue
+		}
+
+		if withExits[p.b.ID] == nil {
+			withExits[p.b.ID] = make([][]*mir.Value, len(p.b.Insts)+1)
+		}
+
+		base := p.b.Term.Args
+		if p.i < len(p.b.Insts) {
+			base = p.b.Insts[p.i].Args
+		}
+
+		withExits[p.b.ID][p.i] = append(slices.Clip(base), x...)
+	}
+
+	return func(b *mir.Block, i int) []*mir.Value {
+		if w := withExits[b.ID]; w != nil && w[i] != nil {
+			return w[i]
+		}
+
+		if i < len(b.Insts) {
+			return b.Insts[i].Args
+		}
+
+		return b.Term.Args
+	}
 }
 
 // exitUses returns the owned values each exception exit frees, by the
