@@ -5,6 +5,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 )
 
 // cfgSite is one IC site of the ported CFG analysis.
@@ -42,8 +43,8 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 
 	var funcs, accepted, sites, built, builtSites, dropped int
 
-	for _, cf := range loadCorpus(t) {
-		for fi, fn := range cf.file.Funcs() {
+	for _, cf := range mirtest.LoadCorpus(t) {
+		for fi, fn := range cf.File.Funcs() {
 			funcs++
 
 			want, werr := baseline.InspectFuncSites(fn)
@@ -59,7 +60,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			}
 
 			if (werr == nil) != (reason == "") {
-				t.Errorf("%s func %d: baseline error %v, port %q", cf.name, fi, werr, reason)
+				t.Errorf("%s func %d: baseline error %v, port %q", cf.Name, fi, werr, reason)
 
 				continue
 			}
@@ -71,7 +72,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			accepted++
 
 			if c.icCount != want.ICCount {
-				t.Errorf("%s func %d: ICCount %d, baseline %d", cf.name, fi, c.icCount, want.ICCount)
+				t.Errorf("%s func %d: ICCount %d, baseline %d", cf.Name, fi, c.icCount, want.ICCount)
 
 				continue
 			}
@@ -81,20 +82,20 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 
 			for _, s := range got {
 				if _, dup := byIndex[s.index]; dup {
-					t.Errorf("%s func %d: IC index %d used twice", cf.name, fi, s.index)
+					t.Errorf("%s func %d: IC index %d used twice", cf.Name, fi, s.index)
 				}
 
 				byIndex[s.index] = s
 			}
 
 			if len(byIndex) != c.icCount {
-				t.Errorf("%s func %d: %d distinct sites, ICCount %d", cf.name, fi, len(byIndex), c.icCount)
+				t.Errorf("%s func %d: %d distinct sites, ICCount %d", cf.Name, fi, len(byIndex), c.icCount)
 			}
 
 			for _, ws := range want.Sites {
 				s, ok := byIndex[ws.ICIndex]
 				if !ok || s.inst != ws.InstIdx || int(s.kind) != int(ws.Kind) {
-					t.Errorf("%s func %d: baseline site %d (%v at inst %d), port %+v", cf.name, fi,
+					t.Errorf("%s func %d: baseline site %d (%v at inst %d), port %+v", cf.Name, fi,
 						ws.ICIndex, ws.Kind, ws.InstIdx, s)
 				}
 
@@ -103,13 +104,13 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 
 			for _, s := range byIndex {
 				if s.kind != mir.SiteGetLength && s.kind != mir.SiteObjectLiteral {
-					t.Errorf("%s func %d: site %+v missing from baseline", cf.name, fi, s)
+					t.Errorf("%s func %d: site %+v missing from baseline", cf.Name, fi, s)
 				}
 			}
 
 			sites += c.icCount
 
-			f, rej := Build(fn, Options{File: cf.file})
+			f, rej := Build(fn, Options{File: cf.File})
 			if rej != nil {
 				continue
 			}
@@ -118,10 +119,10 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			builtSites += len(f.Sites)
 
 			if f.ICCount != c.icCount {
-				t.Errorf("%s func %d: MIR ICCount %d, baseline %d", cf.name, fi, f.ICCount, c.icCount)
+				t.Errorf("%s func %d: MIR ICCount %d, baseline %d", cf.Name, fi, f.ICCount, c.icCount)
 			}
 
-			dropped += checkBuiltSites(t, cf.name, fi, f, got, handlerInsts(c))
+			dropped += checkBuiltSites(t, cf.Name, fi, f, got, handlerInsts(c))
 		}
 	}
 

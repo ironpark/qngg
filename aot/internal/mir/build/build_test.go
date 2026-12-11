@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 )
 
 // coverage counts functions and bytecode instructions accepted.
@@ -76,32 +77,32 @@ func TestBuildCorpus(t *testing.T) {
 	total := &coverage{}
 	groups := map[string]*coverage{}
 
-	for _, cf := range loadCorpus(t) {
-		g := groups[cf.group]
+	for _, cf := range mirtest.LoadCorpus(t) {
+		g := groups[cf.Group]
 		if g == nil {
 			g = &coverage{}
-			groups[cf.group] = g
+			groups[cf.Group] = g
 		}
 
-		for fi, fn := range cf.file.Funcs() {
-			f, rej := Build(fn, Options{File: cf.file})
+		for fi, fn := range cf.File.Funcs() {
+			f, rej := Build(fn, Options{File: cf.File})
 			g.add(len(fn.Insts), rej)
 			total.add(len(fn.Insts), rej)
 
 			if rej != nil {
 				if rej.Reason == ReasonInternal || rej.Reason == ReasonBadBytecode || rej.Reason == ReasonMarkerAsValue {
-					t.Errorf("%s func %d: %v", cf.name, fi, rej)
+					t.Errorf("%s func %d: %v", cf.Name, fi, rej)
 				}
 
 				continue
 			}
 
 			if err := mir.Verify(f); err != nil {
-				t.Errorf("%s func %d: %v", cf.name, fi, err)
+				t.Errorf("%s func %d: %v", cf.Name, fi, err)
 			}
 
 			if v := writeBeforeState(f); v != nil {
-				t.Errorf("%s func %d: %v writes before the state of a later op of its instruction", cf.name, fi, v)
+				t.Errorf("%s func %d: %v writes before the state of a later op of its instruction", cf.Name, fi, v)
 			}
 		}
 	}
