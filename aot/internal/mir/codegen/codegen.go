@@ -3,6 +3,7 @@ package codegen
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
@@ -89,7 +90,7 @@ func Compile(in Input) (wasmmod.Func, error) {
 	m.NeedMemory = m.NeedMemory || g.needMemory
 	m.NeedSP = m.NeedSP || g.needSP
 
-	for argc := range g.directArgc {
+	for _, argc := range slices.Sorted(maps.Keys(g.directArgc)) {
 		if argc <= 3 {
 			m.UseHelper(wasmmod.DirectCallHelperID(argc), func() wasmmod.Func {
 				return wasmmod.BuildDirectCallFixed(m, g.abi, argc)
