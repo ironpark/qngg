@@ -50,7 +50,9 @@ import (
 // Web Tooling bundles), packing the spill (no undefined stores, no inline
 // dups and frees with their branches) took the cost from +142% module
 // bytes and +166% Cranelift time to +35% and +22% (Web Tooling bundles
-// alone about +30..42% and +35..55%, about 150 B and 8 us a guard). On a
+// alone about +30..42% and +35..55%, about 150 B and 8 us a guard),
+// measured before M2c's fast paths grew the modules; on those, +20% and
+// +8% (Web Tooling +17..22% and +24% summed). On a
 // subset where packing measured +33% and +41%, leaving out the spill
 // altogether, a lower bound for a cold stub per state called with
 // return_call (the guard would still pass the live values to the stub),
