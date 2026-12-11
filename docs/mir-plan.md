@@ -16,7 +16,7 @@
 | baseline 빠른 개선 A (stale epoch, 항상 중단되는 인라인 본문) | 진행 중 | |
 | baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | 진행 중 | |
 | M0 E7 | M3로 연기 | |
-| M1 (rtabi, wasmmod 추출) | 진행 중 | |
+| M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
 | M2a (mir 핵심 + builder) | 진행 중 | |
 | M1 ~ M4 | 대기 (M0 결과로 브리프 작성) | |
 
