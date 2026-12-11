@@ -57,8 +57,12 @@ type oVerifier struct {
 	// predecessor (a borrow continues over such an edge).
 	heap map[*mir.Block]map[*mir.Value]bool
 	errs []string
-	// mark and epoch are a set of values by ID, emptied by bumping epoch
-	// (sameSet).
+	// seen (sameSet) and taken (deopt) are scratch sets of values.
+	seen, taken valueMarks
+}
+
+// valueMarks is a set of values by ID, emptied by bumping its epoch.
+type valueMarks struct {
 	mark  []uint32
 	epoch uint32
 }
@@ -103,32 +107,32 @@ func (w where) withOperand(i int) where {
 	return w
 }
 
-// newMarks empties the mark set.
-func (vf *oVerifier) newMarks() {
-	vf.epoch++
-	if vf.epoch == 0 {
-		clear(vf.mark)
-		vf.epoch = 1
+// reset empties m.
+func (m *valueMarks) reset() {
+	m.epoch++
+	if m.epoch == 0 {
+		clear(m.mark)
+		m.epoch = 1
 	}
 }
 
-// marked marks v and reports whether it was marked.
-func (vf *oVerifier) marked(v *mir.Value) bool {
-	if v.ID >= len(vf.mark) {
-		vf.mark = append(vf.mark, make([]uint32, v.ID+1-len(vf.mark))...)
+// add adds v and reports whether it was already in m.
+func (m *valueMarks) add(v *mir.Value) bool {
+	if v.ID >= len(m.mark) {
+		m.mark = append(m.mark, make([]uint32, v.ID+1-len(m.mark))...)
 	}
 
-	if vf.mark[v.ID] == vf.epoch {
+	if m.mark[v.ID] == m.epoch {
 		return true
 	}
 
-	vf.mark[v.ID] = vf.epoch
+	m.mark[v.ID] = m.epoch
 
 	return false
 }
 
-func (vf *oVerifier) isMarked(v *mir.Value) bool {
-	return v.ID < len(vf.mark) && vf.mark[v.ID] == vf.epoch
+func (m *valueMarks) has(v *mir.Value) bool {
+	return v.ID < len(m.mark) && m.mark[v.ID] == m.epoch
 }
 
 func (vf *oVerifier) errorf(format string, args ...any) {
@@ -234,11 +238,11 @@ func (vf *oVerifier) sameSet(st *oState, got []*mir.Value, where where, what str
 	want := st.held
 	n := 0 // distinct held values listed
 
-	vf.newMarks()
+	vf.seen.reset()
 
 	for _, v := range got {
 		switch {
-		case vf.marked(v):
+		case vf.seen.add(v):
 			vf.errorf("%s: %s lists %v twice", where, what, v)
 		case !want[v]:
 			vf.errorf("%s: %s lists %v, which is not held", where, what, v)
@@ -252,7 +256,7 @@ func (vf *oVerifier) sameSet(st *oState, got []*mir.Value, where where, what str
 	}
 
 	for v := range want {
-		if !vf.isMarked(v) {
+		if !vf.seen.has(v) {
 			vf.errorf("%s: %s misses the held %v", where, what, v)
 		}
 	}
@@ -266,7 +270,11 @@ func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, 
 		return
 	}
 
-	taken := map[*mir.Value]bool{}
+	// all lists the members of vf.taken.
+	var all []*mir.Value
+
+	vf.taken.reset()
+
 	n := 0
 
 	stateValues(s, func(i int, v *mir.Value) {
@@ -288,10 +296,10 @@ func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, 
 		switch {
 		case h == nil:
 			vf.errorf("%s: deopt exit moves slot %d (%v), which holds no reference of the frame", where, i, v)
-		case taken[h]:
+		case vf.taken.add(h):
 			vf.errorf("%s: deopt exit moves %v twice", where, h)
 		default:
-			taken[h] = true
+			all = append(all, h)
 		}
 	})
 
@@ -302,16 +310,11 @@ func (vf *oVerifier) deopt(st *oState, s *mir.FrameState, d DeoptExit, ok bool, 
 	}
 
 	for _, h := range d.Free {
-		if taken[h] {
+		if vf.taken.add(h) {
 			vf.errorf("%s: deopt exit moves and frees %v", where, h)
+		} else {
+			all = append(all, h)
 		}
-
-		taken[h] = true
-	}
-
-	var all []*mir.Value
-	for h := range taken {
-		all = append(all, h)
 	}
 
 	vf.sameSet(st, all, where, "deopt exit")
