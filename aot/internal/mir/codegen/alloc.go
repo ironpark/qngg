@@ -101,190 +101,222 @@ type allocation struct {
 // takes its color before the operands that die at its definition release
 // theirs, so a result never shares a local with its own operands.
 func allocate(f *mir.Func, fn *qjsbc.Func, dom *mir.DomTree, live *liveness, uses usesFunc) *allocation {
-	a := &allocation{color: make([]int32, f.NumValues)}
-	for i := range a.color {
-		a.color[i] = -1
+	r := &allocator{
+		f: f, fn: fn, dom: dom, live: live, uses: uses,
+		a:       &allocation{color: make([]int32, f.NumValues)},
+		byID:    make([]*mir.Value, f.NumValues),
+		projs:   map[*mir.Value][]*mir.Value{},
+		lastUse: make([]int, f.NumValues),
 	}
 
-	needs := func(v *mir.Value) bool {
-		return classOf(v.Rep) != clsNone && !isRemat(fn, v) && fixedParam(v) == noLocal
+	for i := range r.a.color {
+		r.a.color[i] = -1
 	}
-
-	byID := make([]*mir.Value, f.NumValues)
-	// projs lists the projections of each multi-result op: the op's
-	// lowering writes them, so they take their colors with the op.
-	projs := map[*mir.Value][]*mir.Value{}
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Phis {
-			byID[v.ID] = v
+			r.byID[v.ID] = v
 		}
 
 		for _, v := range b.Insts {
-			byID[v.ID] = v
+			r.byID[v.ID] = v
 
 			if v.Op == mir.OpProj && len(v.Args) == 1 {
-				projs[v.Args[0]] = append(projs[v.Args[0]], v)
+				r.projs[v.Args[0]] = append(r.projs[v.Args[0]], v)
 			}
-		}
-	}
-
-	var occupied [numClasses][]bool
-
-	take := func(c class, k int32) {
-		for int(k) >= len(occupied[c]) {
-			occupied[c] = append(occupied[c], false)
-		}
-
-		occupied[c][k] = true
-
-		if int(k) >= a.ncolor[c] {
-			a.ncolor[c] = int(k) + 1
-		}
-	}
-
-	isFree := func(c class, k int32) bool {
-		return int(k) >= len(occupied[c]) || !occupied[c][k]
-	}
-
-	firstFree := func(c class) int32 {
-		for k, o := range occupied[c] {
-			if !o {
-				return int32(k)
-			}
-		}
-
-		return int32(len(occupied[c]))
-	}
-
-	release := func(v *mir.Value) {
-		if k := a.color[v.ID]; k >= 0 {
-			occupied[classOf(v.Rep)][k] = false
-		}
-	}
-
-	const unused = -2
-
-	lastUse := make([]int, f.NumValues)
-
-	var visit func(bi int)
-
-	visit = func(bi int) {
-		b := f.Blocks[bi]
-
-		for c := range occupied {
-			clear(occupied[c])
-		}
-
-		in, out := live.in[bi], live.out[bi]
-		inIDs := in.Members()
-
-		for _, id := range inIDs {
-			lastUse[id] = unused
-		}
-
-		for _, v := range b.Phis {
-			lastUse[v.ID] = unused
-		}
-
-		for _, v := range b.Insts {
-			lastUse[v.ID] = unused
-		}
-
-		for i := range len(b.Insts) + 1 {
-			for _, x := range uses(b, i) {
-				lastUse[x.ID] = i
-			}
-		}
-
-		for _, id := range inIDs {
-			if v := byID[id]; v != nil && a.color[id] >= 0 {
-				take(classOf(v.Rep), a.color[id])
-			}
-		}
-
-		// Projections of the op ending the predecessor's try, written
-		// before this block starts.
-		if len(b.Preds) == 1 && b.Preds[0].Term.Kind == mir.TermTry && len(b.Preds[0].Insts) > 0 {
-			for _, p := range projs[b.Preds[0].Insts[len(b.Preds[0].Insts)-1]] {
-				if p.Block == b && a.color[p.ID] >= 0 {
-					take(classOf(p.Rep), a.color[p.ID])
-				}
-			}
-		}
-
-		for _, id := range inIDs {
-			if v := byID[id]; v != nil && lastUse[id] == unused && !out.Has(id) {
-				release(v)
-			}
-		}
-
-		for _, phi := range b.Phis {
-			if !needs(phi) {
-				continue
-			}
-
-			c := classOf(phi.Rep)
-			k := int32(-1)
-
-			for _, x := range phi.Args {
-				if kx := a.color[x.ID]; kx >= 0 && classOf(x.Rep) == c && isFree(c, kx) {
-					k = kx
-
-					break
-				}
-			}
-
-			if k < 0 {
-				k = firstFree(c)
-			}
-
-			a.color[phi.ID] = k
-			take(c, k)
-		}
-
-		for _, phi := range b.Phis {
-			if lastUse[phi.ID] == unused && !out.Has(phi.ID) {
-				release(phi)
-			}
-		}
-
-		for i, v := range b.Insts {
-			if needs(v) && a.color[v.ID] < 0 {
-				c := classOf(v.Rep)
-				k := firstFree(c)
-				a.color[v.ID] = k
-				take(c, k)
-			}
-
-			for _, p := range projs[v] {
-				if needs(p) && a.color[p.ID] < 0 {
-					c := classOf(p.Rep)
-					k := firstFree(c)
-					a.color[p.ID] = k
-					take(c, k)
-				}
-			}
-
-			for _, x := range uses(b, i) {
-				if lastUse[x.ID] == i && !out.Has(x.ID) {
-					release(x)
-				}
-			}
-
-			if lastUse[v.ID] == unused && !out.Has(v.ID) {
-				release(v)
-			}
-		}
-
-		for _, c := range dom.Children[bi] {
-			visit(c)
 		}
 	}
 
 	if len(f.Blocks) > 0 {
-		visit(0)
+		r.visit(0)
 	}
 
-	return a
+	return r.a
+}
+
+// unused marks a value not used in the block being colored.
+const unused = -2
+
+type allocator struct {
+	f    *mir.Func
+	fn   *qjsbc.Func
+	dom  *mir.DomTree
+	live *liveness
+	uses usesFunc
+	a    *allocation
+	byID []*mir.Value
+	// projs lists the projections of each multi-result op: the op's
+	// lowering writes them, so they take their colors with the op.
+	projs    map[*mir.Value][]*mir.Value
+	occupied [numClasses][]bool
+	// lastUse is the position of each value's last use in the block (len
+	// of its Insts for the terminator), or unused.
+	lastUse []int
+}
+
+func (r *allocator) needs(v *mir.Value) bool {
+	return classOf(v.Rep) != clsNone && !isRemat(r.fn, v) && fixedParam(v) == noLocal
+}
+
+func (r *allocator) take(c class, k int32) {
+	for int(k) >= len(r.occupied[c]) {
+		r.occupied[c] = append(r.occupied[c], false)
+	}
+
+	r.occupied[c][k] = true
+
+	if int(k) >= r.a.ncolor[c] {
+		r.a.ncolor[c] = int(k) + 1
+	}
+}
+
+func (r *allocator) isFree(c class, k int32) bool {
+	return int(k) >= len(r.occupied[c]) || !r.occupied[c][k]
+}
+
+func (r *allocator) firstFree(c class) int32 {
+	for k, o := range r.occupied[c] {
+		if !o {
+			return int32(k)
+		}
+	}
+
+	return int32(len(r.occupied[c]))
+}
+
+func (r *allocator) release(v *mir.Value) {
+	if k := r.a.color[v.ID]; k >= 0 {
+		r.occupied[classOf(v.Rep)][k] = false
+	}
+}
+
+// retake marks v's color occupied, if it has one.
+func (r *allocator) retake(v *mir.Value) {
+	if v != nil && r.a.color[v.ID] >= 0 {
+		r.take(classOf(v.Rep), r.a.color[v.ID])
+	}
+}
+
+// fresh gives v the first free color of its class if it needs one.
+func (r *allocator) fresh(v *mir.Value) {
+	if r.needs(v) && r.a.color[v.ID] < 0 {
+		c := classOf(v.Rep)
+		k := r.firstFree(c)
+		r.a.color[v.ID] = k
+		r.take(c, k)
+	}
+}
+
+func (r *allocator) visit(bi int) {
+	b := r.f.Blocks[bi]
+	out := r.live.out[bi]
+
+	inIDs := r.enter(b, bi)
+	for _, id := range inIDs {
+		if v := r.byID[id]; v != nil && r.lastUse[id] == unused && !out.Has(id) {
+			r.release(v)
+		}
+	}
+
+	r.colorPhis(b, out)
+
+	for i, v := range b.Insts {
+		r.fresh(v)
+
+		for _, p := range r.projs[v] {
+			r.fresh(p)
+		}
+
+		for _, x := range r.uses(b, i) {
+			if r.lastUse[x.ID] == i && !out.Has(x.ID) {
+				r.release(x)
+			}
+		}
+
+		if r.lastUse[v.ID] == unused && !out.Has(v.ID) {
+			r.release(v)
+		}
+	}
+
+	for _, c := range r.dom.Children[bi] {
+		r.visit(c)
+	}
+}
+
+// enter computes the last uses in b and occupies the colors of the values
+// live into it; it returns those values' IDs.
+func (r *allocator) enter(b *mir.Block, bi int) []int {
+	for c := range r.occupied {
+		clear(r.occupied[c])
+	}
+
+	inIDs := r.live.in[bi].Members()
+
+	for _, id := range inIDs {
+		r.lastUse[id] = unused
+	}
+
+	for _, v := range b.Phis {
+		r.lastUse[v.ID] = unused
+	}
+
+	for _, v := range b.Insts {
+		r.lastUse[v.ID] = unused
+	}
+
+	for i := range len(b.Insts) + 1 {
+		for _, x := range r.uses(b, i) {
+			r.lastUse[x.ID] = i
+		}
+	}
+
+	for _, id := range inIDs {
+		r.retake(r.byID[id])
+	}
+
+	// Projections of the op ending the predecessor's try, written before
+	// this block starts.
+	if len(b.Preds) == 1 && b.Preds[0].Term.Kind == mir.TermTry && len(b.Preds[0].Insts) > 0 {
+		for _, p := range r.projs[b.Preds[0].Insts[len(b.Preds[0].Insts)-1]] {
+			if p.Block == b {
+				r.retake(p)
+			}
+		}
+	}
+
+	return inIDs
+}
+
+// colorPhis colors b's phis, each with the color of one of its operands
+// when that is free.
+func (r *allocator) colorPhis(b *mir.Block, out mir.BitSet) {
+	for _, phi := range b.Phis {
+		if !r.needs(phi) {
+			continue
+		}
+
+		c := classOf(phi.Rep)
+		k := int32(-1)
+
+		for _, x := range phi.Args {
+			if kx := r.a.color[x.ID]; kx >= 0 && classOf(x.Rep) == c && r.isFree(c, kx) {
+				k = kx
+
+				break
+			}
+		}
+
+		if k < 0 {
+			k = r.firstFree(c)
+		}
+
+		r.a.color[phi.ID] = k
+		r.take(c, k)
+	}
+
+	for _, phi := range b.Phis {
+		if r.lastUse[phi.ID] == unused && !out.Has(phi.ID) {
+			r.release(phi)
+		}
+	}
 }

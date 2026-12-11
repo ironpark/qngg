@@ -138,10 +138,9 @@ func (g *gen) mustDepth(kind frameKind, block int) uint32 {
 
 // Structured constructs opened by op lowerings, so branch depths stay
 // right inside them.
-func (g *gen) block()       { g.c.Block(wasmenc.TypeVoid); g.push(frameOther, -1) }
-func (g *gen) ifVoid()      { g.c.If(wasmenc.TypeVoid); g.push(frameOther, -1) }
+func (g *gen) ifVoid()       { g.c.If(wasmenc.TypeVoid); g.push(frameOther, -1) }
 func (g *gen) ifType(t byte) { g.c.If(t); g.push(frameOther, -1) }
-func (g *gen) end()         { g.pop(); g.c.End() }
+func (g *gen) end()          { g.pop(); g.c.End() }
 
 // doTree emits block x and the blocks it dominates.
 func (g *gen) doTree(x int) error {

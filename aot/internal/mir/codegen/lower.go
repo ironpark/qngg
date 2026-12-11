@@ -463,7 +463,7 @@ func (g *gen) setProj(v *mir.Value, k int, src uint32) {
 
 // inst lowers b.Insts[i].
 //
-//nolint:gocyclo,cyclop,funlen,maintidx // one case per op
+//nolint:gocyclo,cyclop,funlen,maintidx,gocognit // one case per op
 func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	c := g.c
 	a := v.Args
@@ -1378,6 +1378,7 @@ func (g *gen) stackCheck(v *mir.Value) {
 
 	if g.abi.HasInlineStackCheck() {
 		g.needSP = true
+
 		c.GlobalGet(0)
 		c.LocalGet(g.fnRT)
 		g.mem(wasmenc.OpI32Load, 2, g.abi.OffRTStackLimit)

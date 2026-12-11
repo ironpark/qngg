@@ -55,6 +55,11 @@ type ownUnwind struct {
 	op   map[*mir.Value][]*mir.Value
 	term map[*mir.Block][]*mir.Value
 	pad  map[*mir.Block][]*mir.Value
+
+	byID []*mir.Value
+	// out[b][k] is the owned set leaving b along edge k (nil: not
+	// reached yet).
+	out [][]mir.BitSet
 }
 
 func (u *ownUnwind) Op(v *mir.Value) []*mir.Value   { return u.op[v] }
@@ -77,32 +82,18 @@ func isPad(b *mir.Block) bool {
 
 func (u *ownUnwind) run(f *mir.Func) {
 	n := len(f.Blocks)
-	in := make([]mir.BitSet, n) // nil: not reached yet (top)
-	// out[b][k] is the owned set leaving b along edge k.
-	out := make([][]mir.BitSet, n)
-
-	byID := make([]*mir.Value, f.NumValues)
+	in := make([]mir.BitSet, n)
+	u.out = make([][]mir.BitSet, n)
+	u.byID = make([]*mir.Value, f.NumValues)
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Phis {
-			byID[v.ID] = v
+			u.byID[v.ID] = v
 		}
 
 		for _, v := range b.Insts {
-			byID[v.ID] = v
+			u.byID[v.ID] = v
 		}
-	}
-
-	list := func(s mir.BitSet) []*mir.Value {
-		var vs []*mir.Value
-
-		for _, id := range s.Members() {
-			if v := byID[id]; v != nil {
-				vs = append(vs, v)
-			}
-		}
-
-		return vs
 	}
 
 	cur := mir.NewBitSet(f.NumValues)
@@ -112,32 +103,7 @@ func (u *ownUnwind) run(f *mir.Func) {
 		changed = false
 
 		for bi, b := range f.Blocks {
-			// Meet over the reached incoming edges.
-			clear(cur)
-
-			first := true
-
-			for _, p := range b.Preds {
-				po := out[p.ID]
-				if po == nil {
-					continue
-				}
-
-				for k, s := range p.Succs {
-					if s != b || po[k] == nil {
-						continue
-					}
-
-					if first {
-						copy(cur, po[k])
-						first = false
-					} else {
-						intersect(cur, po[k])
-					}
-				}
-			}
-
-			if first && bi != 0 {
+			if !u.meet(b, cur) && bi != 0 {
 				continue // unreached so far
 			}
 
@@ -152,85 +118,107 @@ func (u *ownUnwind) run(f *mir.Func) {
 			}
 
 			copy(in[bi], cur)
+			u.block(b, cur, tmp)
 
-			u.block(b, cur, tmp, list)
-
-			if out[bi] == nil {
-				out[bi] = make([]mir.BitSet, len(b.Succs))
-			}
-
-			for k, s := range b.Succs {
-				var e mir.BitSet
-
-				switch {
-				case b.Term.Kind == mir.TermTry && k == 1:
-					e = excOut(b, in[bi])
-				case b.Term.Kind == mir.TermThrow:
-					e = cloneSet(cur) // into the pad: the thrown value is consumed
-				default:
-					e = cloneSet(cur)
-
-					pos := predIndex(s, b, k)
-					for _, phi := range s.Phis {
-						if pos >= 0 && pos < len(phi.Args) {
-							e.Remove(phi.Args[pos].ID)
-						}
-					}
-				}
-
-				if out[bi][k] == nil || !equalSet(out[bi][k], e) {
-					out[bi][k] = e
-					changed = true
-				}
+			if u.edgesOut(b, in[bi], cur) {
+				changed = true
 			}
 		}
 	}
 }
 
+// list returns the values of the set s.
+func (u *ownUnwind) list(s mir.BitSet) []*mir.Value {
+	var vs []*mir.Value
+
+	for _, id := range s.Members() {
+		if v := u.byID[id]; v != nil {
+			vs = append(vs, v)
+		}
+	}
+
+	return vs
+}
+
+// meet sets cur to the values owned on every reached edge into b, and
+// reports whether any is reached.
+func (u *ownUnwind) meet(b *mir.Block, cur mir.BitSet) bool {
+	clear(cur)
+
+	reached := false
+
+	for _, p := range b.Preds {
+		for k, s := range p.Succs {
+			if s != b || u.out[p.ID] == nil || u.out[p.ID][k] == nil {
+				continue
+			}
+
+			if reached {
+				intersect(cur, u.out[p.ID][k])
+			} else {
+				copy(cur, u.out[p.ID][k])
+
+				reached = true
+			}
+		}
+	}
+
+	return reached
+}
+
+// edgesOut records the sets leaving b (in on entry, cur at the end), and
+// reports whether any changed.
+func (u *ownUnwind) edgesOut(b *mir.Block, in, cur mir.BitSet) bool {
+	if u.out[b.ID] == nil {
+		u.out[b.ID] = make([]mir.BitSet, len(b.Succs))
+	}
+
+	changed := false
+
+	for k, s := range b.Succs {
+		var e mir.BitSet
+
+		switch {
+		case b.Term.Kind == mir.TermTry && k == 1:
+			e = excOut(b, in)
+		case b.Term.Kind == mir.TermThrow:
+			e = cloneSet(cur) // into the pad: the thrown value is consumed
+		default:
+			e = cloneSet(cur)
+
+			pos := predIndex(s, b, k)
+			for _, phi := range s.Phis {
+				if pos >= 0 && pos < len(phi.Args) {
+					e.Remove(phi.Args[pos].ID)
+				}
+			}
+		}
+
+		if u.out[b.ID][k] == nil || !equalSet(u.out[b.ID][k], e) {
+			u.out[b.ID][k] = e
+			changed = true
+		}
+	}
+
+	return changed
+}
+
 // block runs the transfer function of b from the owned set cur (in
 // place), recording the exit sets of its throwing ops and terminator.
-func (u *ownUnwind) block(b *mir.Block, cur, tmp mir.BitSet, list func(mir.BitSet) []*mir.Value) {
+func (u *ownUnwind) block(b *mir.Block, cur, tmp mir.BitSet) {
 	insts := b.Insts
 
 	if isPad(b) {
-		// A pad runs its closes first, with the exception pending; then a
-		// pad entering a handler pops the exception and runs the rest
-		// (Dup and Free ops of the RC pass) in order. See gen.pad.
-		for _, v := range insts[1:] {
-			if v.Op == mir.OpIteratorCloseThrow {
-				cur.Remove(v.Args[0].ID)
-			}
-		}
-
-		copy(tmp, cur)
-		u.pad[b] = list(tmp)
-
-		if b.Term.Kind != mir.TermJump {
-			clear(cur)
-
+		var ok bool
+		if insts, ok = u.padEntry(b, cur, tmp); !ok {
 			return
 		}
-
-		if ownsResult(insts[0]) {
-			cur.Add(insts[0].ID)
-		}
-
-		var rest []*mir.Value
-
-		for _, v := range insts[1:] {
-			if v.Op != mir.OpIteratorCloseThrow {
-				rest = append(rest, v)
-			}
-		}
-
-		insts = rest
 	}
 
 	for i, v := range insts {
 		in := v.Info()
 
-		if in.Flags&mir.FMayThrow != 0 && !(i == len(insts)-1 && b.Term.Kind == mir.TermTry &&
-			in.Flags&mir.FUncatchable == 0) {
+		if exitsFunction(b, v, i == len(insts)-1) {
 			copy(tmp, cur)
 
 			for k, a := range v.Args {
@@ -239,7 +227,7 @@ func (u *ownUnwind) block(b *mir.Block, cur, tmp mir.BitSet, list func(mir.BitSe
 				}
 			}
 
-			u.op[v] = list(tmp)
+			u.op[v] = u.list(tmp)
 		}
 
 		for k, a := range v.Args {
@@ -259,8 +247,8 @@ func (u *ownUnwind) block(b *mir.Block, cur, tmp mir.BitSet, list func(mir.BitSe
 			cur.Remove(a.ID)
 		}
 
-		if !(b.Term.Kind == mir.TermThrow && len(b.Succs) == 1) {
-			u.term[b] = list(cur)
+		if b.Term.Kind != mir.TermThrow || len(b.Succs) != 1 {
+			u.term[b] = u.list(cur)
 		}
 	case mir.TermReturn:
 		for _, a := range b.Term.Args {
@@ -268,6 +256,53 @@ func (u *ownUnwind) block(b *mir.Block, cur, tmp mir.BitSet, list func(mir.BitSe
 		}
 	default:
 	}
+}
+
+// exitsFunction reports whether an exception of v leaves the function:
+// v may throw, and does not end a try (or throws uncatchably).
+func exitsFunction(b *mir.Block, v *mir.Value, last bool) bool {
+	fl := v.Info().Flags
+	if fl&mir.FMayThrow == 0 {
+		return false
+	}
+
+	return !last || b.Term.Kind != mir.TermTry || fl&mir.FUncatchable != 0
+}
+
+// padEntry applies the start of landing pad b to cur: a pad runs its
+// closes first, with the exception pending; then a pad entering a handler
+// pops the exception and runs the rest (Dup and Free ops of the RC pass)
+// in order. See gen.pad. It returns those other ops, and false for a
+// rethrowing pad (nothing more to do).
+func (u *ownUnwind) padEntry(b *mir.Block, cur, tmp mir.BitSet) ([]*mir.Value, bool) {
+	for _, v := range b.Insts[1:] {
+		if v.Op == mir.OpIteratorCloseThrow {
+			cur.Remove(v.Args[0].ID)
+		}
+	}
+
+	copy(tmp, cur)
+	u.pad[b] = u.list(tmp)
+
+	if b.Term.Kind != mir.TermJump {
+		clear(cur)
+
+		return nil, false
+	}
+
+	if ownsResult(b.Insts[0]) {
+		cur.Add(b.Insts[0].ID)
+	}
+
+	var rest []*mir.Value
+
+	for _, v := range b.Insts[1:] {
+		if v.Op != mir.OpIteratorCloseThrow {
+			rest = append(rest, v)
+		}
+	}
+
+	return rest, true
 }
 
 // excOut is the owned set on the exception edge of a block ending in

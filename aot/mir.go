@@ -107,7 +107,9 @@ func mirAlt(
 	}
 	rc := mirRCPass
 
-	return func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
+	return func(
+		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
+	) (wasmmod.Func, uint32, bool) {
 		t0 := time.Now()
 
 		f, rej := build.Build(fn, build.Options{})

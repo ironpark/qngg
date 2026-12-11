@@ -24,24 +24,13 @@ type liveness struct {
 func computeLiveness(f *mir.Func, uses usesFunc) *liveness {
 	n := len(f.Blocks)
 	l := &liveness{in: make([]mir.BitSet, n), out: make([]mir.BitSet, n)}
-	phiOut := make([]mir.BitSet, n)
 
 	for i := range n {
 		l.in[i] = mir.NewBitSet(f.NumValues)
 		l.out[i] = mir.NewBitSet(f.NumValues)
-		phiOut[i] = mir.NewBitSet(f.NumValues)
 	}
 
-	for _, b := range f.Blocks {
-		for _, phi := range b.Phis {
-			for k, a := range phi.Args {
-				if k < len(b.Preds) && a != nil {
-					phiOut[b.Preds[k].ID].Add(a.ID)
-				}
-			}
-		}
-	}
-
+	phiOut := phiOperands(f)
 	live := mir.NewBitSet(f.NumValues)
 
 	for changed := true; changed; {
@@ -58,22 +47,7 @@ func computeLiveness(f *mir.Func, uses usesFunc) *liveness {
 
 			clear(live)
 			live.Union(out)
-
-			for _, a := range uses(b, len(b.Insts)) {
-				live.Add(a.ID)
-			}
-
-			for i, v := range slices.Backward(b.Insts) {
-				live.Remove(v.ID)
-
-				for _, a := range uses(b, i) {
-					live.Add(a.ID)
-				}
-			}
-
-			for _, phi := range b.Phis {
-				live.Remove(phi.ID)
-			}
+			transfer(b, live, uses)
 
 			if l.in[bi].Union(live) {
 				changed = true
@@ -82,4 +56,44 @@ func computeLiveness(f *mir.Func, uses usesFunc) *liveness {
 	}
 
 	return l
+}
+
+// phiOperands returns, by block ID, the phi operands flowing out of each
+// block.
+func phiOperands(f *mir.Func) []mir.BitSet {
+	phiOut := make([]mir.BitSet, len(f.Blocks))
+	for i := range phiOut {
+		phiOut[i] = mir.NewBitSet(f.NumValues)
+	}
+
+	for _, b := range f.Blocks {
+		for _, phi := range b.Phis {
+			for k, a := range phi.Args {
+				if k < len(b.Preds) && a != nil {
+					phiOut[b.Preds[k].ID].Add(a.ID)
+				}
+			}
+		}
+	}
+
+	return phiOut
+}
+
+// transfer turns live (live out of b) into the values live into b.
+func transfer(b *mir.Block, live mir.BitSet, uses usesFunc) {
+	for _, a := range uses(b, len(b.Insts)) {
+		live.Add(a.ID)
+	}
+
+	for i, v := range slices.Backward(b.Insts) {
+		live.Remove(v.ID)
+
+		for _, a := range uses(b, i) {
+			live.Add(a.ID)
+		}
+	}
+
+	for _, phi := range b.Phis {
+		live.Remove(phi.ID)
+	}
 }

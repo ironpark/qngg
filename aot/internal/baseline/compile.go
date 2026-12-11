@@ -46,7 +46,9 @@ type Options struct {
 	// reports ok, it has compiled the function into m with export name
 	// exportName, needing icCount IC slots, and baseline uses that. (MIR
 	// O0, see aot/mir.go.)
-	Alt func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wf wasmmod.Func, icCount uint32, ok bool)
+	Alt func(
+		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
+	) (wf wasmmod.Func, icCount uint32, ok bool)
 }
 
 // CompiledFunc describes one function compiled into the output Wasm module.

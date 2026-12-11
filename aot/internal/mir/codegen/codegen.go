@@ -79,6 +79,7 @@ func Compile(in Input) (wasmmod.Func, error) {
 	}
 
 	m := in.Module
+
 	for imp, used := range g.rtUsed {
 		if used {
 			m.UseRT(rtabi.Import(imp))
@@ -90,7 +91,9 @@ func Compile(in Input) (wasmmod.Func, error) {
 
 	for argc := range g.directArgc {
 		if argc <= 3 {
-			m.UseHelper(wasmmod.DirectCallHelperID(argc), func() wasmmod.Func { return wasmmod.BuildDirectCallFixed(m, g.abi, argc) })
+			m.UseHelper(wasmmod.DirectCallHelperID(argc), func() wasmmod.Func {
+				return wasmmod.BuildDirectCallFixed(m, g.abi, argc)
+			})
 		} else {
 			m.UseHelper(wasmmod.HelperCallN, func() wasmmod.Func { return wasmmod.BuildDirectCallVar(m, g.abi) })
 		}
@@ -120,13 +123,13 @@ type gen struct {
 
 	// Fixed locals.
 	fnRT, fnBytecode, fnBCBuf, fnCPool, outerVarRefs, fnStackFrame uint32
-	intCountdown                                                 uint32
-	tmpI0, rcPtr, rcCnt, tmpPtr, savedSP                         uint32
-	tmpL0, tmpL1                                                 uint32
-	scratch                                                      [numClasses]uint32
-	capVR                                                        []uint32 // by var_ref index, without spilling
-	vrSpill                                                      bool
-	vrBase                                                       uint32
+	intCountdown                                                   uint32
+	tmpI0, rcPtr, rcCnt, tmpPtr, savedSP                           uint32
+	tmpL0, tmpL1                                                   uint32
+	scratch                                                        [numClasses]uint32
+	capVR                                                          []uint32 // by var_ref index, without spilling
+	vrSpill                                                        bool
+	vrBase                                                         uint32
 
 	needs prologueNeeds
 
@@ -138,8 +141,6 @@ type gen struct {
 	exitOf map[exitKey]int
 	// projs[v] are the projections of multi-result op v, by result index.
 	projs map[*mir.Value][]*mir.Value
-	// padKids marks landing pads emitted after their try block's code.
-	padKid []bool
 }
 
 type prologueNeeds struct {
@@ -466,6 +467,7 @@ func (g *gen) prologue() {
 
 	if g.vrSpill {
 		g.needSP = true
+
 		c.GlobalGet(0)
 		c.I32Const(g.varRefSpillBytes())
 		g.op(wasmenc.OpI32Sub)
