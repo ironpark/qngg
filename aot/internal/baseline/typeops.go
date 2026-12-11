@@ -1,5 +1,7 @@
 package baseline
 
+import "github.com/ironpark/qngg/aot/internal/rtabi"
+
 // Typed stack and unboxed local codegen helpers used by compile.go, ops.go,
 // ops_arith.go, array.go, ic.go, and call.go.
 
@@ -31,13 +33,13 @@ func (fc *funcCompiler) varRepOf(idx int) localRep {
 // Wasm stack. Caller guarantees typ.isNum().
 func (fc *funcCompiler) emitPushStackF64(slot int, typ valType) {
 	if typ.isUnboxedI32() {
-		fc.c.localGet(fc.stackI32[slot])
-		fc.c.op(opF64ConvertI32S)
+		fc.c.LocalGet(fc.stackI32[slot])
+		fc.c.Op(opF64ConvertI32S)
 
 		return
 	}
 
-	fc.c.localGet(fc.stackF64[slot])
+	fc.c.LocalGet(fc.stackF64[slot])
 }
 
 // emitPushStackBoxed pushes the NaN-boxed i64 JSValue of stack slot onto the
@@ -45,12 +47,12 @@ func (fc *funcCompiler) emitPushStackF64(slot int, typ valType) {
 func (fc *funcCompiler) emitPushStackBoxed(slot int, typ valType) {
 	switch {
 	case typ.isUnboxedI32():
-		fc.c.localGet(fc.stackI32[slot])
-		fc.c.op(opI64ExtendI32U)
+		fc.c.LocalGet(fc.stackI32[slot])
+		fc.c.Op(opI64ExtendI32U)
 	case typ.isUnboxedF64():
 		fc.emitBoxNumberF64(fc.stackF64[slot])
 	default:
-		fc.c.localGet(fc.stackSlot[slot])
+		fc.c.LocalGet(fc.stackSlot[slot])
 	}
 }
 
@@ -62,7 +64,7 @@ func (fc *funcCompiler) emitEnsureStackBoxed(slot int, typ valType) {
 	}
 
 	fc.emitPushStackBoxed(slot, typ)
-	fc.c.localSet(fc.stackSlot[slot])
+	fc.c.LocalSet(fc.stackSlot[slot])
 }
 
 // emitEnsureRangeBoxed ensures stack slots [from..to) are materialized in stackSlot.
@@ -76,17 +78,17 @@ func (fc *funcCompiler) emitEnsureRangeBoxed(from, to int) {
 // JS_TAG_FLOAT64) in srcI64 into dstF64.
 func (fc *funcCompiler) emitUnboxKnownNumberToF64(srcI64, dstF64 uint32) {
 	fc.emitIsInt(srcI64)
-	fc.c.ifOpen(tF64)
-	fc.c.localGet(srcI64)
-	fc.c.op(opI32WrapI64)
-	fc.c.op(opF64ConvertI32S)
-	fc.c.elseOp()
-	fc.c.localGet(srcI64)
-	fc.c.u64Const(Float64TagAddend << 32)
-	fc.c.op(opI64Add)
-	fc.c.op(opF64ReinterpretI64)
-	fc.c.end()
-	fc.c.localSet(dstF64)
+	fc.c.If(tF64)
+	fc.c.LocalGet(srcI64)
+	fc.c.Op(opI32WrapI64)
+	fc.c.Op(opF64ConvertI32S)
+	fc.c.Else()
+	fc.c.LocalGet(srcI64)
+	fc.c.U64Const(rtabi.Float64TagAddend << 32)
+	fc.c.Op(opI64Add)
+	fc.c.Op(opF64ReinterpretI64)
+	fc.c.End()
+	fc.c.LocalSet(dstF64)
 }
 
 // needsStackCoercion reports whether transitioning stack slots from fromTypes
@@ -130,16 +132,16 @@ func (fc *funcCompiler) emitCoerceStack(fromTypes, toTypes []valType) {
 
 		switch {
 		case f.isUnboxedI32() && t.isUnboxedF64():
-			fc.c.localGet(fc.stackI32[s])
-			fc.c.op(opF64ConvertI32S)
-			fc.c.localSet(fc.stackF64[s])
+			fc.c.LocalGet(fc.stackI32[s])
+			fc.c.Op(opF64ConvertI32S)
+			fc.c.LocalSet(fc.stackF64[s])
 		case f.isUnboxedI32() && t.isBoxed():
-			fc.c.localGet(fc.stackI32[s])
-			fc.c.op(opI64ExtendI32U)
-			fc.c.localSet(fc.stackSlot[s])
+			fc.c.LocalGet(fc.stackI32[s])
+			fc.c.Op(opI64ExtendI32U)
+			fc.c.LocalSet(fc.stackSlot[s])
 		case f.isUnboxedF64() && t.isBoxed():
 			fc.emitBoxNumberF64(fc.stackF64[s])
-			fc.c.localSet(fc.stackSlot[s])
+			fc.c.LocalSet(fc.stackSlot[s])
 		}
 	}
 }
@@ -151,8 +153,8 @@ func (fc *funcCompiler) emitClearUnboxedStackSlots(depth int, slotTypes []valTyp
 	n := min(depth, len(slotTypes))
 	for s := range n {
 		if !slotTypes[s].isBoxed() {
-			fc.c.u64Const(JSUndefined)
-			fc.c.localSet(fc.stackSlot[s])
+			fc.c.U64Const(rtabi.JSUndefined)
+			fc.c.LocalSet(fc.stackSlot[s])
 		}
 	}
 }
@@ -161,14 +163,14 @@ func (fc *funcCompiler) emitClearUnboxedStackSlots(depth int, slotTypes []valTyp
 func (fc *funcCompiler) emitCopyStackSlot(src, dst int, typ valType) {
 	switch {
 	case typ.isUnboxedI32():
-		fc.c.localGet(fc.stackI32[src])
-		fc.c.localSet(fc.stackI32[dst])
+		fc.c.LocalGet(fc.stackI32[src])
+		fc.c.LocalSet(fc.stackI32[dst])
 	case typ.isUnboxedF64():
-		fc.c.localGet(fc.stackF64[src])
-		fc.c.localSet(fc.stackF64[dst])
+		fc.c.LocalGet(fc.stackF64[src])
+		fc.c.LocalSet(fc.stackF64[dst])
 	default:
-		fc.c.localGet(fc.stackSlot[src])
-		fc.c.localSet(fc.stackSlot[dst])
+		fc.c.LocalGet(fc.stackSlot[src])
+		fc.c.LocalSet(fc.stackSlot[dst])
 	}
 }
 
@@ -191,28 +193,28 @@ func (fc *funcCompiler) emitFreeStackSlot(slot int, typ valType) {
 func (fc *funcCompiler) emitSaveStackToTmp(slot int, typ valType, tmpIdx int) {
 	switch {
 	case typ.isUnboxedI32():
-		fc.c.localGet(fc.stackI32[slot])
+		fc.c.LocalGet(fc.stackI32[slot])
 
 		if tmpIdx == 0 {
-			fc.c.localSet(fc.tmpI0)
+			fc.c.LocalSet(fc.tmpI0)
 		} else {
-			fc.c.localSet(fc.tmpI1)
+			fc.c.LocalSet(fc.tmpI1)
 		}
 	case typ.isUnboxedF64():
-		fc.c.localGet(fc.stackF64[slot])
+		fc.c.LocalGet(fc.stackF64[slot])
 
 		if tmpIdx == 0 {
-			fc.c.localSet(fc.tmpF0)
+			fc.c.LocalSet(fc.tmpF0)
 		} else {
-			fc.c.localSet(fc.tmpF1)
+			fc.c.LocalSet(fc.tmpF1)
 		}
 	default:
-		fc.c.localGet(fc.stackSlot[slot])
+		fc.c.LocalGet(fc.stackSlot[slot])
 
 		if tmpIdx == 0 {
-			fc.c.localSet(fc.tmpA)
+			fc.c.LocalSet(fc.tmpA)
 		} else {
-			fc.c.localSet(fc.tmpB)
+			fc.c.LocalSet(fc.tmpB)
 		}
 	}
 }
@@ -221,27 +223,27 @@ func (fc *funcCompiler) emitLoadTmpToStack(dst int, typ valType, tmpIdx int) {
 	switch {
 	case typ.isUnboxedI32():
 		if tmpIdx == 0 {
-			fc.c.localGet(fc.tmpI0)
+			fc.c.LocalGet(fc.tmpI0)
 		} else {
-			fc.c.localGet(fc.tmpI1)
+			fc.c.LocalGet(fc.tmpI1)
 		}
 
-		fc.c.localSet(fc.stackI32[dst])
+		fc.c.LocalSet(fc.stackI32[dst])
 	case typ.isUnboxedF64():
 		if tmpIdx == 0 {
-			fc.c.localGet(fc.tmpF0)
+			fc.c.LocalGet(fc.tmpF0)
 		} else {
-			fc.c.localGet(fc.tmpF1)
+			fc.c.LocalGet(fc.tmpF1)
 		}
 
-		fc.c.localSet(fc.stackF64[dst])
+		fc.c.LocalSet(fc.stackF64[dst])
 	default:
 		if tmpIdx == 0 {
-			fc.c.localGet(fc.tmpA)
+			fc.c.LocalGet(fc.tmpA)
 		} else {
-			fc.c.localGet(fc.tmpB)
+			fc.c.LocalGet(fc.tmpB)
 		}
 
-		fc.c.localSet(fc.stackSlot[dst])
+		fc.c.LocalSet(fc.stackSlot[dst])
 	}
 }

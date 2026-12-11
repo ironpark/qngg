@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -174,23 +175,23 @@ func makeVec3AddFeedback(vecShape uint32, ctorFn *qjsbc.Func) *SpecFeedback {
 	return &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
 			0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2, HolderPtr: 0},
-			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			4: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
-			6: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			4: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
+			6: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 		},
 		Ctors: map[int]SpecCtorTarget{
 			19: {
-				ExpectedCtor:    ObjectTagThreshold | 0x6000,
+				ExpectedCtor:    rtabi.ObjectTagThreshold | 0x6000,
 				ProtoEpoch:      7,
 				CtorBC:          0x7000,
 				CtorFn:          ctorFn,
 				ResultShapeID:   vecShape,
 				CtorShapeID:     90,
 				ProtoSlotOffset: 16,
-				ExpectedProto:   ObjectTagThreshold | 0x1000,
+				ExpectedProto:   rtabi.ObjectTagThreshold | 0x1000,
 			},
 		},
 		ProtoEpoch: 7,
@@ -200,12 +201,12 @@ func makeVec3AddFeedback(vecShape uint32, ctorFn *qjsbc.Func) *SpecFeedback {
 func makeVec3DotFeedback(vecShape uint32) *SpecFeedback {
 	return &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			4: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
-			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+			0: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			4: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
+			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 		},
 		ProtoEpoch: 7,
 	}
@@ -250,9 +251,9 @@ func TestAnalyzeCtorTemplate(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, tmplColor.Fields, 2)
 	assert.Equal(t, CtorFieldArgOrConst, tmplColor.Fields[0].SrcKind)
-	assert.Equal(t, BoxFloat64(0.0), tmplColor.Fields[0].ConstVal)
+	assert.Equal(t, rtabi.BoxFloat64(0.0), tmplColor.Fields[0].ConstVal)
 	assert.Equal(t, CtorFieldConst, tmplColor.Fields[1].SrcKind)
-	assert.Equal(t, BoxInt32(0), tmplColor.Fields[1].ConstVal)
+	assert.Equal(t, rtabi.BoxInt32(0), tmplColor.Fields[1].ConstVal)
 
 	// 3. Ternary default + logical-OR default (`this.x = x ? x : 0; this.y = y || 7;`).
 	ternaryAndOr := &qjsbc.Func{
@@ -286,7 +287,7 @@ func TestAnalyzeCtorTemplate(t *testing.T) {
 	require.Len(t, tmplTer.Fields, 2)
 	assert.Equal(t, CtorFieldArgOrConst, tmplTer.Fields[0].SrcKind)
 	assert.Equal(t, CtorFieldArgOrConst, tmplTer.Fields[1].SrcKind)
-	assert.Equal(t, BoxInt32(7), tmplTer.Fields[1].ConstVal)
+	assert.Equal(t, rtabi.BoxInt32(7), tmplTer.Fields[1].ConstVal)
 
 	// 4. Reject duplicate property atoms.
 	dupAtom := &qjsbc.Func{
@@ -343,7 +344,7 @@ func TestEscapeChainedAddDotEliminatesCtorAlloc(t *testing.T) {
 				SlotOffset:     0,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2000,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 				CalleeBC:       0x3000,
 				Callee:         makeVec3AddMethodCallee(),
 				CalleeFeedback: makeVec3AddFeedback(vecShape, makeVec3CtorFn()),
@@ -356,7 +357,7 @@ func TestEscapeChainedAddDotEliminatesCtorAlloc(t *testing.T) {
 				SlotOffset:     8,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2010,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2010,
 				CalleeBC:       0x3010,
 				Callee:         makeVec3DotMethodCallee(),
 				CalleeFeedback: makeVec3DotFeedback(vecShape),
@@ -375,7 +376,7 @@ func TestEscapeChainedAddDotEliminatesCtorAlloc(t *testing.T) {
 	require.NotNil(t, byCall[6].vobjCons.thisBind)
 	assert.True(t, byCall[6].vobjCons.thisBind.isLastUse)
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, fb)
@@ -398,7 +399,7 @@ func TestEscapeFusedReturnTailAndImmediateGetAndDeadDropZeroCtorImport(t *testin
 			SlotOffset:     0,
 			ProtoEpoch:     7,
 			HolderPtr:      0x1000,
-			ExpectedFunc:   ObjectTagThreshold | 0x2000,
+			ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 			CalleeBC:       0x3000,
 			Callee:         makeVec3AddMethodCallee(),
 			CalleeFeedback: makeVec3AddFeedback(vecShape, makeVec3CtorFn()),
@@ -453,7 +454,7 @@ func TestEscapeFusedReturnTailAndImmediateGetAndDeadDropZeroCtorImport(t *testin
 		require.NotNil(t, byCall[3].vobjOut)
 		require.NotNil(t, byCall[3].vobjOut.fusedRet)
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 			EnableArrayFastPath: true,
 			EnableICFastPath:    true,
 		}, fb)
@@ -485,7 +486,7 @@ func TestEscapeFusedReturnTailAndImmediateGetAndDeadDropZeroCtorImport(t *testin
 			ProtoEpoch: 7,
 		}
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 			EnableICFastPath: true,
 		}, fb)
 		require.NoError(t, err)
@@ -517,7 +518,7 @@ func TestEscapeFusedReturnTailAndImmediateGetAndDeadDropZeroCtorImport(t *testin
 			ProtoEpoch: 7,
 		}
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 			EnableICFastPath: true,
 		}, fb)
 		require.NoError(t, err)
@@ -560,7 +561,7 @@ func TestEscapeFusedReturnTailAndImmediateGetAndDeadDropZeroCtorImport(t *testin
 			ProtoEpoch: 7,
 		}
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 			EnableICFastPath: true,
 		}, fb)
 		require.NoError(t, err)
@@ -611,23 +612,23 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 	subFB := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
 			0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2, HolderPtr: 0},
-			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			4: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
-			6: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			3: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			4: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			5: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
+			6: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 		},
 		Ctors: map[int]SpecCtorTarget{
 			23: {
-				ExpectedCtor:    ObjectTagThreshold | 0x6000,
+				ExpectedCtor:    rtabi.ObjectTagThreshold | 0x6000,
 				ProtoEpoch:      7,
 				CtorBC:          0x7000,
 				CtorFn:          makeVec3CtorFn(),
 				ResultShapeID:   vecShape,
 				CtorShapeID:     90,
 				ProtoSlotOffset: 16,
-				ExpectedProto:   ObjectTagThreshold | 0x1000,
+				ExpectedProto:   rtabi.ObjectTagThreshold | 0x1000,
 			},
 		},
 		ProtoEpoch: 7,
@@ -642,7 +643,7 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 				ShapeID:        77,
 				SlotOffset:     0,
 				ProtoEpoch:     7,
-				ExpectedFunc:   ObjectTagThreshold | 0x2000,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 				CalleeBC:       0x3000,
 				Callee:         makeVec3SubWithGuardCallee(),
 				CalleeFeedback: subFB,
@@ -655,7 +656,7 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 				SlotOffset:     8,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2010,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2010,
 				CalleeBC:       0x3010,
 				Callee:         makeVec3DotMethodCallee(),
 				CalleeFeedback: makeVec3DotFeedback(vecShape),
@@ -668,7 +669,7 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 				SlotOffset:     8,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2010,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2010,
 				CalleeBC:       0x3010,
 				Callee:         makeVec3DotMethodCallee(),
 				CalleeFeedback: makeVec3DotFeedback(vecShape),
@@ -691,7 +692,7 @@ func TestEscapeLocalMultiUseSelfAliasAndSubtractTruthy(t *testing.T) {
 	assert.True(t, byCall[14].vobjCons.thisBind.isLastUse)
 	assert.True(t, byCall[14].vobjCons.argBinds[0].isLastUse)
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, fb)
@@ -714,7 +715,7 @@ func TestEscapeDeclinedWhenObjectEscapes(t *testing.T) {
 			SlotOffset:     0,
 			ProtoEpoch:     7,
 			HolderPtr:      0x1000,
-			ExpectedFunc:   ObjectTagThreshold | 0x2000,
+			ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 			CalleeBC:       0x3000,
 			Callee:         makeVec3AddMethodCallee(),
 			CalleeFeedback: makeVec3AddFeedback(vecShape, makeVec3CtorFn()),
@@ -747,7 +748,7 @@ func TestEscapeDeclinedWhenObjectEscapes(t *testing.T) {
 		byCall, _ := prepareSpecInlines(cfg, fb)
 		assert.Nil(t, byCall[3].vobjOut, "returned object escapes and must NOT be scalar-replaced")
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{EnableICFastPath: true}, fb)
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{EnableICFastPath: true}, fb)
 		require.NoError(t, err)
 		assert.True(t, slices.Contains(out.Imports, "qjs_rt_call_ctor"))
 		validateSpecWasm(t, out.Wasm)
@@ -875,12 +876,12 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 
 	limitFB := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: colorShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			1: {ShapeID: colorShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: colorShape, SlotOffset: 0, ValHint: ValHintFloat64},
+			0: {ShapeID: colorShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			1: {ShapeID: colorShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: colorShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
 			3: {ShapeID: colorShape, SlotOffset: 0},
-			4: {ShapeID: colorShape, SlotOffset: 8, ValHint: ValHintFloat64},
-			5: {ShapeID: colorShape, SlotOffset: 8, ValHint: ValHintFloat64},
+			4: {ShapeID: colorShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			5: {ShapeID: colorShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
 			6: {ShapeID: colorShape, SlotOffset: 8},
 		},
 		ProtoEpoch: 7,
@@ -892,7 +893,7 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 		SlotOffset:     0,
 		ProtoEpoch:     7,
 		HolderPtr:      0x1100,
-		ExpectedFunc:   ObjectTagThreshold | 0x2200,
+		ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2200,
 		CalleeBC:       0x3200,
 		Callee:         limitCallee,
 		CalleeFeedback: limitFB,
@@ -942,15 +943,15 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 	addScalarFB := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
 			0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2, HolderPtr: 0},
-			1: {ShapeID: colorShape, SlotOffset: 0, ValHint: ValHintFloat64},
+			1: {ShapeID: colorShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
 			2: {ShapeID: colorShape, SlotOffset: 0},
-			3: {ShapeID: colorShape, SlotOffset: 8, ValHint: ValHintFloat64},
+			3: {ShapeID: colorShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
 			4: {ShapeID: colorShape, SlotOffset: 8},
 			5: {ShapeID: colorShape, SlotOffset: 16, ProtoEpoch: 7, HolderPtr: 0x1100},
 		},
 		Ctors: map[int]SpecCtorTarget{
 			4: {
-				ExpectedCtor: ObjectTagThreshold | 0x6100,
+				ExpectedCtor: rtabi.ObjectTagThreshold | 0x6100,
 				ProtoEpoch:   7,
 				CtorBC:       0x7100,
 			},
@@ -964,7 +965,7 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 				SlotOffset:     16,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1100,
-				ExpectedFunc:   ObjectTagThreshold | 0x2200,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2200,
 				CalleeBC:       0x3200,
 				Callee:         limitCallee,
 				CalleeFeedback: limitFB,
@@ -995,7 +996,7 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 				ShapeID:        79,
 				SlotOffset:     0,
 				ProtoEpoch:     7,
-				ExpectedFunc:   ObjectTagThreshold | 0x2300,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2300,
 				CalleeBC:       0x3300,
 				Callee:         addScalarCallee,
 				CalleeFeedback: addScalarFB,
@@ -1014,7 +1015,7 @@ func TestEscapeFreshObjColorAddAndPostMutLimitAndNestedAddScalar(t *testing.T) {
 	assert.True(t, byCall[4].freshObj.nestedCalls[20])
 	assert.Equal(t, colorShape, byCall[4].preGuardArg[0], "block-0 read-only arg c1 must be pre-guarded once")
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, callerFB)
@@ -1086,7 +1087,7 @@ func TestEscapeRefcountedFieldsAndDelegatedGuardsWasmValid(t *testing.T) {
 				GlobalObjShape: 2,
 				SlotOffset:     0,
 				ProtoEpoch:     5,
-				ExpectedFunc:   ObjectTagThreshold | 0x2400,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2400,
 				CalleeBC:       0x3400,
 				Callee:         makePairCallee,
 				CalleeFeedback: &SpecFeedback{
@@ -1095,22 +1096,22 @@ func TestEscapeRefcountedFieldsAndDelegatedGuardsWasmValid(t *testing.T) {
 					},
 					Ctors: map[int]SpecCtorTarget{
 						4: {
-							ExpectedCtor:    ObjectTagThreshold | 0x6200,
+							ExpectedCtor:    rtabi.ObjectTagThreshold | 0x6200,
 							ProtoEpoch:      5,
 							CtorBC:          0x7200,
 							CtorFn:          pairCtor,
 							ResultShapeID:   pairShape,
 							CtorShapeID:     91,
 							ProtoSlotOffset: 16,
-							ExpectedProto:   ObjectTagThreshold | 0x1200,
+							ExpectedProto:   rtabi.ObjectTagThreshold | 0x1200,
 							Delegated:       true,
 							InitHolder:      0x1200,
 							InitSlotOffset:  24,
-							ExpectedInit:    ObjectTagThreshold | 0x6300,
+							ExpectedInit:    rtabi.ObjectTagThreshold | 0x6300,
 							InitShapeID:     92,
 							FnProto:         0x1300,
 							ApplySlotOffset: 32,
-							ExpectedApply:   ObjectTagThreshold | 0x6400,
+							ExpectedApply:   rtabi.ObjectTagThreshold | 0x6400,
 						},
 					},
 					ProtoEpoch: 5,
@@ -1128,7 +1129,7 @@ func TestEscapeRefcountedFieldsAndDelegatedGuardsWasmValid(t *testing.T) {
 	assert.False(t, byCall[3].vobjOut.prod.allFieldsNum, "arbitrary arg fields must be treated as possibly-RC")
 	require.NotNil(t, byCall[3].vobjOut.fusedRet)
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableICFastPath: true,
 	}, fb)
 	require.NoError(t, err)
@@ -1202,8 +1203,8 @@ func makeNormFeedback(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedbac
 	return &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
 			0: {ShapeID: vecShape, SlotOffset: 24, ProtoEpoch: 7, HolderPtr: 0x1000},
-			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: vecShape, SlotOffset: 8, ValHint: ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
 		},
 		Inlines: map[int][]SpecInlineTarget{
 			4: {{
@@ -1214,7 +1215,7 @@ func makeNormFeedback(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedbac
 				SlotOffset:     24,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2030,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2030,
 				CalleeBC:       0x3030,
 				Callee:         nested,
 				CalleeFeedback: nestedFB,
@@ -1227,9 +1228,9 @@ func makeNormFeedback(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedbac
 func makeMagFeedback(vecShape uint32) *SpecFeedback {
 	return &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-			2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+			0: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+			2: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 		},
 		ProtoEpoch: 7,
 	}
@@ -1263,7 +1264,7 @@ func makeAddNormCaller(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedba
 				SlotOffset:     0,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2000,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 				CalleeBC:       0x3000,
 				Callee:         makeVec3AddMethodCallee(),
 				CalleeFeedback: makeVec3AddFeedback(vecShape, makeVec3CtorFn()),
@@ -1276,7 +1277,7 @@ func makeAddNormCaller(vecShape uint32, nested *qjsbc.Func, nestedFB *SpecFeedba
 				SlotOffset:     16,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2020,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2020,
 				CalleeBC:       0x3020,
 				Callee:         makeVec3NormCallee(),
 				CalleeFeedback: makeNormFeedback(vecShape, nested, nestedFB),
@@ -1319,7 +1320,7 @@ func TestEscapeNestedInlineConsumerVirtualized(t *testing.T) {
 	assert.Same(t, byCall[3].vobjOut, nested.thisBind.vobj)
 	assert.Equal(t, map[int]int{1: 0, 3: 0, 6: 2}, nested.thisBind.instToField)
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, fb)
@@ -1351,8 +1352,8 @@ func TestEscapeNestedInlineConsumerDeclined(t *testing.T) {
 			nestedFB: &SpecFeedback{
 				Fields: map[int]SpecFieldFeedback{
 					0: {ShapeID: vecShape, SlotOffset: 0, ProtoEpoch: 7, HolderPtr: 0x1000},
-					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 				},
 				ProtoEpoch: 7,
 			},
@@ -1363,9 +1364,9 @@ func TestEscapeNestedInlineConsumerDeclined(t *testing.T) {
 			nested: makeVec3MagCallee(),
 			nestedFB: &SpecFeedback{
 				Fields: map[int]SpecFieldFeedback{
-					0: {ShapeID: vecShape + 1, SlotOffset: 0, ValHint: ValHintFloat64},
-					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: ValHintFloat64},
-					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: ValHintFloat64},
+					0: {ShapeID: vecShape + 1, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+					1: {ShapeID: vecShape, SlotOffset: 0, ValHint: rtabi.ValHintFloat64},
+					2: {ShapeID: vecShape, SlotOffset: 16, ValHint: rtabi.ValHintFloat64},
 				},
 				ProtoEpoch: 7,
 			},
@@ -1391,7 +1392,7 @@ func TestEscapeNestedInlineConsumerDeclined(t *testing.T) {
 			assert.Nil(t, norm.vobjCons)
 			assert.Nil(t, norm.nestedInlines[4].vobjCons, "no binding may leak into the nested prep")
 
-			out, err := CompileSpeculative(caller, DefaultABI(), Options{EnableICFastPath: true}, fb)
+			out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{EnableICFastPath: true}, fb)
 			require.NoError(t, err)
 			validateSpecWasm(t, out.Wasm)
 		})
@@ -1456,14 +1457,14 @@ func makeDeadCtorCaller(mid []qjsbc.Inst) *qjsbc.Func {
 
 func makeDeadCtorFeedback(delegated bool) *SpecFeedback {
 	ct := SpecCtorTarget{
-		ExpectedCtor:    ObjectTagThreshold | 0x6000,
+		ExpectedCtor:    rtabi.ObjectTagThreshold | 0x6000,
 		ProtoEpoch:      7,
 		CtorBC:          0x7000,
 		CtorFn:          makeVec3CtorFn(),
 		ResultShapeID:   42,
 		CtorShapeID:     90,
 		ProtoSlotOffset: 16,
-		ExpectedProto:   ObjectTagThreshold | 0x1000,
+		ExpectedProto:   rtabi.ObjectTagThreshold | 0x1000,
 	}
 
 	if delegated {
@@ -1471,11 +1472,11 @@ func makeDeadCtorFeedback(delegated bool) *SpecFeedback {
 		ct.InitBC = 0x7100
 		ct.InitHolder = 0x1000
 		ct.InitSlotOffset = 24
-		ct.ExpectedInit = ObjectTagThreshold | 0x6100
+		ct.ExpectedInit = rtabi.ObjectTagThreshold | 0x6100
 		ct.InitShapeID = 92
 		ct.FnProto = 0x1300
 		ct.ApplySlotOffset = 32
-		ct.ExpectedApply = ObjectTagThreshold | 0x6400
+		ct.ExpectedApply = rtabi.ObjectTagThreshold | 0x6400
 	}
 
 	return &SpecFeedback{
@@ -1505,7 +1506,7 @@ func TestDeadCtorElisionOverwrittenLocal(t *testing.T) {
 			assert.Contains(t, bcs, uint32(0x7100), "delegated initializer bytecode must be marked aot_inlined")
 		}
 
-		out, err := CompileSpeculative(caller, DefaultABI(), Options{EnableICFastPath: true}, fb)
+		out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{EnableICFastPath: true}, fb)
 		require.NoError(t, err)
 		assert.Contains(t, out.InlinedCalleeBCs, uint32(0x7000))
 		assert.True(t, slices.Contains(out.Imports, "qjs_rt_call_ctor"),

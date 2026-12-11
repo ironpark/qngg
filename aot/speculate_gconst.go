@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Global constant speculation.
@@ -97,17 +98,17 @@ func (rc *specReadCtx) recordGlobalConst(fb *baseline.SpecFeedback, icIndex int,
 // null and undefined are left out: a var holding them usually waits for its
 // real value (`var planner = null`).
 func isEmbeddableGlobalConst(v uint64) bool {
-	if v >= baseline.RefCountThreshold {
+	if v >= rtabi.RefCountThreshold {
 		return false
 	}
 
 	switch int32(uint32(v >> 32)) {
-	case baseline.TagInt, baseline.TagBool:
+	case rtabi.TagInt, rtabi.TagBool:
 		return true
 	}
 
 	// JS_TAG_IS_FLOAT64: uint64(v + Float64AddShift) >= Float64Threshold.
-	return v+baseline.Float64AddShift >= baseline.Float64Threshold
+	return v+rtabi.Float64AddShift >= rtabi.Float64Threshold
 }
 
 // readShapePropAt returns the atom and flags of the property of objPtr whose

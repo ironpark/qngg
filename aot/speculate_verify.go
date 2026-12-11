@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 func (m *specManager) verifyLiveTargets(
@@ -67,7 +68,7 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 		return false
 	}
 
-	if !ok || fnVal != chk.expectedFunc || fnVal < baseline.ObjectTagThreshold {
+	if !ok || fnVal != chk.expectedFunc || fnVal < rtabi.ObjectTagThreshold {
 		return false
 	}
 
@@ -115,7 +116,7 @@ func (rc *specReadCtx) verifyOneTarget(chk liveTargetCheck) bool {
 
 func (rc *specReadCtx) verifyDelegatedInitTarget(chk liveTargetCheck) (uint64, bool) {
 	initVal, ok := rc.readObjPropValue(chk.holderPtr, chk.slotOffset)
-	if !ok || initVal != chk.expectedFunc || initVal < baseline.ObjectTagThreshold {
+	if !ok || initVal != chk.expectedFunc || initVal < rtabi.ObjectTagThreshold {
 		return 0, false
 	}
 
@@ -181,7 +182,7 @@ func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
 	}
 
 	for _, stepIC := range chain[1:] {
-		if curVal < baseline.ObjectTagThreshold {
+		if curVal < rtabi.ObjectTagThreshold {
 			return 0, false
 		}
 
@@ -257,9 +258,9 @@ func hasAtLeastTwoNumericFields(fb *baseline.SpecFeedback) bool {
 	numFields := 0
 
 	for _, f := range fb.Fields {
-		if f.HolderPtr == 0 && (f.ValHint == baseline.ValHintInt ||
-			f.ValHint == baseline.ValHintFloat64 ||
-			f.ValHint == baseline.ValHintInt|baseline.ValHintFloat64) {
+		if f.HolderPtr == 0 && (f.ValHint == rtabi.ValHintInt ||
+			f.ValHint == rtabi.ValHintFloat64 ||
+			f.ValHint == rtabi.ValHintInt|rtabi.ValHintFloat64) {
 			numFields++
 			if numFields >= 2 {
 				return true

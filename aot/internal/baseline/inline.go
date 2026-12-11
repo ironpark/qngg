@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 const (
@@ -219,7 +220,7 @@ func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline
 	return prepareSpecInlinesWithABI(cfg, fb, nil)
 }
 
-func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *ABI) (map[int]*preparedInline, map[int]bool) {
+func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *rtabi.ABI) (map[int]*preparedInline, map[int]bool) {
 	if fb == nil || len(fb.Inlines) == 0 {
 		return nil, nil
 	}
@@ -279,7 +280,7 @@ func prepareMonoInlineSite(
 	t *SpecInlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) *preparedInline {
 	if !isInlineableCallSiteOp(callCI.inst.Op, t.Kind) {
 		return nil
@@ -308,7 +309,7 @@ func prepareInlineSite(
 	targets []SpecInlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) *preparedInline {
 	lookupIdx := targets[0].LookupInstIdx
 	if targets[0].Kind != InlineDirectFunc && (lookupIdx < 0 || lookupIdx >= callIdx) {
@@ -386,7 +387,7 @@ func preparePolyDirectInlineSite(
 	targets []SpecInlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) *preparedInline {
 	seenFunc := make(map[uint64]bool, len(targets))
 	arms := make([]*preparedInline, 0, min(len(targets), maxPolyInlineArms))
@@ -399,7 +400,7 @@ func preparePolyDirectInlineSite(
 		t := targets[i]
 		if t.Kind != InlineDirectFunc ||
 			!isInlineableCallSiteOp(callCI.inst.Op, t.Kind) ||
-			t.ExpectedFunc < ObjectTagThreshold ||
+			t.ExpectedFunc < rtabi.ObjectTagThreshold ||
 			seenFunc[t.ExpectedFunc] {
 			continue
 		}
@@ -563,14 +564,16 @@ func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*prepa
 	return validateInlineTargetWithABI(target, depth, maxDepth, nil)
 }
 
-func validateInlineTargetWithABI(target *SpecInlineTarget, depth, maxDepth int, abi *ABI) (*preparedInline, bool) {
+func validateInlineTargetWithABI(
+	target *SpecInlineTarget, depth, maxDepth int, abi *rtabi.ABI,
+) (*preparedInline, bool) {
 	fn := target.Callee
 	if !IsInlineEligible(fn) || target.ExpectedFunc == 0 {
 		return nil, false
 	}
 
 	if len(fn.ClosureVars) > 0 {
-		if target.ExpectedFunc < ObjectTagThreshold {
+		if target.ExpectedFunc < rtabi.ObjectTagThreshold {
 			return nil, false
 		}
 
@@ -716,7 +719,7 @@ func detectMutatedInlineArgs(cfg *funcCFG) []bool {
 	return mut
 }
 
-func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int, abi *ABI) {
+func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int, abi *rtabi.ABI) {
 	cfg := prep.cfg
 
 	callIdxs := make([]int, 0, len(fb.Inlines))
@@ -776,7 +779,7 @@ func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []SpecInli
 
 // checkInlineBodySafety verifies that every instruction in prep.cfg is
 // supported by inlineEmitter and enforces the No-Throw-After-Mutation rule.
-func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int, abi *ABI) bool {
+func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int, abi *rtabi.ABI) bool {
 	cfg := prep.cfg
 	mutatedEntry := make([]bool, len(cfg.blocks))
 
@@ -802,7 +805,7 @@ func checkInlineBlockSafety(
 	target *SpecInlineTarget,
 	depth int,
 	mutated bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) (bool, bool) {
 	cfg := prep.cfg
 	fb := target.CalleeFeedback
@@ -871,7 +874,7 @@ func checkInlineInst(
 	target *SpecInlineTarget,
 	depth int,
 	mutated bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) (ok, setsMutated bool) {
 	in := ci.inst
 	switch in.Op {
@@ -900,7 +903,7 @@ func checkInlineInst(
 		// An indexed store may only be the callee's first mutation: all of
 		// its guards (object tag, int32 key, class, bounds, append capacity)
 		// run before the store and abort to the Tier 1 call on a miss.
-		return !mutated && (abi == nil || abi.hasFastArrayIntrinsic()), true
+		return !mutated && (abi == nil || abi.HasFastArrayIntrinsic()), true
 
 	case qjsbc.OpGetField, qjsbc.OpGetField2:
 		return checkInlineGetField(prep, b, instIdx, ci, fb, target, mutated), false
@@ -917,12 +920,13 @@ func checkInlineInst(
 	case qjsbc.OpGetVarRef:
 		idx := int(in.A)
 
-		return target.ExpectedFunc >= ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
+		return target.ExpectedFunc >= rtabi.ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
 
 	case qjsbc.OpGetVarRefCheck:
 		idx := int(in.A)
 
-		return !mutated && target.ExpectedFunc >= ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
+		return !mutated && target.ExpectedFunc >= rtabi.ObjectTagThreshold &&
+			idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
 
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpInstanceof:
 		return checkInlineGlobalOrInstanceof(ci, fb, mutated), false
@@ -950,7 +954,7 @@ func checkInlineGlobalOrInstanceof(ci *cfgInst, fb *SpecFeedback, mutated bool) 
 	// An unguarded constant (an initialized global lexical const) never
 	// aborts, so it may follow a mutation.
 	if gc, ok := fb.GlobalConsts[ci.icIndex]; ok && ci.inst.Op != qjsbc.OpInstanceof &&
-		gc.CellAddr == 0 && gc.Value < RefCountThreshold {
+		gc.CellAddr == 0 && gc.Value < rtabi.RefCountThreshold {
 		return true
 	}
 
@@ -963,7 +967,7 @@ func checkInlineGlobalOrInstanceof(ci *cfgInst, fb *SpecFeedback, mutated bool) 
 	return !found || f.ShapeID != 0xFFFFFFFF
 }
 
-func checkInlineConstOrTypeof(prep *preparedInline, in qjsbc.Inst, mutated bool, abi *ABI) bool {
+func checkInlineConstOrTypeof(prep *preparedInline, in qjsbc.Inst, mutated bool, abi *rtabi.ABI) bool {
 	switch in.Op {
 	case qjsbc.OpPushConst:
 		k := prep.cfg.fn.CPool[in.A].Kind

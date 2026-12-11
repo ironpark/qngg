@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,7 +99,7 @@ func TestCompileSpeculativeBatchMultiFuncAndDirectCall(t *testing.T) {
 				DirectCalls: map[int]SpecDirectCallTarget{
 					callerSM.Sites[0].CallInstIdx: {
 						CallInstIdx:  callerSM.Sites[0].CallInstIdx,
-						ExpectedFunc: ObjectTagThreshold | 0x4000,
+						ExpectedFunc: rtabi.ObjectTagThreshold | 0x4000,
 						CalleeBC:     calleeBC,
 						Tier1Slot:    102,
 						ProtoEpoch:   5,
@@ -122,7 +123,7 @@ func TestCompileSpeculativeBatchMultiFuncAndDirectCall(t *testing.T) {
 				DirectCalls: map[int]SpecDirectCallTarget{
 					selfSM.Sites[0].CallInstIdx: {
 						CallInstIdx:  selfSM.Sites[0].CallInstIdx,
-						ExpectedFunc: ObjectTagThreshold | 0x5000,
+						ExpectedFunc: rtabi.ObjectTagThreshold | 0x5000,
 						CalleeBC:     selfRecBC,
 						Tier1Slot:    103,
 						ProtoEpoch:   5,
@@ -130,7 +131,7 @@ func TestCompileSpeculativeBatchMultiFuncAndDirectCall(t *testing.T) {
 				},
 			},
 		},
-	}, DefaultABI())
+	}, rtabi.DefaultABI())
 	require.NoError(t, err)
 	require.NotNil(t, out)
 	require.Len(t, out.Items, 3)
@@ -152,7 +153,7 @@ func TestCompileSpeculativeBatchMultiFuncAndDirectCall(t *testing.T) {
 func TestCompileSpeculativeBatchSkipsUnsupportedAndEmpty(t *testing.T) {
 	t.Parallel()
 
-	emptyOut, err := CompileSpeculativeBatch(nil, DefaultABI())
+	emptyOut, err := CompileSpeculativeBatch(nil, rtabi.DefaultABI())
 	require.NoError(t, err)
 	assert.Empty(t, emptyOut.Wasm)
 	assert.Empty(t, emptyOut.Items)
@@ -175,7 +176,7 @@ func TestCompileSpeculativeBatchSkipsUnsupportedAndEmpty(t *testing.T) {
 		{BC: 0x100, Tier1Slot: 10, Func: nil},
 		{BC: 0x200, Tier1Slot: 11, Func: unsupportedFn},
 		{BC: 0x300, Tier1Slot: 12, Func: validFn},
-	}, DefaultABI())
+	}, rtabi.DefaultABI())
 	require.NoError(t, err)
 	require.Len(t, out.Items, 1)
 	assert.Equal(t, 2, out.Items[0].ItemIndex)

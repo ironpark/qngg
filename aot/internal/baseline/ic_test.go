@@ -5,35 +5,36 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
 func TestPropICABIGating(t *testing.T) {
 	t.Parallel()
 
-	ph3 := DefaultABI()
-	if !ph3.hasPropIC() {
-		t.Fatalf("DefaultABI().hasPropIC() = false, want true")
+	ph3 := rtabi.DefaultABI()
+	if !ph3.HasPropIC() {
+		t.Fatalf("DefaultABI().HasPropIC() = false, want true")
 	}
 
 	ph2 := ph3
 	ph2.SizeofPropIC = 16
 
-	if ph2.hasPropIC() {
+	if ph2.HasPropIC() {
 		t.Fatalf("16-byte PropIC ABI reported hasPropIC() = true")
 	}
 
 	noShape := ph3
 	noShape.OffShapeID = 0
 
-	if noShape.hasPropIC() {
+	if noShape.HasPropIC() {
 		t.Fatalf("OffShapeID=0 ABI reported hasPropIC() = true")
 	}
 
 	noEpoch := ph3
 	noEpoch.OffRTProtoEpoch = 0
 
-	if noEpoch.hasPropIC() {
+	if noEpoch.HasPropIC() {
 		t.Fatalf("OffRTProtoEpoch=0 ABI reported hasPropIC() = true")
 	}
 
@@ -352,21 +353,21 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 	raw := make([]uint32, 82)
 	raw[0] = 1
 	raw[4] = 8
-	raw[5] = toU32(TagFirst)
-	raw[6] = toU32(TagSymbol)
-	raw[7] = toU32(TagString)
-	raw[8] = toU32(TagStringRope)
-	raw[9] = toU32(TagObject)
-	raw[10] = toU32(TagInt)
-	raw[11] = toU32(TagBool)
-	raw[12] = toU32(TagNull)
-	raw[13] = toU32(TagUndefined)
-	raw[14] = toU32(TagUninitialized)
-	raw[15] = toU32(TagCatchOffset)
-	raw[16] = toU32(TagException)
-	raw[17] = toU32(TagShortBigInt)
-	raw[18] = toU32(TagFloat64)
-	raw[19] = uint32(Float64TagAddend)
+	raw[5] = toU32(rtabi.TagFirst)
+	raw[6] = toU32(rtabi.TagSymbol)
+	raw[7] = toU32(rtabi.TagString)
+	raw[8] = toU32(rtabi.TagStringRope)
+	raw[9] = toU32(rtabi.TagObject)
+	raw[10] = toU32(rtabi.TagInt)
+	raw[11] = toU32(rtabi.TagBool)
+	raw[12] = toU32(rtabi.TagNull)
+	raw[13] = toU32(rtabi.TagUndefined)
+	raw[14] = toU32(rtabi.TagUninitialized)
+	raw[15] = toU32(rtabi.TagCatchOffset)
+	raw[16] = toU32(rtabi.TagException)
+	raw[17] = toU32(rtabi.TagShortBigInt)
+	raw[18] = toU32(rtabi.TagFloat64)
+	raw[19] = uint32(rtabi.Float64TagAddend)
 	raw[35] = 24
 	raw[38] = 8
 	raw[44] = 12
@@ -376,7 +377,7 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 	raw[80] = 4
 	raw[81] = 28
 
-	abi, err := ParseABI(raw)
+	abi, err := rtabi.ParseABI(raw)
 	if err != nil {
 		t.Fatalf("ParseABI(82): %v", err)
 	}
@@ -402,7 +403,7 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 		t.Fatalf("Decode: %v", err)
 	}
 
-	out, err := Compile(file, DefaultABI(), Options{
+	out, err := Compile(file, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 		SkipPreorder:        map[int]bool{0: true, 1: true},
@@ -431,12 +432,12 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 		t.Fatalf("RuntimeManifestHash unstable or zero: %x vs %x", h1, h2)
 	}
 
-	out1, err := Compile(file, DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	out1, err := Compile(file, rtabi.DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(1): %v", err)
 	}
 
-	out2, err := Compile(file, DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	out2, err := Compile(file, rtabi.DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(2): %v", err)
 	}

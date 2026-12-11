@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -123,7 +124,7 @@ func bindBaselineEntry(
 		t.Fatalf("%s: ABIOffsets: %v", name, err)
 	}
 
-	abi, err := ParseABI(abiRaw.Raw)
+	abi, err := rtabi.ParseABI(abiRaw.Raw)
 	if err != nil {
 		t.Fatalf("%s: ParseABI: %v", name, err)
 	}

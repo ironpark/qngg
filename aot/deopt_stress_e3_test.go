@@ -15,6 +15,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,10 +86,10 @@ func TestDeoptStressE3Report(t *testing.T) {
 		})
 		require.NoError(t, err, in.name)
 
-		def, err := baseline.Compile(file, baseline.DefaultABI(), tier1)
+		def, err := baseline.Compile(file, rtabi.DefaultABI(), tier1)
 		require.NoError(t, err, in.name)
 
-		st, err := baseline.Compile(file, baseline.DefaultABI(), stress)
+		st, err := baseline.Compile(file, rtabi.DefaultABI(), stress)
 		require.NoError(t, err, in.name)
 
 		r := st.DeoptStress

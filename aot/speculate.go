@@ -9,6 +9,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -318,7 +319,7 @@ type specBatchResult struct {
 type specManager struct {
 	host           aotbridge.Host
 	engine         *wasmtime.Engine
-	abi            baseline.ABI
+	abi            rtabi.ABI
 	gen            uint64
 	threshold      uint32
 	bySlot         map[uint32]*specEntry
@@ -343,7 +344,7 @@ var (
 
 func getOrCreateSpecManager(
 	host aotbridge.Host,
-	abi baseline.ABI,
+	abi rtabi.ABI,
 	threshold uint32,
 ) (*specManager, error) {
 	if threshold == 0 {
@@ -798,12 +799,12 @@ func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, b
 	}
 
 	globalObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalObj)
-	if !ok || globalObjVal < baseline.ObjectTagThreshold {
+	if !ok || globalObjVal < rtabi.ObjectTagThreshold {
 		return specReadCtx{}, false
 	}
 
 	globalVarObjVal, ok := m.readU64(ctxPtr + m.abi.OffCtxGlobalVarObj)
-	if !ok || globalVarObjVal < baseline.ObjectTagThreshold {
+	if !ok || globalVarObjVal < rtabi.ObjectTagThreshold {
 		return specReadCtx{}, false
 	}
 
@@ -855,7 +856,7 @@ func (m *specManager) loadBuiltins() {
 
 	bm := make(map[uint64]baseline.SpecIntrinsicKind, len(kinds))
 	for _, entry := range kinds {
-		if entry.idx < len(funcs) && funcs[entry.idx] >= baseline.ObjectTagThreshold {
+		if entry.idx < len(funcs) && funcs[entry.idx] >= rtabi.ObjectTagThreshold {
 			bm[funcs[entry.idx]] = entry.kind
 		}
 	}

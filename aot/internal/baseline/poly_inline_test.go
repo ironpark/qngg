@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,7 +62,7 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 			SlotOffset:    uint32(i * 16),
 			ProtoEpoch:    9,
 			HolderPtr:     uint32(0x1000 + i*0x100),
-			ExpectedFunc:  ObjectTagThreshold | uint64(0x2000+i*0x10),
+			ExpectedFunc:  rtabi.ObjectTagThreshold | uint64(0x2000+i*0x10),
 			CalleeBC:      uint32(0x3000 + i*0x10),
 			Callee:        armFns[i],
 			CalleeFeedback: &SpecFeedback{
@@ -73,7 +74,7 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		}
 	}
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, &SpecFeedback{
@@ -95,7 +96,7 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		},
 	}
 
-	out3, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out3, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, &SpecFeedback{
@@ -142,7 +143,7 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 				SlotOffset:    0,
 				ProtoEpoch:    3,
 				HolderPtr:     0x1000,
-				ExpectedFunc:  ObjectTagThreshold | uint64(0x5000+s*4+w),
+				ExpectedFunc:  rtabi.ObjectTagThreshold | uint64(0x5000+s*4+w),
 				CalleeBC:      bc,
 				Callee:        callee,
 				CalleeFeedback: &SpecFeedback{
@@ -163,7 +164,7 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 		Insts:    insts,
 	}
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableICFastPath: true,
 	}, &SpecFeedback{
 		Inlines:    inlines,
@@ -196,7 +197,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 
 	prep, ok := validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineGlobalFunc,
-		ExpectedFunc: ObjectTagThreshold | 0x2000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       mutArgCallee,
 	}, 0, defaultMaxInlineDepth)
@@ -225,7 +226,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 	prepArb, ok := validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      50,
-		ExpectedFunc: ObjectTagThreshold | 0x2000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       arbPutCallee,
 		CalleeFeedback: &SpecFeedback{
@@ -266,7 +267,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 	prepSub, ok := validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineOwnMethod,
 		ShapeID:      70,
-		ExpectedFunc: ObjectTagThreshold | 0x2000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       subCallee,
 		CalleeFeedback: &SpecFeedback{
@@ -276,7 +277,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 			},
 			Ctors: map[int]SpecCtorTarget{
 				9: {
-					ExpectedCtor: ObjectTagThreshold | 0x6000,
+					ExpectedCtor: rtabi.ObjectTagThreshold | 0x6000,
 					ProtoEpoch:   5,
 					CtorBC:       0x7000,
 				},
@@ -293,7 +294,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 	_, okNested := validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineOwnMethod,
 		ShapeID:      70,
-		ExpectedFunc: ObjectTagThreshold | 0x2000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       subCallee,
 		CalleeFeedback: &SpecFeedback{
@@ -303,7 +304,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 			},
 			Ctors: map[int]SpecCtorTarget{
 				9: {
-					ExpectedCtor: ObjectTagThreshold | 0x6000,
+					ExpectedCtor: rtabi.ObjectTagThreshold | 0x6000,
 					ProtoEpoch:   5,
 					CtorBC:       0x7000,
 				},

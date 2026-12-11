@@ -6,6 +6,8 @@ import (
 	"strconv"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // maxInlinedCalleeBCs matches the fixed buffer capacity of inlined_buf in
@@ -112,9 +114,9 @@ type preparedFastTarget struct {
 // one JIT code buffer, and one set of internal helpers ($call0..$call3), and
 // monomorphic call sites targeting another function in the same batch lower to
 // guarded direct Wasm `call` instructions (skipping call_indirect + table lookup).
-func CompileSpeculativeBatch(items []SpecBatchItem, abi ABI) (*SpecBatchOutput, error) {
+func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI) (*SpecBatchOutput, error) {
 	if err := abi.Validate(); err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
 
 	if len(items) == 0 {
@@ -190,7 +192,7 @@ func inlinedExpectedFuncs(prep *preparedInline) map[uint64]bool {
 	return nil
 }
 
-func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *ABI) map[uint32]bool {
+func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI) map[uint32]bool {
 	targetedBCs := make(map[uint32]bool, len(prepared))
 
 	for _, p := range prepared {
@@ -241,7 +243,7 @@ func registerBatchFastTargets(
 	mod *wasmModule,
 	prepared []preparedBatchItem,
 	targetedBCs map[uint32]bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) []preparedFastTarget {
 	fastTargets := make([]preparedFastTarget, 0, len(prepared))
 	modFuncIdx := uint32(0)
@@ -262,7 +264,7 @@ func registerBatchFastTargets(
 				if targetedBCs[p.item.BC] {
 					spec := analyzeFastABI(p.cfg, abi, p.item.BC)
 					if spec.eligible {
-						spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 						bctx.bcToFastABI[p.item.BC] = spec
 						fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec})
 					}
@@ -290,7 +292,7 @@ func registerCompanionFastTarget(
 	idx int,
 	p preparedBatchItem,
 	targetedBCs map[uint32]bool,
-	abi *ABI,
+	abi *rtabi.ABI,
 ) (preparedFastTarget, bool) {
 	if !p.item.CompanionOnly || p.item.BC == 0 || p.item.Tier1Slot == 0 || p.item.Func.VarRefCount != 0 {
 		return preparedFastTarget{}, false
@@ -313,7 +315,7 @@ func registerCompanionFastTarget(
 		return preparedFastTarget{}, false
 	}
 
-	spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+	spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 	bctx.bcToFastABI[p.item.BC] = spec
 	bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 	bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
@@ -329,7 +331,7 @@ func registerCompanionFastTarget(
 	return preparedFastTarget{prepIdx: idx, spec: spec, companion: true}, true
 }
 
-func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatchOutput, int) {
+func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*SpecBatchOutput, int) {
 	bctx := &batchCompileCtx{
 		bcToFuncIdx:       make(map[uint32]uint32, len(prepared)),
 		bcToTier1Slot:     make(map[uint32]uint32, len(prepared)),
@@ -356,14 +358,14 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 
 		opt := p.item.Opt
 		opt.EnableSpeculate = false
-		exportName := fmt.Sprintf("f%d", len(mod.funcs))
+		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
 		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)
 		if err != nil {
 			return nil, idx
 		}
 
-		mod.funcs = append(mod.funcs, wf)
+		mod.Funcs = append(mod.Funcs, wf)
 		out.Funcs = append(out.Funcs, CompiledFunc{
 			PreorderIndex: p.itemIdx,
 			ExportName:    exportName,
@@ -397,17 +399,17 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			return nil, ft.prepIdx
 		}
 
-		wfFast.debug = "item" + strconv.Itoa(p.itemIdx) + ".fast"
-		mod.extraHelpers[ft.spec.extraIdx] = wfFast
+		wfFast.Debug = "item" + strconv.Itoa(p.itemIdx) + ".fast"
+		mod.ExtraHelpers[ft.spec.extraIdx] = wfFast
 	}
 
-	wasmBytes, imports, names := mod.encode()
+	wasmBytes, imports, names := mod.Encode()
 	out.Wasm = wasmBytes
 	out.Imports = imports
 	out.FuncNames = names
-	out.NeedMemory = mod.needMemory
-	out.NeedStackPointer = mod.needSP
-	out.NeedTable = mod.needTable
+	out.NeedMemory = mod.NeedMemory
+	out.NeedStackPointer = mod.NeedSP
+	out.NeedTable = mod.NeedTable
 
 	return out, -1
 }
@@ -417,7 +419,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 // respecting maxInlinedCalleeBCs so every referenced CalleeBC is guaranteed to
 // be marked aot_inlined = 1 by C.
 func (fc *funcCompiler) prepareBatchDirectCalls(inlinedBCs []uint32) ([]uint32, int) {
-	if fc.batchCtx == nil || fc.spec == nil || !fc.abi.hasDirectCall() {
+	if fc.batchCtx == nil || fc.spec == nil || !fc.abi.HasDirectCall() {
 		return inlinedBCs, 0
 	}
 
@@ -491,7 +493,7 @@ func (fc *funcCompiler) resolveDirectCallSiteArms(
 			break
 		}
 
-		if dt.CalleeBC == 0 || dt.ExpectedFunc < ObjectTagThreshold ||
+		if dt.CalleeBC == 0 || dt.ExpectedFunc < rtabi.ObjectTagThreshold ||
 			inlinedFuncs[dt.ExpectedFunc] || seenFunc[dt.ExpectedFunc] {
 			continue
 		}

@@ -1,12 +1,12 @@
 package baseline
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"maps"
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Deopt stress mode (Options.DeoptStress).
@@ -148,35 +148,6 @@ func (r *DeoptStressReport) exclude(reason string) {
 	r.Excluded[reason]++
 }
 
-// DeoptStressManifestHash covers the names and signatures of the imports
-// only the deopt stress mode uses, for cache keys of code compiled with it.
-func DeoptStressManifestHash() [sha256.Size]byte {
-	h := sha256.New()
-
-	for _, spec := range rtSpecs[rtFirstStressImport:] {
-		var n [8]byte
-
-		binary.LittleEndian.PutUint64(n[:], uint64(len(spec.name)))
-		h.Write(n[:])
-		h.Write([]byte(spec.name))
-
-		for _, p := range spec.sig.Params {
-			h.Write([]byte{byte(p)})
-		}
-
-		h.Write([]byte{0xff})
-
-		for _, r := range spec.sig.Results {
-			h.Write([]byte{byte(r)})
-		}
-	}
-
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-
-	return sum
-}
-
 // deoptStressState is the per-function state of the stress mode.
 type deoptStressState struct {
 	report    *DeoptStressReport
@@ -211,8 +182,8 @@ func (fc *funcCompiler) analyzeDeoptStressNeeds() {
 	}
 
 	fc.needRT = true
-	fc.mod.needSP = true
-	fc.mod.needMemory = true
+	fc.mod.NeedSP = true
+	fc.mod.NeedMemory = true
 }
 
 // assignDeoptStressLocals runs from assignLocals.
@@ -248,7 +219,7 @@ func (fc *funcCompiler) assignDeoptStressLocals() {
 
 	for i := range fc.cfg.insts {
 		in := fc.cfg.insts[i].inst
-		if in.Op == qjsbc.OpSpecialObject && in.A == SpecialObjectMappedArguments {
+		if in.Op == qjsbc.OpSpecialObject && in.A == rtabi.SpecialObjectMappedArguments {
 			ds.fnFlags |= deoptFlagMappedArgs
 		}
 	}
@@ -361,26 +332,26 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 
 	fc.recordDeoptStressSite(i, pc, depth, rets)
 
-	start := len(fc.c.b)
+	start := fc.c.Len()
 
-	fc.mod.useRT(rtDeoptStressCheck)
-	fc.c.localGet(paramCtx)
-	fc.c.i32Const(int32(ci.inst.PC))
-	fc.c.callRT(rtDeoptStressCheck)
-	fc.c.ifOpen(tVoid)
+	fc.mod.UseRT(rtabi.DeoptStressCheck)
+	fc.c.LocalGet(paramCtx)
+	fc.c.I32Const(int32(ci.inst.PC))
+	fc.c.CallRT(rtabi.DeoptStressCheck)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 
-	checkEnd := len(fc.c.b)
+	checkEnd := fc.c.Len()
 
 	fc.emitDeoptSpill(ci, types, rets, int32(pc), flags)
-	fc.c.br(fc.frameDepth(ctrlDeoptStress, -1))
+	fc.c.Br(fc.frameDepth(ctrlDeoptStress, -1))
 
-	spillEnd := len(fc.c.b)
+	spillEnd := fc.c.Len()
 
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 
-	r.CheckBytes += checkEnd - start + len(fc.c.b) - spillEnd // the call, if and end
+	r.CheckBytes += checkEnd - start + fc.c.Len() - spillEnd // the call, if and end
 	r.SpillBytes += spillEnd - checkEnd
 	ds.usedExit = true
 }
@@ -444,17 +415,17 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 	ds := &fc.stress
 	fn := fc.fn
 
-	fc.c.globalGet(0)
-	fc.c.localTee(ds.savedSP)
-	fc.c.i32Const(ds.bufBytes)
-	fc.c.op(opI32Sub)
-	fc.c.localTee(ds.buf)
-	fc.c.globalSet(0)
+	fc.c.GlobalGet(0)
+	fc.c.LocalTee(ds.savedSP)
+	fc.c.I32Const(ds.bufBytes)
+	fc.c.Op(opI32Sub)
+	fc.c.LocalTee(ds.buf)
+	fc.c.GlobalSet(0)
 
 	store := func(slot int, push func()) {
-		fc.c.localGet(ds.buf)
+		fc.c.LocalGet(ds.buf)
 		push()
-		fc.c.mem(opI64Store, 3, uint32(slot)*8)
+		fc.c.Mem(opI64Store, 3, uint32(slot)*8)
 	}
 
 	for a := range fn.ArgCount {
@@ -467,7 +438,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 			fc.emitDupIfRC(fc.argLocal[a])
 		}
 
-		store(a, func() { fc.c.localGet(fc.argLocal[a]) })
+		store(a, func() { fc.c.LocalGet(fc.argLocal[a]) })
 	}
 
 	for v := range fn.VarCount {
@@ -480,13 +451,13 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		switch fc.varRepOf(v) {
 		case repI32:
 			store(slot, func() {
-				fc.c.localGet(fc.varI32[v])
-				fc.c.op(opI64ExtendI32U)
+				fc.c.LocalGet(fc.varI32[v])
+				fc.c.Op(opI64ExtendI32U)
 			})
 		case repF64:
 			store(slot, func() { fc.emitBoxNumberF64(fc.varF64[v]) })
 		default:
-			store(slot, func() { fc.c.localGet(fc.varLocal[v]) })
+			store(slot, func() { fc.c.LocalGet(fc.varLocal[v]) })
 		}
 	}
 
@@ -498,7 +469,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		if cf, ok := catchFrameAt(ci.catches, k); ok && !cf.isIter {
 			handlerPC := fc.cfg.insts[cf.targetInst].inst.PC
 
-			store(slot, func() { fc.c.u64Const(uint64(uint32(TagCatchOffset))<<32 | uint64(uint32(handlerPC))) })
+			store(slot, func() { fc.c.U64Const(uint64(uint32(rtabi.TagCatchOffset))<<32 | uint64(uint32(handlerPC))) })
 
 			continue
 		}
@@ -506,7 +477,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		if idx := slices.IndexFunc(rets, func(r gosubRet) bool { return r.slot == k }); idx >= 0 {
 			retPC := rets[idx].retPC
 
-			store(slot, func() { fc.c.u64Const(BoxInt32(int32(retPC))) })
+			store(slot, func() { fc.c.U64Const(rtabi.BoxInt32(int32(retPC))) })
 
 			continue
 		}
@@ -519,12 +490,12 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		store(slot, func() { fc.emitPushStackBoxed(k, t) })
 	}
 
-	fc.c.i32Const(pc)
-	fc.c.localSet(ds.pc)
-	fc.c.i32Const(int32(ci.depth))
-	fc.c.localSet(ds.sp)
-	fc.c.i32Const(flags)
-	fc.c.localSet(ds.flags)
+	fc.c.I32Const(pc)
+	fc.c.LocalSet(ds.pc)
+	fc.c.I32Const(int32(ci.depth))
+	fc.c.LocalSet(ds.sp)
+	fc.c.I32Const(flags)
+	fc.c.LocalSet(ds.flags)
 }
 
 func catchFrameAt(catches []catchFrame, slot int) (catchFrame, bool) {
@@ -542,66 +513,66 @@ func catchFrameAt(catches []catchFrame, slot int) (catchFrame, bool) {
 // value of the frame has moved to the buffer, so the exit frees nothing.
 func (fc *funcCompiler) emitDeoptStressExit() {
 	ds := &fc.stress
-	start := len(fc.c.b)
+	start := fc.c.Len()
 
-	fc.mod.useRT(rtDeoptResume)
-	fc.c.localGet(paramCtx)
-	fc.c.localGet(paramFuncObj)
-	fc.c.localGet(paramThisVal)
+	fc.mod.UseRT(rtabi.DeoptResume)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(paramFuncObj)
+	fc.c.LocalGet(paramThisVal)
 
 	if fc.fastABI != nil {
 		// Fast-ABI bodies are never constructors, and use neither argc nor
 		// argv: hand the interpreter the spilled arguments.
-		fc.c.u64Const(JSUndefined)
-		fc.c.i32Const(int32(fc.fn.ArgCount))
-		fc.c.localGet(ds.buf)
+		fc.c.U64Const(rtabi.JSUndefined)
+		fc.c.I32Const(int32(fc.fn.ArgCount))
+		fc.c.LocalGet(ds.buf)
 	} else {
 		// The function's own new_target: callers keep it in the runtime for
 		// the duration of the call (qjs_aot_dispatch, the direct call helpers).
-		fc.c.localGet(fc.fnRT)
-		fc.c.mem(opI64Load, 3, fc.abi.OffRTAOTNewTarget)
-		fc.c.localGet(paramArgc)
-		fc.c.localGet(paramArgv)
+		fc.c.LocalGet(fc.fnRT)
+		fc.c.Mem(opI64Load, 3, fc.abi.OffRTAOTNewTarget)
+		fc.c.LocalGet(paramArgc)
+		fc.c.LocalGet(paramArgv)
 	}
 
-	fc.c.localGet(ds.buf)
-	fc.c.localGet(ds.pc)
-	fc.c.localGet(ds.sp)
+	fc.c.LocalGet(ds.buf)
+	fc.c.LocalGet(ds.pc)
+	fc.c.LocalGet(ds.sp)
 
 	switch {
 	case fc.fastABI == nil:
 		// The function's frame is the current one at every boundary.
-		fc.c.localGet(fc.fnRT)
-		fc.c.mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
+		fc.c.LocalGet(fc.fnRT)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
 	case fc.needStackFrame && (fc.lazyFrame || fc.eagerFastFrame):
-		fc.c.localGet(fc.fnStackFrame) // 0 until a lazy frame is entered
+		fc.c.LocalGet(fc.fnStackFrame) // 0 until a lazy frame is entered
 	default:
-		fc.c.i32Const(0)
+		fc.c.I32Const(0)
 	}
 
-	fc.c.localGet(ds.flags)
-	fc.c.callRT(rtDeoptResume)
-	fc.c.localSet(fc.retVal)
+	fc.c.LocalGet(ds.flags)
+	fc.c.CallRT(rtabi.DeoptResume)
+	fc.c.LocalSet(fc.retVal)
 
-	fc.c.localGet(ds.savedSP)
-	fc.c.globalSet(0)
+	fc.c.LocalGet(ds.savedSP)
+	fc.c.GlobalSet(0)
 
 	if fc.fastABI != nil && (fc.lazyFrame || fc.eagerFastFrame || fc.lazyReserveSP) {
-		fc.c.localGet(fc.retVal)
-		fc.c.u64Const(JSException)
-		fc.c.op(opI64Eq)
-		fc.c.ifOpen(tVoid)
+		fc.c.LocalGet(fc.retVal)
+		fc.c.U64Const(rtabi.JSException)
+		fc.c.Op(opI64Eq)
+		fc.c.If(tVoid)
 		fc.emitLazyFrameEpilogue(true)
-		fc.c.elseOp()
+		fc.c.Else()
 		fc.emitLazyFrameEpilogue(false)
-		fc.c.end()
+		fc.c.End()
 	}
 
 	fc.emitReleaseVarRefSpill()
-	fc.c.localGet(fc.retVal)
-	fc.c.op(opReturn)
+	fc.c.LocalGet(fc.retVal)
+	fc.c.Op(opReturn)
 
-	ds.report.ExitBytes += len(fc.c.b) - start
+	ds.report.ExitBytes += fc.c.Len() - start
 	ds.report.States += len(ds.states)
 
 	if fc.fastABI != nil {

@@ -5,14 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
-)
-
-// Observed value-tag bitmask stored in QJSAOTPropICEntry.proto_epoch when
-// holder_ptr == 0 (own data property GetField). Matches qjs_rt_get_field_ic.
-const (
-	ValHintInt     uint8 = 1 << 0 // observed JS_TAG_INT
-	ValHintFloat64 uint8 = 1 << 1 // observed JS_TAG_FLOAT64
-	ValHintOther   uint8 = 1 << 2 // observed non-numeric value
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // SpecFieldFeedback describes monomorphic runtime IC feedback for one
@@ -142,25 +135,11 @@ type SpecFeedback struct {
 	MaxDepth        int                            // max nested inline depth (<=0 selects defaultMaxInlineDepth)
 }
 
-// SiteKind classifies one IC-bearing bytecode instruction for runtime feedback
-// extraction.
-type SiteKind uint8
-
-const (
-	SiteGetField SiteKind = iota + 1
-	SiteGetField2
-	SitePutField
-	SiteGetVar
-	SitePutVar
-	SiteInstanceof
-	SiteCall
-)
-
 // FuncSite describes one IC site inside a decoded function.
 type FuncSite struct {
 	ICIndex     int
 	InstIdx     int
-	Kind        SiteKind
+	Kind        rtabi.SiteKind
 	CallInstIdx int   // paired OpCallMethod/OpCall inst index, or -1
 	CallArgc    int   // argc of paired call
 	ChainICs    []int // for static method chains (OpGetVar -> OpGetField* -> OpGetField2)
@@ -217,7 +196,7 @@ func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
 	}
 
 	switch kind {
-	case SiteGetField:
+	case rtabi.SiteGetField:
 		if callIdx, argc, ok := findPairedFieldCall(cfg, b, i); ok {
 			if chain := traceGlobalChainBackward(cfg, b, i-1, ci.depth-1, ci.icIndex); len(chain) >= 2 {
 				site.CallInstIdx = callIdx
@@ -225,18 +204,18 @@ func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
 				site.ChainICs = chain
 			}
 		}
-	case SiteGetField2:
+	case rtabi.SiteGetField2:
 		if callIdx, argc, ok := findPairedMethodCall(cfg, b, i); ok {
 			site.CallInstIdx = callIdx
 			site.CallArgc = argc
 			site.ChainICs = traceGlobalReceiverChain(cfg, b, i)
 		}
-	case SiteGetVar:
+	case rtabi.SiteGetVar:
 		if callIdx, argc, ok := findPairedGlobalCall(cfg, b, i); ok {
 			site.CallInstIdx = callIdx
 			site.CallArgc = argc
 		}
-	case SiteCall:
+	case rtabi.SiteCall:
 		site.CallInstIdx = i
 		site.CallArgc = int(ci.inst.A)
 	}
@@ -244,22 +223,22 @@ func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
 	return site, true
 }
 
-func siteKindForOp(op qjsbc.Op) (SiteKind, bool) {
+func siteKindForOp(op qjsbc.Op) (rtabi.SiteKind, bool) {
 	switch op {
 	case qjsbc.OpGetField:
-		return SiteGetField, true
+		return rtabi.SiteGetField, true
 	case qjsbc.OpGetField2:
-		return SiteGetField2, true
+		return rtabi.SiteGetField2, true
 	case qjsbc.OpPutField:
-		return SitePutField, true
+		return rtabi.SitePutField, true
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
-		return SiteGetVar, true
+		return rtabi.SiteGetVar, true
 	case qjsbc.OpPutVar:
-		return SitePutVar, true
+		return rtabi.SitePutVar, true
 	case qjsbc.OpInstanceof:
-		return SiteInstanceof, true
+		return rtabi.SiteInstanceof, true
 	case qjsbc.OpCall, qjsbc.OpTailCall:
-		return SiteCall, true
+		return rtabi.SiteCall, true
 	default:
 		return 0, false
 	}
@@ -350,13 +329,13 @@ type SpecOutput struct {
 // 1.5 Wasm module exporting "f0", applying guarded small-method inlining,
 // pure-prefix speculative numeric property unboxing, and monomorphic IC
 // specialization driven by fb.
-func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) (*SpecOutput, error) {
+func CompileSpeculative(fn *qjsbc.Func, abi rtabi.ABI, opt Options, fb *SpecFeedback) (*SpecOutput, error) {
 	if fn == nil {
 		return nil, errors.New("baseline: nil function")
 	}
 
 	if err := abi.Validate(); err != nil {
-		return nil, err
+		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
 
 	if reason, pc := unsupportedReason(fn); reason != "" {
@@ -382,8 +361,8 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 		return nil, err
 	}
 
-	mod.funcs = append(mod.funcs, wf)
-	wasmBytes, imports, names := mod.encode()
+	mod.Funcs = append(mod.Funcs, wf)
+	wasmBytes, imports, names := mod.Encode()
 
 	out := &SpecOutput{
 		InlinedSites:      metrics.inlinedSites,
@@ -402,9 +381,9 @@ func CompileSpeculative(fn *qjsbc.Func, abi ABI, opt Options, fb *SpecFeedback) 
 	}}
 	out.Imports = imports
 	out.FuncNames = names
-	out.NeedMemory = mod.needMemory
-	out.NeedStackPointer = mod.needSP
-	out.NeedTable = mod.needTable
+	out.NeedMemory = mod.NeedMemory
+	out.NeedStackPointer = mod.NeedSP
+	out.NeedTable = mod.NeedTable
 
 	return out, nil
 }
@@ -417,10 +396,6 @@ type specCompileMetrics struct {
 	globalConstSites  int
 	directBatchCalls  int
 	inlinedBCs        []uint32
-}
-
-func (a *ABI) hasSpeculate() bool {
-	return a.OffFuncBCAOTSpecBudget != 0 && a.OffObjFuncBytecode != 0
 }
 
 // analyzePurePrefix computes pureBefore[i] == true iff no side-effecting
@@ -559,10 +534,10 @@ func computeSpecFieldTypes(cfg *funcCFG, pureBefore []bool, fb *SpecFeedback) ([
 		}
 
 		switch f.ValHint {
-		case ValHintInt:
+		case rtabi.ValHintInt:
 			out[i] = vtInt32
 			count++
-		case ValHintFloat64, ValHintInt | ValHintFloat64:
+		case rtabi.ValHintFloat64, rtabi.ValHintInt | rtabi.ValHintFloat64:
 			out[i] = vtNum
 			count++
 		}
@@ -578,34 +553,34 @@ func computeSpecFieldTypes(cfg *funcCFG, pureBefore []bool, fb *SpecFeedback) ([
 // emitSpecBudgetCheck emits the Tier 1 prologue countdown that triggers
 // qjs_rt_speculate(ctx, fnBytecode) once b->aot_spec_budget reaches zero.
 func (fc *funcCompiler) emitSpecBudgetCheck() {
-	if !fc.opt.EnableSpeculate || fc.spec != nil || fc.cfg.icCount == 0 || !fc.abi.hasSpeculate() {
+	if !fc.opt.EnableSpeculate || fc.spec != nil || fc.cfg.icCount == 0 || !fc.abi.HasSpeculate() {
 		return
 	}
 
-	fc.mod.needMemory = true
-	fc.mod.useRT(rtSpeculate)
+	fc.mod.NeedMemory = true
+	fc.mod.UseRT(rtabi.Speculate)
 
-	fc.c.localGet(fc.fnBytecode)
-	fc.c.mem(opI32Load, 2, fc.abi.OffFuncBCAOTSpecBudget)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(fc.fnBytecode)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCAOTSpecBudget)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.If(tVoid)
 
-	fc.c.localGet(fc.fnBytecode)
-	fc.c.localGet(fc.tmpI0)
-	fc.c.i32Const(1)
-	fc.c.op(opI32Sub)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.mem(opI32Store, 2, fc.abi.OffFuncBCAOTSpecBudget)
+	fc.c.LocalGet(fc.fnBytecode)
+	fc.c.LocalGet(fc.tmpI0)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32Sub)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.Mem(opI32Store, 2, fc.abi.OffFuncBCAOTSpecBudget)
 
-	fc.c.localGet(fc.tmpI0)
-	fc.c.op(opI32Eqz)
-	fc.c.ifOpen(tVoid)
-	fc.c.localGet(paramCtx)
-	fc.c.localGet(fc.fnBytecode)
-	fc.c.callRT(rtSpeculate)
-	fc.c.end()
+	fc.c.LocalGet(fc.tmpI0)
+	fc.c.Op(opI32Eqz)
+	fc.c.If(tVoid)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(fc.fnBytecode)
+	fc.c.CallRT(rtabi.Speculate)
+	fc.c.End()
 
-	fc.c.end()
+	fc.c.End()
 }
 
 // emitDeoptJump clears unboxed slots below unwindDepth and branches to the
@@ -613,9 +588,9 @@ func (fc *funcCompiler) emitSpecBudgetCheck() {
 // frees live owned values, and returns JS_UNINITIALIZED).
 func (fc *funcCompiler) emitDeoptJump(unwindDepth int) {
 	fc.emitClearUnboxedStackSlots(unwindDepth, fc.curInTypes)
-	fc.c.i32Const(int32(unwindDepth))
-	fc.c.localSet(fc.errDepth)
-	fc.c.br(fc.frameDepth(ctrlDeopt, -1))
+	fc.c.I32Const(int32(unwindDepth))
+	fc.c.LocalSet(fc.errDepth)
+	fc.c.Br(fc.frameDepth(ctrlDeopt, -1))
 }
 
 // emitGetFieldSpecUnboxed lowers a pure-prefix speculatively unboxed numeric
@@ -630,84 +605,84 @@ func (fc *funcCompiler) emitGetFieldSpecUnboxed(ci *cfgInst, fb SpecFieldFeedbac
 		objReadSlot = fc.borrowedObj
 	}
 
-	fc.mod.needMemory = true
+	fc.mod.NeedMemory = true
 
 	// Guard: obj is JS_TAG_OBJECT && obj->shape->shape_id == fb.ShapeID.
-	fc.c.localGet(objReadSlot)
-	fc.c.u64Const(ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(objReadSlot)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitDeoptJump(ci.depth)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 
-	fc.c.localGet(objReadSlot)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-	fc.c.i32Const(int32(fb.ShapeID))
-	fc.c.op(opI32Ne)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(objReadSlot)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.I32Const(int32(fb.ShapeID))
+	fc.c.Op(opI32Ne)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitDeoptJump(ci.depth)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 
 	// Load *(objPtr->prop + fb.SlotOffset) directly using constant offset.
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-	fc.c.mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
-	fc.c.localSet(fc.tmpRes)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.Mem(opI64Load, 3, fb.SlotOffset+fc.abi.OffPropValue)
+	fc.c.LocalSet(fc.tmpRes)
 
 	if wantT == vtInt32 {
 		// Guard: JS_TAG_INT (uint64(v) < 1<<32).
-		fc.c.localGet(fc.tmpRes)
-		fc.c.u64Const(1 << 32)
-		fc.c.op(opI64GeU)
-		fc.c.ifOpen(tVoid)
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.U64Const(1 << 32)
+		fc.c.Op(opI64GeU)
+		fc.c.If(tVoid)
 		fc.pushFrame(ctrlIf, -1)
 		fc.emitDeoptJump(ci.depth)
 		fc.popFrame()
-		fc.c.end()
+		fc.c.End()
 
 		if !borrowed {
 			fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)
 		}
 
-		fc.c.localGet(fc.tmpRes)
-		fc.c.op(opI32WrapI64)
-		fc.c.localSet(fc.stackI32[ci.depth-1])
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.Op(opI32WrapI64)
+		fc.c.LocalSet(fc.stackI32[ci.depth-1])
 
 		return
 	}
 
 	// wantT == vtNum: accept JS_TAG_INT or JS_TAG_FLOAT64, deopt otherwise.
-	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(1 << 32)
-	fc.c.op(opI64LtU)
-	fc.c.ifOpen(tF64)
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.U64Const(1 << 32)
+	fc.c.Op(opI64LtU)
+	fc.c.If(tF64)
 	fc.pushFrame(ctrlIf, -1)
-	fc.c.localGet(fc.tmpRes)
-	fc.c.op(opI32WrapI64)
-	fc.c.op(opF64ConvertI32S)
-	fc.c.elseOp()
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.Op(opI32WrapI64)
+	fc.c.Op(opF64ConvertI32S)
+	fc.c.Else()
 	fc.emitIsFloat64(fc.tmpRes)
-	fc.c.ifOpen(tF64)
+	fc.c.If(tF64)
 	fc.pushFrame(ctrlIf, -1)
-	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(Float64TagAddend << 32)
-	fc.c.op(opI64Add)
-	fc.c.op(opF64ReinterpretI64)
-	fc.c.elseOp()
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.U64Const(rtabi.Float64TagAddend << 32)
+	fc.c.Op(opI64Add)
+	fc.c.Op(opF64ReinterpretI64)
+	fc.c.Else()
 	fc.emitDeoptJump(ci.depth)
-	fc.c.f64Const(0)
+	fc.c.F64Const(0)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 	fc.popFrame()
-	fc.c.end()
-	fc.c.localSet(fc.stackF64[ci.depth-1])
+	fc.c.End()
+	fc.c.LocalSet(fc.stackF64[ci.depth-1])
 
 	if !borrowed {
 		fc.emitFreeKnownObj(stackObjSlot, fc.tmpPtr)

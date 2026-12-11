@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,9 +49,9 @@ func TestAnalyzePurePrefixAndSpecFieldTypes(t *testing.T) {
 
 	fb := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			ic0: {ShapeID: 100, SlotOffset: 0, ValHint: ValHintInt},
-			ic1: {ShapeID: 100, SlotOffset: 8, ValHint: ValHintFloat64},
-			ic2: {ShapeID: 100, SlotOffset: 16, ValHint: ValHintInt},
+			ic0: {ShapeID: 100, SlotOffset: 0, ValHint: rtabi.ValHintInt},
+			ic1: {ShapeID: 100, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
+			ic2: {ShapeID: 100, SlotOffset: 16, ValHint: rtabi.ValHintInt},
 		},
 	}
 
@@ -88,7 +89,7 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 
 	calleeFB := &SpecFeedback{
 		Fields: map[int]SpecFieldFeedback{
-			0: {ShapeID: 42, SlotOffset: 0, ValHint: ValHintInt},
+			0: {ShapeID: 42, SlotOffset: 0, ValHint: rtabi.ValHintInt},
 			1: {ShapeID: 42, SlotOffset: 0},
 		},
 		ProtoEpoch: 7,
@@ -112,7 +113,7 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 	callerSM, err := InspectFuncSites(caller)
 	require.NoError(t, err)
 	require.Len(t, callerSM.Sites, 1)
-	assert.Equal(t, SiteGetField2, callerSM.Sites[0].Kind)
+	assert.Equal(t, rtabi.SiteGetField2, callerSM.Sites[0].Kind)
 	assert.Equal(t, 2, callerSM.Sites[0].CallInstIdx)
 
 	callerFB := &SpecFeedback{
@@ -128,7 +129,7 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 				SlotOffset:     8,
 				ProtoEpoch:     7,
 				HolderPtr:      0x1000,
-				ExpectedFunc:   ObjectTagThreshold | 0x2000,
+				ExpectedFunc:   rtabi.ObjectTagThreshold | 0x2000,
 				CalleeBC:       0x3000,
 				Callee:         callee,
 				CalleeFeedback: calleeFB,
@@ -137,7 +138,7 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 		ProtoEpoch: 7,
 	}
 
-	out, err := CompileSpeculative(caller, DefaultABI(), Options{
+	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	}, callerFB)
@@ -161,7 +162,7 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 
 	_, ok := validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineGlobalFunc,
-		ExpectedFunc: ObjectTagThreshold | 0x1000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x1000,
 		Callee:       cyclic,
 	}, 0, defaultMaxInlineDepth)
 	assert.False(t, ok, "cyclic callee must be rejected")
@@ -185,7 +186,7 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 	_, ok = validateInlineTarget(&SpecInlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      10,
-		ExpectedFunc: ObjectTagThreshold | 0x1000,
+		ExpectedFunc: rtabi.ObjectTagThreshold | 0x1000,
 		Callee:       postMutAdd,
 		CalleeFeedback: &SpecFeedback{
 			Fields: map[int]SpecFieldFeedback{

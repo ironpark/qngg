@@ -9,6 +9,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -956,7 +957,7 @@ func collectBytecodePreorder(binder aotbridge.Binder, rootBC uint32) ([]uint32, 
 func canEnableBaselineIC(abiOffsets aotbridge.ABIOffsets) bool {
 	return abiOffsets.ShapeID != 0 &&
 		abiOffsets.RuntimeProtoEpoch != 0 &&
-		abiOffsets.PropICSize == baseline.PropICSize
+		abiOffsets.PropICSize == rtabi.PropICSize
 }
 
 func canEnableBaselineSpeculate(abiOffsets aotbridge.ABIOffsets) bool {
@@ -970,12 +971,12 @@ func initBaselineSpeculate(
 	abiOffsets aotbridge.ABIOffsets,
 	cfg BaselineConfig,
 	opt *baseline.Options,
-) (*baseline.ABI, *specManager) {
+) (*rtabi.ABI, *specManager) {
 	if !opt.EnableSpeculate {
 		return nil, nil
 	}
 
-	abi, err := baseline.ParseABI(abiOffsets.Raw)
+	abi, err := rtabi.ParseABI(abiOffsets.Raw)
 	if err != nil {
 		opt.EnableSpeculate = false
 
