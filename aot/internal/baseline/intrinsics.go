@@ -1131,14 +1131,30 @@ func (em *inlineEmitter) emitInlineArrayPushIntrinsic(
 	em.ensureSlotBoxed(argBase)
 	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return wasmmod.BuildIntrArrPush(fc.abi) })
 
+	push := func() {
+		fc.c.LocalGet(paramCtx)
+		fc.c.LocalGet(s[base])
+		fc.c.LocalGet(s[argBase])
+		fc.c.CallHelper(wasmmod.HelperIntrArrPush)
+		fc.c.LocalTee(fc.tmpRes)
+		fc.c.U64Const(rtabi.JSUninitialized)
+		fc.c.Op(opI64Eq)
+	}
+
+	// A full array (the push helper has no room to grow it) gets room from
+	// C and the push is retried: aborting the whole inlined body would
+	// send every push that grows an array through the generic call.
+	fc.mod.UseRT(rtabi.ArrReserve)
+	push()
+	fc.c.If(tVoid)
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(s[base])
-	fc.c.LocalGet(s[argBase])
-	fc.c.CallHelper(wasmmod.HelperIntrArrPush)
-	fc.c.LocalTee(fc.tmpRes)
-	fc.c.U64Const(rtabi.JSUninitialized)
-	fc.c.Op(opI64Eq)
-	fc.c.BrIf(abort)
+	fc.c.CallRT(rtabi.ArrReserve)
+	fc.c.Op(opI32Eqz)
+	fc.c.BrIf(abort + 1)
+	push()
+	fc.c.BrIf(abort + 1)
+	fc.c.End()
 
 	// Ownership of s[argBase] was transferred directly into values[count].
 	em.clearSlot(s[argBase])

@@ -139,6 +139,8 @@ const (
 	Speculate
 	Deopt
 	SpecRevalidate
+	// ArrReserve: room for an inlined Array.prototype.push.
+	ArrReserve
 
 	// NewObjectProto: escape analysis.
 	NewObjectProto
@@ -298,6 +300,7 @@ var specs = [ImportCount]funcSpec{
 	Speculate:            {name: "qjs_rt_speculate", sig: sigVoidII},
 	Deopt:                {name: "qjs_rt_deopt", sig: sigVoidIL},
 	SpecRevalidate:       {name: "qjs_rt_spec_revalidate", sig: sigSpecRevalidate},
+	ArrReserve:           {name: "qjs_rt_arr_reserve", sig: sigIntIL},
 	DeoptStressCheck:     {name: "qjs_rt_deopt_stress_check", sig: sigIntII},
 	DeoptResume: {name: "qjs_rt_deopt_resume", sig: FuncSig{
 		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},

@@ -209,6 +209,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=qjs_rt_speculate"
     "LINKER:--export=qjs_rt_deopt"
     "LINKER:--export=qjs_rt_spec_revalidate"
+    "LINKER:--export=qjs_rt_arr_reserve"
     "LINKER:--export=qjs_rt_deopt_resume"
     "LINKER:--export=qjs_rt_deopt_stress_check"
     "LINKER:--export=QJS_DeoptStressState"

@@ -1171,6 +1171,31 @@ QJS_AOT_EXPORT int32_t qjs_rt_spec_revalidate(JSContext *ctx, uint32_t cell_addr
     return 0;
 }
 
+/* Makes room for one more element in the fast array this_val, for an
+   Array.prototype.push inlined by Tier 1.5 code that found it full. Growing
+   the capacity is not observable. Returns 1 when there is room, 0 when
+   this_val is not a fast array or the allocation failed (the exception is
+   dropped: the caller then takes the generic push, which fails again and
+   throws it). Runs no JS. */
+QJS_AOT_EXPORT int32_t qjs_rt_arr_reserve(JSContext *ctx, JSValueConst this_val)
+{
+    if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
+        return 0;
+    JSObject *p = JS_VALUE_GET_OBJ(this_val);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
+        return 0;
+    uint32_t n = p->u.array.count;
+    if (n < p->u.array.u1.size)
+        return 1;
+    if (n >= INT32_MAX)
+        return 0;
+    if (expand_fast_array(ctx, p, n + 1)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    return 1;
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,
                                       int32_t undef_ok)
 {

@@ -61,3 +61,30 @@ func TestSpecInlineStringTruthinessParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// DeltaBlue's OrderedCollection.add pushes onto an array that grows: the
+// inlined push intrinsic used to abort whenever the array was full.
+func TestSpecInlinePushGrowParity(t *testing.T) {
+	const script = `
+		function Coll() { this.elms = new Array(); }
+		Coll.prototype.add = function (e) { this.elms.push(e); };
+		function fill(c, n) { for (var i = 0; i < n; i++) c.add(i * 2); return c.elms.length; }
+
+		var r = [];
+		for (var k = 0; k < 300; k++) {
+			var c = new Coll();
+			r.push(fill(c, k % 40));
+			if (k % 50 === 0) r.push(c.elms.join("|"));
+		}
+		// A frozen array and a non-array receiver take the generic push.
+		var f = new Coll(); fill(f, 3); Object.freeze(f.elms);
+		try { f.add(1); } catch (e) { r.push(e instanceof TypeError); }
+		var g = new Coll(); g.elms = { length: 0, push: Array.prototype.push }; fill(g, 5);
+		r.push(g.elms.length, g.elms[4]);
+		r.join(",");
+	`
+
+	_, st := evalDiffParity(t, script, "inline_push_grow.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}
