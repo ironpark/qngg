@@ -4,6 +4,17 @@
 - 기준 커밋: `f0453ec` (v0.9.0 + Tier 2 plain-Array 커널)
 - 범위: `aot/internal/baseline`(Tier 1 / Tier 1.5)을 최종적으로 삭제하고, 바이트코드 → MIR → Wasm 단일 파이프라인으로 옮긴다.
 
+## 진행 상황
+
+| 단계 | 상태 | 커밋 / 비고 |
+|---|---|---|
+| M0 E2' baseline deopt stress + 재개 헬퍼 | 진행 중 | |
+| M0 E5/E6 빈도 측정 | 진행 중 | |
+| M0 E1, E3, E4, E6 속도비, E7 | 대기 (E2' 병합 후, 한 번에 하나씩) | |
+| M1 ~ M4 | 대기 (M0 결과로 브리프 작성) | |
+
+배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
+
 ## 0. 요약
 
 - **최종 구조.** 인터프리터 → **MIR O0**(Tier 1 대체: 빠른 컴파일, feedback 수집, speculation 없음) → **MIR O2**(Tier 1.5와 자동 Tier 2 대체: feedback 기반 speculation, 인라이닝, guard 이동). 두 단계는 같은 front end와 back end를 쓰고, pass 구성만 다르다.
