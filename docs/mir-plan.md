@@ -14,7 +14,7 @@
 | M0 E1, E4, E6 속도비 | 완료: E1 상한 +4~5%로 중단 기준에 걸림 | `docs/research/mir-m0.md` |
 | 범위 결정 (2026-12-11) | 병행: baseline 빠른 개선을 먼저 넣고, MIR은 유지보수(emitter 통합, baseline 교체)를 주목표로 M4까지 계속. M4 성능 목표는 Octane geomean +4% 수준 | |
 | baseline 빠른 개선 A (stale epoch, 항상 중단되는 인라인 본문) | 완료: 사이트별 epoch 셀 + 재검증, 인라인 slow path 7종. babylon −7.7%, source-map −6.0%, esprima −5.3%, DeltaBlue −5.3%, babel −4.7% | `7db8692` |
-| baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | 진행 중 | |
+| baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | shape 부분 완료: 단형 사이트 상수 shape/슬롯 + 블록 내 재검사 제거, Octane +3.7% (Richards +20.8%), Web Tooling +1.6%. loop versioning 변경은 한 번 호출되는 hot 루프가 20% 느려져 보류(브랜치 `worktree-agent-a4eb46dccce705174-loopprobe`) | `9c316af` |
 | M0 E7 | M3로 연기 | |
 | M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
 | M2a (mir 핵심 + builder) | 완료: 함수 99.4%, 명령어 94.4% 수용, IC 사이트와 frame state가 baseline과 일치 | `2473971`, 결정 사항은 `aot/internal/mir/doc.go` |
