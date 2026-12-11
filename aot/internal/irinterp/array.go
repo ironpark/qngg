@@ -19,7 +19,7 @@ type array struct {
 
 func newArray(e ir.Elem, n int) *array {
 	a := &array{elem: e, n: n}
-	if e == ir.ElemFloat64 {
+	if e == ir.ElemFloat64 || e == ir.ElemValue {
 		a.f64 = make([]float64, n)
 	} else {
 		a.raw = make([]byte, n<<e.Shift())

@@ -40,19 +40,20 @@ const (
 
 // Opcodes.
 const (
-	opUnreachable = wasmenc.OpUnreachable
-	opBlock       = wasmenc.OpBlock
-	opLoop        = wasmenc.OpLoop
-	opIf          = wasmenc.OpIf
-	opElse        = wasmenc.OpElse
-	opEnd         = wasmenc.OpEnd
-	opBr          = wasmenc.OpBr
-	opBrIf        = wasmenc.OpBrIf
-	opReturn      = wasmenc.OpReturn
-	opCall        = wasmenc.OpCall
-	opReturnCall  = wasmenc.OpReturnCall
-	opDrop        = wasmenc.OpDrop
-	opSelect      = wasmenc.OpSelect
+	opUnreachable  = wasmenc.OpUnreachable
+	opBlock        = wasmenc.OpBlock
+	opLoop         = wasmenc.OpLoop
+	opIf           = wasmenc.OpIf
+	opElse         = wasmenc.OpElse
+	opEnd          = wasmenc.OpEnd
+	opBr           = wasmenc.OpBr
+	opBrIf         = wasmenc.OpBrIf
+	opReturn       = wasmenc.OpReturn
+	opCallIndirect = wasmenc.OpCallIndirect
+	opCall         = wasmenc.OpCall
+	opReturnCall   = wasmenc.OpReturnCall
+	opDrop         = wasmenc.OpDrop
+	opSelect       = wasmenc.OpSelect
 
 	opLocalGet  = wasmenc.OpLocalGet
 	opLocalSet  = wasmenc.OpLocalSet
@@ -69,6 +70,7 @@ const (
 	opI32Load16S = wasmenc.OpI32Load16S
 	opI32Load16U = wasmenc.OpI32Load16U
 	opI32Store   = wasmenc.OpI32Store
+	opI64Store   = wasmenc.OpI64Store
 	opF32Store   = wasmenc.OpF32Store
 	opF64Store   = wasmenc.OpF64Store
 	opI32Store8  = wasmenc.OpI32Store8
@@ -277,11 +279,13 @@ type funcRef struct {
 type refKind uint8
 
 const (
-	refHost     refKind = iota + 1 // an imported Host
-	refFunc                        // a compiled ir.Func
-	refAlloc                       // the internal arena allocator
-	refPollInt                     // "qjs"."qjs_rt_poll_interrupt" in shared mode
-	refFastMath                    // internal fast-math helper (fastMathKind index)
+	refHost        refKind = iota + 1 // an imported Host
+	refFunc                           // a compiled ir.Func
+	refAlloc                          // the internal arena allocator
+	refPollInt                        // "qjs"."qjs_rt_poll_interrupt" in shared mode
+	refFastMath                       // internal fast-math helper (fastMathKind index)
+	refERG                            // shared mode: $erg of ir.Func index (erg.go)
+	refTypeAOTFunc                    // shared mode: the type index of a JSAOTFunc (call_indirect)
 )
 
 // fixup is a function index still to be encoded at offset at of a body.

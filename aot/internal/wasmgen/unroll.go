@@ -992,6 +992,21 @@ func (e *funcEmitter) emitUnrollSafeAccess(plan *unrollPlan, v *ir.Value, acc un
 
 	c.op(opI32Add)
 
+	if a.Type.Elem == ir.ElemValue {
+		if v.Op == ir.OpArrayLoad {
+			c.memOff(opI64Load, sh, memOff)
+			e.decodeValue()
+			e.set(v)
+
+			return
+		}
+
+		e.encodeValue(v.Args[2])
+		c.memOff(opI64Store, sh, memOff)
+
+		return
+	}
+
 	if v.Op == ir.OpArrayLoad {
 		c.memOff(spec.load, sh, memOff)
 

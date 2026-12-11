@@ -162,7 +162,7 @@ func TestVerifyNewArrayAnyElem(t *testing.T) {
 		}
 	}
 
-	for _, e := range []ir.Elem{ir.ElemNone, ir.ElemFloat64 + 1} {
+	for _, e := range []ir.Elem{ir.ElemNone, ir.ElemValue, ir.ElemValue + 1} {
 		if err := newOpHarness().verify(ir.OpNewArray, ir.Type{Kind: ir.KindArray, Elem: e}, []ir.Type{ir.Number}); err == nil {
 			t.Errorf("newarray with elem %d was accepted", e)
 		}

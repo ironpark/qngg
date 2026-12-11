@@ -48,6 +48,14 @@ const (
 	ElemUint32
 	ElemFloat32
 	ElemFloat64
+	// ElemValue is a plain JS Array whose elements are all numbers: (ptr,
+	// len) is its JSValue element storage and element count. A load decodes
+	// the int or float64 JSValue; a store writes the number as a float64
+	// JSValue (NaN canonicalized). Only the shared Tier 2 back end accepts
+	// it, and only where every access is proven in bounds at function entry:
+	// the code generator emits no bounds checks for it. Never produced by
+	// the front end and never allocated (OpNewArray).
+	ElemValue
 )
 
 // Shift returns log2 of the element size in bytes.
@@ -57,7 +65,7 @@ func (e Elem) Shift() uint32 {
 		return 1
 	case ElemInt32, ElemUint32, ElemFloat32:
 		return 2
-	case ElemFloat64:
+	case ElemFloat64, ElemValue:
 		return 3
 	default:
 		return 0
@@ -85,6 +93,8 @@ func (e Elem) CtorName() string {
 		return "Float32Array"
 	case ElemFloat64:
 		return "Float64Array"
+	case ElemValue:
+		return "Array"
 	default:
 		return ""
 	}
