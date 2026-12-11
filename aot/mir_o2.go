@@ -651,6 +651,10 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 	targets := directCallTargets(group)
 
 	for i, job := range group {
+		if m.knobs.o2Lines != nil && (job.fn == nil || !m.knobs.o2Lines[job.fn.Line]) {
+			continue
+		}
+
 		if o2DeferToTier15 && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil &&
 			baseline.HasVersionedLoops(job.fn, &m.abi, job.opt) {
 			// A function with a loop baseline versions, which O2 now

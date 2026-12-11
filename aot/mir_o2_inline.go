@@ -24,6 +24,9 @@ type specKnobs struct {
 	o2All bool
 	// o2Mode is O2's guard mode.
 	o2Mode opt.GuardMode
+	// o2Lines, if set, limits O2 to the functions starting at these
+	// source lines (o2OnlyLines).
+	o2Lines map[int]bool
 }
 
 // Measurement knobs (tests), captured by captureSpecKnobs.
@@ -32,7 +35,7 @@ var specNoCallSpec, specNoInline, specNoDirect, specNoIntrinsic, specNoFastABI b
 func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
-		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode,
+		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
 	}
 }
 
