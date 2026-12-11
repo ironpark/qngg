@@ -227,6 +227,7 @@ func (fc *funcCompiler) emitVirtualProducerCompletion(
 		fc.emitInlineCallerCleanup(funcSlot, thisSlot, hasThis, prep.deferLookup, argc, argStackBase, argSlots, info)
 		fc.c.br(1) // -> $inline_done
 	default:
+		fc.emitDupVirtualProto(vobj.id)
 		fc.c.i32Const(1)
 		fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
 		fc.c.u64Const(JSUndefined)
@@ -787,6 +788,10 @@ func (em *inlineEmitter) emit(abortBailDepth uint32) {
 
 	// Initialize virtual output fields to JSUndefined so abort cleanup is always safe.
 	if em.vobjOut != nil {
+		// Still live only if an exception that a handler of this function
+		// caught skipped its consumers: drop its prototype reference.
+		fc.emitReleaseVirtualProto(em.vobjOut.id)
+
 		fields := fc.inlinePool.vobjFields[em.vobjOut.id]
 		for i := range len(em.vobjOut.prod.template.Fields) {
 			fc.c.u64Const(JSUndefined)

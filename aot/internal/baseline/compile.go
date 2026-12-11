@@ -1027,6 +1027,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.c.end() // $unwind_fn
 
 	fc.emitStackWaterfall()
+	fc.emitReleaseLiveVirtualProtos()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(true)
 	fc.emitReleaseVarRefSpill()
@@ -1042,6 +1043,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 		fc.c.localGet(paramFuncObj)
 		fc.c.callRT(rtDeopt)
 		fc.emitStackWaterfall()
+		fc.emitReleaseLiveVirtualProtos()
 		fc.emitFreeVarsAndArgs()
 		fc.emitLazyFrameEpilogue(false)
 		fc.emitReleaseVarRefSpill()
@@ -1053,6 +1055,7 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.c.end() // $return_epilogue
 
 	fc.emitStackWaterfall()
+	fc.emitReleaseLiveVirtualProtos()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(false)
 	fc.emitReleaseVarRefSpill()

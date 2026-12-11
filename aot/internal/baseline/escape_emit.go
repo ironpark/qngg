@@ -1,6 +1,10 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/qjsbc"
+import (
+	"slices"
+
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+)
 
 // ============================================================================
 // Virtual Object Codegen (Emitter Helpers)
@@ -133,10 +137,92 @@ func (em *inlineEmitter) emitVirtualCtorFieldInit(
 	}
 }
 
+// heldVirtualProto returns the prototype that a virtual object produced by
+// prod holds a reference to while it is live, or 0 if it holds none.
+//
+// The object the virtual one stands for got its prototype when the producer
+// ran, and keeps it whatever happens to the constructor afterwards: code that
+// runs before a consumer bails out may assign the constructor's prototype
+// property, add a setter to the prototype chain, or drop the last other
+// reference to the prototype. Such an object is therefore materialized from
+// this prototype and its field values (emitMaterializeVirtualObjFromProto),
+// never by running the constructor again, and the reference keeps the
+// prototype alive until then. The producer's guards check the constructor's
+// prototype property against ExpectedProto only when CtorShapeID is set, and
+// the fields are defined by their live atoms.
+func heldVirtualProto(prod *virtualProducer) uint64 {
+	if prod == nil || prod.template == nil {
+		return 0
+	}
+
+	ct := &prod.ctorTarget
+	if ct.CtorShapeID == 0 || ct.ExpectedProto < ObjectTagThreshold {
+		return 0
+	}
+
+	tmpl := prod.template
+	if len(tmpl.LiveAtoms) != len(tmpl.Fields) || slices.Contains(tmpl.LiveAtoms, 0) {
+		return 0
+	}
+
+	return ct.ExpectedProto
+}
+
+func (fc *funcCompiler) vobjHeldProto(id int) uint64 {
+	if id < len(fc.inlinePool.vobjProto) {
+		return fc.inlinePool.vobjProto[id]
+	}
+
+	return 0
+}
+
+// emitDupVirtualProto takes the reference virtual object id holds on its
+// prototype, if it holds one. The producer's guards have just checked that
+// the constructor's prototype property holds it, so it is alive.
+func (fc *funcCompiler) emitDupVirtualProto(id int) {
+	proto := fc.vobjHeldProto(id)
+	if proto == 0 {
+		return
+	}
+
+	fc.c.u64Const(proto)
+	fc.c.localSet(fc.inlinePool.protoTmp)
+	fc.emitDupIfRC(fc.inlinePool.protoTmp)
+}
+
+// emitReleaseVirtualProto drops the reference virtual object id holds on its
+// prototype if the object is live, and marks it dead.
+func (fc *funcCompiler) emitReleaseVirtualProto(id int) {
+	proto := fc.vobjHeldProto(id)
+	if proto == 0 {
+		return
+	}
+
+	fc.c.localGet(fc.inlinePool.vobjLive[id])
+	fc.c.ifOpen(tVoid)
+	fc.c.u64Const(proto)
+	fc.c.localSet(fc.inlinePool.protoTmp)
+	fc.emitFreeIfRC(fc.inlinePool.protoTmp)
+	fc.c.i32Const(0)
+	fc.c.localSet(fc.inlinePool.vobjLive[id])
+	fc.c.end()
+}
+
+// emitReleaseLiveVirtualProtos drops the prototype references of the virtual
+// objects still live when the function exits: after an exception thrown
+// between a producer and its last consumer.
+func (fc *funcCompiler) emitReleaseLiveVirtualProtos() {
+	for id := range fc.inlinePool.vobjProto {
+		fc.emitReleaseVirtualProto(id)
+	}
+}
+
 // emitFreeVirtualObjFields frees all refcounted values held in vobjID's field
 // locals and resets them to JSUndefined plus vobjLive[vobjID] = 0.
 func (fc *funcCompiler) emitFreeVirtualObjFields(vobj *virtualObjSpec) {
 	fields := fc.inlinePool.vobjFields[vobj.id]
+
+	fc.emitReleaseVirtualProto(vobj.id)
 
 	if !vobj.prod.allFieldsNum {
 		for i := range len(vobj.prod.template.Fields) {
@@ -158,6 +244,12 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
+	if proto := fc.vobjHeldProto(vobj.id); proto != 0 {
+		fc.emitMaterializeVirtualObjFromProto(vobj, proto, unwindDepth, catches)
+
+		return
+	}
+
 	if !canDirectCtorArgMaterialize(vobj.prod) {
 		fc.emitMaterializeVirtualObjPatch(vobj, unwindDepth, catches)
 
@@ -211,6 +303,78 @@ func (fc *funcCompiler) emitMaterializeVirtualObj(
 	fc.c.localSet(fc.inlinePool.vobjLive[vobj.id])
 
 	fc.emitCheckException(fc.tmpRes, unwindDepth, catches)
+}
+
+// emitMaterializeVirtualObjFromProto materializes live virtual object vobj as
+// a plain object with prototype proto, which it holds a reference to (see
+// heldVirtualProto), and an own data property per field with its current
+// value, defined in the constructor's order so that the object gets the
+// constructor's shape. It runs no JS code: no constructor, no setter. It
+// leaves the owned object in fc.tmpRes and vobjLive[vobj.id] = 0.
+func (fc *funcCompiler) emitMaterializeVirtualObjFromProto(
+	vobj *virtualObjSpec,
+	proto uint64,
+	unwindDepth int,
+	catches []catchFrame,
+) {
+	tmpl := vobj.prod.template
+	fields := fc.inlinePool.vobjFields[vobj.id]
+	nFields := len(tmpl.Fields)
+
+	fc.emitUpdateCurPC()
+	fc.mod.useRT(rtNewObjectProto)
+	fc.mod.useRT(rtDefineField)
+
+	fc.c.localGet(paramCtx)
+	fc.c.u64Const(proto)
+	fc.c.callRT(rtNewObjectProto)
+	fc.c.localSet(fc.tmpRes)
+
+	// The object holds its own reference to proto now (or was not made).
+	fc.emitReleaseVirtualProto(vobj.id)
+
+	fc.c.localGet(fc.tmpRes)
+	fc.c.u64Const(JSException)
+	fc.c.op(opI64Eq)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	fc.emitFreeVirtualObjFields(vobj)
+	fc.emitOnException(unwindDepth, catches)
+	fc.popFrame()
+	fc.c.end()
+
+	for i := range nFields {
+		fc.c.localGet(paramCtx)
+		fc.c.localGet(fc.tmpRes)
+		fc.c.i32Const(int32(tmpl.LiveAtoms[i]))
+		fc.c.localGet(fields[i])
+		fc.c.callRT(rtDefineField)
+		fc.c.localSet(fc.tmpI0)
+
+		fc.c.u64Const(JSUndefined)
+		fc.c.localSet(fields[i])
+
+		fc.c.localGet(fc.tmpI0)
+		fc.c.i32Const(0)
+		fc.c.op(opI32LtS)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		if !vobj.prod.allFieldsNum {
+			for j := i + 1; j < nFields; j++ {
+				fc.emitFreeIfRC(fields[j])
+				fc.c.u64Const(JSUndefined)
+				fc.c.localSet(fields[j])
+			}
+		}
+
+		fc.emitFreeIfRC(fc.tmpRes)
+		fc.c.u64Const(JSException)
+		fc.c.localSet(fc.tmpRes)
+		fc.emitOnException(unwindDepth, catches)
+		fc.popFrame()
+		fc.c.end()
+	}
 }
 
 // emitMaterializeVirtualObjPatch materializes a virtual object whose

@@ -32,9 +32,18 @@ type inlineLocalPool struct {
 	freshProp  []uint32   // [depth] i32 cached freshObj->prop pointer
 	vobjFields [][]uint32 // [vobjID][fieldIdx] i64 virtual object field locals
 	vobjLive   []uint32   // [vobjID] i32 live flag (1 = virtual, 0 = materialized/dead)
+
+	// vobjProto is the prototype (a NaN-boxed object) that each virtual
+	// object holds a reference to while it is live, 0 for one that holds
+	// none (see heldVirtualProto).
+	vobjProto []uint64
+	protoTmp  uint32 // i64 scratch holding a vobjProto value for dup/free
 }
 
-func (fc *funcCompiler) measureInlinePoolCaps() (stackCaps, varCaps, argCaps, vobjFieldCounts []int) {
+func (fc *funcCompiler) measureInlinePoolCaps() (
+	stackCaps, varCaps, argCaps, vobjFieldCounts []int,
+	vobjProto []uint64,
+) {
 	var measure func(p *preparedInline, d int)
 
 	measure = func(p *preparedInline, d int) {
@@ -58,6 +67,12 @@ func (fc *funcCompiler) measureInlinePoolCaps() (stackCaps, varCaps, argCaps, vo
 
 		if d == 0 && p.vobjOut != nil {
 			vobjFieldCounts = fc.measureVirtualObjPool(p.vobjOut, vobjFieldCounts, &stackCaps[0])
+
+			for len(vobjProto) <= p.vobjOut.id {
+				vobjProto = append(vobjProto, 0)
+			}
+
+			vobjProto[p.vobjOut.id] = heldVirtualProto(p.vobjOut.prod)
 		}
 
 		for _, n := range p.nestedInlines {
@@ -69,7 +84,7 @@ func (fc *funcCompiler) measureInlinePoolCaps() (stackCaps, varCaps, argCaps, vo
 		measure(p, 0)
 	}
 
-	return stackCaps, varCaps, argCaps, vobjFieldCounts
+	return stackCaps, varCaps, argCaps, vobjFieldCounts, vobjProto
 }
 
 func (fc *funcCompiler) measureVirtualObjPool(
@@ -98,7 +113,7 @@ func (fc *funcCompiler) ensureInlinePool() {
 		return
 	}
 
-	stackCaps, varCaps, argCaps, vobjFieldCounts := fc.measureInlinePoolCaps()
+	stackCaps, varCaps, argCaps, vobjFieldCounts, vobjProto := fc.measureInlinePoolCaps()
 
 	depth := max(len(stackCaps), 1)
 	fc.inlinePool = inlineLocalPool{
@@ -115,6 +130,13 @@ func (fc *funcCompiler) ensureInlinePool() {
 		freshProp:  make([]uint32, depth),
 		vobjFields: make([][]uint32, len(vobjFieldCounts)),
 		vobjLive:   make([]uint32, len(vobjFieldCounts)),
+		vobjProto:  make([]uint64, len(vobjFieldCounts)),
+	}
+
+	copy(fc.inlinePool.vobjProto, vobjProto)
+
+	if slices.ContainsFunc(vobjProto, func(p uint64) bool { return p != 0 }) {
+		fc.inlinePool.protoTmp = fc.allocLocal(tI64)
 	}
 
 	for d := range depth {

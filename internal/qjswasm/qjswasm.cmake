@@ -247,6 +247,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=qjs_rt_make_var_ref"
     "LINKER:--export=qjs_rt_make_local_ref"
     "LINKER:--export=qjs_rt_new_object"
+    "LINKER:--export=qjs_rt_new_object_proto"
     "LINKER:--export=qjs_rt_new_array"
     "LINKER:--export=qjs_rt_array_from"
     "LINKER:--export=qjs_rt_atom_to_value"

@@ -22,7 +22,7 @@ import (
 // CompilerVersion identifies the baseline Wasm code generator revision for
 // native-code cache keys. Bump whenever emitted Wasm semantics or ABI
 // assumptions change (enforced by TestCompilerVersionMatchesCodegenFingerprint).
-const CompilerVersion = "baseline-v2.10"
+const CompilerVersion = "baseline-v2.11"
 
 // ImportModule is the Wasm module name under which qjs.wasm is linked in the
 // shared Wasmtime store.
@@ -430,6 +430,9 @@ const (
 	rtSpeculate
 	rtDeopt
 
+	// Escape analysis.
+	rtNewObjectProto
+
 	rtImportCount
 )
 
@@ -520,6 +523,7 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtMakeVarRef:           {name: "qjs_rt_make_var_ref", sig: sigValIII},
 	rtMakeLocalRef:         {name: "qjs_rt_make_local_ref", sig: sigValIIIII},
 	rtNewObject:            {name: "qjs_rt_new_object", sig: sigValI},
+	rtNewObjectProto:       {name: "qjs_rt_new_object_proto", sig: sigValIL},
 	rtNewLitObj:            {name: "qjs_rt_new_lit_obj", sig: sigValIIII},
 	rtNewArray:             {name: "qjs_rt_new_array", sig: sigValI},
 	rtArrayFrom:            {name: "qjs_rt_array_from", sig: sigValIII},

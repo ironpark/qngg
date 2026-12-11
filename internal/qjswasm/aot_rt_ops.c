@@ -1061,6 +1061,21 @@ QJS_AOT_EXPORT JSValue qjs_rt_new_object(JSContext *ctx)
     return JS_NewObject(ctx);
 }
 
+/* A plain object whose prototype is proto (borrowed), with the shape a
+   constructor gives `this` before its body runs: materializes a
+   scalar-replaced object without running its constructor again. */
+QJS_AOT_EXPORT JSValue qjs_rt_new_object_proto(JSContext *ctx, JSValueConst proto)
+{
+    if (likely(JS_VALUE_GET_TAG(proto) == JS_TAG_OBJECT)) {
+        JSShape *sh = find_hashed_shape_proto(ctx->rt, JS_VALUE_GET_OBJ(proto));
+        if (likely(sh != NULL)) {
+            js_dup_shape(sh);
+            return qjs_new_plain_object_from_shape(ctx, sh);
+        }
+    }
+    return JS_NewObjectProto(ctx, proto);
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_new_array(JSContext *ctx)
 {
     return JS_NewArray(ctx);
