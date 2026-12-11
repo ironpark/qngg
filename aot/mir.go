@@ -38,29 +38,49 @@ import (
 // mirEnv names the environment variable that turns MIR O0 on.
 const mirEnv = "QNGG_AOT_MIR"
 
+// MIR modes (QNGG_AOT_MIR): off, o0 (MIR O0 compiles Tier 1 code) and o2
+// (baseline compiles Tier 1 code and MIR O2 the functions Tier 1.5 would
+// recompile, see mir_o2.go).
+const (
+	mirOff int32 = iota
+	mirO0
+	mirO2
+)
+
 var (
 	mirEnvOnce sync.Once
-	mirEnvOn   bool
-	// mirOverride, if nonzero, overrides the environment (tests): 1 on,
-	// -1 off.
+	mirEnvMode int32
+	// mirOverride, if nonzero, overrides the environment (tests): 1 o0,
+	// 2 o2, -1 off.
 	mirOverride atomic.Int32
 )
 
-// mirO0Enabled reports whether MIR O0 compiles Tier 1 code.
-func mirO0Enabled() bool {
-	switch mirOverride.Load() {
-	case 1:
-		return true
+// mirMode returns the MIR mode.
+func mirMode() int32 {
+	switch o := mirOverride.Load(); o {
+	case mirO0, mirO2:
+		return o
 	case -1:
-		return false
+		return mirOff
 	}
 
 	mirEnvOnce.Do(func() {
-		mirEnvOn = strings.EqualFold(strings.TrimSpace(os.Getenv(mirEnv)), "o0")
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(mirEnv))) {
+		case "o0":
+			mirEnvMode = mirO0
+		case "o2":
+			mirEnvMode = mirO2
+		}
 	})
 
-	return mirEnvOn
+	return mirEnvMode
 }
+
+// mirO0Enabled reports whether MIR O0 compiles Tier 1 code.
+func mirO0Enabled() bool { return mirMode() == mirO0 }
+
+// mirO2Enabled reports whether MIR O2 replaces Tier 1.5.
+func mirO2Enabled() bool { return mirMode() == mirO2 }
 
 // mirVerifyOwnership runs rc.VerifyOwnership on each function (tests, and
 // QNGG_MIR_VERIFY=all).

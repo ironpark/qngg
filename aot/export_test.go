@@ -10,6 +10,7 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 
@@ -250,3 +251,11 @@ func SpecEpochCellStats(rt *qngg.Runtime) (EpochCellStats, error) {
 
 	return st, nil
 }
+
+// MIRO2Enabled reports whether MIR O2 replaces Tier 1.5 (QNGG_AOT_MIR=o2).
+func MIRO2Enabled() bool { return mirO2Enabled() }
+
+// MIRO2DeoptGuards reports whether O2's guards deoptimize (otherwise they
+// fall back to the generic op, which keeps the facts a guard established
+// from reaching past its join).
+func MIRO2DeoptGuards() bool { return o2Mode == opt.GuardDeopt }

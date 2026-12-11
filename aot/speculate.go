@@ -10,6 +10,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -305,6 +306,7 @@ type specJob struct {
 	checks     []liveTargetCheck
 	companions []specDirectCompanion
 	protoEpoch uint32
+	o2         *o2Input // MIR O2's input, nil unless QNGG_AOT_MIR=o2
 }
 
 type specBatchItemResult struct {
@@ -568,6 +570,9 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	rctx.syncMode = entry.syncMode
 
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
+	o2 := rctx.o2Input(bcPtr, entry)
+
+	fb = withO2Feedback(fb, o2)
 	if fb == nil {
 		entry.state = specDone
 
@@ -575,16 +580,16 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	}
 
 	if entry.syncMode {
-		return m.compileSync(bcPtr, entry, fn, fb, rctx.companions)
+		return m.compileSync(bcPtr, entry, fn, fb, rctx.companions, o2)
 	}
 
-	if !isAsyncCandidate(fb) {
+	if !isAsyncCandidate(fb) && (o2 == nil || !o2Speculative(o2.fb)) {
 		entry.state = specDone
 
 		return 0, nil
 	}
 
-	if !m.enqueueSpecJob(bcPtr, entry, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+	if !m.enqueueSpecJob(bcPtr, entry, fn, fb, checks, rctx.companions, rctx.curEpoch, o2) {
 		return 0, nil
 	}
 
@@ -610,6 +615,7 @@ func (m *specManager) enqueueSpecJob(
 	checks []liveTargetCheck,
 	companions []specDirectCompanion,
 	protoEpoch uint32,
+	o2 *o2Input,
 ) bool {
 	job := specJob{
 		owner:      entry.owner,
@@ -622,6 +628,7 @@ func (m *specManager) enqueueSpecJob(
 		checks:     checks,
 		companions: companions,
 		protoEpoch: protoEpoch,
+		o2:         o2,
 	}
 
 	select {
@@ -692,7 +699,9 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 		rctx.collectCompanions = true
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
-		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, fb, checks, rctx.companions, rctx.curEpoch) {
+		o2 := rctx.o2Input(cur.ref.bcPtr, e)
+
+		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, withO2Feedback(fb, o2), checks, rctx.companions, rctx.curEpoch, o2) {
 			return
 		}
 
@@ -715,10 +724,20 @@ func (m *specManager) compileSync(
 	fn *qjsbc.Func,
 	fb *baseline.SpecFeedback,
 	companions []specDirectCompanion,
+	o2 *o2Input,
 ) (uint32, []uint32) {
 	entry.state = specDone
 
-	if !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
+	var (
+		alt   func(*wasmmod.Module, string) (wasmmod.Func, bool)
+		preps []*o2Prepared
+	)
+
+	if p := o2Prepare(fn, o2); p != nil {
+		alt, preps = p.alt(&m.abi, entry.opt), []*o2Prepared{p}
+	}
+
+	if alt == nil && !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
 		return 0, nil
 	}
 
@@ -729,6 +748,7 @@ func (m *specManager) compileSync(
 		Func:      fn,
 		Opt:       entry.opt,
 		Feedback:  fb,
+		Alt:       alt,
 	})
 
 	for _, comp := range companions {
@@ -752,11 +772,11 @@ func (m *specManager) compileSync(
 	}
 
 	item := batchOut.Items[0]
-	if !isBatchItemProfitable(item) {
+	if !item.Alt && !isBatchItemProfitable(item) {
 		return 0, nil
 	}
 
-	specGlobalConstSites.Add(int64(item.GlobalConstSites))
+	specGlobalConstSites.Add(int64(itemGlobalConsts(item, preps)))
 
 	recordBatchCtorElimination(syncItems, batchOut.Wasm)
 
@@ -799,7 +819,7 @@ func (m *specManager) compileSync(
 	entry.specSlot = newSlot
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
-	entry.owner.recordSpecFunc(specStatsOf(item))
+	entry.owner.recordSpecFunc(itemStats(item, preps))
 
 	return newSlot, item.InlinedCalleeBCs
 }

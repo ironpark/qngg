@@ -62,6 +62,10 @@ func TestMain(m *testing.M) {
 			code = 1
 		}
 		s.mu.Unlock()
+
+		if o2Report() && code == 0 {
+			code = 1
+		}
 	}
 
 	os.Exit(code)
@@ -389,4 +393,14 @@ function run(xs) {
 		require.NoError(t, b.Close())
 		require.NoError(t, rt.Close(), "mir=%d", on)
 	}
+}
+
+// o2Report reports what MIR O2 compiled, if it is on, and returns whether
+// it met errors.
+func o2Report() bool {
+	if !mirO2Enabled() {
+		return false
+	}
+
+	return o2Counters.report(os.Stderr)
 }

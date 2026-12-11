@@ -193,13 +193,14 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	owner := group[0].owner
 
 	items := buildBatchItems(group)
+	preps := m.attachO2(items, group)
 
 	batchOut, err := baseline.CompileSpeculativeBatch(items, m.abi)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return declineAllJobs(owner, group)
 	}
 
-	keptJobs, declined := selectProfitableBatchJobs(group, batchOut)
+	keptJobs, declined := selectProfitableBatchJobs(group, batchOut, preps)
 	if len(keptJobs) == 0 {
 		return &specBatchResult{owner: owner, declined: declined}
 	}
@@ -207,6 +208,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	if len(keptJobs) < len(group) {
 		group = keptJobs
 		items = buildBatchItems(group)
+		preps = m.attachO2(items, group)
 
 		batchOut, err = baseline.CompileSpeculativeBatch(items, m.abi)
 		if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
@@ -257,7 +259,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			exportName:       outItem.ExportName,
 			inlinedSites:     outItem.InlinedSites,
 			intrinsicSites:   outItem.IntrinsicSites,
-			stats:            specStatsOf(outItem),
+			stats:            itemStats(outItem, preps),
 			directBatchCalls: outItem.DirectBatchCalls,
 			inlinedCalleeBCs: outItem.InlinedCalleeBCs,
 			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
@@ -359,7 +361,9 @@ func collectJobLiveChecks(
 	return filterLiveChecks(allChecks, usedBCs, keepIntr)
 }
 
-func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutput) ([]specJob, []*specEntry) {
+func selectProfitableBatchJobs(
+	group []specJob, batchOut *baseline.SpecBatchOutput, preps []*o2Prepared,
+) ([]specJob, []*specEntry) {
 	keepIdx := make([]bool, len(group))
 	bcToIdx := make(map[uint32]int, len(group))
 
@@ -370,10 +374,10 @@ func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutp
 	}
 
 	for _, outItem := range batchOut.Items {
-		if isBatchItemProfitable(outItem) {
+		if outItem.Alt || isBatchItemProfitable(outItem) {
 			keepIdx[outItem.ItemIndex] = true
 
-			specGlobalConstSites.Add(int64(outItem.GlobalConstSites))
+			specGlobalConstSites.Add(int64(itemGlobalConsts(outItem, preps)))
 		}
 	}
 
