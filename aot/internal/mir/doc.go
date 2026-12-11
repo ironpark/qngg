@@ -2,5 +2,83 @@
 // use lists, an op table that carries every op's signature, effects and
 // ownership, frame states for deopt and exception edges, the CFG analyses
 // (Finalize, dominators, loops, liveness), a printer, a pass manager and
-// Verify (plan §4).
+// Verify (plan §4). Package mir/build translates bytecode into it.
+//
+// # Decisions where the plan was silent or had to give
+//
+// These refine docs/mir-plan.md (D1-D10, §4) for M2a; each is enforced by
+// Verify or by the builder's tests.
+//
+// Frame states. Every op that may throw or deopt carries the state at its
+// instruction's start (plan §4.1 asks for states on throwing ops only in
+// try regions; the task asked for every boundary that could throw, and a
+// throwing op outside a try region still observes the frame for cur_pc
+// and backtraces). Loop headers start with an InterruptPoll that carries
+// the state of the header's first instruction. The builder makes states
+// only at those boundaries, not at every instruction (plan §4.3): other
+// boundaries have no user. A state is shared by the ops of one cloned
+// instruction, so (CopyID, PC) identifies a ResumeAt state; the corpus
+// has no two states with the same pair.
+//
+// Slot kinds. Besides Value, Const, Dead, Virtual and InVarRef (§4.3),
+// SlotCatchOffset is a JS_TAG_CATCH_OFFSET marker (Aux = the handler's
+// pc, 0 for a for-of iterator frame) and SlotRetPC a finally block's
+// return address (Aux = the pc OP_ret returns to; the slot is where the
+// gosub's placeholder push put it, per M0's finding). Neither is an SSA
+// value: the builder tracks them as sentinels that must never become
+// operands, and Verify only allows them in stack slots. Dead slots come
+// from baseline's deopt liveness (deopt_stress.go deoptLiveVars), with
+// init_ctor added to the instructions that make every argument live
+// (it passes the frame's arguments to the parent constructor).
+//
+// Copy ids. CopyID is the interned finally return stack ((return pc, slot)
+// pairs) of the gosub clone a state belongs to, 0 outside finally blocks:
+// what distinguishes the clones of one pc when resuming.
+//
+// Exceptions (D3). An op that may throw a catchable exception while any
+// catch marker is on the stack (a try block or a for-of loop) ends its
+// block with TermTry{Normal, Pad}; a throw instruction there is a
+// TermThrow with the pad as its single successor. The pad is a landing
+// pad of that one site: it starts with Catch, closes the iterators of the
+// for-of frames above the innermost try block (IteratorCloseThrow,
+// innermost first), then jumps to the bytecode handler block with the
+// exception in the catch marker's slot (a phi there), or rethrows with a
+// TermThrow that carries no state when no try block encloses the site.
+// Results of the trying op are defined only on the normal edge, so the
+// handler sees the frame before the instruction. for_of_next retires its
+// own iterator on an exception (the interpreter stores undefined there),
+// so its pad closes undefined in its place. iterator_close pops its frame
+// before closing: its state is ResumeAfter (the stack after the pops,
+// continue after the instruction), and its exceptions only see the
+// frames below. Handler blocks no pad reaches are dropped with their IC
+// sites (Func.ICCount still counts them). Uncatchable exceptions
+// (InterruptPoll, FUncatchable) never take pads.
+//
+// Checkpoints (§4.3). Verify checks the checkpoint invariant for guards
+// (MayDeopt ops and TermDeopt) only: the states of ops that can only throw
+// are never resumed at. O0 has no guards, so the check has nothing to do
+// yet; the builder's corpus test checks the stronger property that no
+// state follows an observable write of its own instruction, so O0 states
+// can serve as guard states. §4.4 rule 4 (no reuse of guard facts across
+// MayRunJS) waits for the first heap-fact guards.
+//
+// Ops. Multi-result instructions are one effectful op whose extra results
+// are read with Proj (for_in_next, for_of_start, for_of_next,
+// define_class, post_inc/post_dec). Each instruction emits at most one op
+// that may throw. Object literals stay unfused (NewObject and DefineField),
+// but a literal baseline fuses keeps its aot_ic index on the NewObject so
+// the site numbering stays baseline's (SiteObjectLiteral). Site kinds are
+// rtabi's, plus SiteGetLength and SiteObjectLiteral, which rtabi does not
+// classify.
+//
+// Rejections. As baseline: generators, async functions, with, eval and
+// the other opcodes baseline does not lower, its size limits, and the
+// stack uses its CFG analysis rejects (reason "cfg", for example an
+// iterator_close its catch-stack model does not match). Beyond baseline:
+// sloppy-mode mapped arguments objects (they alias argument slots), the
+// opcodes the builder does not translate yet (make_*_ref,
+// get/put_ref_value, copy_data_properties, get/put_super_value,
+// define_class_computed, iterator_next/call/get_value_done; one corpus
+// function uses any of them), irreducible control flow and backward catch
+// edges, and functions whose liveness or frame states would be too large.
 package mir

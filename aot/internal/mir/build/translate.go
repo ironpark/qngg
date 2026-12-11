@@ -424,7 +424,7 @@ func (b *builder) branch(cb *cfgBlock, v *mir.Value, ifTrue bool) {
 }
 
 // pruneSites drops the sites whose ops Finalize removed with their
-// unreachable blocks.
+// unreachable blocks and sorts the rest by index.
 func (b *builder) pruneSites() {
 	kept := map[int]bool{}
 
@@ -448,5 +448,6 @@ func (b *builder) pruneSites() {
 		}
 	}
 
+	slices.SortFunc(sites, func(x, y mir.ICSite) int { return x.Index - y.Index })
 	b.f.Sites = sites
 }

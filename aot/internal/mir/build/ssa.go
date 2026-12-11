@@ -121,19 +121,36 @@ func newBuilder(fn *qjsbc.Func, c *funcCFG, opts Options) *builder {
 	return b
 }
 
-// pcDepths returns the static stack depth before each instruction start.
-// The second half of a split get_loc0_loc1 shares the first's pc and is
-// not a boundary.
+// pcDepths returns the static stack depth before each instruction start
+// (-1 where clones disagree). The instructions that are not boundaries of
+// their own are left out: the second half of a split get_loc0_loc1 and
+// the goto the finally cloner adds after the push or drop that replaces a
+// gosub or ret.
 func (b *builder) pcDepths() map[int32]int32 {
+	orig := map[int]qjsbc.Op{}
+
+	for _, in := range b.fn.Insts {
+		if _, ok := orig[in.PC]; !ok {
+			orig[in.PC] = in.Op
+		}
+	}
+
 	m := map[int32]int32{}
+	second := false
 
 	for i := range b.c.insts {
 		ci := &b.c.insts[i]
-		if ci.depth < 0 || i > 0 && b.c.insts[i-1].inst.PC == ci.inst.PC {
+		in := ci.inst
+		split := !second && i > 0 && in.Op == qjsbc.OpGetLoc && b.c.insts[i-1].inst.Op == qjsbc.OpGetLoc &&
+			b.c.insts[i-1].inst.PC == in.PC
+		second = split
+
+		cloned := in.Op == qjsbc.OpGoto && (orig[in.PC] == qjsbc.OpGosub || orig[in.PC] == qjsbc.OpRet)
+		if ci.depth < 0 || split || cloned {
 			continue
 		}
 
-		pc := int32(ci.inst.PC)
+		pc := int32(in.PC)
 		if d, ok := m[pc]; ok && d != int32(ci.depth) {
 			m[pc] = -1
 		} else if !ok {
