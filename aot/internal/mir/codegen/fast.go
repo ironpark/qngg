@@ -82,6 +82,8 @@ func (g *gen) fast(b *mir.Block, i int, v *mir.Value) bool {
 		return g.fastGetGlobal(v)
 	case mir.OpPutGlobal:
 		return g.fastPutGlobal(v)
+	case mir.OpInstanceof:
+		return g.fastInstanceof(v)
 	case mir.OpNewObject:
 		return g.fastNewObject(v)
 	case mir.OpDefineField:
@@ -98,6 +100,13 @@ func (g *gen) fast(b *mir.Block, i int, v *mir.Value) bool {
 // return its label; br and brIf branch to a label.
 func (g *gen) blk(t byte) int {
 	g.c.Block(t)
+	g.push(frameOther, -1)
+
+	return len(g.ctx) - 1
+}
+
+func (g *gen) loop() int {
+	g.c.Loop(wasmenc.TypeVoid)
 	g.push(frameOther, -1)
 
 	return len(g.ctx) - 1

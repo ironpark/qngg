@@ -28,7 +28,7 @@ func (g *gen) scanFastNeeds() {
 	for _, b := range g.f.Blocks {
 		for _, v := range b.Insts {
 			switch v.Op {
-			case mir.OpGetField, mir.OpGetLength:
+			case mir.OpGetField, mir.OpGetLength, mir.OpInstanceof:
 				if g.propIC(v) {
 					g.needs.rt = true // rt->proto_epoch
 				}
@@ -369,6 +369,132 @@ func (g *gen) fastPutField(v *mir.Value) bool {
 		g.get(x)
 		g.atom(uint32(v.Aux), v.PC)
 		g.get(val)
+		g.icPtr(v.Site)
+	})
+	g.end() // done
+
+	return true
+}
+
+// instanceofMaxHops bounds the inline prototype walk of instanceof
+// (baseline's instanceofMaxInlineHops).
+const instanceofMaxHops = 8
+
+// fastInstanceof lowers a instanceof b (both borrowed): a bytecode
+// function b whose shape the site cached, with rt->proto_epoch unchanged,
+// has its prototype object read from the cached slot, and a's prototype
+// chain is walked for it inline (baseline's emitInstanceof).
+func (g *gen) fastInstanceof(v *mir.Value) bool {
+	if !g.propIC(v) {
+		return false
+	}
+
+	a, b := v.Args[0], v.Args[1]
+	c := g.c
+	abi := g.abi
+
+	done := g.blk(wasmenc.TypeVoid)
+	slow := g.blk(wasmenc.TypeVoid)
+
+	c.LocalGet(paramICData)
+	g.op(wasmenc.OpI32Eqz)
+	g.get(b)
+	c.U64Const(rtabi.ObjectTagThreshold)
+	g.op(wasmenc.OpI64LtU, wasmenc.OpI32Or)
+	g.brIf(slow)
+	g.get(b)
+	g.op(wasmenc.OpI32WrapI64)
+	c.LocalTee(g.fx.i1)
+	g.mem(wasmenc.OpI32Load16U, 1, abi.OffObjClassID)
+	c.I32Const(int32(abi.ClassBytecodeFunction))
+	g.op(wasmenc.OpI32Ne)
+	g.brIf(slow)
+	g.shapeOf(b, slow)
+	g.icEntry(v.Site)
+	g.icMatch(slow)
+
+	c.LocalGet(g.fnRT)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffRTProtoEpoch)
+	c.LocalGet(g.fx.i2)
+	g.mem(wasmenc.OpI32Load, 2, rtabi.OffICProtoEpoch)
+	g.op(wasmenc.OpI32Ne)
+	g.brIf(slow)
+
+	// b.prototype, read from its slot (it is writable).
+	c.LocalGet(g.fx.i1)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffObjProp)
+	c.LocalGet(g.fx.i2)
+	g.mem(wasmenc.OpI32Load, 2, rtabi.OffICSlotOffset)
+	g.op(wasmenc.OpI32Add)
+	g.mem(wasmenc.OpI64Load, 3, abi.OffPropValue)
+	c.LocalTee(g.fx.l0)
+	c.U64Const(rtabi.ObjectTagThreshold)
+	g.op(wasmenc.OpI64LtU)
+	g.brIf(slow)
+	c.LocalGet(g.fx.l0)
+	g.op(wasmenc.OpI32WrapI64)
+	c.LocalSet(g.fx.i1)
+
+	// A primitive is an instance of nothing. (v is set only on the way to
+	// done: it may share a local with an operand.)
+	g.get(a)
+	c.U64Const(rtabi.ObjectTagThreshold)
+	g.op(wasmenc.OpI64LtU)
+	g.iff(wasmenc.TypeVoid)
+	c.U64Const(rtabi.JSFalse)
+	g.set(v)
+	g.br(done)
+	g.end()
+
+	g.get(a)
+	g.op(wasmenc.OpI32WrapI64)
+	c.LocalSet(g.fx.i0)
+	c.I32Const(instanceofMaxHops)
+	c.LocalSet(g.fx.i3)
+
+	walk := g.loop()
+
+	c.LocalGet(g.fx.i0)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffObjShape)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffShapeProto)
+	c.LocalTee(g.fx.i2)
+	g.op(wasmenc.OpI32Eqz)
+	g.iff(wasmenc.TypeVoid)
+	// A Proxy has no shape prototype and is exotic: the helper walks it.
+	c.LocalGet(g.fx.i0)
+	g.mem(wasmenc.OpI32Load8U, 0, abi.OffObjIsExoticByte)
+	c.I32Const(int32(abi.MaskObjIsExotic))
+	g.op(wasmenc.OpI32And)
+	g.brIf(slow)
+	c.U64Const(rtabi.JSFalse)
+	g.set(v)
+	g.br(done)
+	g.end()
+
+	c.LocalGet(g.fx.i2)
+	c.LocalGet(g.fx.i1)
+	g.op(wasmenc.OpI32Eq)
+	g.iff(wasmenc.TypeVoid)
+	c.U64Const(rtabi.JSTrue)
+	g.set(v)
+	g.br(done)
+	g.end()
+
+	c.LocalGet(g.fx.i2)
+	c.LocalSet(g.fx.i0)
+	c.LocalGet(g.fx.i3)
+	c.I32Const(1)
+	g.op(wasmenc.OpI32Sub)
+	c.LocalTee(g.fx.i3)
+	g.brIf(walk)
+	g.br(slow)
+	g.end() // walk
+	g.end() // slow
+
+	// qjs_rt_instanceof_ic consumes both operands.
+	g.valueCall(v, rtabi.InstanceofIC, consAll, func() {
+		g.get(a)
+		g.get(b)
 		g.icPtr(v.Site)
 	})
 	g.end() // done

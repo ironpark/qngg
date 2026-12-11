@@ -189,6 +189,25 @@ function t() {
   return r.join();
 }
 t()`,
+	"instanceof": `
+function A() {} function B() {} B.prototype = Object.create(A.prototype);
+function io(a, b) { return a instanceof b; }
+function t() {
+  const r = [];
+  let deep = new B(); for (let i = 0; i < 12; i++) deep = Object.create(deep);
+  const px = new Proxy(new B(), {});
+  const bound = A.bind(null);
+  class C extends B {} class H { static [Symbol.hasInstance](x) { return x === 1; } }
+  for (let k = 0; k < 4; k++) {
+    r.push(io(new A(), A), io(new B(), A), io(new A(), B), io(1, A), io("s", String), io(null, A), io(deep, A),
+      io(px, B), io(new B(), bound), io(new C(), A), io(1, H), io(Object.create(null), A), io([], Array), io(io, Function));
+    if (k === 2) A.prototype = {};
+  }
+  try { io({}, {}); } catch (e) { r.push(e.constructor.name); }
+  try { io({}, () => {}); } catch (e) { r.push(e.constructor.name); }
+  return r.join();
+}
+t()`,
 	"globals": `
 var gv = 1;
 function readg() { return gv; } function writeg(v) { gv = v; } function readl() { return gl; }

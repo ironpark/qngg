@@ -105,8 +105,9 @@
 //   - Property caches: GetField, GetLength, PutField and the global
 //     variable ops read the 4-way aot_ic entries (own and prototype data
 //     properties, String.prototype for primitive strings, the global
-//     objects with their TDZ check); the helpers fill them on a miss, so
-//     feedback stays baseline's.
+//     objects with their TDZ check), and Instanceof reads its constructor's
+//     prototype through its cache and walks the chain inline; the helpers
+//     fill the caches on a miss, so feedback stays baseline's.
 //   - Elements (EnableArrayFastPath): dense JS_CLASS_ARRAY reads and in
 //     bounds writes inline, appends and typed arrays through the module's
 //     $arr_append, $ta_get and $ta_put, array and string lengths inline. A

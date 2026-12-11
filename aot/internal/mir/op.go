@@ -547,7 +547,7 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpToObject: {Name: "toobject", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
 		Own: []Own{cons}, Writes: EAlloc, Flags: thr},
 	OpIn:         consuming(generic("in", 2, TBool, AuxNone)),
-	OpInstanceof: consuming(withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired)),
+	OpInstanceof: withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired),
 	OpDelete:     consuming(generic("delete", 2, TBool, AuxNone)),
 	OpPrivateIn: {Name: "privatein", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
 		Own: []Own{cons}, Reads: EObjSlots, Flags: thr},

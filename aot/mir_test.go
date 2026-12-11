@@ -242,7 +242,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 
 	const (
 		wantVersion = "mir-v2"
-		wantDigest  = "a227127b5d716fd796ebd633944da04979be8b2d23df5b2390fdfa85d2b6de5e"
+		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
 	)
 
 	assert.Equal(t, wantVersion, codegen.Version, "codegen.Version changed; update wantVersion and wantDigest together")
