@@ -140,6 +140,7 @@ func (r *rewriter) run() {
 func (r *rewriter) phi(p *mir.Value) {
 	b := p.Block
 	p32 := b.NewPhi(mir.RepInt32)
+	p32.Type = mir.TInt32
 	box := b.InsertValueAt(0, mir.OpBox, 0, p32)
 	box.Type = mir.TInt32
 	box.PC = b.PC

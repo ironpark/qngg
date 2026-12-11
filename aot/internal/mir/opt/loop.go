@@ -144,8 +144,13 @@ func dropInitChecks(f *mir.Func) {
 	for _, b := range f.Blocks {
 		for _, v := range slices.Clone(b.Insts) {
 			if v.Op == mir.OpCheckInit && v.Args[0].Type&mir.TUninit == 0 {
+				try := isTryOp(v)
 				v.ReplaceAllUsesWith(v.Args[0])
 				_ = f.RemoveValue(v)
+
+				if try {
+					endTry(b)
+				}
 			}
 		}
 	}
