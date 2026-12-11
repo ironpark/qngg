@@ -41,6 +41,9 @@ var deoptStressCorpusTests = []string{
 var deoptStressCorpusSeeds = []string{"1:0.01", "2:0.002", "3:0.02", "4:0.0005"}
 
 // deoptStressCategories are the counters each seed's run must make non-zero.
+// entry_interrupt comes from TestDeoptStressCorpusEntryInterrupt's forced
+// interrupts only: the counters of runtimes interrupted by their context
+// cannot be read back.
 var deoptStressCategories = []string{
 	"varrefs", "varref_shared", "gosub", "ctor_before_super", "ctor_after_super",
 	"for_of", "for_in", "try", "catch_handler", "entry_interrupt", "exception", "nested",
@@ -150,6 +153,7 @@ class Derived extends Base {
 }
 function mapped(a, b) { arguments[0] = b; return a + arguments.length; }
 function* gen(n) { for (let i = 0; i < n; i++) yield i; }
+function thrower(i) { const m = "t" + i; if (i % 2) throw new RangeError(m); return m.length; }
 function work(i) {
 	let acc = 0;
 	const bump = (k) => { acc += k; return acc; };
@@ -158,6 +162,7 @@ function work(i) {
 	try {
 		if (i % 3 === 0) throw new Error("e" + i);
 		acc += new Derived(i).twice;
+		acc += thrower(i);
 	} catch (e) {
 		acc += e.message.length;
 	} finally {

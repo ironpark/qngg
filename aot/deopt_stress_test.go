@@ -2,6 +2,7 @@ package aot_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -23,7 +24,10 @@ const deoptTestFile = "deopt.js"
 
 // deoptStressRun evaluates script with baseline code in a new leak-checked
 // runtime with the given stress configuration and returns its result (or
-// error text) and stress counters.
+// error text) and stress counters. The counters include the QuickJS heap's
+// after the run and a GC (heap_*), to compare between runs: a reference
+// count leaked by a resume keeps its object alive, or its var_ref, string or
+// other allocation.
 func deoptStressRun(
 	t *testing.T,
 	script string,
@@ -32,6 +36,7 @@ func deoptStressRun(
 	rate float64,
 	fireAt uint64,
 	knobs uint32,
+	cleanup ...string,
 ) (string, map[string]uint64) {
 	t.Helper()
 
@@ -57,13 +62,43 @@ func deoptStressRun(
 	stats, serr := aot.DeoptStressStats(rt)
 	require.NoError(t, serr)
 
+	for _, c := range cleanup {
+		v, err := rt.Eval(ctx, c, qngg.WithNonStrict())
+		require.NoError(t, err)
+		v.Free()
+	}
+
+	rt.GC()
+	mu := rt.MemoryUsage()
+	stats["heap_objects"] = uint64(mu.ObjectCount)
+	stats["heap_strings"] = uint64(mu.StringCount)
+	stats["heap_atoms"] = uint64(mu.AtomCount)
+	stats["heap_mallocs"] = uint64(mu.MallocCount)
+	stats["heap_bytes"] = uint64(mu.MallocSize)
+
 	if binding != nil {
+		assert.Zero(t, binding.Stats().Tier2Functions, "deopt stress mode compiles no Tier 2 code")
 		require.NoError(t, binding.Close())
 	}
 
 	require.NoError(t, rt.Close(), "leak check (fire at %d, seed %d)", fireAt, seed)
 
 	return got, stats
+}
+
+var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "heap_mallocs", "heap_bytes"}
+
+// assertDeoptHeap checks a run left the heap as the run without deopts did.
+func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
+	t.Helper()
+
+	for _, k := range deoptHeapStats {
+		if !assert.Equal(t, want[k], got[k], "%s: %s differs from the run without deopts", what, k) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // deoptInterpRun evaluates script on the interpreter.
@@ -131,6 +166,11 @@ func deoptSweep(t *testing.T, script string, cfg aot.BaselineConfig, maxRuns int
 		}
 
 		require.Equal(t, uint64(1), stats["resumes"], "deopt at check %d", k)
+
+		if !assertDeoptHeap(t, stats0, stats, fmt.Sprintf("deopt at check %d", k)) {
+			return total
+		}
+
 		addDeoptStats(total, stats)
 	}
 
@@ -145,11 +185,13 @@ func deoptRandom(t *testing.T, script string, cfg aot.BaselineConfig, seeds int,
 	t.Helper()
 
 	want := deoptInterpRun(t, script, cfg)
+	_, stats0 := deoptStressRun(t, script, cfg, 0, 0, 0, 0)
 	total := map[string]uint64{}
 
 	for seed := 1; seed <= seeds; seed++ {
 		got, stats := deoptStressRun(t, script, cfg, uint64(seed), rate, 0, 0)
-		if !assert.Equal(t, want, got, "seed %d", seed) {
+		if !assert.Equal(t, want, got, "seed %d", seed) ||
+			!assertDeoptHeap(t, stats0, stats, fmt.Sprintf("seed %d", seed)) {
 			return total
 		}
 
@@ -249,7 +291,29 @@ function throwing() {
 		log.push("outer");
 	}
 }
-[f(1), f(2), nested(0), nested(5), throwing(), log.join(",")].join(";")
+function nip(x) {
+	try {
+		try {
+			if (x) return "ret" + x;
+			throw new Error("t");
+		} catch (e) {
+			return "caught" + e.message;
+		}
+	} finally {
+		for (const v of [1, 2]) {
+			try { log.push("f" + v); } finally { log.push("g" + v); }
+		}
+	}
+}
+function retInFinally(a) {
+	try {
+		return "body";
+	} finally {
+		for (const v of a) { if (v > 1) { log.push("r" + v); break; } }
+		try { if (a.length > 2) throw 1; } catch (e) { log.push("c"); }
+	}
+}
+[f(1), f(2), nested(0), nested(5), throwing(), nip(0), nip(3), retInFinally([1, 2, 3]), log.join(",")].join(";")
 `
 	st := deoptSweep(t, script, sloppy, 0)
 	assert.NotZero(t, st["gosub"])
@@ -453,14 +517,24 @@ f(1)
 	// before it enters the frame: the call fails with the interrupt's
 	// exception, and the frame's values (a var_ref shared with a closure,
 	// an iterator, a finally return address) must all be released.
-	_, stats0 := deoptStressRun(t, script, sloppy, 0, 0, 0, 0)
+	// Running the script again to completion, then dropping f, leaves the
+	// heap as after a run without interrupt: the same objects, strings,
+	// atoms and allocations. (Their sizes can differ: an interrupt in some
+	// phases leaves a larger, unrelated allocation.)
+	cleanup := []string{script, "f = undefined"}
+
+	_, stats0 := deoptStressRun(t, script, sloppy, 0, 0, 0, 0, cleanup...)
 	n := stats0["checks"]
 	require.NotZero(t, n)
 
 	for k := uint64(1); k <= n; k++ {
-		got, stats := deoptStressRun(t, script, sloppy, 0, 0, k, aot.DeoptStressKnobEntryInterrupt)
+		got, stats := deoptStressRun(t, script, sloppy, 0, 0, k, aot.DeoptStressKnobEntryInterrupt, cleanup...)
 		require.Contains(t, got, "interrupted", "deopt at check %d", k)
 		require.Equal(t, uint64(1), stats["entry_interrupt"], "deopt at check %d", k)
+
+		for _, c := range deoptHeapStats[:4] {
+			require.Equal(t, stats0[c], stats[c], "interrupt at check %d: %s", k, c)
+		}
 	}
 }
 
