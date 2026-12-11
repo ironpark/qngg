@@ -228,7 +228,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		// Every function O2 speculates in, but not at the price of
 		// calls Tier 1.5 would inline (step 0: inlining is most of the
 		// gap; intrinsics and constructors little).
-		if !p.coversInlines() {
+		if !p.coversInlines() && !o2AllOverInlines {
 			o2Counters.reject("all: tier 1.5 inlines more")
 
 			return false
@@ -554,6 +554,11 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 
 	return ""
 }
+
+// o2AllOverInlines makes QNGG_MIR_O2_ALL take even the functions Tier 1.5
+// inlines more calls of (QNGG_MIR_O2_ALL_INLINES=1; measurements of O2's
+// own code, the loops of such functions included).
+var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") == "1"
 
 // o2LoopVersioning turns on O2's loop versioning (M4c; tests and
 // measurements switch it off with QNGG_MIR_O2_LOOPS=0).
