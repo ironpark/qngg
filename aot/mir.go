@@ -124,7 +124,11 @@ func mirAlt(
 	) (wasmmod.Func, uint32, bool) {
 		t0 := time.Now()
 
-		f, rej := build.Build(fn, build.Options{MappedArguments: true})
+		// Code with deopt exits cannot resume in a frame with a mapped
+		// arguments object (build.Options.MappedArguments).
+		guards := opt.DeoptStress || mirGuards.Load() != nil
+
+		f, rej := build.Build(fn, build.Options{MappedArguments: !guards})
 		if rej != nil {
 			mirCounters.reject(fn, "build: "+rej.Key())
 

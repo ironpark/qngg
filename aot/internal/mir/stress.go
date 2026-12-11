@@ -166,21 +166,38 @@ func (p *stressPlacer) try(b *Block, i int, v *Value, s *FrameState, initRef boo
 	return stressPos{}, false
 }
 
-// insert inserts a guard.
+// insert inserts a guard. The guard gets its own copy of the state: the
+// RC pass requires the users of a state to be on the same side of every
+// heap borrow window, and an op that ends a window (a PutField clobbering
+// a closure variable it borrowed, say) uses the state past the window
+// while its guard, before it, is inside.
 func (p *stressPlacer) insert(b *Block, pos stressPos) {
+	s := p.f.NewState(cloneState(pos.s))
+
 	if pos.x != nil {
 		c := b.InsertValueAt(pos.i, OpCheckTag, int64(p.opt.CheckTag), pos.x)
-		c.PC = pos.s.PC
-		c.State = pos.s
+		c.PC = s.PC
+		c.State = s
 
 		return
 	}
 
 	c := b.InsertValueAt(pos.i, OpStressCheck, 0)
-	c.PC = pos.s.PC
+	c.PC = s.PC
 	d := b.InsertValueAt(pos.i+1, OpDeoptIf, 0, c)
-	d.PC = pos.s.PC
-	d.State = pos.s
+	d.PC = s.PC
+	d.State = s
+}
+
+// cloneState returns an unregistered copy of s (for Func.NewState).
+func cloneState(s *FrameState) *FrameState {
+	c := *s
+	c.ID = 0
+	c.Args = slices.Clone(s.Args)
+	c.Vars = slices.Clone(s.Vars)
+	c.Stack = slices.Clone(s.Stack)
+
+	return &c
 }
 
 // count totals the states by outcome.
