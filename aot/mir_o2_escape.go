@@ -1,6 +1,7 @@
 package aot
 
 import (
+	"os"
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
@@ -20,8 +21,9 @@ import (
 // first revalidation.
 const ctorCellStale = 0xFFFFFFFF
 
-// o2EscapeOff turns O2's escape analysis off (tests, measurements).
-var o2EscapeOff bool
+// o2EscapeOff turns O2's constructor templates and escape analysis off
+// (QNGG_MIR_O2_ESCAPE=0; tests, measurements).
+var o2EscapeOff = os.Getenv("QNGG_MIR_O2_ESCAPE") == "0"
 
 // O2's escape counters, which SpecEscapeStats adds to Tier 1.5's.
 var o2VirtualObjects, o2DeadAllocs atomic.Int64
