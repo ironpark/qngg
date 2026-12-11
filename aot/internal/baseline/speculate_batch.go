@@ -272,7 +272,7 @@ func registerBatchFastTargets(
 				bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 				bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
 
-				if targetedBCs[p.item.BC] {
+				if targetedBCs[p.item.BC] && !p.item.Opt.DisableFastABI {
 					spec := analyzeFastABI(p.cfg, abi, p.item.BC)
 					if spec.eligible {
 						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
@@ -309,7 +309,7 @@ func registerCompanionFastTarget(
 		return preparedFastTarget{}, false
 	}
 
-	if !targetedBCs[p.item.BC] {
+	if !targetedBCs[p.item.BC] || p.item.Opt.DisableFastABI {
 		return preparedFastTarget{}, false
 	}
 

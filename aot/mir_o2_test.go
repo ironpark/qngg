@@ -288,7 +288,7 @@ func o2Snapshot() o2Stats {
 
 	return o2Stats{
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
-		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec,
+		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 	}
 }

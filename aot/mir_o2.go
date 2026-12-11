@@ -37,7 +37,8 @@ import (
 // baseline's (the feedback is baseline's), is compiled by baseline's Tier
 // 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
 
-// o2Mode is the guard mode O2 compiles with (tests switch it).
+// o2Mode is the guard mode O2 compiles with (tests switch it; a
+// specManager captures it when it is made).
 var o2Mode = opt.GuardDeopt
 
 // Invalidation policy (plan §6.4): the o2DeoptLimit-th deopt of a
@@ -176,8 +177,8 @@ var (
 // Cranelift compile: on Web Tooling the functions admitted for one
 // removed value or for pruned calls alone were about a third of O2's
 // bytes.
-func (p *o2Prepared) o2Profitable() bool {
-	if !o2DeferToTier15 {
+func (p *o2Prepared) o2Profitable(in *o2Input) bool {
+	if in.all {
 		return p.spec.Sites() > 0
 	}
 
@@ -202,7 +203,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 	// Mapped arguments alias the frame's arguments, which a resumed
 	// interpreter frame could not (build.Options.MappedArguments): only
 	// code without deopt exits takes them.
-	f, rej := build.Build(fn, build.Options{MappedArguments: o2Mode != opt.GuardDeopt})
+	f, rej := build.Build(fn, build.Options{MappedArguments: in.mode != opt.GuardDeopt})
 	if rej != nil {
 		s.reject("build: " + rej.Key())
 
@@ -277,7 +278,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 
 	var passes []mir.Pass
 
-	if o2Mode != opt.GuardDeopt {
+	if in.mode != opt.GuardDeopt {
 		// Without deopt exits no state is resumed at.
 		passes = append(passes, opt.DropStateValuesPass)
 	}
@@ -287,7 +288,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
-				Mode: o2Mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
+				Mode: in.mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
@@ -389,6 +390,8 @@ type o2Input struct {
 	slowPCs map[int32]bool // bytecode positions whose guards take the slow path
 	noPrune bool           // a recompile: no call pruning
 	rearm   uint32         // the speculation budget invalidation re-arms
+	mode    opt.GuardMode  // the guard mode (o2Mode when the manager was made)
+	all     bool           // O2 takes every function it can (o2DeferToTier15 was off)
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -410,6 +413,7 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow,
 		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
+		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All,
 	}
 }
 
@@ -424,8 +428,8 @@ var o2DeferToTier15 = os.Getenv("QNGG_MIR_O2_ALL") != "1"
 // inlines nothing before M4b), or baseline versions a loop of it (O2 has
 // no loop versioning before M4c, and such a loop runs several times
 // slower without it).
-func o2Defer(fn *qjsbc.Func, fb *baseline.SpecFeedback, abi *rtabi.ABI, bo baseline.Options) string {
-	if !o2DeferToTier15 {
+func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI, bo baseline.Options) string {
+	if in.all {
 		return ""
 	}
 
@@ -461,14 +465,14 @@ func (m *specManager) o2Prepare(
 		return nil
 	}
 
-	if why := o2Defer(fn, fb, &m.abi, bo); why != "" {
+	if why := o2Defer(fn, in, fb, &m.abi, bo); why != "" {
 		o2Counters.reject("deferred: " + why)
 
 		return nil
 	}
 
 	p := mirO2Prepare(fn, in)
-	if p == nil || !p.o2Profitable() {
+	if p == nil || !p.o2Profitable(in) {
 		return nil
 	}
 

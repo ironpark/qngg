@@ -350,6 +350,7 @@ type specManager struct {
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
 	o2             bool                      // MIR O2 compiles (QNGG_AOT_MIR=o2 when the manager was made)
+	knobs          specKnobs                 // settings captured when the manager was made
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -402,6 +403,7 @@ func getOrCreateSpecManager(
 			jobCh:     make(chan specJob, specJobQueueCap),
 			readyCh:   make(chan *specBatchResult, specReadyQueueCap),
 			stopCh:    make(chan struct{}),
+			knobs:     captureSpecKnobs(),
 		}
 		if mirO2Enabled() {
 			mgr.o2 = true
@@ -587,6 +589,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	rctx.syncMode = entry.syncMode
 
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
+	rctx.stripCallSpec(fb)
 	o2 := rctx.o2Input(bcPtr, entry)
 
 	fb = withO2Feedback(fb, o2)
@@ -716,6 +719,7 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 		rctx.collectCompanions = true
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
+		rctx.stripCallSpec(fb)
 		o2 := rctx.o2Input(cur.ref.bcPtr, e)
 
 		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, withO2Feedback(fb, o2), checks, rctx.companions, rctx.curEpoch, o2) {

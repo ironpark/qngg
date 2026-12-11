@@ -199,7 +199,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	owner := group[0].owner
 
-	items := buildBatchItems(group)
+	items := m.buildBatchItems(group)
 	preps := m.attachO2(items, group)
 
 	batchOut, err := baseline.CompileSpeculativeBatch(items, m.abi)
@@ -214,7 +214,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	if len(keptJobs) < len(group) {
 		group = keptJobs
-		items = buildBatchItems(group)
+		items = m.buildBatchItems(group)
 		preps = m.attachO2(items, group)
 
 		batchOut, err = baseline.CompileSpeculativeBatch(items, m.abi)
