@@ -410,6 +410,7 @@ const (
 	// emitCountdownPreExtend), and reports whether it did; false leaves
 	// the array fast, possibly longer, with zeros the fill overwrites.
 	OpArrayPreExtend
+	OpNumToInt32 // ToInt32 of number Args[0] (exact for every number, NaN and infinities 0)
 
 	NumOps
 )
@@ -803,6 +804,7 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Flags: FMayRelease},
 	OpArrayPreExtend: {Name: "arraypreextend", Args: 2, Result: RepBool, Type: TBool,
 		Reads: EElements, Writes: EElements | EArrayLen | EAlloc, Flags: thr},
+	OpNumToInt32: {Name: "numtoi32", Args: 1, ArgRep: RepTagged, Result: RepInt32, Type: TInt32, Pure: true},
 })
 
 // constant is a constant op: borrowed from the function (see

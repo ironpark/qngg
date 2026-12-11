@@ -151,5 +151,5 @@ func (r *rewriter) exact(op mir.BinaryOp, x, y *mir.Value) bool {
 	// -0: a zero product with a negative operand.
 	zero := func(g i32Range) bool { return g.lo <= 0 && g.hi >= 0 }
 
-	return !(zero(a) && b.lo < 0 || zero(b) && a.lo < 0)
+	return (!zero(a) || b.lo >= 0) && (!zero(b) || a.lo >= 0)
 }

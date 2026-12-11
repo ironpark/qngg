@@ -24,9 +24,12 @@ const (
 // LoopOptions configures Loops.
 type LoopOptions struct {
 	// SlowPCs are the bytecode offsets of instructions that deopted: an
-	// arithmetic op there is not speculated to stay an int32, and a loop
-	// with an element access there is not versioned.
-	SlowPCs map[int32]bool
+	// arithmetic op or element load there is not speculated to be an
+	// int32 (a load keeps its in-loop bounds check, unless the entry
+	// proves the range; a loop with a store there is not versioned).
+	// AgainPCs are those that deopted again after that: a loop with an
+	// element access there is not versioned.
+	SlowPCs, AgainPCs map[int32]bool
 	// Feedback, if set, gives the verdict on the loop whose header starts
 	// at a bytecode offset.
 	Feedback func(pc int32) LoopVerdict
@@ -120,6 +123,7 @@ func Loops(f *mir.Func, o LoopOptions) error {
 		}
 
 		o.Stats.Loops++
+
 		headers = append(headers, f.Blocks[l.Header])
 	}
 
@@ -204,6 +208,7 @@ func versionLoop(f *mir.Func, h *mir.Block, o *LoopOptions) error {
 	}
 
 	lp.version()
+
 	o.Stats.Versioned++
 
 	return nil
@@ -227,6 +232,10 @@ type loopPlan struct {
 	// num holds the values of the loop that are numbers in the fast
 	// version but not int32s; numUse those arithmetic uses (numUses).
 	num, numUse map[*mir.Value]bool
+	// numLoads is set when an element load is typed as a number: every
+	// value the loop stores is then checked to be one (at the entry, for
+	// one entering the loop).
+	numLoads bool
 	// arrays are the loop-invariant receivers of element accesses.
 	arrays []*mir.Value
 
@@ -364,14 +373,14 @@ func (lp *loopPlan) analyze() string {
 		return "size"
 	}
 
-	// Optimistic: every value that may be an int32 is one, until an
-	// operand says otherwise; then every value that may be a number is
+	// Optimistic: every value that may be a number is one, until an
+	// operand says otherwise; then every number that may be an int32 is
 	// one.
 	lp.intUse, lp.intOK = lp.intUses()
 	lp.numUse = lp.numUses()
 
-	optimistic(lp.blocks, lp.i32, lp.wantI32)
 	optimistic(lp.blocks, lp.num, lp.wantNum)
+	optimistic(lp.blocks, lp.i32, lp.wantI32)
 
 	for v := range lp.num {
 		if lp.i32[v] {
@@ -379,22 +388,8 @@ func (lp *loopPlan) analyze() string {
 		}
 	}
 
-	// Element loads typed as numbers trust the array's aot_num_elems bit
-	// at the entry: the loop must store only numbers (into any array).
-	numLoads := false
-
-	for v := range lp.num {
-		numLoads = numLoads || v.Op == mir.OpGetElem
-	}
-
-	if numLoads {
-		for _, b := range lp.blocks {
-			for _, v := range b.Insts {
-				if v.Op == mir.OpPutElem && !lp.isNum(v.Args[2]) {
-					return "non-number store"
-				}
-			}
-		}
+	if !lp.numStores() {
+		return "non-number store"
 	}
 
 	phis := 0
@@ -418,6 +413,29 @@ func (lp *loopPlan) analyze() string {
 	}
 
 	return ""
+}
+
+// numStores reports whether the loop stores only numbers when it needs
+// to: element loads typed as numbers trust the array's aot_num_elems bit
+// at the entry, so the loop may store nothing else (into any array).
+func (lp *loopPlan) numStores() bool {
+	for v := range lp.num {
+		lp.numLoads = lp.numLoads || v.Op == mir.OpGetElem
+	}
+
+	if !lp.numLoads {
+		return true
+	}
+
+	for _, b := range lp.blocks {
+		for _, v := range b.Insts {
+			if v.Op == mir.OpPutElem && !lp.isNum(v.Args[2]) {
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 // optimistic computes the greatest set of the loop's values for which
@@ -444,8 +462,8 @@ func optimistic(blocks []*mir.Block, set map[*mir.Value]bool, want func(*mir.Val
 	}
 }
 
-// wantNum decides whether v, not an int32, is a number in the fast
-// version, given the current decisions for its operands.
+// wantNum decides whether v is a number in the fast version, given the
+// current decisions for its operands (before any for int32s).
 func (lp *loopPlan) wantNum(v *mir.Value) bool {
 	a := v.Args
 
@@ -464,14 +482,12 @@ func (lp *loopPlan) wantNum(v *mir.Value) bool {
 		return true
 	case mir.OpBinary:
 		switch mir.BinaryOp(v.Aux) {
-		case mir.BinAdd, mir.BinSub, mir.BinMul, mir.BinDiv:
+		case mir.BinAdd, mir.BinSub, mir.BinMul, mir.BinDiv, mir.BinAnd, mir.BinOr, mir.BinXor, mir.BinShl, mir.BinSar:
 			return lp.isNum(a[0]) && lp.isNum(a[1])
 		default:
 			return false
 		}
-	case mir.OpUnary:
-		return mir.UnaryOp(v.Aux) != mir.UnBitNot && lp.isNum(a[0])
-	case mir.OpPostIncDec, mir.OpDup:
+	case mir.OpUnary, mir.OpPostIncDec, mir.OpDup:
 		return lp.isNum(a[0])
 	case mir.OpProj:
 		p := a[0]
@@ -479,7 +495,9 @@ func (lp *loopPlan) wantNum(v *mir.Value) bool {
 		return p.Op == mir.OpPostIncDec && lp.isNum(p.Args[0])
 	case mir.OpGetElem:
 		// Typed as a number only where arithmetic uses it.
-		return lp.numUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.guardable(v)
+		return (lp.numUse[v] || lp.intUse[v]) && lp.arrayRecv(a[0]) && lp.isNum(a[1]) && lp.guardable(v)
+	case mir.OpGetLength:
+		return lp.arrayRecv(a[0]) && lp.guardable(v)
 	default:
 		return false
 	}
@@ -492,50 +510,56 @@ func (lp *loopPlan) wantI32(v *mir.Value) bool {
 
 	switch v.Op {
 	case mir.OpPhi:
-		if v.Rep != mir.RepTagged || v.Type&mir.TInt32 == 0 {
-			return false
-		}
-
-		for _, x := range a {
-			if x != v && !lp.canI32(x) {
-				return false
-			}
-		}
-
-		return true
+		return v.Rep == mir.RepTagged && v.Type&mir.TInt32 != 0 && lp.phiOf(v, lp.canI32)
 	case mir.OpBinary:
 		switch op := mir.BinaryOp(v.Aux); op {
 		case mir.BinAdd, mir.BinSub, mir.BinMul:
-			return lp.canI32(a[0]) && lp.canI32(a[1]) && !lp.slow(v) && lp.guardable(v)
+			return lp.canI32(a[0]) && lp.canI32(a[1]) && lp.speculable(v)
 		case mir.BinAnd, mir.BinOr, mir.BinXor, mir.BinShl, mir.BinSar:
-			return lp.canI32(a[0]) && lp.canI32(a[1])
+			// ToInt32 of a number operand (OpNumToInt32).
+			return lp.isNum(a[0]) && lp.isNum(a[1])
 		default:
 			return false
 		}
 	case mir.OpUnary:
 		switch mir.UnaryOp(v.Aux) {
+		case mir.UnBitNot:
+			return lp.isNum(a[0])
 		case mir.UnInc, mir.UnDec, mir.UnNeg:
-			return lp.canI32(a[0]) && !lp.slow(v) && lp.guardable(v)
+			return lp.canI32(a[0]) && lp.speculable(v)
 		default:
 			return lp.canI32(a[0])
 		}
 	case mir.OpPostIncDec:
-		return lp.canI32(a[0]) && !lp.slow(v) && lp.guardable(v)
+		return lp.canI32(a[0]) && lp.speculable(v)
 	case mir.OpProj:
-		p := a[0]
-
-		return p.Op == mir.OpPostIncDec && lp.i32[p]
+		return a[0].Op == mir.OpPostIncDec && lp.i32[a[0]]
 	case mir.OpDup:
 		return lp.canI32(a[0])
 	case mir.OpGetElem:
 		// Elements have no type feedback: one is speculated to be an
 		// int32 only when integer code uses it.
-		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && !lp.slow(v) && lp.guardable(v)
+		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.speculable(v)
 	case mir.OpGetLength:
-		return lp.arrayRecv(a[0]) && !lp.slow(v) && lp.guardable(v)
+		return lp.arrayRecv(a[0]) && lp.speculable(v)
 	default:
 		return false
 	}
+}
+
+// speculable reports whether v may get an in-loop guard: it did not
+// deopt, and a deopt can resume at it.
+func (lp *loopPlan) speculable(v *mir.Value) bool { return !lp.slow(v) && lp.guardable(v) }
+
+// phiOf reports whether every operand of phi p but p itself satisfies ok.
+func (lp *loopPlan) phiOf(p *mir.Value, ok func(*mir.Value) bool) bool {
+	for _, x := range p.Args {
+		if x != p && !ok(x) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // intUses returns the loop's values whose int32 value integer code uses
@@ -693,6 +717,9 @@ func (lp *loopPlan) fastForm(v *mir.Value) string {
 			return "element key"
 		case !lp.guardable(v):
 			return "element state"
+		case lp.o.AgainPCs[v.PC] || v.Op == mir.OpPutElem && lp.slow(v):
+			// A store's one in-loop check is its bounds check.
+			return "element deopted"
 		}
 
 		lp.addArray(a[0])

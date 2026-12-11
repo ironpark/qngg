@@ -14,7 +14,7 @@ import (
 
 // isLoopOp reports whether loopInst lowers op.
 func isLoopOp(op mir.Op) bool {
-	return op >= mir.OpI32Arith && op <= mir.OpArrayPreExtend
+	return op >= mir.OpI32Arith && op <= mir.OpNumToInt32
 }
 
 // loopInst lowers one loop op.
@@ -37,6 +37,13 @@ func (g *gen) loopInst(v *mir.Value) error {
 		g.get(a[0])
 		c.I32Const(-1 << 31)
 		g.op(wasmenc.OpI32Ne, wasmenc.OpI32And)
+		g.set(v)
+	case mir.OpNumToInt32:
+		if !isNum(a[0]) {
+			return fmt.Errorf("%w: %v of a non-number", ErrUnsupported, v)
+		}
+
+		g.numToInt32(a[0])
 		g.set(v)
 	case mir.OpI32Cmp:
 		g.get(a[0])
@@ -206,4 +213,34 @@ func (g *gen) loopRangeOK(v *mir.Value) {
 	g.op(wasmenc.OpI64ExtendI32U, wasmenc.OpI64LtS, wasmenc.OpI32And)
 	g.end()
 	g.set(v)
+}
+
+// numToInt32 pushes ToInt32 of number x without a slow path: an int32 as
+// is; a float64 truncated, reduced modulo 2^32 exactly (t - floor(t /
+// 2^32) * 2^32 is exact for an integral t) and wrapped. NaN and the
+// infinities reduce to NaN, which the saturating truncation makes 0.
+func (g *gen) numToInt32(x *mir.Value) {
+	c := g.c
+
+	if isInt(x) {
+		g.int32Of(x)
+
+		return
+	}
+
+	g.isIntTag(x)
+	g.iff(wasmenc.TypeI32)
+	g.int32Of(x)
+	g.elseArm()
+	g.floatBits(x)
+	g.op(wasmenc.OpF64Trunc)
+	c.LocalTee(g.fx.f0)
+	c.LocalGet(g.fx.f0)
+	c.F64Const(1.0 / 4294967296.0)
+	g.op(wasmenc.OpF64Mul, wasmenc.OpF64Floor)
+	c.F64Const(4294967296.0)
+	g.op(wasmenc.OpF64Mul, wasmenc.OpF64Sub)
+	c.FC(wasmenc.FCI64TruncSatF64S)
+	g.op(wasmenc.OpI32WrapI64)
+	g.end()
 }

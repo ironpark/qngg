@@ -3,7 +3,7 @@
 // (InferTypes), which narrows the TypeSets the RC pass and the lowering
 // rely on; for O2 (M4a), speculation from inline cache feedback
 // (Speculate), global value numbering with guard elimination (GVN) and
-// DCE.
+// DCE; and loop versioning (Loops, M4c).
 //
 // # Speculation
 //
@@ -74,7 +74,8 @@
 // O2 replaces Tier 1.5 only where it does not lose what Tier 1.5 has:
 // a function whose Tier 1.5 feedback inlines, calls directly or uses
 // intrinsics stays on Tier 1.5 (inlining is M4b), and so does one where
-// baseline versions a loop (baseline.HasVersionedLoops; M4c). Of the
+// baseline versions a loop (baseline.HasVersionedLoops) and Loops left a
+// loop of it unversioned (M4c). Of the
 // rest, O2 takes a function only when it gains over Tier 1 by Tier 1.5's
 // measure: GVN removed a guard or load, two constant global reads, two
 // typed numeric gets, or a pruned call. A lone speculated get is about as
@@ -107,11 +108,66 @@
 // mutation the aot tests use to prove they would catch a GVN that trusts
 // a call.
 //
+// # Loops
+//
+// Loops versions each innermost loop whose every op has a fast form
+// (arithmetic, comparisons, element accesses and lengths of loop-invariant
+// arrays, speculated field ops, nothing that may run JS or resize an
+// array): the preheader runs entry checks and enters either the fast
+// version or a copy of the loop as it was (the generic version). A
+// failing entry check runs the generic version for that entry; it never
+// deopts. Inside the fast version, speculation that fails deopts through
+// a counting deopt block (OpDeoptCount) like Speculate's guards, and the
+// recompile that follows the limit treats the instruction as slow
+// (LoopOptions.SlowPCs); an element access that deopts again after that
+// (LoopOptions.AgainPCs) keeps its loop unversioned.
+//
+// Representation selection is optimistic over the loop: every value that
+// may be a number is one until an operand says otherwise; then every
+// number that may be an int32 is one (phis, add/sub/mul with overflow
+// checks, ++/--, element loads that integer code uses, lengths, and
+// bitwise ops, whose number operands reach them through an exact
+// ToInt32, OpNumToInt32). Values entering the loop are checked at the
+// entry (OpTagIn on the tagged value; a failure runs the generic
+// version). int32
+// arithmetic is wrapping (OpI32Arith) behind a separate exactness check
+// (OpI32ArithOK: overflow, and -0 for a multiplication), elided where
+// value ranges of constants, masks, shifts and counts prove it; number
+// arithmetic and comparisons run inline on doubles (OpNumArith,
+// OpNumCmp), so NaN and -0 follow the double semantics exactly. Frame
+// states keep the int32s (a deopt boxes them).
+//
+// Elements have no type feedback: each array receiver is checked at the
+// entry to be a fast array (OpArrayFastOK, false for typed arrays, which
+// run the generic version), its count and element pointer read once
+// there (EElemValues separates the element values an in-bounds store
+// writes from the storage). An element load is an int32 load behind an
+// in-loop tag check (OpElemIsI32, OpLoadElemI32) when integer code uses
+// it, a number load (OpLoadElemNum) behind the array's aot_num_elems bit
+// at the entry when arithmetic uses it, else a dup'd plain load; a store
+// clears aot_num_elems unless the value is a number, exactly as
+// baseline. A loop with number loads stores only numbers.
+//
+// LICM moves pure values and loads whose categories the loop does not
+// write to the entry; a guard whose condition is loop-invariant and
+// that dominates every latch becomes an entry check. With a trip test
+// (an int32 induction variable stepping by ±1 against an invariant
+// bound, which alone leads into the loop body), the bounds checks of
+// accesses at the variable plus constants become one entry range check
+// per array (OpLoopRangeOK), the variable's overflow checks become entry
+// checks, and a countdown fill (stores at every index below the start,
+// as bnpDLShiftTo and arrays built backwards do) pre-extends its array
+// first (OpArrayPreExtend, the same 4096-element cap and append loop as
+// baseline's loopver_bce). LoopOptions.HoistClobbered and
+// NoOverflowCheck are the mutations the aot tests prove they catch.
+//
+// Loops have no per-loop feedback yet (LoopOptions.Feedback is unset):
+// a loop whose entry checks keep failing runs its generic version
+// without counting.
+//
 // # Not yet
 //
-// int32 representation selection (checked int32 arithmetic and loop
-// counters kept unboxed) and tag checks on arithmetic operands, which
-// need operand type feedback the inline caches do not record. Inlining
-// (M4b), loop optimizations (M4c) and escape analysis (M4d) are later
-// milestones.
+// Tag checks on arithmetic operands outside loops, which need operand
+// type feedback the inline caches do not record; typed array versions;
+// versioning of outer loops; escape analysis (M4d).
 package opt

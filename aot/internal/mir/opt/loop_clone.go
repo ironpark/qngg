@@ -67,29 +67,7 @@ func ensurePreheader(f *mir.Func, h *mir.Block, in map[*mir.Block]bool) *mir.Blo
 			continue
 		}
 
-		// Redirect the edge p -> h (the k-th occurrence) to pre.
-		occ := 0
-
-		for _, q := range h.Preds[:k] {
-			if q == p {
-				occ++
-			}
-		}
-
-		for j, s := range p.Succs {
-			if s != h {
-				continue
-			}
-
-			if occ == 0 {
-				p.Succs[j] = pre
-
-				break
-			}
-
-			occ--
-		}
-
+		redirect(p, h, pre, k)
 		pre.Preds = append(pre.Preds, p)
 	}
 
@@ -112,6 +90,31 @@ func ensurePreheader(f *mir.Func, h *mir.Block, in map[*mir.Block]bool) *mir.Blo
 	pre.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
 
 	return pre
+}
+
+// redirect points the edge p -> h that is h's k-th predecessor at pre.
+func redirect(p, h, pre *mir.Block, k int) {
+	occ := 0
+
+	for _, q := range h.Preds[:k] {
+		if q == p {
+			occ++
+		}
+	}
+
+	for j, s := range p.Succs {
+		if s != h {
+			continue
+		}
+
+		if occ == 0 {
+			p.Succs[j] = pre
+
+			return
+		}
+
+		occ--
+	}
 }
 
 // setPhiArgs replaces phi's operands by args.
@@ -222,42 +225,52 @@ func cloneRegion(f *mir.Func, region []*mir.Block, in map[*mir.Block]bool) *loop
 		}
 	}
 
-	// Terminators and edges.
 	for _, b := range region {
-		nb := c.blocks[b]
-		t := b.Term
-
-		nt := mir.Term{Kind: t.Kind, Aux: t.Aux, Site: t.Site, PC: t.PC}
-		for _, a := range t.Args {
-			nt.Args = append(nt.Args, c.val(a))
-		}
-
-		if t.State != nil {
-			nt.State = c.state(f, t.State)
-		}
-
-		nb.SetTerm(nt)
-
-		for k, s := range b.Succs {
-			if in[s] {
-				mir.AddEdge(nb, c.blocks[s])
-
-				continue
-			}
-
-			// An exit: s gains a predecessor; its phis the renamed
-			// operand of b's edge.
-			j := predIndex(s, b, succOcc(b, k))
-			mir.AddEdge(nb, s)
-
-			for _, phi := range s.Phis {
-				phi.AddArg(c.val(phi.Args[j]))
-			}
-		}
+		c.term(f, b, in)
 	}
 
-	// Phi operands, positional over the copies' predecessors (the
-	// header's copy has only the in-region ones so far).
+	c.phiArgs(region)
+
+	return c
+}
+
+// term copies b's terminator and edges to its copy.
+func (c *loopCopy) term(f *mir.Func, b *mir.Block, in map[*mir.Block]bool) {
+	nb := c.blocks[b]
+	t := b.Term
+
+	nt := mir.Term{Kind: t.Kind, Aux: t.Aux, Site: t.Site, PC: t.PC}
+	for _, a := range t.Args {
+		nt.Args = append(nt.Args, c.val(a))
+	}
+
+	if t.State != nil {
+		nt.State = c.state(f, t.State)
+	}
+
+	nb.SetTerm(nt)
+
+	for k, s := range b.Succs {
+		if in[s] {
+			mir.AddEdge(nb, c.blocks[s])
+
+			continue
+		}
+
+		// An exit: s gains a predecessor; its phis the renamed operand
+		// of b's edge.
+		j := predIndex(s, b, succOcc(b, k))
+		mir.AddEdge(nb, s)
+
+		for _, phi := range s.Phis {
+			phi.AddArg(c.val(phi.Args[j]))
+		}
+	}
+}
+
+// phiArgs fills the copies' phi operands, positional over their
+// predecessors (the header's copy has only the in-region ones so far).
+func (c *loopCopy) phiArgs(region []*mir.Block) {
 	for _, b := range region {
 		nb := c.blocks[b]
 		seen := map[*mir.Block]int{}
@@ -273,8 +286,6 @@ func cloneRegion(f *mir.Func, region []*mir.Block, in map[*mir.Block]bool) *loop
 			}
 		}
 	}
-
-	return c
 }
 
 // origBlock returns the block whose copy is nb.
@@ -431,10 +442,10 @@ type ssaReader struct {
 }
 
 func (r *ssaReader) read(b *mir.Block) *mir.Value {
-	switch {
-	case b == r.def:
+	switch b {
+	case r.def:
 		return r.v
-	case b == r.copyDef:
+	case r.copyDef:
 		return r.w
 	}
 

@@ -44,6 +44,8 @@ func (lp *loopPlan) ranges() {
 		return
 	}
 
+	lp.tripOverflow(t)
+
 	dom := lp.domInLoop()
 
 	type key struct {
@@ -57,6 +59,7 @@ func (lp *loopPlan) ranges() {
 	}
 
 	groups := map[key]*group{}
+	ranged := map[*mir.Block]bool{}
 
 	var order []key
 
@@ -88,9 +91,10 @@ func (lp *loopPlan) ranges() {
 
 		g.dmin, g.dmax = min(g.dmin, d), max(g.dmax, d)
 		g.guards = append(g.guards, b)
+		ranged[b] = true
 	}
 
-	fill := lp.countdownFill(ivs, t, dom)
+	fill := lp.countdownFill(ivs, t, dom, ranged)
 
 	// The fill's pre-extension writes the array: every other range is
 	// checked first (an aliasing array would otherwise see the zeros).
@@ -115,12 +119,84 @@ func (lp *loopPlan) ranges() {
 			for _, b := range g.guards {
 				removeSucc(b, 1)
 				b.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+
 				lp.o.Stats.Guards--
 			}
 
 			lp.o.Stats.Ranges++
 		}
 	}
+}
+
+// tripOverflow replaces the in-loop overflow checks of the trip
+// variable's steps with entry checks. In every iteration after the
+// first, the phi is one step past a value that passed the trip test, so
+// its step stays within bound-d+2*step; in the first, the step is from
+// the entry value.
+func (lp *loopPlan) tripOverflow(t *trip) {
+	p, s := t.p, t.p.step
+
+	// The tightest bound on a step of a later iteration, relative to
+	// the trip bound: phi+d cmp bound held one step before.
+	rel := -t.c + 2*s
+
+	switch t.cmp {
+	case mir.CmpGt:
+		rel++
+	case mir.CmpLt:
+		rel--
+	default:
+	}
+
+	e := lp.entry
+
+	for k, pred := range lp.h.Preds {
+		u := p.phi.Args[k]
+		if !lp.inL[pred] || u.Op != mir.OpI32Arith {
+			continue
+		}
+
+		g := lp.overflowGuard(u)
+		if g == nil {
+			continue
+		}
+
+		// The first step, from the entry value.
+		e.guard(e.val(mir.OpI32ArithOK, int64(mir.BinAdd), p.entry, lp.rw.c32(s)))
+
+		// Later steps: bound+rel must not pass the int32 limit the steps
+		// head to (rel pointing the other way, it cannot).
+		if b, ok := i32Const(t.bound); ok {
+			if x := b + rel; x < math.MinInt32 || x > math.MaxInt32 {
+				return
+			}
+		} else if s < 0 && rel < 0 || s > 0 && rel > 0 {
+			e.guard(e.val(mir.OpI32ArithOK, int64(mir.BinAdd), t.bound, lp.rw.c32(rel)))
+		}
+
+		removeSucc(g, 1)
+		g.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+
+		lp.o.Stats.Guards--
+		lp.o.Stats.Hoisted++
+	}
+}
+
+// overflowGuard returns the block whose branch checks int32 arithmetic
+// u for overflow, deopting when it fails.
+func (lp *loopPlan) overflowGuard(u *mir.Value) *mir.Block {
+	for _, b := range lp.liveBlocks() {
+		if b.Term.Kind != mir.TermBranch || deoptSucc(b) != 1 {
+			continue
+		}
+
+		c := b.Term.Args[0]
+		if c.Op == mir.OpI32ArithOK && c.Aux == u.Aux && c.Args[0] == u.Args[0] && c.Args[1] == u.Args[1] {
+			return b
+		}
+	}
+
+	return nil
 }
 
 // arrayOfCount returns the array whose entry count is cnt.
@@ -255,7 +331,7 @@ func (lp *loopPlan) tripTest(ivs map[*mir.Value]*iv) *trip {
 	latches := lp.latches()
 
 	for _, b := range lp.liveBlocks() {
-		if b.Term.Kind != mir.TermBranch || b.Succs[0] == b.Succs[1] {
+		if b.Term.Kind != mir.TermBranch || b.Succs[0] == b.Succs[1] || b.Term.Args[0].Op != mir.OpI32Cmp {
 			continue
 		}
 
@@ -264,53 +340,56 @@ func (lp *loopPlan) tripTest(ivs map[*mir.Value]*iv) *trip {
 			every = every && dom(b, l)
 		}
 
-		c := b.Term.Args[0]
-		if !every || c.Op != mir.OpI32Cmp {
-			continue
+		if t := lp.tripAt(ivs, b); every && t != nil {
+			return t
 		}
-
-		in0, in1 := lp.inL[b.Succs[0]], lp.inL[b.Succs[1]]
-		if in0 == in1 || b.Succs[0].Term.Kind == mir.TermDeopt || b.Succs[1].Term.Kind == mir.TermDeopt {
-			continue
-		}
-
-		cmp := mir.CompareOp(c.Aux)
-		x, y := c.Args[0], c.Args[1]
-
-		if lp.inL[y.Block] == false && lp.inL[x.Block] == false {
-			continue
-		}
-
-		if !lp.inL[x.Block] {
-			// bound cmp e: e swapped-cmp bound.
-			x, y = y, x
-			cmp = swapCmp(cmp)
-		}
-
-		stay := b.Succs[0]
-		if !in0 {
-			stay = b.Succs[1]
-			cmp = negateCmp(cmp)
-		}
-
-		if lp.inL[y.Block] || cmp > mir.CmpGte {
-			continue
-		}
-
-		p, d, ok := lp.ivOffset(ivs, x, 0)
-		if !ok || d < math.MinInt8 || d > math.MaxInt8 {
-			continue
-		}
-
-		up := cmp == mir.CmpLt || cmp == mir.CmpLte
-		if up && p.step != 1 || !up && p.step != -1 {
-			continue
-		}
-
-		return &trip{at: b, stay: stay, p: p, c: d, cmp: cmp, bound: y}
 	}
 
 	return nil
+}
+
+// tripAt returns the trip test b's branch makes, or nil.
+func (lp *loopPlan) tripAt(ivs map[*mir.Value]*iv, b *mir.Block) *trip {
+	c := b.Term.Args[0]
+
+	in0, in1 := lp.inL[b.Succs[0]], lp.inL[b.Succs[1]]
+	if in0 == in1 || b.Succs[0].Term.Kind == mir.TermDeopt || b.Succs[1].Term.Kind == mir.TermDeopt {
+		return nil
+	}
+
+	cmp := mir.CompareOp(c.Aux)
+	x, y := c.Args[0], c.Args[1]
+
+	if !lp.inL[x.Block] {
+		// bound cmp e: e swapped-cmp bound.
+		x, y = y, x
+		cmp = swapCmp(cmp)
+	}
+
+	stay := b.Succs[0]
+	if !in0 {
+		stay = b.Succs[1]
+		cmp = negateCmp(cmp)
+	}
+
+	// What stay dominates runs after a test that passed in the same
+	// iteration only if the test is stay's sole way in (a do-while's test
+	// branches back to the header, which the entry reaches too).
+	if !lp.inL[x.Block] || lp.inL[y.Block] || cmp > mir.CmpGte || len(stay.Preds) != 1 {
+		return nil
+	}
+
+	p, d, ok := lp.ivOffset(ivs, x, 0)
+	if !ok || d < math.MinInt8 || d > math.MaxInt8 {
+		return nil
+	}
+
+	up := cmp == mir.CmpLt || cmp == mir.CmpLte
+	if up && p.step != 1 || !up && p.step != -1 {
+		return nil
+	}
+
+	return &trip{at: b, stay: stay, p: p, c: d, cmp: cmp, bound: y}
 }
 
 // swapCmp is the comparison with its operands swapped.
@@ -350,29 +429,18 @@ func negateCmp(c mir.CompareOp) mir.CompareOp {
 // countdownFill returns the array of a countdown fill: the loop counts
 // its trip variable down to 0 (stay while p+c >= 0), stores to the array
 // at p+c on every iteration and does nothing else with it, and leaves
-// only through its trip test or a deopt, so it writes every index below
+// only through its trip test (its bounds checks become entry range
+// checks, and it may not deopt otherwise), so it writes every index below
 // p0+c+1 exactly once.
-func (lp *loopPlan) countdownFill(ivs map[*mir.Value]*iv, t *trip, dom func(a, b *mir.Block) bool) *mir.Value {
+func (lp *loopPlan) countdownFill(
+	ivs map[*mir.Value]*iv, t *trip, dom func(a, b *mir.Block) bool, ranged map[*mir.Block]bool,
+) *mir.Value {
 	if t.cmp != mir.CmpGte || t.p.step != -1 {
 		return nil
 	}
 
-	if b, ok := i32Const(t.bound); !ok || b != 0 {
+	if b, ok := i32Const(t.bound); !ok || b != 0 || !lp.fillExits(t, ranged) {
 		return nil
-	}
-
-	for _, b := range lp.liveBlocks() {
-		for _, s := range b.Succs {
-			if !lp.inL[s] && s.Term.Kind != mir.TermDeopt && b != t.at {
-				return nil
-			}
-		}
-
-		switch b.Term.Kind {
-		case mir.TermJump, mir.TermBranch:
-		default:
-			return nil
-		}
 	}
 
 	var (
@@ -415,6 +483,32 @@ func (lp *loopPlan) countdownFill(ivs map[*mir.Value]*iv, t *trip, dom func(a, b
 	}
 
 	return arr
+}
+
+// fillExits reports whether a countdown fill leaves only through its
+// trip test. The array is extended before the loop runs: nothing in it
+// may deopt, the interpreter would see the extension before the
+// iteration that makes it (the entry range checks replace the bounds
+// checks, ranged).
+func (lp *loopPlan) fillExits(t *trip, ranged map[*mir.Block]bool) bool {
+	for _, b := range lp.liveBlocks() {
+		if b.Term.Kind != mir.TermJump && b.Term.Kind != mir.TermBranch {
+			return false
+		}
+
+		for _, s := range b.Succs {
+			switch {
+			case s.Term.Kind == mir.TermDeopt:
+				if !ranged[b] {
+					return false
+				}
+			case !lp.inL[s] && b != t.at:
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 // entryState returns a frame state for the loop's entry checks: the
@@ -468,14 +562,30 @@ func (lp *loopPlan) preExtend(arr *mir.Value, t *trip) *mir.Value {
 	pe.State = lp.fillState
 	e.guard(pe)
 
-	old := lp.rw.storage[arr]
-	cnt := e.val(mir.OpArrayCount, 0, arr)
-	vals := e.val(mir.OpArrayValues, 0, arr)
+	// The extension may move the elements of arr, and of any array that
+	// is arr under another name: the loop reads every array's storage
+	// again. (A count only grows, so the ranges checked before still
+	// hold.)
+	var cnt *mir.Value
 
-	for _, x := range [][2]*mir.Value{{old[0], cnt}, {old[1], vals}} {
-		for _, u := range append([]mir.Use(nil), x[0].Uses()...) {
-			if u.User != nil && lp.inL[u.User.Block] {
-				u.User.SetArg(u.Index, x[1])
+	for _, a := range lp.arrays {
+		old, ok := lp.rw.storage[a]
+		if !ok {
+			continue
+		}
+
+		c := e.val(mir.OpArrayCount, 0, a)
+		vals := e.val(mir.OpArrayValues, 0, a)
+
+		if a == arr {
+			cnt = c
+		}
+
+		for _, x := range [][2]*mir.Value{{old[0], c}, {old[1], vals}} {
+			for _, u := range append([]mir.Use(nil), x[0].Uses()...) {
+				if u.User != nil && lp.inL[u.User.Block] {
+					u.User.SetArg(u.Index, x[1])
+				}
 			}
 		}
 	}

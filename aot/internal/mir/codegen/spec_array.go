@@ -85,7 +85,7 @@ func (g *gen) arrayInst(v *mir.Value) {
 		g.set(v)
 	case mir.OpLoadElemI32:
 		g.elemAddr(a[1], a[2])
-		g.mem(wasmenc.OpI32Load, 3, 0)
+		g.mem(wasmenc.OpI32Load, 2, 0)
 		g.set(v)
 	case mir.OpStoreElem:
 		g.storeElem(v)

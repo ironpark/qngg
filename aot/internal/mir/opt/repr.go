@@ -64,7 +64,8 @@ func newRewriter(lp *loopPlan) *rewriter {
 		lp: lp, f: lp.f,
 		m32: map[*mir.Value]*mir.Value{}, in32: map[*mir.Value]*mir.Value{}, bools: map[*mir.Value]*mir.Value{},
 		consts: map[int64]*mir.Value{}, tconsts: map[int64]*mir.Value{}, storage: map[*mir.Value][2]*mir.Value{},
-		nums: map[*mir.Value]*mir.Value{}, innum: map[*mir.Value]*mir.Value{}, numsOK: map[*mir.Value]bool{}, ranges: map[*mir.Value]i32Range{},
+		nums: map[*mir.Value]*mir.Value{}, innum: map[*mir.Value]*mir.Value{}, numsOK: map[*mir.Value]bool{},
+		ranges: map[*mir.Value]i32Range{},
 	}
 }
 
@@ -90,22 +91,7 @@ func (r *rewriter) run() {
 		}
 	}
 
-	// Number phis take checked numbers from the entry.
-	for _, b := range lp.blocks {
-		for _, p := range b.Phis {
-			if !lp.num[p] {
-				continue
-			}
-
-			for k, x := range p.Args {
-				if lp.invariant(x) {
-					if n := r.num(x); n != x {
-						p.SetArg(k, n)
-					}
-				}
-			}
-		}
-	}
+	r.numPhis()
 
 	for _, pp := range r.phis {
 		p, p32 := pp[0], pp[1]
@@ -116,10 +102,38 @@ func (r *rewriter) run() {
 		}
 
 		setPhiArgs(p32, args)
+
 		_ = r.f.RemoveValue(p)
 	}
 
-	// Frame states take the int32s (a deopt boxes them).
+	r.states()
+
+	lp.o.Stats.Int32 += len(r.m32)
+}
+
+// numPhis gives the number phis checked numbers from the entry.
+func (r *rewriter) numPhis() {
+	for _, b := range r.lp.blocks {
+		for _, p := range b.Phis {
+			if !r.lp.num[p] {
+				continue
+			}
+
+			for k, x := range p.Args {
+				if !r.lp.invariant(x) {
+					continue
+				}
+
+				if n := r.num(x); n != x {
+					p.SetArg(k, n)
+				}
+			}
+		}
+	}
+}
+
+// states makes frame states take the int32s (a deopt boxes them).
+func (r *rewriter) states() {
 	for box, x := range r.m32 {
 		if box.Op != mir.OpBox {
 			continue
@@ -131,8 +145,6 @@ func (r *rewriter) run() {
 			}
 		}
 	}
-
-	lp.o.Stats.Int32 += len(r.m32)
 }
 
 // phi gives int32 phi p an int32 twin (operands filled after the loop is
@@ -251,6 +263,23 @@ func (r *rewriter) i32(x *mir.Value) *mir.Value {
 	}
 }
 
+// int returns operand x of v as an int32: x's int32 when it is one, else
+// ToInt32 of the number it is (only bitwise ops take a number).
+func (r *rewriter) int(v, x *mir.Value) *mir.Value {
+	if r.lp.canI32(x) {
+		return r.i32(x)
+	}
+
+	n := r.num(x)
+	if r.lp.invariant(n) {
+		e := r.lp.entry
+
+		return e.val(mir.OpNumToInt32, 0, n)
+	}
+
+	return r.ins(v, mir.OpNumToInt32, 0, n)
+}
+
 // num returns operand x (isNum(x) holds) as a tagged value whose type
 // says it is a number: x, or the box of its int32 for a value entering
 // the loop whose entry check proved it one.
@@ -351,7 +380,7 @@ func (r *rewriter) inst(v *mir.Value) {
 	case mir.OpBinary:
 		op := mir.BinaryOp(v.Aux)
 		if lp.i32[v] {
-			r.replace(v, r.arith(v, op, r.i32(a[0]), r.i32(a[1])))
+			r.replace(v, r.arith(v, op, r.int(v, a[0]), r.int(v, a[1])))
 		} else {
 			v.ReplaceAllUsesWith(r.ins(v, mir.OpNumArith, v.Aux, r.num(a[0]), r.num(a[1])))
 		}
@@ -383,8 +412,15 @@ func (r *rewriter) inst(v *mir.Value) {
 	case mir.OpPutElem:
 		k := r.i32(a[1])
 		vals := r.bounds(v, a[0], k)
-		r.ins(v, mir.OpStoreElem, 0, a[0], vals, k, a[2])
+
+		x := a[2]
+		if lp.numLoads {
+			x = r.num(x)
+		}
+
+		r.ins(v, mir.OpStoreElem, 0, a[0], vals, k, x)
 		r.remove(v)
+
 		lp.o.Stats.Elems++
 	case mir.OpGetLength:
 		r.storageOf(a[0])
@@ -407,7 +443,7 @@ func (r *rewriter) unary(v *mir.Value) {
 	op := mir.UnaryOp(v.Aux)
 
 	if r.lp.i32[v] {
-		x32 := r.i32(x)
+		x32 := r.int(v, x)
 
 		var res *mir.Value
 
