@@ -125,3 +125,31 @@ func TestSpecInlineStringKeyGetParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// esprima's Parser.match reads this.lookahead.type of tokens built by
+// different scanner functions (different shapes): the inlined field load had
+// no feedback for a polymorphic IC and aborted on every call.
+func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
+	const script = `
+		function P() { this.lookahead = null; }
+		P.prototype.match = function (v) { return this.lookahead.type === 7 && this.lookahead.value === v; };
+		function check(p, v) { return p.match(v) ? 1 : 0; }
+
+		function tokA(i) { return { type: 7, value: "(", start: i }; }
+		function tokB(i) { return { type: 3, value: "id" + i, start: i, end: i + 2 }; }
+		function tokC(i) { return { type: 7, value: ")", octal: false, start: i }; }
+		function tokD(i) { return { value: "x", type: 7 }; }      // type at another slot
+		function tokE(i) { var o = Object.create({ type: 7 }); o.value = "("; return o; } // inherited
+
+		var p = new P(), n = 0, makers = [tokA, tokB, tokC];
+		for (var i = 0; i < 3000; i++) { p.lookahead = makers[i % 3](i); n += check(p, "(") + check(p, ")"); }
+		var tail = [];
+		var extra = [tokD, tokE, function () { return { get type() { return 7; }, value: "(" }; }];
+		for (var i = 0; i < extra.length; i++) { p.lookahead = extra[i](i); tail.push(check(p, "("), check(p, "x")); }
+		n + ":" + tail.join(",");
+	`
+
+	_, st := evalDiffParity(t, script, "inline_poly_field.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}

@@ -640,10 +640,42 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 
 	e0, ok := readFieldICEntry(icBytes, site.ICIndex, receiverShapeID)
 	if !ok {
+		if site.Kind == rtabi.SiteGetField && depth > 0 {
+			if entries, ok := readPolyICEntries(icBytes, site.ICIndex); ok {
+				recordPolyOwnFields(fb, site.ICIndex, entries)
+			}
+		}
+
 		return nil
 	}
 
 	return rc.recordSiteFeedback(fb, icBytes, site, e0, depth, visiting)
+}
+
+// recordPolyOwnFields records a field load whose IC saw several receiver
+// shapes when every one holds the property as an own data property, for
+// inlined bodies to dispatch on the shape (esprima's Parser.match reads
+// the type of tokens of several shapes).
+func recordPolyOwnFields(fb *baseline.SpecFeedback, icIndex int, entries []rawICEntry) {
+	if len(entries) < 2 {
+		return
+	}
+
+	arms := make([]baseline.SpecFieldFeedback, 0, len(entries))
+
+	for _, e := range entries {
+		if e.holderPtr != 0 || e.shapeID == 0 || e.shapeID >= rtabi.StringICShapeID {
+			return
+		}
+
+		arms = append(arms, baseline.SpecFieldFeedback{ShapeID: e.shapeID, SlotOffset: e.slotOffset})
+	}
+
+	if fb.PolyFields == nil {
+		fb.PolyFields = make(map[int][]baseline.SpecFieldFeedback)
+	}
+
+	fb.PolyFields[icIndex] = arms
 }
 
 func (rc *specReadCtx) recordGetField2Poly(
@@ -836,7 +868,13 @@ func (rc *specReadCtx) recordGetField2Field(
 	receiverShapeID uint32,
 ) {
 	eField, match := selectFieldEntry(entries, receiverShapeID)
-	if !match || eField.shapeID == rtabi.StringICShapeID {
+	if !match {
+		recordPolyOwnFields(fb, icIndex, entries)
+
+		return
+	}
+
+	if eField.shapeID == rtabi.StringICShapeID {
 		return
 	}
 

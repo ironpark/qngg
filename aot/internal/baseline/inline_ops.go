@@ -488,6 +488,12 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 
 	// Cold-IC uncommon trap: unexecuted GetField site aborts cleanly to Tier 1.
 	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
+		if arms := em.polyOwnFields(ci); arms != nil {
+			em.emitInlinePolyGetField(ci, arms, keepObj, borrowed)
+
+			return
+		}
+
 		fc.c.Br(abort)
 
 		return
@@ -564,6 +570,103 @@ func (em *inlineEmitter) emitInlineGetField(ci *cfgInst) {
 	}
 
 	fc.emitDupIfRC(fc.tmpRes)
+
+	if !borrowed {
+		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
+}
+
+// polyOwnFields returns the 2..4 (shape, own slot) arms the callee's IC saw
+// for the field load ci, or nil.
+func (em *inlineEmitter) polyOwnFields(ci *cfgInst) []SpecFieldFeedback {
+	cfb := em.prep.target.CalleeFeedback
+	if cfb == nil || ci.icIndex < 0 {
+		return nil
+	}
+
+	arms := cfb.PolyFields[ci.icIndex]
+	if len(arms) < 2 || len(arms) > 4 {
+		return nil
+	}
+
+	return arms
+}
+
+// emitInlinePolyGetField loads an own data property of a receiver of one of
+// the arms' shapes, and aborts the inlined body for any other receiver.
+func (em *inlineEmitter) emitInlinePolyGetField(ci *cfgInst, arms []SpecFieldFeedback, keepObj, borrowed bool) {
+	fc := em.fc
+	d := ci.depth
+	s := em.stack
+	objSlot := s[d-1]
+	readReg := em.borrowReadReg(objSlot)
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(abort)
+
+	fc.c.LocalGet(readReg)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.LocalSet(fc.tmpI0)
+
+	sameSlot := true
+	for _, a := range arms[1:] {
+		sameSlot = sameSlot && a.SlotOffset == arms[0].SlotOffset
+	}
+
+	fc.c.Block(tVoid) // $found
+	em.pushFrame(ctrlBlock, -1)
+
+	for _, a := range arms {
+		fc.c.LocalGet(fc.tmpI0)
+		fc.c.I32Const(int32(a.ShapeID))
+		fc.c.Op(opI32Eq)
+
+		if sameSlot {
+			fc.c.BrIf(0)
+
+			continue
+		}
+
+		fc.c.If(tVoid)
+		fc.c.I32Const(int32(a.SlotOffset))
+		fc.c.LocalSet(fc.tmpI1)
+		fc.c.Br(1)
+		fc.c.End()
+	}
+
+	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1))
+	em.popFrame()
+	fc.c.End() // $found
+
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+
+	if sameSlot {
+		fc.c.Mem(opI64Load, 3, arms[0].SlotOffset+fc.abi.OffPropValue)
+	} else {
+		fc.c.LocalGet(fc.tmpI1)
+		fc.c.Op(opI32Add)
+		fc.c.Mem(opI64Load, 3, fc.abi.OffPropValue)
+	}
+
+	fc.c.LocalSet(fc.tmpRes)
+	fc.emitDupIfRC(fc.tmpRes)
+
+	if keepObj {
+		fc.c.LocalGet(fc.tmpRes)
+		fc.c.LocalSet(s[d])
+
+		return
+	}
 
 	if !borrowed {
 		fc.emitFreeKnownObj(objSlot, fc.tmpPtr)

@@ -143,6 +143,11 @@ type SpecFeedback struct {
 	// receiver shape with an own `length` data property (not an array or
 	// string) to that shape and slot. Only inlined bodies use it.
 	LengthFields map[int]SpecFieldFeedback
+
+	// PolyFields maps the icIndex of an OpGetField or OpGetField2 whose IC
+	// saw 2..4 receiver shapes, each holding the property as an own data
+	// property, to those shapes and slots. Only inlined bodies use it.
+	PolyFields map[int][]SpecFieldFeedback
 }
 
 // FuncSite describes one IC site inside a decoded function.
