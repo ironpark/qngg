@@ -447,15 +447,13 @@ func deoptStressFired(t *testing.T, host aotbridge.Host) uint64 {
 	return binary.LittleEndian.Uint64(raw)
 }
 
-// TestTier15PurePrefixValueOf records a bug of baseline's Tier 1.5 that
-// the O2 cases found: its pure-prefix field unboxing deopts by running
-// the call again from the start (analyzePurePrefix), and it counts an add,
-// a get and other ops that may run JavaScript (valueOf, getters) as free
-// of side effects, so a valueOf that runs before the guard fails runs
-// twice. Fixing it changes default code; it is left to baseline's owners.
+// TestTier15PurePrefixValueOf is the Tier 1.5 bug the O2 cases found: its
+// pure-prefix field unboxing deopts by running the call again from the
+// start (analyzePurePrefix), and it used to count an add, a get and other
+// ops that may run JavaScript (valueOf, getters) as free of side effects,
+// so a valueOf that ran before the guard failed ran twice (940,203).
+// speculate_restart_test.go has the other cases.
 func TestTier15PurePrefixValueOf(t *testing.T) {
-	t.Skip("known Tier 1.5 bug: pure-prefix restart after valueOf (result 940,203)")
-
 	src := `
 function V() { this.a = 1; this.b = 2; }
 function f(o, w) { const x = o.a; const s = x + w; return s + o.a + o.b; }

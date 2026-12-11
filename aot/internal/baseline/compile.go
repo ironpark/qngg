@@ -513,7 +513,7 @@ func compileFuncSpecWithBatch(
 	stressSnap := mod.stressReport.snapshot()
 
 	if spec != nil {
-		pureBefore := analyzePurePrefix(cfg)
+		pureBefore := analyzePurePrefix(cfg, spec)
 		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
 		fc.hasSpecDeopt = metrics.specUnboxedFields > 0
 		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(cfg, spec, abi)

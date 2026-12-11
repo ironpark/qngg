@@ -157,11 +157,25 @@ func (p *o2Prepared) funcStats() specFuncStats {
 	return specFuncStats{constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed}
 }
 
+// o2MinRemoved is the number of loads and guards GVN must remove for a
+// function to be worth an O2 compile on that alone; o2PrunedAlone makes
+// a pruned call enough (M4a's gate was 1 and true; measurements).
+var (
+	o2MinRemoved  = 2
+	o2PrunedAlone = false
+)
+
 // o2Profitable reports whether p gains enough over Tier 1 code to be
-// worth a compile, by Tier 1.5's measure (isFeedbackProfitable): a shape
-// guard or slot load GVN removed, two constant global reads, two numeric
-// gets whose uses know their type, or a pruned call. A speculated get or
-// put alone is about as fast as Tier 1's inline cache.
+// worth a compile, by Tier 1.5's measure (isFeedbackProfitable): two
+// shape guards or slot loads GVN removed, two constant global reads, or
+// two numeric gets whose uses know their type. A speculated get or put
+// alone is about as fast as Tier 1's inline cache, and a pruned call
+// (an unexecuted call site turned into a deopt) gains nothing on the
+// paths that run. Nearly all the functions O2 takes are ones Tier 1.5
+// would not install (TestMIRO2CostBreakdown), so each costs its whole
+// Cranelift compile: on Web Tooling the functions admitted for one
+// removed value or for pruned calls alone were about a third of O2's
+// bytes.
 func (p *o2Prepared) o2Profitable() bool {
 	if !o2DeferToTier15 {
 		return p.spec.Sites() > 0
@@ -169,7 +183,8 @@ func (p *o2Prepared) o2Profitable() bool {
 
 	st := &p.spec
 
-	return p.shapeReuse > 0 || p.gvn.Values > 0 || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 || st.Pruned > 0
+	return max(p.shapeReuse, p.gvn.Values) >= o2MinRemoved || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 ||
+		o2PrunedAlone && st.Pruned > 0
 }
 
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,

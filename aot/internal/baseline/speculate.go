@@ -425,114 +425,6 @@ type specCompileMetrics struct {
 	inlinedBCs        []uint32
 }
 
-// analyzePurePrefix computes pureBefore[i] == true iff no side-effecting
-// instruction can execute on any control-flow path from block 0 to inst i.
-// Speculative deoptimization via JS_UNINITIALIZED return is 100% sound at any
-// instruction where pureBefore[i] is true (and len(catches) == 0).
-func analyzePurePrefix(cfg *funcCFG) []bool {
-	dirtyEntry := propagateDirtyBlocks(cfg)
-	pureBefore := make([]bool, len(cfg.insts))
-
-	for bIdx, b := range cfg.blocks {
-		dirty := dirtyEntry[bIdx]
-
-		for i := b.start; i < b.end; i++ {
-			if !dirty && len(cfg.insts[i].catches) == 0 {
-				pureBefore[i] = true
-			}
-
-			if instHasSideEffect(cfg.insts[i].inst.Op) {
-				dirty = true
-			}
-		}
-	}
-
-	return pureBefore
-}
-
-func blockHasSideEffect(cfg *funcCFG, b *cfgBlock) bool {
-	for i := b.start; i < b.end; i++ {
-		if instHasSideEffect(cfg.insts[i].inst.Op) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func propagateDirtyBlocks(cfg *funcCFG) []bool {
-	nBlocks := len(cfg.blocks)
-	dirtyEntry := make([]bool, nBlocks)
-	dirtyExit := make([]bool, nBlocks)
-	blockDirty := make([]bool, nBlocks)
-
-	for bIdx, b := range cfg.blocks {
-		blockDirty[bIdx] = blockHasSideEffect(cfg, b)
-	}
-
-	changed := true
-	for changed {
-		changed = false
-
-		for bIdx, b := range cfg.blocks {
-			if (dirtyEntry[bIdx] || blockDirty[bIdx]) && !dirtyExit[bIdx] {
-				dirtyExit[bIdx] = true
-				changed = true
-			}
-
-			if !dirtyExit[bIdx] {
-				continue
-			}
-
-			for _, succ := range b.allSuccs {
-				if !dirtyEntry[succ.id] {
-					dirtyEntry[succ.id] = true
-					changed = true
-				}
-			}
-		}
-	}
-
-	return dirtyEntry
-}
-
-// instHasSideEffect conservatively reports whether op can mutate JS heap/global
-// state, invoke user code, or throw observable side effects that must not be
-// re-executed on a whole-function JS_UNINITIALIZED deopt.
-func instHasSideEffect(op qjsbc.Op) bool {
-	switch op {
-	case qjsbc.OpPushI32, qjsbc.OpPushConst, qjsbc.OpPushEmptyString,
-		qjsbc.OpUndefined, qjsbc.OpNull, qjsbc.OpPushFalse, qjsbc.OpPushTrue,
-		qjsbc.OpPushThis, qjsbc.OpPushBigintI32,
-		qjsbc.OpDrop, qjsbc.OpNip, qjsbc.OpNip1, qjsbc.OpDup, qjsbc.OpDup1,
-		qjsbc.OpDup2, qjsbc.OpDup3, qjsbc.OpInsert2, qjsbc.OpInsert3, qjsbc.OpInsert4,
-		qjsbc.OpPerm3, qjsbc.OpPerm4, qjsbc.OpPerm5, qjsbc.OpSwap, qjsbc.OpSwap2,
-		qjsbc.OpRot3l, qjsbc.OpRot3r, qjsbc.OpRot4l, qjsbc.OpRot5l,
-		qjsbc.OpGetLoc, qjsbc.OpPutLoc, qjsbc.OpSetLoc,
-		qjsbc.OpSetLocUninitialized, qjsbc.OpGetLocCheck,
-		qjsbc.OpPutLocCheck, qjsbc.OpPutLocCheckInit,
-		qjsbc.OpIncLoc, qjsbc.OpDecLoc, qjsbc.OpAddLoc,
-		qjsbc.OpGetArg, qjsbc.OpPutArg, qjsbc.OpSetArg,
-		qjsbc.OpGetVarRef, qjsbc.OpGetVarRefCheck,
-		qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpGetLength,
-		qjsbc.OpGetVar, qjsbc.OpGetVarUndef,
-		qjsbc.OpGetArrayEl, qjsbc.OpGetArrayEl2,
-		qjsbc.OpAdd, qjsbc.OpSub, qjsbc.OpMul, qjsbc.OpDiv, qjsbc.OpMod, qjsbc.OpPow,
-		qjsbc.OpShl, qjsbc.OpSar, qjsbc.OpShr, qjsbc.OpAnd, qjsbc.OpXor, qjsbc.OpOr,
-		qjsbc.OpNeg, qjsbc.OpPlus, qjsbc.OpNot, qjsbc.OpLnot,
-		qjsbc.OpInc, qjsbc.OpDec, qjsbc.OpPostInc, qjsbc.OpPostDec,
-		qjsbc.OpLt, qjsbc.OpLte, qjsbc.OpGt, qjsbc.OpGte,
-		qjsbc.OpEq, qjsbc.OpNeq, qjsbc.OpStrictEq, qjsbc.OpStrictNeq,
-		qjsbc.OpTypeof, qjsbc.OpTypeofIsUndefined, qjsbc.OpTypeofIsFunction,
-		qjsbc.OpIsUndefined, qjsbc.OpIsNull, qjsbc.OpIsUndefinedOrNull,
-		qjsbc.OpGoto, qjsbc.OpIfFalse, qjsbc.OpIfTrue,
-		qjsbc.OpReturn, qjsbc.OpReturnUndef, qjsbc.OpNop:
-		return false
-	default:
-		return true
-	}
-}
-
 // computeSpecFieldTypes selects pure-prefix monomorphic own numeric OpGetField
 // sites whose result can be speculatively unboxed directly into stackI32 or
 // stackF64 with JS_UNINITIALIZED deopt on shape/tag guard failure.
@@ -545,27 +437,12 @@ func computeSpecFieldTypes(cfg *funcCFG, pureBefore []bool, fb *SpecFeedback) ([
 	count := 0
 
 	for i := range cfg.insts {
-		ci := &cfg.insts[i]
-		if ci.inst.Op != qjsbc.OpGetField || ci.icIndex < 0 || !pureBefore[i] {
+		if !pureBefore[i] {
 			continue
 		}
 
-		// Don't speculate if the next instruction immediately drops the result.
-		if i+1 < len(cfg.insts) && cfg.insts[i+1].inst.Op == qjsbc.OpDrop {
-			continue
-		}
-
-		f, ok := fb.Fields[ci.icIndex]
-		if !ok || f.HolderPtr != 0 || f.ShapeID == 0 || f.ShapeID == 0xFFFFFFFF {
-			continue
-		}
-
-		switch f.ValHint {
-		case rtabi.ValHintInt:
-			out[i] = vtInt32
-			count++
-		case rtabi.ValHintFloat64, rtabi.ValHintInt | rtabi.ValHintFloat64:
-			out[i] = vtNum
+		if t := specFieldCandidate(cfg, i, fb); t != vtBot {
+			out[i] = t
 			count++
 		}
 	}
@@ -575,6 +452,38 @@ func computeSpecFieldTypes(cfg *funcCFG, pureBefore []bool, fb *SpecFeedback) ([
 	}
 
 	return out, count
+}
+
+// specFieldCandidate returns the type a monomorphic own numeric OpGetField
+// site i would be unboxed to if it ran in the pure prefix, or vtBot.
+func specFieldCandidate(cfg *funcCFG, i int, fb *SpecFeedback) valType {
+	if fb == nil || len(fb.Fields) == 0 {
+		return vtBot
+	}
+
+	ci := &cfg.insts[i]
+	if ci.inst.Op != qjsbc.OpGetField || ci.icIndex < 0 {
+		return vtBot
+	}
+
+	// Don't speculate if the next instruction immediately drops the result.
+	if i+1 < len(cfg.insts) && cfg.insts[i+1].inst.Op == qjsbc.OpDrop {
+		return vtBot
+	}
+
+	f, ok := fb.Fields[ci.icIndex]
+	if !ok || f.HolderPtr != 0 || f.ShapeID == 0 || f.ShapeID == 0xFFFFFFFF {
+		return vtBot
+	}
+
+	switch f.ValHint {
+	case rtabi.ValHintInt:
+		return vtInt32
+	case rtabi.ValHintFloat64, rtabi.ValHintInt | rtabi.ValHintFloat64:
+		return vtNum
+	default:
+		return vtBot
+	}
 }
 
 // emitSpecBudgetCheck emits the Tier 1 prologue countdown that triggers

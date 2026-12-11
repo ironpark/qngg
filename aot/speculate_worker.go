@@ -185,6 +185,13 @@ func partitionJobsByOwner(batch []specJob) [][]specJob {
 	return groups
 }
 
+// specBatchObserver, if set, sees every asynchronous speculative batch
+// module compiled, with the time Wasmtime took (measurements).
+var specBatchObserver func(
+	m *specManager, group []specJob, items []baseline.SpecBatchItem,
+	out *baseline.SpecBatchOutput, cranelift time.Duration,
+)
+
 func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	if len(group) == 0 {
 		return nil
@@ -232,6 +239,10 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	mod, err := wasmtime.NewModule(m.engine, batchOut.Wasm)
 
 	specCompiles.add(batchOut, time.Since(t0))
+
+	if specBatchObserver != nil {
+		specBatchObserver(m, group, items, batchOut, time.Since(t0))
+	}
 
 	if err != nil {
 		return &specBatchResult{
