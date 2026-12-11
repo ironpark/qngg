@@ -814,7 +814,10 @@ static void qjs_aot_deopt_discard(JSRuntime *rt, JSFunctionBytecode *b)
  * The innermost frame resumes nested, the frames of its callers linked for
  * backtraces; each caller then resumes after its call with the result on
  * its operand stack (or with the exception thrown at the call), the
- * compiled function's own frame last, as qjs_rt_deopt_resume would. The
+ * compiled function's own frame last, as qjs_rt_deopt_resume would. An
+ * inlined caller at a tail call (OP_tail_call*, which MIR inlines as a
+ * call and a return) is not resumed: its values are freed and the inner
+ * result is its own. The compiled function's frame is never at one. The
  * deopt is counted at the compiled function's call, so that a recompile
  * leaves the call to the interpreter (mir-m0 E6).
  */
@@ -828,6 +831,7 @@ typedef struct QJSDeoptFrame {
     int call_argc;          /* the call at pc (frames that have an inner one) */
     uint32_t call_size;
     bool method;
+    bool tail;              /* the call at pc is a tail call */
 } QJSDeoptFrame;
 
 /* Decodes the call instruction at pc of b; false if it is not one. */
@@ -837,7 +841,15 @@ static bool qjs_deopt_decode_call(JSFunctionBytecode *b, uint32_t pc, QJSDeoptFr
 
     if (pc >= (uint32_t)b->byte_code_len)
         return false;
+    f->tail = false;
     switch (*ip) {
+    case OP_tail_call:
+    case OP_tail_call_method:
+        f->tail = true;
+        f->call_argc = get_u16(ip + 1);
+        f->call_size = 3;
+        f->method = *ip == OP_tail_call_method;
+        return true;
     case OP_call:
     case OP_call_method:
         f->call_argc = get_u16(ip + 1);
@@ -903,6 +915,10 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
             assert(!"deopt: an inlined frame's caller is not at a call");
             abort();
         }
+        if (i == 0 && f->tail) {
+            assert(!"deopt: the compiled function is at a tail call");
+            abort();
+        }
         stk = f->buf + f->b->arg_count + f->b->var_count;
         at = f->nstack - f->call_argc;
         g = &fr[i + 1];
@@ -961,6 +977,14 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
             for (j = f->nstack - npop; j < f->nstack; j++)
                 JS_FreeValue(ctx, stk[j]);
             f->nstack -= npop;
+            if (f->tail) {
+                /* Its tail call's result is its own (k >= 1). */
+                uint32_t nb = f->b->arg_count + f->b->var_count + f->nstack;
+
+                for (j = 0; j < nb; j++)
+                    JS_FreeValue(ctx, f->buf[j]);
+                continue;
+            }
             if (JS_IsException(ret)) {
                 throw_flag = true;
             } else {

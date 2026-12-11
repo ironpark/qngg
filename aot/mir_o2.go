@@ -324,9 +324,12 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		return nil
 	}}
 
-	// Tail calls O2 inlines or makes intrinsic become calls.
+	// Tail calls O2 makes intrinsic become calls. Not ones it would
+	// inline: a deopt in the body would resume this frame after its tail
+	// call, which the interpreter cannot (an inlined caller's can, see
+	// qjs_deopt_resume_inlined).
 	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
-		opt.Untail(f, func(idx int) bool { return in.callees[idx] != nil || in.intr[idx] != nil })
+		opt.Untail(f, func(idx int) bool { return in.intr[idx] != nil && in.callees[idx] == nil })
 
 		return nil
 	}}}

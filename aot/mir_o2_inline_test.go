@@ -120,6 +120,18 @@ for (let k = 0; k < 30; k++) r[0] = t(v, 20);
 r.push(t(new V({ j: 0, k: null }), 5));
 r.join()`,
 
+	// get is inlined at val's tail call in val's inlined body: after a
+	// deopt in get, val's frame returns get's value, not resuming.
+	"tail-nested": `
+function V(x) { this.v = x; }
+V.prototype.get = function () { return this.v.k + 1; };
+V.prototype.val = function () { return this.get(); };
+function t(o, n) { let s = 0; for (let i = 0; i < n; i++) s += o.val() * 2; return s; }
+const r = [], v = new V({ k: 2 });
+for (let k = 0; k < 30; k++) r[0] = t(v, 20);
+r.push(t(new V({ j: 0, k: "s" }), 5));
+r.join()`,
+
 	"global-object": `
 var cfg = { k: 3 };
 const h = { f(o) { return o.x + cfg.k; } };
@@ -163,6 +175,7 @@ var o2InlineDeopts = map[string][]string{
 	"argc":                {"mir_inlined"},
 	"global-object":       {"mir_inlined"},
 	"throw-nested":        {"mir_inlined", "mir_inlined_nested", "mir_exception"},
+	"tail-nested":         {"mir_inlined", "mir_inlined_nested"},
 }
 
 func TestMIRO2Inline(t *testing.T) {
@@ -225,6 +238,7 @@ var o2InlineReruns = map[string]string{
 	"argc":                "t(p, 20)",
 	"global-object":       "t(p, 20)",
 	"throw-nested":        "t(v, 20)",
+	"tail-nested":         "t(v, 20)",
 	"other-function":      "t(20)",
 	"throw-after-deopt":   "t(p, 10)",
 }
