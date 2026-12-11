@@ -805,24 +805,7 @@ func (vf *verifier) verifyExceptions() {
 	}
 
 	for _, b := range f.Blocks {
-		for i, v := range b.Insts {
-			in := v.Info()
-
-			if v.Op == OpCatch && (i != 0 || pads[b] == nil) {
-				vf.errorf("%v: catch outside the start of a landing pad", v)
-			}
-
-			if in.Flags&FMayThrow == 0 || in.Flags&FUncatchable != 0 || v.State == nil {
-				continue
-			}
-
-			anyMarker, _, _ := hasCatchMarker(v.State)
-			last := i == len(b.Insts)-1 && b.Term.Kind == TermTry
-
-			if anyMarker && !last {
-				vf.errorf("%v: %v may throw inside a try region but does not end its block with try", v, v.Op)
-			}
-		}
+		vf.checkThrowingInsts(b, pads[b] != nil)
 
 		switch b.Term.Kind {
 		case TermTry:
@@ -841,6 +824,29 @@ func (vf *verifier) verifyExceptions() {
 
 	for pad, preds := range pads {
 		vf.checkPad(pad, preds)
+	}
+}
+
+// checkThrowingInsts checks that Catch starts landing pads only and that
+// an op that may throw inside a try region ends its block with a try.
+func (vf *verifier) checkThrowingInsts(b *Block, isPad bool) {
+	for i, v := range b.Insts {
+		in := v.Info()
+
+		if v.Op == OpCatch && (i != 0 || !isPad) {
+			vf.errorf("%v: catch outside the start of a landing pad", v)
+		}
+
+		if in.Flags&FMayThrow == 0 || in.Flags&FUncatchable != 0 || v.State == nil {
+			continue
+		}
+
+		anyMarker, _, _ := hasCatchMarker(v.State)
+		last := i == len(b.Insts)-1 && b.Term.Kind == TermTry
+
+		if anyMarker && !last {
+			vf.errorf("%v: %v may throw inside a try region but does not end its block with try", v, v.Op)
+		}
 	}
 }
 

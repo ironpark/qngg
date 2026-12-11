@@ -3,6 +3,8 @@ package mir
 import (
 	"fmt"
 	"slices"
+
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Value is one SSA definition (plan §4.1).
@@ -232,26 +234,31 @@ const (
 	ParamArg0
 )
 
-// SiteKind is the kind of an IC site, matching baseline's numbering.
-type SiteKind uint8
+// SiteKind is the kind of an IC site: rtabi's kinds, which baseline's
+// feedback extraction uses, plus the two aot_ic entries rtabi does not
+// classify (get_length and fused object literals).
+type SiteKind = rtabi.SiteKind
 
 // IC site kinds.
 const (
-	SiteGetField SiteKind = iota + 1
-	SiteGetField2
-	SitePutField
-	SiteGetVar
-	SitePutVar
-	SiteInstanceof
-	SiteCall
-	SiteGetLength
-	SiteObjectLiteral
+	SiteGetField   = rtabi.SiteGetField
+	SiteGetField2  = rtabi.SiteGetField2
+	SitePutField   = rtabi.SitePutField
+	SiteGetVar     = rtabi.SiteGetVar
+	SitePutVar     = rtabi.SitePutVar
+	SiteInstanceof = rtabi.SiteInstanceof
+	SiteCall       = rtabi.SiteCall
+	// SiteGetLength is a get_length site (aot_ic entry, no rtabi kind).
+	SiteGetLength = rtabi.SiteCall + 1
+	// SiteObjectLiteral is a fused object literal's shape cache.
+	SiteObjectLiteral = rtabi.SiteCall + 2
 )
 
 var siteKindNames = [...]string{"", "getfield", "getfield2", "putfield", "getvar", "putvar", "instanceof", "call",
 	"getlength", "objlit"}
 
-func (k SiteKind) String() string {
+// SiteKindName names an IC site kind for the printer.
+func SiteKindName(k SiteKind) string {
 	if int(k) < len(siteKindNames) {
 		return siteKindNames[k]
 	}

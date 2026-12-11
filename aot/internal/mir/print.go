@@ -30,7 +30,7 @@ func Format(f *Func) string {
 	}
 
 	for _, s := range f.Sites {
-		fmt.Fprintf(&b, "site %d %s pc=%d copy=%d inst=%d\n", s.Index, s.Kind, s.PC, s.CopyID, s.InstIdx)
+		fmt.Fprintf(&b, "site %d %s pc=%d copy=%d inst=%d\n", s.Index, SiteKindName(s.Kind), s.PC, s.CopyID, s.InstIdx)
 	}
 
 	if f.ICCount != len(f.Sites) {
