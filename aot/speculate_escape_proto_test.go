@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot"
-	"github.com/stretchr/testify/assert"
 )
 
 // escapeProtoJS warms up f, whose Pt (from the inlined producer Q.sum) is
@@ -81,7 +80,7 @@ func TestSpeculateEscapeMaterializeKeepsPrototype(t *testing.T) {
 			got, _ := evalDiffParity(t, escapeProtoJS+step+"\nrun();", "escape_materialize_proto_"+name+".js")
 			virt := aot.SpecEscapeStats().VirtualizedObjects - before.VirtualizedObjects
 			t.Logf("got=%s Virtualized=%d", got, virt)
-			assert.Positive(t, virt, "f's Pt must be scalar-replaced for the test to cover materialization")
+			pendingO2(t, o2Escape).Positive(virt, "f's Pt must be scalar-replaced for the test to cover materialization")
 		})
 	}
 }

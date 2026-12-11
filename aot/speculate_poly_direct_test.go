@@ -395,7 +395,7 @@ func TestReadOnlyClosureVarsInliningAndNoAliasing(t *testing.T) {
 	assert.Equal(t, want, got)
 	st := binding.Stats()
 	assert.Positive(t, st.SpeculatedFunctions, "expected closure callers to speculate")
-	assert.Positive(t, st.InlinedCallSites, "expected read-only closure callees to be inlined")
+	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected read-only closure callees to be inlined")
 
 	require.NoError(t, binding.Close())
 }
@@ -636,7 +636,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 
 		st := binding.Stats()
 		assert.Positive(t, st.SpeculatedFunctions, "expected hot loop to accelerate Tier 1.5 before 256 calls (calls=%d)", calls)
-		assert.Positive(t, st.InlinedCallSites)
+		pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
 
 		require.NoError(t, binding.Close())
 	})
@@ -672,7 +672,7 @@ func TestReadOnlyClosureVarsGCInvalidation(t *testing.T) {
 	assert.Equal(t, "735", v.String())
 	v.Free()
 
-	require.Positive(t, binding.Stats().InlinedCallSites)
+	pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites)
 
 	// Drop the old closure, trigger GC (frees JSObject* -> bumps proto_epoch),
 	// allocate churn to reuse heap addresses, and verify run() returns the new value.

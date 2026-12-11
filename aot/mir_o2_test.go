@@ -1,0 +1,234 @@
+package aot
+
+import (
+	"context"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// o2Cases exercise MIR O2's speculation: each warms its functions up on
+// one set of shapes, then breaks what the feedback said (new shapes,
+// prototype changes, getters, deletes, writes to watched globals) and
+// returns a string the interpreter must reproduce.
+var o2Cases = map[string]string{
+	"own-poly": `
+function P(x, y) { this.x = x; this.y = y; }
+function Q(y, x) { this.y = y; this.x = x; }
+function sum(o) { return o.x + o.y + o.x; }
+function set(o, v) { o.x = v; return o.x; }
+function t() {
+  const r = []; const p = new P(1, 2), q = new Q(3, 4);
+  for (let i = 0; i < 40; i++) { r.push(sum(p), sum(q), set(p, i), set(q, -i)); }
+  r.push(sum({ x: "a", y: "b" }), set({ y: 1 }, 7), sum({ get x() { return 9; }, y: 1 }));
+  const fz = Object.freeze(new P(5, 6)); r.push(set(fz, 1), fz.x);
+  delete p.x; r.push(sum(p), set(p, 3), sum(p));
+  return r.join();
+}
+t()`,
+	"proto": `
+function A() { this.k = 1; }
+A.prototype.m = 10; A.prototype.f = function () { return this.k + this.m; };
+function B() { this.k = 2; }
+B.prototype = Object.create(A.prototype);
+function get(o) { return o.m + o.f(); }
+function t() {
+  const r = []; const a = new A(), b = new B();
+  for (let i = 0; i < 40; i++) r.push(get(a), get(b));
+  A.prototype.m = 20; r.push(get(a), get(b));
+  B.prototype.m = 30; r.push(get(a), get(b));
+  a.m = 5; r.push(get(a), get(b));
+  Object.defineProperty(A.prototype, "m", { get() { return 99; } }); r.push(get(new A()), get(b));
+  Object.setPrototypeOf(b, { m: 1, f() { return 2; } }); r.push(get(b));
+  return r.join();
+}
+t()`,
+	"gconst": `
+var K = 3; const C = 4.5; let L = true;
+function k() { return K + C + (L ? 1 : 0); }
+function t() {
+  const r = [];
+  for (let i = 0; i < 40; i++) r.push(k());
+  K = 7; r.push(k()); L = false; r.push(k());
+  globalThis.K = "s"; r.push(k()); delete globalThis.K; try { r.push(k()); } catch (e) { r.push(e.name); }
+  return r.join();
+}
+t()`,
+	"clobber": `
+function C0() { this.x = 1; this.y = 2; }
+function move(o) { delete o.x; o.z = 3; o.x = 4; }
+function rd(o, g) { const a = o.x; g(o); return a + o.x + o.y; }
+function t() {
+  const r = []; const n = () => {};
+  for (let i = 0; i < 40; i++) r.push(rd(new C0(), n));
+  for (let i = 0; i < 3; i++) r.push(rd(new C0(), move));
+  return r.join();
+}
+t()`,
+	"valueof": `
+function V() { this.a = 1; this.b = 2; }
+function f(o, w) { const x = o.a; const s = x + w; return s + o.a + o.b; }
+function t() {
+  const r = []; const v = new V();
+  for (let i = 0; i < 40; i++) r.push(f(v, i));
+  const w = { valueOf() { delete v.a; v.c = 0; v.a = 100; return 1; } };
+  r.push(f(v, w), f(v, 1));
+  return r.join();
+}
+t()`,
+	"loop": `
+function Acc() { this.n = 0; this.s = 0; }
+function run(a, xs) { for (let i = 0; i < xs.length; i++) { a.s += xs[i]; a.n++; } return a.s / a.n; }
+function t() {
+  const r = []; const xs = [1, 2, 3, 4, 5, 6, 7, 8];
+  for (let i = 0; i < 40; i++) r.push(run(new Acc(), xs));
+  const odd = new Acc(); odd.extra = 1; r.push(run(odd, xs), run({ n: 0, s: "" }, xs));
+  return r.join();
+}
+t()`,
+}
+
+// runO2Case evaluates src with MIR O2 speculating synchronously after a
+// few calls and returns its result, with leak checking.
+func runO2Case(t *testing.T, src string) string {
+	t.Helper()
+
+	ctx := context.Background()
+
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+
+	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+		NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+	})
+	require.NoError(t, err)
+
+	got := v.String()
+	v.Free()
+	require.NoError(t, b.Close())
+	require.NoError(t, rt.Close())
+
+	return got
+}
+
+func interpCase(t *testing.T, src string) string {
+	t.Helper()
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	v, err := rt.Eval(context.Background(), src, qngg.WithNonStrict())
+	require.NoError(t, err)
+
+	defer v.Free()
+
+	return v.String()
+}
+
+func o2Compiled() int {
+	o2Counters.mu.Lock()
+	defer o2Counters.mu.Unlock()
+
+	return o2Counters.Compiled
+}
+
+// withO2 runs f with MIR O2 on (and no other test of this package may
+// run in parallel with it: the mode, the poison and the GVN options are
+// globals).
+func withO2(f func()) {
+	mirOverride.Store(mirO2)
+	defer mirOverride.Store(0)
+
+	f()
+}
+
+// TestMIRO2Parity checks each case against the interpreter, and that O2
+// compiled some of its functions.
+func TestMIRO2Parity(t *testing.T) {
+	withO2(func() {
+		for _, name := range slices.Sorted(maps.Keys(o2Cases)) {
+			src := o2Cases[name]
+			t.Run(name, func(t *testing.T) {
+				want := interpCase(t, src)
+				before := o2Compiled()
+				assert.Equal(t, want, runO2Case(t, src))
+				assert.Positive(t, o2Compiled()-before, "O2 compiled nothing")
+			})
+		}
+	})
+}
+
+// poisonFeedback perturbs what O2's guards check: it drops, reorders and
+// renames ways (a shape id no object has), changes site states and value
+// hints and drops constants. It never invents a slot, a holder or a
+// constant, which O2 trusts once a shape matches.
+func poisonFeedback(rng *rand.Rand, fb *opt.Feedback) {
+	for i := range fb.Sites {
+		sf := &fb.Sites[i]
+
+		switch rng.IntN(8) {
+		case 0:
+			sf.State, sf.Ways = opt.SiteMega, nil
+		case 1:
+			sf.State, sf.Ways = opt.SiteEmpty, nil
+		case 2:
+			if len(sf.Ways) > 0 {
+				sf.Ways = sf.Ways[:rng.IntN(len(sf.Ways))]
+			}
+		case 3:
+			rng.Shuffle(len(sf.Ways), func(a, b int) { sf.Ways[a], sf.Ways[b] = sf.Ways[b], sf.Ways[a] })
+		case 4:
+			for k := range sf.Ways {
+				if rng.IntN(2) == 0 {
+					sf.Ways[k].Shape = 0x7ff00000 + rng.Uint32N(1<<16)
+				}
+			}
+		case 5:
+			for k := range sf.Ways {
+				sf.Ways[k].ValHint = uint8(rng.IntN(8))
+			}
+		case 6:
+			sf.GConst = nil
+		default:
+		}
+	}
+}
+
+// TestMIRO2FeedbackPoisoning runs the cases with poisoned feedback: the
+// guards must keep every result the interpreter's.
+func TestMIRO2FeedbackPoisoning(t *testing.T) {
+	withO2(func() {
+		defer func() { o2Poison = nil }()
+
+		for seed := range uint64(6) {
+			rng := rand.New(rand.NewPCG(seed, 7))
+			o2Poison = func(fb *opt.Feedback) { poisonFeedback(rng, fb) }
+
+			for _, name := range slices.Sorted(maps.Keys(o2Cases)) {
+				src := o2Cases[name]
+				assert.Equal(t, interpCase(t, src), runO2Case(t, src), "%s, seed %d", name, seed)
+			}
+		}
+	})
+}
+
+// TestMIRO2GVNMutation checks that the cases catch a GVN that ignores
+// MayRunJS: a call that moves a property must not let a shape load (and
+// the slot load it guards) be reused past it.
+func TestMIRO2GVNMutation(t *testing.T) {
+	withO2(func() {
+		o2GVN.IgnoreRunJS = true
+		defer func() { o2GVN.IgnoreRunJS = false }()
+
+		src := o2Cases["clobber"]
+		assert.NotEqual(t, interpCase(t, src), runO2Case(t, src), "the mutation must change a result")
+	})
+}

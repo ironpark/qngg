@@ -126,5 +126,5 @@ func TestSpeculateMathPowCFuncIntrinsic(t *testing.T) {
 	got, st := evalAOTSpecString(t, "math_pow_cfunc.js", script)
 	assert.Equal(t, want, got)
 	assert.Positive(t, st.SpeculatedFunctions, "expected Math.pow callers to upgrade to Tier 1.5")
-	assert.Positive(t, st.InlinedCallSites, "expected Material methods to inline")
+	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "expected Material methods to inline")
 }
