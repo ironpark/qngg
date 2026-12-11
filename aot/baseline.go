@@ -2,6 +2,7 @@ package aot
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -535,17 +536,103 @@ func compileAndBindBaseline(
 		gen = baseGen
 	}
 
+	underT2, err := bindTier2OverBaseline(host, abiOffsets, binding, t2Bind, toBind, bcPtrs)
+	if err != nil {
+		_ = binding.Close()
+
+		return nil, err
+	}
+
 	binding.gen = gen
-	binding.stats.CompiledFunctions = len(t2Bind) + len(toBind)
+	binding.stats.CompiledFunctions = len(t2Bind) + len(toBind) - len(underT2)
 	binding.stats.Tier2Functions = len(t2Bind)
 	binding.stats.ICSites = icSites
 
 	if specMgr != nil && len(toBind) > 0 {
+		// Tier 1 code under a Tier 2 guard is never speculated on (its
+		// budget is 0); keep it out of the speculation manager so other
+		// functions do not call it directly as a companion.
+		specFuncs, specSlots := toBind, binding.slots
+
+		if len(underT2) > 0 {
+			specFuncs, specSlots = nil, nil
+
+			for i, cf := range toBind {
+				if !underT2[cf.PreorderIndex] {
+					specFuncs = append(specFuncs, cf)
+					specSlots = append(specSlots, binding.slots[i])
+				}
+			}
+		}
+
 		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
-		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, toBind, binding.slots, syncSpec)
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, specFuncs, specSlots, syncSpec)
 	}
 
 	return binding, nil
+}
+
+// bindTier2OverBaseline binds the Tier 2 guards with a Tier 1 fallback
+// (tier2CompiledFunc.Fallback): over the function's Tier 1 code when it has
+// some (aot_slot = guard, aot_fallback_slot = Tier 1, which keeps its IC
+// data; aot_spec_budget = 0 so Tier 1 never speculates), alone otherwise.
+// It returns the preorder indexes bound over Tier 1 code.
+func bindTier2OverBaseline(
+	host aotbridge.Host,
+	abiOffsets aotbridge.ABIOffsets,
+	binding *BaselineBinding,
+	t2Bind []tier2CompiledFunc,
+	toBind []baseline.CompiledFunc,
+	bcPtrs []uint32,
+) (map[int]bool, error) {
+	t1Slot := make(map[int]uint32, len(toBind))
+	for i, cf := range toBind {
+		t1Slot[cf.PreorderIndex] = binding.slots[i]
+	}
+
+	var under map[int]bool
+
+	for i, tf := range t2Bind {
+		if !tf.Fallback {
+			continue
+		}
+
+		bc := bcPtrs[tf.PreorderIndex]
+		t2Slot := binding.tier2Slots[i]
+
+		t1, ok := t1Slot[tf.PreorderIndex]
+		if !ok || t1 == 0 {
+			if err := host.Binder().BindBytecodePtr(bc, t2Slot, 0); err != nil {
+				return nil, fmt.Errorf("aot: tier2 bind %q (slot %d): %w", tf.Name, t2Slot, err)
+			}
+
+			continue
+		}
+
+		mem := host.Memory()
+
+		var buf [4]byte
+
+		for _, w := range [...]struct{ off, val uint32 }{
+			{abiOffsets.BytecodeAOTSpecBudget, 0},
+			{abiOffsets.BytecodeAOTFallbackSlot, t1},
+			{abiOffsets.BytecodeAOTSlot, t2Slot},
+		} {
+			binary.LittleEndian.PutUint32(buf[:], w.val)
+
+			if err := mem.Write(bc+w.off, buf[:]); err != nil {
+				return nil, fmt.Errorf("aot: tier2 bind %q over tier 1: %w", tf.Name, err)
+			}
+		}
+
+		if under == nil {
+			under = make(map[int]bool)
+		}
+
+		under[tf.PreorderIndex] = true
+	}
+
+	return under, nil
 }
 
 func prepareBaselineTier2(
@@ -567,6 +654,7 @@ func prepareBaselineTier2(
 		disableInterrupts: cfg.DisableInterrupts || host.Loader().DisableInterruption(),
 		disableStackCheck: cfg.DisableStackCheck,
 		fastMath:          cfg.FastMath,
+		plainArrays:       canEnableTier2PlainArrays(abiOffsets),
 		limits:            cfg.Limits,
 	})
 	if t2 == nil {
@@ -586,10 +674,20 @@ func prepareBaselineTier2(
 
 	opt.SkipPreorder = make(map[int]bool, len(t2Bind))
 	for _, tf := range t2Bind {
-		opt.SkipPreorder[tf.PreorderIndex] = true
+		if !tf.Fallback {
+			opt.SkipPreorder[tf.PreorderIndex] = true
+		}
 	}
 
 	return t2, t2Bind, t2Hit
+}
+
+// canEnableTier2PlainArrays reports whether qjs.wasm maintains
+// JSObject.aot_num_elems and has JSFunctionBytecode.aot_fallback_slot, which
+// plain Array Tier 2 variants and the Tier 1 fallback of their guards need.
+func canEnableTier2PlainArrays(a aotbridge.ABIOffsets) bool {
+	return a.ObjNumElemsMask != 0 && a.BytecodeAOTFallbackSlot != 0 && a.BytecodeAOTSlot != 0 &&
+		a.BytecodeAOTSpecBudget != 0 && a.ObjFuncBytecode != 0 && a.ClassArray != 0 && a.ObjProp != 0
 }
 
 func newBaselineBinding(
@@ -676,6 +774,10 @@ func bindTier2ToBinding(
 	}
 
 	for i, tf := range t2Bind {
+		if tf.Fallback {
+			continue // bindTier2OverBaseline
+		}
+
 		if berr := host.Binder().BindBytecodePtr(bcPtrs[tf.PreorderIndex], t2Slots[i], 0); berr != nil {
 			_, _ = host.Binder().UnbindSlots(t2Slots[:i])
 			host.Table().FreeSlots(t2Slots, t2Gen)

@@ -17,10 +17,11 @@ import (
 
 const (
 	tier2SharedCacheKeyDomain = "qngg-aot-tier2-shared-cache-v1"
-	tier2CompilerVersion      = "tier2-shared-v2"
-	tier2SharedArtifactMagic  = "QT21"
+	tier2CompilerVersion      = "tier2-shared-v3"
+	tier2SharedArtifactMagic  = "QT22"
 
 	tier2FlagNeedPollInt byte = 1 << 0
+	tier2FlagNeedTable   byte = 1 << 1
 )
 
 type tier2AutoOptions struct {
@@ -28,19 +29,28 @@ type tier2AutoOptions struct {
 	disableInterrupts bool
 	disableStackCheck bool
 	fastMath          bool
-	skipPreorder      map[int]bool
-	limits            CompileLimits
+	// plainArrays adds plain number-only Array variants (ir.ElemValue) of
+	// the functions with array parameters, and makes every guard fall back
+	// to the function's Tier 1 code on a decline (Fallback): the Baseline
+	// path then binds Tier 2 over Tier 1 instead of skipping Tier 1.
+	plainArrays  bool
+	skipPreorder map[int]bool
+	limits       CompileLimits
 }
 
 type tier2CompiledFunc struct {
 	PreorderIndex int
 	ExportName    string
 	Name          string
+	// Fallback: the guard calls aot_fallback_slot on a decline, so the
+	// function is bound over its Tier 1 code (see bindTier2OverBaseline).
+	Fallback bool
 }
 
 type tier2CacheMeta struct {
 	TotalFuncs  uint32
 	NeedPollInt bool
+	NeedTable   bool
 	LibmImports []string
 	Funcs       []tier2CompiledFunc
 }
@@ -108,12 +118,23 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
-	specs, candByIdx := selectTier2Specs(res, byBindName, opt.fastMath, fileReferencesAtom(file, "Float64Array"))
+	module := res.Module
+
+	var plainIdx []int
+	if opt.plainArrays {
+		module, plainIdx = addPlainArrayVariants(res.Module)
+	}
+
+	specs, candByIdx := selectTier2Specs(res, byBindName, tier2SelectOptions{
+		fastMath:           opt.fastMath,
+		typedArrayEvidence: fileReferencesAtom(file, "Float64Array"),
+		plainIdx:           plainIdx,
+	})
 	if len(specs) == 0 {
 		return nil, false
 	}
 
-	out, err := wasmgen.EmitShared(res.Module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+	out, err := wasmgen.EmitShared(module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
 		DisableInterrupts: opt.disableInterrupts,
 		DisableStackCheck: opt.disableStackCheck,
 		FastMath:          opt.fastMath,
@@ -123,7 +144,7 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
-	meta := buildTier2CacheMeta(uint32(len(file.Funcs())), out, candByIdx)
+	meta := buildTier2CacheMeta(uint32(len(file.Funcs())), out, candByIdx, opt.plainArrays)
 	if len(meta.Funcs) == 0 {
 		return nil, false
 	}
@@ -417,20 +438,32 @@ func isTier2ReservedBuiltin(name string) bool {
 	}
 }
 
+type tier2SelectOptions struct {
+	fastMath bool
+	// typedArrayEvidence reports that the bytecode references the
+	// Float64Array global. Without plain Array variants, a closure that
+	// reads captured variables and takes array parameters is only promoted
+	// with that evidence: a Tier 2 guard miss (for example a plain Array
+	// argument, as in Octane NavierStokes' FluidField helpers) then declines
+	// straight to the QuickJS interpreter, because Tier 2 replaces the
+	// function's Baseline code, so promoting such a closure on an
+	// Array-based workload would be a large regression.
+	typedArrayEvidence bool
+	// plainIdx, when non-nil, maps a function index to its plain Array
+	// variant (-1: none) from addPlainArrayVariants. Every spec then falls
+	// back to Tier 1 on a decline.
+	plainIdx []int
+}
+
 // selectTier2Specs picks the compiled functions worth binding to Tier 2.
-//
-// typedArrayEvidence reports that the bytecode references the Float64Array
-// global. A closure that reads captured variables and takes array parameters
-// is only promoted with that evidence: a Tier 2 guard miss (for example a
-// plain Array argument, as in Octane NavierStokes' FluidField helpers)
-// declines straight to the QuickJS interpreter, because Tier 2 replaces the
-// function's Baseline code, so promoting such a closure on an Array-based
-// workload would be a large regression.
 func selectTier2Specs(
 	res *unit.Result,
 	byBindName map[string]tier2Candidate,
-	fastMath, typedArrayEvidence bool,
+	so tier2SelectOptions,
 ) ([]wasmgen.SharedFuncSpec, map[int]tier2Candidate) {
+	fastMath := so.fastMath
+	plain := so.plainIdx != nil
+
 	specs := make([]wasmgen.SharedFuncSpec, 0, len(res.Funcs))
 	candByIdx := make(map[int]tier2Candidate, len(res.Funcs))
 
@@ -447,7 +480,7 @@ func selectTier2Specs(
 			continue
 		}
 
-		if len(fm.Captures) > 0 && !typedArrayEvidence && hasArrayParam(fm) {
+		if len(fm.Captures) > 0 && !so.typedArrayEvidence && hasArrayParam(fm) && !plain {
 			continue
 		}
 
@@ -466,10 +499,17 @@ func selectTier2Specs(
 			FuncIndex: fm.Index,
 			Mutated:   mut,
 			Captures:  fm.Captures,
+			Fallback:  plain,
 		}
 
 		if slices.ContainsFunc(fm.CapturePaths, func(p []int) bool { return len(p) > 1 }) {
 			spec.CapturePaths = fm.CapturePaths
+		}
+
+		if plain && hasArrayParam(fm) && so.plainIdx[fm.Index] >= 0 {
+			spec.HasPlain = true
+			spec.PlainIndex = so.plainIdx[fm.Index]
+			candByIdx[spec.PlainIndex] = cand
 		}
 
 		specs = append(specs, spec)
@@ -477,6 +517,97 @@ func selectTier2Specs(
 	}
 
 	return specs, candByIdx
+}
+
+// addPlainArrayVariants returns mod extended with a plain number-only Array
+// variant of every function that allocates no array and calls only such
+// functions: a copy with its Float64Array types replaced by ir.ElemValue
+// and its calls redirected to the copies. plainIdx maps a function index
+// to its variant's index, or -1.
+func addPlainArrayVariants(mod *ir.Module) (*ir.Module, []int) {
+	n := len(mod.Funcs)
+	ok := make([]bool, n)
+
+	for i, f := range mod.Funcs {
+		ok[i] = !slices.ContainsFunc(f.Blocks, func(b *ir.Block) bool {
+			return slices.ContainsFunc(b.Insts, func(v *ir.Value) bool { return v.Op == ir.OpNewArray })
+		})
+	}
+
+	for changed := true; changed; {
+		changed = false
+
+		for i, f := range mod.Funcs {
+			if ok[i] && slices.ContainsFunc(irCallees(f), func(c int) bool { return !ok[c] }) {
+				ok[i] = false
+				changed = true
+			}
+		}
+	}
+
+	plainIdx := make([]int, n)
+	out := &ir.Module{Funcs: slices.Clone(mod.Funcs)}
+
+	for i := range mod.Funcs {
+		plainIdx[i] = -1
+
+		if ok[i] {
+			plainIdx[i] = len(out.Funcs)
+			out.Funcs = append(out.Funcs, nil)
+		}
+	}
+
+	retype := func(t ir.Type) ir.Type {
+		if t.Kind == ir.KindArray && t.Elem == ir.ElemFloat64 {
+			t.Elem = ir.ElemValue
+		}
+
+		return t
+	}
+
+	for i, f := range mod.Funcs {
+		if !ok[i] {
+			continue
+		}
+
+		g := ir.CloneFunc(f, retype)
+		g.Index = plainIdx[i]
+
+		for _, b := range g.Blocks {
+			for _, v := range b.Insts {
+				if v.Op == ir.OpCall {
+					v.Aux = int64(plainIdx[v.Aux])
+				}
+			}
+
+			if b.Term.Kind == ir.TermTailCall {
+				b.Term.Callee = plainIdx[b.Term.Callee]
+			}
+		}
+
+		out.Funcs[g.Index] = g
+	}
+
+	return out, plainIdx
+}
+
+// irCallees lists the functions f calls.
+func irCallees(f *ir.Func) []int {
+	var out []int
+
+	for _, b := range f.Blocks {
+		for _, v := range b.Insts {
+			if v.Op == ir.OpCall {
+				out = append(out, int(v.Aux))
+			}
+		}
+
+		if b.Term.Kind == ir.TermTailCall {
+			out = append(out, b.Term.Callee)
+		}
+	}
+
+	return out
 }
 
 func isTier2Worthy(fm *unit.FuncMeta, irf *ir.Func, fastMath bool) bool {
@@ -559,6 +690,7 @@ func buildTier2CacheMeta(
 	totalFuncs uint32,
 	out *wasmgen.SharedOutput,
 	candByIdx map[int]tier2Candidate,
+	fallback bool,
 ) tier2CacheMeta {
 	funcs := make([]tier2CompiledFunc, 0, len(out.Funcs))
 
@@ -572,6 +704,7 @@ func buildTier2CacheMeta(
 			PreorderIndex: cand.preIdx,
 			ExportName:    sf.ExportName,
 			Name:          cand.debug,
+			Fallback:      fallback,
 		})
 	}
 
@@ -582,6 +715,7 @@ func buildTier2CacheMeta(
 	return tier2CacheMeta{
 		TotalFuncs:  totalFuncs,
 		NeedPollInt: out.NeedPollInt,
+		NeedTable:   out.NeedTable,
 		LibmImports: slices.Clone(out.LibmImports),
 		Funcs:       funcs,
 	}
@@ -689,6 +823,10 @@ func tier2SharedCacheKey(
 		flags |= 1 << 3
 	}
 
+	if opt.plainArrays {
+		flags |= 1 << 4
+	}
+
 	h.Write([]byte{flags})
 
 	if len(opt.skipPreorder) > 0 {
@@ -733,6 +871,10 @@ func encodeTier2Artifact(meta *tier2CacheMeta, native []byte) []byte {
 		flags |= tier2FlagNeedPollInt
 	}
 
+	if meta.NeedTable {
+		flags |= tier2FlagNeedTable
+	}
+
 	buf = append(buf, flags)
 	buf = binary.LittleEndian.AppendUint32(buf, meta.TotalFuncs)
 
@@ -746,6 +888,13 @@ func encodeTier2Artifact(meta *tier2CacheMeta, native []byte) []byte {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(f.PreorderIndex))
 		buf = appendLenStr(buf, f.ExportName)
 		buf = appendLenStr(buf, f.Name)
+
+		var fb byte
+		if f.Fallback {
+			fb = 1
+		}
+
+		buf = append(buf, fb)
 	}
 
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(native)))
@@ -767,7 +916,7 @@ func decodeTier2Artifact(data []byte) (tier2CacheMeta, []byte, error) {
 		return tier2CacheMeta{}, nil, err
 	}
 
-	if flags&^tier2FlagNeedPollInt != 0 {
+	if flags&^(tier2FlagNeedPollInt|tier2FlagNeedTable) != 0 {
 		return tier2CacheMeta{}, nil, fmt.Errorf("%w: unknown tier2 artifact flags %#02x", errCacheArtifact, flags)
 	}
 
@@ -798,6 +947,7 @@ func decodeTier2Artifact(data []byte) (tier2CacheMeta, []byte, error) {
 	meta := tier2CacheMeta{
 		TotalFuncs:  totalFuncs,
 		NeedPollInt: flags&tier2FlagNeedPollInt != 0,
+		NeedTable:   flags&tier2FlagNeedTable != 0,
 		LibmImports: libmImports,
 		Funcs:       funcs,
 	}
@@ -811,7 +961,7 @@ func decodeTier2Funcs(r *baselineArtifactReader, totalFuncs uint32) ([]tier2Comp
 		return nil, err
 	}
 
-	if int(n) > r.rem()/12 {
+	if int(n) > r.rem()/13 {
 		return nil, fmt.Errorf("%w: tier2 compiled func count %d exceeds payload", errCacheArtifact, n)
 	}
 
@@ -836,10 +986,20 @@ func decodeTier2Funcs(r *baselineArtifactReader, totalFuncs uint32) ([]tier2Comp
 			return nil, err
 		}
 
+		fb, err := r.readByte()
+		if err != nil {
+			return nil, err
+		}
+
+		if fb > 1 {
+			return nil, fmt.Errorf("%w: tier2 fallback flag %d", errCacheArtifact, fb)
+		}
+
 		funcs[i] = tier2CompiledFunc{
 			PreorderIndex: int(preIdx),
 			ExportName:    exportName,
 			Name:          name,
+			Fallback:      fb == 1,
 		}
 	}
 
@@ -890,6 +1050,10 @@ func checkTier2SharedImports(imports []*wasmtime.ImportType, meta *tier2CacheMet
 		wantTotal++
 	}
 
+	if meta.NeedTable {
+		wantTotal++
+	}
+
 	if len(imports) != wantTotal {
 		return fmt.Errorf("%w: tier2 module has %d imports, want %d", errABIMismatch, len(imports), wantTotal)
 	}
@@ -899,8 +1063,7 @@ func checkTier2SharedImports(imports []*wasmtime.ImportType, meta *tier2CacheMet
 		wantLibm[name] = false
 	}
 
-	seenMem := false
-	seenPollInt := false
+	var seen tier2QJSImports
 
 	for _, imp := range imports {
 		namePtr := imp.Name()
@@ -912,29 +1075,12 @@ func checkTier2SharedImports(imports []*wasmtime.ImportType, meta *tier2CacheMet
 
 		switch imp.Module() {
 		case wasmgen.SharedQJSModule:
-			switch name {
-			case wasmgen.SharedMemoryName:
-				mt := imp.Type().MemoryType()
-				if seenMem || mt == nil || mt.Is64() || mt.IsShared() {
-					return fmt.Errorf("%w: invalid tier2 memory import", errABIMismatch)
-				}
-
-				seenMem = true
-			case "qjs_rt_poll_interrupt":
-				ft := imp.Type().FuncType()
-				if !meta.NeedPollInt || seenPollInt || ft == nil ||
-					len(ft.Params()) != 1 || ft.Params()[0].Kind() != wasmtime.KindI32 ||
-					len(ft.Results()) != 1 || ft.Results()[0].Kind() != wasmtime.KindI32 {
-					return fmt.Errorf("%w: invalid tier2 poll_interrupt import", errABIMismatch)
-				}
-
-				seenPollInt = true
-			default:
-				return fmt.Errorf("%w: unexpected tier2 qjs import %q", errABIMismatch, name)
+			if err := seen.check(imp, name, meta); err != nil {
+				return err
 			}
 		case wasmgen.SharedLibmModule:
-			seen, ok := wantLibm[name]
-			if !ok || seen || imp.Type().FuncType() == nil {
+			done, ok := wantLibm[name]
+			if !ok || done || imp.Type().FuncType() == nil {
 				return fmt.Errorf("%w: invalid tier2 libm import %q", errABIMismatch, name)
 			}
 
@@ -944,8 +1090,43 @@ func checkTier2SharedImports(imports []*wasmtime.ImportType, meta *tier2CacheMet
 		}
 	}
 
-	if !seenMem || (meta.NeedPollInt && !seenPollInt) {
+	if !seen.mem || (meta.NeedPollInt && !seen.pollInt) || (meta.NeedTable && !seen.table) {
 		return fmt.Errorf("%w: missing required tier2 qjs import", errABIMismatch)
+	}
+
+	return nil
+}
+
+// tier2QJSImports records the "qjs" imports of a Tier 2 module seen so far.
+type tier2QJSImports struct{ mem, pollInt, table bool }
+
+func (s *tier2QJSImports) check(imp *wasmtime.ImportType, name string, meta *tier2CacheMeta) error {
+	switch name {
+	case wasmgen.SharedMemoryName:
+		mt := imp.Type().MemoryType()
+		if s.mem || mt == nil || mt.Is64() || mt.IsShared() {
+			return fmt.Errorf("%w: invalid tier2 memory import", errABIMismatch)
+		}
+
+		s.mem = true
+	case "qjs_rt_poll_interrupt":
+		ft := imp.Type().FuncType()
+		if !meta.NeedPollInt || s.pollInt || ft == nil ||
+			len(ft.Params()) != 1 || ft.Params()[0].Kind() != wasmtime.KindI32 ||
+			len(ft.Results()) != 1 || ft.Results()[0].Kind() != wasmtime.KindI32 {
+			return fmt.Errorf("%w: invalid tier2 poll_interrupt import", errABIMismatch)
+		}
+
+		s.pollInt = true
+	case wasmgen.SharedTableName:
+		tt := imp.Type().TableType()
+		if !meta.NeedTable || s.table || tt == nil || tt.Element().Kind() != wasmtime.KindFuncref {
+			return fmt.Errorf("%w: invalid tier2 table import", errABIMismatch)
+		}
+
+		s.table = true
+	default:
+		return fmt.Errorf("%w: unexpected tier2 qjs import %q", errABIMismatch, name)
 	}
 
 	return nil
