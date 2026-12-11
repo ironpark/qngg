@@ -426,8 +426,10 @@ func (g *gen) pad(b *mir.Block) error {
 
 	switch {
 	case b.Term.Kind == mir.TermThrow && len(b.Succs) == 1:
-		// Rethrow into an enclosing pad: the exception stays pending.
-		return g.doBranch(b, 0)
+		// A rethrow into an enclosing pad: the builder emits none (one pad
+		// per try region closes every iterator it unwinds), so it is left
+		// unsupported rather than lowered untested.
+		return fmt.Errorf("%w: landing pad rethrowing into another", ErrUnsupported)
 	case b.Term.Kind != mir.TermJump:
 		g.c.Br(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
 

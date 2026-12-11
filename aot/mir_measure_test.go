@@ -49,15 +49,16 @@ func TestMIRMeasure(t *testing.T) {
 	defer mirOverride.Store(0)
 
 	type result struct {
-		name                     string
-		cov, covAll              float64
-		ratio                    float64
-		bytesMIR, bytesBase      int
-		goMIR, goBase            time.Duration
-		evalMIR, evalBase        time.Duration
-		funcsMIR, funcsAll       int
-		instsMIR, instsAll       int
-		samplesAOT, samplesTotal int
+		name                string
+		cov, covAll         float64
+		ratio               float64
+		bytesMIR, bytesBase int
+		goMIR, goBase       time.Duration
+		evalMIR, evalBase   time.Duration
+		funcsMIR, funcsAll  int
+		instsMIR, instsAll  int
+		covSpec             float64
+		kinds, kindsSpec    map[string]int
 	}
 
 	var results []result
@@ -68,14 +69,17 @@ func TestMIRMeasure(t *testing.T) {
 		}
 
 		r := result{name: w.name}
-		r.cov, r.covAll, r.samplesAOT, r.samplesTotal = mirCoverage(t, w)
+		r.cov, r.covAll, r.kinds = mirCoverage(t, w, false)
+		r.covSpec, _, r.kindsSpec = mirCoverage(t, w, true)
 		r.ratio, r.evalMIR, r.evalBase = mirAB(t, w, rounds)
 		r.bytesMIR, r.bytesBase, r.goMIR, r.goBase, r.funcsMIR, r.funcsAll, r.instsMIR, r.instsAll = mirSize(t, w)
 		results = append(results, r)
 
-		t.Logf("%-14s cov %5.1f%% (of all %5.1f%%, %d/%d samples) MIR/base time %.3f  funcs %d/%d insts %d/%d  wasm %d/%d (%.2fx)  go-compile %v/%v  eval %v/%v",
-			r.name, 100*r.cov, 100*r.covAll, r.samplesAOT, r.samplesTotal, r.ratio, r.funcsMIR, r.funcsAll, r.instsMIR, r.instsAll,
+		t.Logf("%-14s cov %5.1f%% (of all %5.1f%%) spec-on cov %5.1f%%  MIR/base time %.3f  funcs %d/%d insts %d/%d"+
+			"  wasm %d/%d (%.2fx)  go-compile %v/%v  eval %v/%v",
+			r.name, 100*r.cov, 100*r.covAll, 100*r.covSpec, r.ratio, r.funcsMIR, r.funcsAll, r.instsMIR, r.instsAll,
 			r.bytesMIR, r.bytesBase, float64(r.bytesMIR)/float64(r.bytesBase), r.goMIR, r.goBase, r.evalMIR, r.evalBase)
+		t.Logf("%-14s samples by kind: spec off %v; spec on %v", r.name, r.kinds, r.kindsSpec)
 	}
 
 	geo := func(f func(r result) float64) float64 {
@@ -169,9 +173,11 @@ function tearDown() { for (let i = 0; i < __suite.benchmarks.length; i++) __suit
 	return ws
 }
 
-// mirLoad evaluates w with MIR on or off, speculation off, and returns its
-// run function.
-func mirLoad(t *testing.T, w mirWorkload, mirOn bool, opts ...qngg.Option) (*qngg.Runtime, func(), time.Duration) {
+// mirLoad evaluates w with MIR on or off, speculation on or off, and
+// returns its run function.
+func mirLoad(
+	t *testing.T, w mirWorkload, mirOn, spec bool, opts ...qngg.Option,
+) (*qngg.Runtime, func(), time.Duration) {
 	t.Helper()
 
 	if w.stack > 0 {
@@ -190,7 +196,7 @@ func mirLoad(t *testing.T, w mirWorkload, mirOn bool, opts ...qngg.Option) (*qng
 
 	t0 := time.Now()
 	v, b, err := EvalBaseline(context.Background(), rt, w.src, BaselineConfig{
-		Filename: w.file, NonStrict: true, DisableSpeculate: true, Limits: w.limits,
+		Filename: w.file, NonStrict: true, DisableSpeculate: !spec, Limits: w.limits,
 	})
 	evalTime := time.Since(t0)
 
@@ -209,19 +215,30 @@ func mirLoad(t *testing.T, w mirWorkload, mirOn bool, opts ...qngg.Option) (*qng
 	}, evalTime
 }
 
-// mirCoverage returns the share of the samples with AOT code on the stack
-// whose innermost compiled function MIR compiled, and the share of all
-// samples.
-func mirCoverage(t *testing.T, w mirWorkload) (cov, covAll float64, aot, total int) {
+// mirCoverage profiles w under MIR O0 and returns the share of the
+// samples with AOT code on the stack whose innermost compiled function MIR
+// compiled, the share of all samples, and the AOT samples by module kind
+// ("aot" split into "aot/mir" and "aot/baseline").
+func mirCoverage(t *testing.T, w mirWorkload, spec bool) (cov, covAll float64, kinds map[string]int) {
 	t.Helper()
 
 	labels := map[string]bool{}
 	mirCompiled = func(l string) { labels[l] = true }
 
-	rt, run, _ := mirLoad(t, w, true, qngg.WithProfiling())
+	rt, run, _ := mirLoad(t, w, true, spec, qngg.WithProfiling())
 	mirCompiled = nil
 
-	run() // warm up
+	// Warm up: with speculation, Tier 1.5 compiles (in the background)
+	// here; the profile covers only the modules instantiated before it
+	// starts.
+	warm := 2 * time.Millisecond
+	if spec {
+		warm = 1500 * time.Millisecond
+	}
+
+	for t0 := time.Now(); time.Since(t0) < warm; {
+		run()
+	}
 
 	p, err := rt.StartProfile(200 * time.Microsecond)
 	require.NoError(t, err)
@@ -236,25 +253,31 @@ func mirCoverage(t *testing.T, w mirWorkload) (cov, covAll float64, aot, total i
 	rep, err := profile.Analyze(data, p.Modules(), profile.Options{})
 	require.NoError(t, err)
 
-	var mirSamples int
+	kinds = map[string]int{}
+
+	var aot int
 
 	for _, f := range rep.JSFuncs {
-		if f.Kind == "" {
-			continue // no AOT frame
-		}
-
-		aot += f.Self
-
-		if f.Kind == "aot" && labels[f.Name] {
-			mirSamples += f.Self
+		switch {
+		case f.Kind == "":
+			kinds["none"] += f.Self // no AOT frame
+		case f.Kind == "aot" && labels[f.Name]:
+			kinds["aot/mir"] += f.Self
+			aot += f.Self
+		case f.Kind == "aot":
+			kinds["aot/baseline"] += f.Self
+			aot += f.Self
+		default:
+			kinds[f.Kind] += f.Self
+			aot += f.Self
 		}
 	}
 
 	if aot == 0 {
-		return 0, 0, 0, rep.Samples
+		return 0, 0, kinds
 	}
 
-	return float64(mirSamples) / float64(aot), float64(mirSamples) / float64(rep.Samples), aot, rep.Samples
+	return float64(kinds["aot/mir"]) / float64(aot), float64(kinds["aot/mir"]) / float64(rep.Samples), kinds
 }
 
 // mirAB alternates single runs of w on a MIR and a baseline runtime and
@@ -262,8 +285,8 @@ func mirCoverage(t *testing.T, w mirWorkload) (cov, covAll float64, aot, total i
 func mirAB(t *testing.T, w mirWorkload, rounds int) (ratio float64, evalMIR, evalBase time.Duration) {
 	t.Helper()
 
-	_, runMIR, evalMIR := mirLoad(t, w, true)
-	_, runBase, evalBase := mirLoad(t, w, false)
+	_, runMIR, evalMIR := mirLoad(t, w, true, false)
+	_, runBase, evalBase := mirLoad(t, w, false, false)
 
 	runMIR()
 	runBase()
@@ -327,27 +350,15 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 	abi := rtabi.DefaultABI()
 	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
 
-	best := func(o baseline.Options) (int, time.Duration) {
-		var (
-			d    = time.Duration(math.MaxInt64)
-			size int
-		)
+	compile := func(o baseline.Options) (int, time.Duration) {
+		t0 := time.Now()
+		out, err := baseline.Compile(file, abi, o)
+		el := time.Since(t0)
 
-		for range 3 {
-			t0 := time.Now()
-			out, err := baseline.Compile(file, abi, o)
-			el := time.Since(t0)
+		require.NoError(t, err)
 
-			require.NoError(t, err)
-
-			size = len(out.Wasm)
-			d = min(d, el)
-		}
-
-		return size, d
+		return len(out.Wasm), el
 	}
-
-	bytesBase, goBase = best(opt)
 
 	mopt := opt
 	alt := mirAlt(&abi, opt)
@@ -364,8 +375,31 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 		return wf, ic, ok
 	}
 
-	bytesMIR, goMIR = best(mopt)
-	funcsAll, funcsMIR, instsAll, instsMIR = funcsAll/3, funcsMIR/3, instsAll/3, instsMIR/3
+	// Alternate the two compilers and take the medians.
+	const n = 5
+
+	var dBase, dMIR []time.Duration
+
+	for i := range n {
+		var d time.Duration
+
+		if i%2 == 0 {
+			bytesBase, d = compile(opt)
+			dBase = append(dBase, d)
+			bytesMIR, d = compile(mopt)
+			dMIR = append(dMIR, d)
+		} else {
+			bytesMIR, d = compile(mopt)
+			dMIR = append(dMIR, d)
+			bytesBase, d = compile(opt)
+			dBase = append(dBase, d)
+		}
+	}
+
+	slices.Sort(dBase)
+	slices.Sort(dMIR)
+	goBase, goMIR = dBase[n/2], dMIR[n/2]
+	funcsAll, funcsMIR, instsAll, instsMIR = funcsAll/n, funcsMIR/n, instsAll/n, instsMIR/n
 
 	return bytesMIR, bytesBase, goMIR, goBase, funcsMIR, funcsAll, instsMIR, instsAll
 }

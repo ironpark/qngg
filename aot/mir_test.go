@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"slices"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/mir"
@@ -316,5 +317,70 @@ for (let k = 0; k < 3; k++) for (let i = 0; i < __suite.benchmarks.length; i++) 
 			assert.Equal(t, off.InlinedCallSites, on.InlinedCallSites)
 			assert.Equal(t, off.SpecUnboxedFields, on.SpecUnboxedFields)
 		})
+	}
+}
+
+// TestMIRUncatchableThroughHandlerPad interrupts a callee inside a
+// try/catch around a for-of: the exception reaches the handler's landing
+// pad, which closes the iterator, finds the exception uncatchable and
+// leaves by its exit (padExit). The catch must not run (it would return
+// normally) and the runtime must close without leaks.
+func TestMIRUncatchableThroughHandlerPad(t *testing.T) {
+	defer mirOverride.Store(0)
+
+	const src = `
+function spin() { for (;;) {} }
+function* gen() { try { yield 1; yield 2; } finally { globalThis.closed = true; } }
+function run(xs) {
+	const keep = { a: [1, 2, 3] }, s = "x" + xs.length;
+	try {
+		for (const x of gen()) { if (x === 2) spin(); }
+	} catch (e) { return keep.a.length + s; }
+	return s;
+}
+`
+
+	var labels []string
+
+	mirCompiled = func(l string) { labels = append(labels, l) }
+	defer func() { mirCompiled = nil }()
+
+	for _, on := range []int32{-1, 1} {
+		mirOverride.Store(on)
+
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+
+		v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
+		require.NoError(t, err)
+		v.Free()
+
+		if on == 1 {
+			assert.Contains(t, labels, "run <eval>:4", "run must be compiled by MIR")
+			assert.Contains(t, labels, "spin <eval>:2")
+		}
+
+		run, err := rt.Get("run")
+		require.NoError(t, err)
+
+		arr, err := rt.Eval(context.Background(), "[1, 2]")
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		res, err := run.Call(ctx, nil, arr)
+
+		cancel()
+
+		if err == nil {
+			t.Errorf("mir=%d: the catch ran: %s", on, res.String())
+			res.Free()
+		}
+
+		require.ErrorIs(t, err, qngg.ErrInterrupted, "mir=%d", on)
+
+		arr.Free()
+		run.Free()
+		require.NoError(t, b.Close())
+		require.NoError(t, rt.Close(), "mir=%d", on)
 	}
 }

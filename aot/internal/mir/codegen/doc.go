@@ -41,8 +41,9 @@
 // generator runs the pad's ops in order with the exception still pending
 // (iterator_close(ctx, it, 1) for each IteratorCloseThrow needs that),
 // except the ops reading the Catch value. Then a pad that rethrows
-// branches to its exit (TermUnwindSet) or to the enclosing pad, the
-// exception still pending; a pad entering a handler calls
+// branches to its exit (TermUnwindSet) with the exception still pending
+// (a pad rethrowing into another pad does not occur and is rejected); a
+// pad entering a handler calls
 // catch_exception, which returns JS_EXCEPTION for an uncatchable
 // exception (interrupts, out of memory): that exit frees the Catch's
 // UnwindSet as updated by the ops already run (padExit). Otherwise the
