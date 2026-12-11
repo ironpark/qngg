@@ -360,7 +360,7 @@ type o2Input struct {
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
 func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
-	if !mirO2Enabled() || entry == nil {
+	if !rc.m.o2 || entry == nil {
 		return nil
 	}
 
@@ -524,4 +524,42 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.o2.noSpec = noSpec
 	entry.o2.recompiles++
 	entry.state = specIdle
+}
+
+// specCompiles counts the speculative modules compiled (Tier 1.5 and O2
+// alike), for measurements.
+var specCompiles specCompileStats
+
+type specCompileStats struct {
+	mu sync.Mutex
+	// Modules counts the modules, Funcs their exported functions, of
+	// which AltFuncs O2's; WasmBytes their size; Cranelift the time
+	// Wasmtime took to compile them.
+	Modules, Funcs, AltFuncs, WasmBytes int
+	Cranelift                           time.Duration
+}
+
+func (s *specCompileStats) add(out *baseline.SpecBatchOutput, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.Modules++
+	s.Funcs += len(out.Items)
+	s.WasmBytes += len(out.Wasm)
+	s.Cranelift += d
+
+	for _, it := range out.Items {
+		if it.Alt {
+			s.AltFuncs++
+		}
+	}
+}
+
+func (s *specCompileStats) snapshot() specCompileStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return specCompileStats{
+		Modules: s.Modules, Funcs: s.Funcs, AltFuncs: s.AltFuncs, WasmBytes: s.WasmBytes, Cranelift: s.Cranelift,
+	}
 }

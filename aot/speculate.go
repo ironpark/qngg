@@ -349,6 +349,7 @@ type specManager struct {
 	builtins       map[uint64]baseline.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
+	o2             bool                      // MIR O2 compiles (QNGG_AOT_MIR=o2 when the manager was made)
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -403,6 +404,7 @@ func getOrCreateSpecManager(
 			stopCh:    make(chan struct{}),
 		}
 		if mirO2Enabled() {
+			mgr.o2 = true
 			mgr.deoptState = deoptStressStateAddr(host)
 		}
 
@@ -795,7 +797,9 @@ func (m *specManager) compileSync(
 
 	recordBatchCtorElimination(syncItems, batchOut.Wasm)
 
+	t0 := time.Now()
 	mod, err := m.host.CompileModule(batchOut.Wasm)
+	specCompiles.add(batchOut, time.Since(t0))
 	if err != nil {
 		return 0, nil
 	}
