@@ -14,6 +14,11 @@ type DeoptStressOptions struct {
 	// Filter, if set, keeps only the guard positions it accepts: before op
 	// v of b, or before b's terminator when v is nil (measurements).
 	Filter func(b *Block, v *Value) bool
+	// CheckTag, if not 0, makes the guards real type guards instead:
+	// a CheckTag with these types of the op's first tagged operand,
+	// placed only before ops with one (tests of CheckTag, and
+	// measurements of the exits at a realistic guard).
+	CheckTag TypeSet
 	// Stats, if set, accumulates what the pass did.
 	Stats *DeoptStressStats
 }
@@ -81,6 +86,7 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 			type pos struct {
 				i int
 				s *FrameState
+				x *Value // CheckTag's operand
 			}
 
 			var at []pos
@@ -99,7 +105,8 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 					miss(s, &st.EntryAfterInit)
 
 					return
-				case opt.Filter != nil && !opt.Filter(b, v):
+				case opt.Filter != nil && !opt.Filter(b, v),
+					opt.CheckTag != 0 && tagged(v) == nil:
 					miss(s, &st.Filtered)
 
 					return
@@ -110,7 +117,13 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 				}
 
 				guarded[s.ID] = true
-				at = append(at, pos{i, s})
+
+				var x *Value
+				if opt.CheckTag != 0 {
+					x = tagged(v)
+				}
+
+				at = append(at, pos{i, s, x})
 			}
 
 			for i, v := range b.Insts {
@@ -126,6 +139,14 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 			}
 
 			for _, p := range slices.Backward(at) {
+				if p.x != nil {
+					c := b.InsertValueAt(p.i, OpCheckTag, int64(opt.CheckTag), p.x)
+					c.PC = p.s.PC
+					c.State = p.s
+
+					continue
+				}
+
 				c := b.InsertValueAt(p.i, OpStressCheck, 0)
 				c.PC = p.s.PC
 				d := b.InsertValueAt(p.i+1, OpDeoptIf, 0, c)
@@ -151,6 +172,21 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 
 		return nil
 	}}
+}
+
+// tagged returns the first tagged operand of v, or nil.
+func tagged(v *Value) *Value {
+	if v == nil {
+		return nil
+	}
+
+	for _, a := range v.Args {
+		if a.Rep == RepTagged {
+			return a
+		}
+	}
+
+	return nil
 }
 
 // guardable reports whether a guard can resume at s.

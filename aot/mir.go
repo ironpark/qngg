@@ -66,8 +66,9 @@ func mirO0Enabled() bool {
 // QNGG_MIR_VERIFY=all).
 var mirVerifyOwnership = mir.VerifyAllFromEnv()
 
-// mirStressOptions configures the deopt stress guards (measurements).
-var mirStressOptions mir.DeoptStressOptions
+// mirGuards, if set (tests, measurements), replaces the deopt stress
+// guards and puts guards in the code with or without the stress mode.
+var mirGuards atomic.Pointer[mir.DeoptStressOptions]
 
 // mirTrace, if set (tests), sees each function MIR compiles after its
 // passes.
@@ -195,6 +196,15 @@ func mirAlt(
 // stress is set (which keeps the states' values), then the RC pass
 // (rc.Insert), whose exit annotations the code generator takes.
 func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
+	var (
+		stats mir.DeoptStressStats
+		so    mir.DeoptStressOptions
+	)
+
+	if g := mirGuards.Load(); g != nil {
+		so, stress = *g, true
+	}
+
 	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
 		opt.InferTypes(f, fn)
 
@@ -208,10 +218,7 @@ func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
 
 	passes = append(passes, mir.DCEPass, types)
 
-	var stats mir.DeoptStressStats
-
 	if stress {
-		so := mirStressOptions
 		so.Stats = &stats
 		passes = append(passes, mir.DeoptStressPass(so))
 	}
