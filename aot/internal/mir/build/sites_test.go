@@ -125,6 +125,10 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 		}
 	}
 
+	if accepted == 0 || built == 0 || sites == 0 {
+		t.Errorf("nothing compared: %d accepted, %d built, %d sites", accepted, built, sites)
+	}
+
 	t.Logf("site numbering: %d funcs, %d accepted by baseline with %d IC sites, all equal; "+
 		"%d built by MIR with %d sites, %d dropped in unreachable catch handlers",
 		funcs, accepted, sites, built, builtSites, dropped)

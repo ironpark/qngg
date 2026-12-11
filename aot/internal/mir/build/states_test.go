@@ -19,6 +19,7 @@ type stressSite struct {
 	checkPC, resumePC, depth, flags int
 	written                         map[int]bool   // frame slots stored (args, vars, stack)
 	consts                          map[int]uint64 // slots stored from an i64.const
+	liveL                           int            // slots baseline's liveness keeps, -1 if unknown
 }
 
 // deoptFlagGosub is QJS_DEOPT_F_GOSUB (baseline's deoptFlagGosub).
@@ -79,7 +80,7 @@ func matchingEnd(body []wasmInst, i int) int {
 }
 
 func parseSpill(in []wasmInst, checkPC int) (stressSite, error) {
-	s := stressSite{checkPC: checkPC, written: map[int]bool{}, consts: map[int]uint64{}}
+	s := stressSite{checkPC: checkPC, written: map[int]bool{}, consts: map[int]uint64{}, liveL: -1}
 
 	for k, want := range []byte{0x23, 0x22, 0x41, 0x6b, 0x22, 0x24} {
 		if in[k].op != want {
@@ -174,6 +175,8 @@ type stateCheck struct {
 	unmatched                                  map[string]int
 	sharedStates, deadHandlerInsts             int
 	conservativeHandlers                       int
+	skipped                                    map[string]int // functions MIR builds and baseline skips, by reason
+	liveCompared, liveMisaligned               int
 }
 
 // TestFrameStatesMatchDeoptStress cross-checks MIR's frame states against
@@ -186,7 +189,12 @@ type stateCheck struct {
 // state has one with the same handler pc (and nowhere else), and set the
 // finally flag exactly when the state has a copy id. Conversely no stress
 // site may sit in a catch handler MIR found unreachable unless its try
-// region holds only instructions the interpreter cannot throw from.
+// region holds only instructions the interpreter cannot throw from. Where
+// a site is its own instruction's (not a goto's), the state's live slots
+// (neither Dead nor in a var_ref) must number what baseline's liveness
+// keeps there (DeoptStressReport.LiveSlotsLiveness), except in functions
+// with init_ctor, which MIR keeps all arguments of. No two ResumeAt states
+// of a function may share (copy id, pc).
 func TestFrameStatesMatchDeoptStress(t *testing.T) {
 	t.Parallel()
 
@@ -194,7 +202,7 @@ func TestFrameStatesMatchDeoptStress(t *testing.T) {
 		t.Skip("compiles the corpus in deopt stress mode")
 	}
 
-	sc := &stateCheck{unmatched: map[string]int{}}
+	sc := &stateCheck{unmatched: map[string]int{}, skipped: map[string]int{}}
 
 	for _, cf := range loadCorpus(t) {
 		sc.checkFile(t, cf)
@@ -206,9 +214,17 @@ func TestFrameStatesMatchDeoptStress(t *testing.T) {
 		"only non-throwing instructions); not compared: %v",
 		sc.files, sc.stressSites, sc.compared, sc.sitesMatched, sc.sharedStates, sc.deadHandlerInsts,
 		sc.conservativeHandlers, sc.unmatched)
+	t.Logf("functions MIR builds but baseline skips, by baseline's reason: %v", sc.skipped)
+	t.Logf("live slot counts compared at %d sites; files whose report does not align with the Wasm: %d",
+		sc.liveCompared, sc.liveMisaligned)
 
 	if sc.unmatched["no stress site"] != 0 {
 		t.Errorf("%d MIR states without a stress site", sc.unmatched["no stress site"])
+	}
+
+	if sc.sharedStates != 0 || sc.liveMisaligned != 0 || sc.compared == 0 || sc.liveCompared == 0 {
+		t.Errorf("%d shared states, %d misaligned reports, %d states and %d live counts compared",
+			sc.sharedStates, sc.liveMisaligned, sc.compared, sc.liveCompared)
 	}
 }
 
@@ -248,6 +264,8 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 	sites := map[int][]stressSite{}
 	total := 0
 
+	bodies := map[string][][]*stressSite{} // export name -> its bodies' sites
+
 	for i, body := range m.bodies {
 		ss, err := stressSites(body, uint64(check))
 		if err != nil {
@@ -264,9 +282,19 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 				t.Fatalf("%s: stress sites in %q", cf.name, out.FuncNames[i])
 			}
 
+			start := len(sites[fi])
 			sites[fi] = append(sites[fi], ss...)
+
+			var bs []*stressSite
+			for k := range ss {
+				bs = append(bs, &sites[fi][start+k])
+			}
+
+			bodies[name] = append(bodies[name], bs)
 		}
 	}
+
+	sc.alignLiveCounts(out, bodies)
 
 	if total != out.DeoptStress.Sites || total == 0 && len(out.Funcs) > 0 {
 		t.Fatalf("%s: parsed %d stress sites, baseline reports %d", cf.name, total, out.DeoptStress.Sites)
@@ -274,6 +302,11 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 
 	sc.files++
 	sc.stressSites += total
+
+	skipReason := map[int]string{}
+	for _, sk := range out.Skipped {
+		skipReason[sk.PreorderIndex] = sk.Reason
+	}
 
 	compiled := map[int]bool{}
 	for _, f := range out.Funcs {
@@ -288,6 +321,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 
 		if !compiled[fi] {
 			sc.unmatched["baseline skipped the function"] += len(b.f.States)
+			sc.skipped[skipReason[fi]]++
 
 			continue
 		}
@@ -311,6 +345,7 @@ func (sc *stateCheck) checkFunc(t *testing.T, name string, fn *qjsbc.Func, b *bu
 	}
 
 	seen := map[[2]int32]bool{}
+	hasInitCtor := slices.ContainsFunc(fn.Insts, func(in qjsbc.Inst) bool { return in.Op == qjsbc.OpInitCtor })
 
 	for _, st := range b.f.States {
 		switch {
@@ -347,6 +382,16 @@ func (sc *stateCheck) checkFunc(t *testing.T, name string, fn *qjsbc.Func, b *bu
 		for _, s := range matches {
 			if msg := compareState(st, s, nslots); msg != "" {
 				t.Errorf("%s: s%d pc %d (site at pc %d): %s", name, st.ID, st.PC, s.checkPC, msg)
+			}
+
+			if s.liveL < 0 || s.checkPC != s.resumePC || hasInitCtor {
+				continue
+			}
+
+			sc.liveCompared++
+
+			if msg := compareLive(st, s); msg != "" {
+				t.Errorf("%s: s%d pc %d: %s", name, st.ID, st.PC, msg)
 			}
 		}
 	}
@@ -419,6 +464,90 @@ func throwingInRegion(c *funcCFG, h *cfgBlock) (qjsbc.Op, bool) {
 	}
 
 	return 0, false
+}
+
+// alignLiveCounts gives each parsed site the number of slots baseline's
+// liveness keeps (DeoptStressReport.LiveSlotsLiveness). The report lists
+// sites in compile order: function by function (out.Funcs), each body's
+// sites in code order, a fast-ABI body before or after the other. A body
+// is aligned when the report's spilled slot counts (LiveSlots) equal its
+// parsed sites' written slots.
+func (sc *stateCheck) alignLiveCounts(out *baseline.Output, bodies map[string][][]*stressSite) {
+	r := out.DeoptStress
+	k := 0
+
+	fits := func(bs []*stressSite, at int) bool {
+		if at+len(bs) > len(r.LiveSlots) {
+			return false
+		}
+
+		for j, s := range bs {
+			if r.LiveSlots[at+j] != len(s.written) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	type span struct {
+		bs []*stressSite
+		at int
+	}
+
+	var spans []span
+
+	for _, f := range out.Funcs {
+		bs := bodies[f.ExportName]
+
+		switch {
+		case len(bs) == 0:
+		case len(bs) == 1 && fits(bs[0], k):
+			spans = append(spans, span{bs[0], k})
+			k += len(bs[0])
+		case len(bs) == 2 && fits(bs[0], k) && fits(bs[1], k+len(bs[0])):
+			spans = append(spans, span{bs[0], k}, span{bs[1], k + len(bs[0])})
+			k += len(bs[0]) + len(bs[1])
+		case len(bs) == 2 && fits(bs[1], k) && fits(bs[0], k+len(bs[1])):
+			spans = append(spans, span{bs[1], k}, span{bs[0], k + len(bs[1])})
+			k += len(bs[0]) + len(bs[1])
+		default:
+			sc.liveMisaligned++
+
+			return
+		}
+	}
+
+	if k != len(r.LiveSlots) {
+		sc.liveMisaligned++
+
+		return
+	}
+
+	for _, sp := range spans {
+		for j, s := range sp.bs {
+			s.liveL = r.LiveSlotsLiveness[sp.at+j]
+		}
+	}
+}
+
+// compareLive compares the slots a state keeps (neither Dead nor in a
+// var_ref, plus the stack) with baseline's liveness count at a site of
+// the same instruction.
+func compareLive(st *mir.FrameState, s *stressSite) string {
+	n := len(st.Stack)
+
+	for k := range len(st.Args) + len(st.Vars) {
+		if kind := st.Slot(k).Kind; kind != mir.SlotDead && kind != mir.SlotInVarRef {
+			n++
+		}
+	}
+
+	if n != s.liveL {
+		return fmt.Sprintf("%d live slots, baseline's liveness %d", n, s.liveL)
+	}
+
+	return ""
 }
 
 // compareState compares a ResumeAt state with a stress site of its key.

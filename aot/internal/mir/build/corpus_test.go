@@ -1,6 +1,7 @@
 package build
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,9 +80,16 @@ func corpusSources(t *testing.T) []corpusSource {
 }
 
 // loadCorpus compiles and decodes every corpus source once per test binary.
-// Sources that do not compile (the invalid-syntax fixtures) are skipped.
+// Only tests/testdata may hold sources that do not compile (its
+// invalid-syntax fixtures); the Web Tooling bundles may be missing as a
+// whole (benchmarks/webtooling/dist is built, not checked in).
 func loadCorpus(t *testing.T) []corpusFile {
 	t.Helper()
+
+	qjs := filepath.Join(repoRoot(), "internal", "qjswasm", "quickjs", "tests", "test_language.js")
+	if _, err := os.Stat(qjs); err != nil {
+		t.Skip("quickjs submodule tests not present; initialize the submodule")
+	}
 
 	srcs := corpusSources(t)
 
@@ -102,14 +110,15 @@ func loadCorpus(t *testing.T) []corpusFile {
 				return
 			}
 
-			opt := qngg.WithNonStrict()
-			if s.module {
-				opt = qngg.WithModule()
-			}
-
-			prog, err := rt.Compile(string(src), opt)
+			prog, err := compileCorpusSource(rt, s, string(src))
 			if err != nil {
-				continue
+				if s.group == "testdata" {
+					continue // the invalid-syntax fixtures
+				}
+
+				corpusErr = fmt.Errorf("%s: %w", s.path, err)
+
+				return
 			}
 
 			file, err := qjsbc.Decode(prog.Bytes(), corpusLimits)
@@ -133,10 +142,9 @@ func loadCorpus(t *testing.T) []corpusFile {
 		groups[cf.group]++
 	}
 
-	for _, g := range []string{"quickjs", "testdata", "octane"} {
-		if groups[g] == 0 {
-			t.Fatalf("corpus group %s is empty", g)
-		}
+	if groups["quickjs"] != 3 || groups["octane"] != 9 || groups["testdata"] == 0 ||
+		groups["webtooling"] != 18 && groups["webtooling"] != 0 {
+		t.Fatalf("corpus files by group: %v", groups)
 	}
 
 	if groups["webtooling"] == 0 {
@@ -146,4 +154,20 @@ func loadCorpus(t *testing.T) []corpusFile {
 	}
 
 	return corpusFiles
+}
+
+// compileCorpusSource compiles a script non-strict, or a module in a
+// runtime rooted at its directory so that its relative imports resolve.
+func compileCorpusSource(rt *qngg.Runtime, s corpusSource, src string) (*qngg.Program, error) {
+	if !s.module {
+		return rt.Compile(src, qngg.WithNonStrict())
+	}
+
+	mrt, err := qngg.New(qngg.WithDir(filepath.Dir(s.path)))
+	if err != nil {
+		return nil, err
+	}
+	defer mrt.Close()
+
+	return mrt.CompileFile(filepath.Base(s.path), qngg.WithModule())
 }

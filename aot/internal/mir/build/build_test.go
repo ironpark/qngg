@@ -111,6 +111,12 @@ func TestBuildCorpus(t *testing.T) {
 	}
 
 	t.Logf("total: %v", total)
+
+	// Floors well below today's coverage (Octane 95.6% of functions,
+	// everything 99.5%), so a regression that rejects much cannot pass.
+	if o := groups["octane"]; pct(o.accepted, o.funcs) < 90 || pct(total.accepted, total.funcs) < 90 {
+		t.Errorf("coverage fell: octane %v; total %v", o, total)
+	}
 }
 
 // writeBeforeState returns an op with observable writes that precedes,

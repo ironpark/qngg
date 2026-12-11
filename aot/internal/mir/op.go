@@ -192,7 +192,7 @@ const (
 	OpConstBigInt32
 	OpConstEmptyString
 	OpConstAtom // the string (or symbol) of atom Aux
-	OpConstPool // constant pool entry Aux (not a function)
+	OpConstPool // constant pool entry Aux as is (push_const; a function bytecode for define_class)
 
 	// SSA plumbing.
 

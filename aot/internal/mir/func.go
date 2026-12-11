@@ -290,9 +290,9 @@ type Func struct {
 	// States are the frame states the function's values and terminators
 	// use, by ID.
 	States []*FrameState
-	// Sites are the IC sites, by Index; ICCount is their number (the
-	// aot_ic size), which can exceed len(Sites) only if a site's
-	// instruction was dropped.
+	// Sites are the IC sites, sorted by Index; ICCount is the aot_ic size,
+	// which exceeds len(Sites) when a site's instruction was dropped (an
+	// unreachable catch handler).
 	Sites   []ICSite
 	ICCount int
 	Frame   FrameLayout

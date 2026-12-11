@@ -31,6 +31,15 @@
 // init_ctor added to the instructions that make every argument live
 // (it passes the frame's arguments to the parent constructor).
 //
+// Entry. The entry block holds the parameters (This is the raw this
+// argument: a sloppy function's push_this is a ToThis op each time, as in
+// the interpreter, so the This slot of states is the parameter), the stack
+// check and an InitLocalRef per captured argument or variable, which
+// creates its var_ref eagerly as baseline does. Their state is the Entry
+// state: before the var_refs exist, so captured slots hold their initial
+// values. The entry block has no predecessors; the first bytecode block
+// follows it.
+//
 // Copy ids. CopyID is the interned finally return stack ((return pc, slot)
 // pairs) of the gosub clone a state belongs to, 0 outside finally blocks:
 // what distinguishes the clones of one pc when resuming.
@@ -62,23 +71,37 @@
 // can serve as guard states. §4.4 rule 4 (no reuse of guard facts across
 // MayRunJS) waits for the first heap-fact guards.
 //
+// Calls. A tail call becomes TermTailCall outside try blocks and for-of
+// loops; inside them it is a Call and a Return, since the frames must see
+// the callee's exceptions. InitCtor (init_ctor) passes the frame's
+// arguments to the parent constructor implicitly, like the interpreter;
+// M2b lowers it with the function's argc/argv.
+//
 // Ops. Multi-result instructions are one effectful op whose extra results
 // are read with Proj (for_in_next, for_of_start, for_of_next,
 // define_class, post_inc/post_dec). Each instruction emits at most one op
 // that may throw. Object literals stay unfused (NewObject and DefineField),
 // but a literal baseline fuses keeps its aot_ic index on the NewObject so
-// the site numbering stays baseline's (SiteObjectLiteral). Site kinds are
+// the site numbering stays baseline's (SiteObjectLiteral). MIR does not
+// carry the fused literal's property slot numbers or baseline's call
+// pairing (which global or field lookup feeds which call): M2b recomputes
+// them where it needs them, as feedback readers do from the IC layout.
+// Site kinds are
 // rtabi's, plus SiteGetLength and SiteObjectLiteral, which rtabi does not
 // classify.
 //
 // Rejections. As baseline: generators, async functions, with, eval and
 // the other opcodes baseline does not lower, its size limits, and the
 // stack uses its CFG analysis rejects (reason "cfg", for example an
-// iterator_close its catch-stack model does not match). Beyond baseline:
+// iterator_close its catch-stack model does not match). Baseline's limit
+// on the size of its emitted Wasm (locals times control constructs,
+// maxBaselineSSACost) is a code generation limit: MIR builds those
+// functions (two in the corpus) and M2b must impose its own. Beyond
+// baseline:
 // sloppy-mode mapped arguments objects (they alias argument slots), the
 // opcodes the builder does not translate yet (make_*_ref,
 // get/put_ref_value, copy_data_properties, get/put_super_value,
-// define_class_computed, iterator_next/call/get_value_done; one corpus
-// function uses any of them), irreducible control flow and backward catch
+// define_class_computed, iterator_next/call/get_value_done; three corpus
+// functions use any of them), irreducible control flow and backward catch
 // edges, and functions whose liveness or frame states would be too large.
 package mir
