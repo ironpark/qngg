@@ -90,15 +90,16 @@ func deoptStressRun(
 var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "heap_mallocs", "heap_bytes"}
 
 // assertDeoptHeap checks a run left the heap as the run without deopts did.
-// With MIR O0 the byte total is not compared. MIR code frees a value
+// With MIR O0 the byte total is not compared: after a function catches a
+// new Error it does not use and then runs a for-of loop, MIR code leaves
+// 236 bytes less than the interpreter and baseline, with the same counts,
+// and keeping the error in a variable until the end removes the
+// difference. The likely cause (not pinned to a table): MIR frees a value
 // when it dies (the RC pass), the interpreter when its slot is
-// overwritten or the call returns, so the peak of live values differs,
-// and with it the size a runtime table grows to: after a function catches
-// a new Error it does not use and then runs a for-of loop, MIR leaves
-// 236 bytes less than the interpreter and baseline, with the same counts
-// (keeping the error in a variable until the end removes the difference).
-// A run resumed in the interpreter then differs from the MIR run without
-// deopts in bytes only (TestDeoptStressFinally).
+// overwritten or the call returns, so the peak of live values, and the
+// size some runtime table grows to, differ. A run resumed in the
+// interpreter then differs from the MIR run without deopts in bytes only
+// (TestDeoptStressFinally).
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 
