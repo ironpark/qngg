@@ -187,11 +187,27 @@ Number.prototype.twice = function () {
   for (var i = 0; i < 2; i++) n += this * 1;
   return n + typeof this;
 };
+String.prototype.nonLeaf = function () {
+  var a = [];
+  for (var i = 0; i < 2; i++) a.push(this.length + i);
+  return a.join("-") + typeof this;
+};
+Number.prototype.nonLeafThrows = function (n) {
+  var a = [];
+  for (var i = 0; i < 2; i++) a.push(this + i);
+  if (n % 4 == 1) throw new Error("nl" + a.join("/"));
+  return a.join("+");
+};
 var g = this;
 function plain() {
   var r = 0;
   for (var i = 0; i < 2; i++) r += (this === g) ? 1 : 0;
   return r;
+}
+function plainNonLeaf(n) {
+  var a = [];
+  for (var i = 0; i < 2; i++) a.push(n + i);
+  return (this === g) + a.join("~");   // this: undefined boxed to the global object
 }
 function boxedKeep() {
   var r = [];
@@ -202,7 +218,9 @@ function run() {
   var out = [];
   for (var i = 0; i < 25; i++) {
     out.push(("ab" + i).lenx(), (i + 0.5).twice(), plain(), plain.call(null),
-      plain.call(undefined), boxedKeep.call("s" + i), boxedKeep.call(i), boxedKeep.call(null));
+      plain.call(undefined), boxedKeep.call("s" + i), boxedKeep.call(i), boxedKeep.call(null),
+      ("q" + i).nonLeaf(), plainNonLeaf(i));
+    try { out.push((i + 0.25).nonLeafThrows(i)); } catch (e) { out.push(e.message); }
   }
   return out.join(",");
 }`,
