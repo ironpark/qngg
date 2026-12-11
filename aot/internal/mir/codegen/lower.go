@@ -1285,30 +1285,7 @@ func (g *gen) typeTest(v *mir.Value) {
 }
 
 func (g *gen) box(v *mir.Value) {
-	c := g.c
-	x := v.Args[0]
-
-	switch x.Rep {
-	case mir.RepInt32:
-		g.get(x)
-		g.op(wasmenc.OpI64ExtendI32U)
-	case mir.RepBool:
-		g.get(x)
-		g.boolToJS()
-	case mir.RepFloat64:
-		c.U64Const(rtabi.JSNaN)
-		g.get(x)
-		g.op(wasmenc.OpI64ReinterpretF64)
-		c.U64Const(rtabi.Float64TagAddend << 32)
-		g.op(wasmenc.OpI64Sub)
-		g.get(x)
-		g.get(x)
-		g.op(wasmenc.OpF64Ne)
-		g.op(wasmenc.OpSelect)
-	default:
-		g.get(x)
-	}
-
+	g.boxed(v.Args[0])
 	g.set(v)
 }
 

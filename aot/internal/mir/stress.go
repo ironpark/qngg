@@ -56,122 +56,145 @@ func (s *DeoptStressStats) Add(o DeoptStressStats) {
 // captured slots hold the initial values, not var_refs).
 func DeoptStressPass(opt DeoptStressOptions) Pass {
 	return Pass{Name: "deopt-stress", Run: func(f *Func) error {
-		guarded := make([]bool, len(f.States))
-		// why[s] is the first reason state s got no guard (0: none yet).
-		why := make([]*int, len(f.States))
-
-		var st DeoptStressStats
-
-		miss := func(s *FrameState, n *int) {
-			if why[s.ID] == nil {
-				why[s.ID] = n
-			}
+		p := &stressPlacer{
+			opt: opt, f: f,
+			guarded: make([]bool, len(f.States)),
+			why:     make([]*int, len(f.States)),
 		}
 
 		for _, b := range f.Blocks {
-			if len(b.Insts) > 0 && b.Insts[0].Op == OpCatch {
-				for _, v := range b.Insts {
-					if v.State != nil {
-						miss(v.State, &st.Pad)
-					}
-				}
-
-				if b.Term.State != nil {
-					miss(b.Term.State, &st.Pad)
-				}
-
-				continue
-			}
-
-			type pos struct {
-				i int
-				s *FrameState
-				x *Value // CheckTag's operand
-			}
-
-			var at []pos
-
-			initRef := false
-
-			try := func(i int, v *Value, s *FrameState) {
-				switch {
-				case s == nil || guarded[s.ID]:
-					return
-				case !guardable(s):
-					miss(s, &st.NotResumable)
-
-					return
-				case s.Entry && initRef:
-					miss(s, &st.EntryAfterInit)
-
-					return
-				case opt.Filter != nil && !opt.Filter(b, v),
-					opt.CheckTag != 0 && tagged(v) == nil:
-					miss(s, &st.Filtered)
-
-					return
-				case !CheckpointClear(f, b, i, s):
-					miss(s, &st.Checkpoint)
-
-					return
-				}
-
-				guarded[s.ID] = true
-
-				var x *Value
-				if opt.CheckTag != 0 {
-					x = tagged(v)
-				}
-
-				at = append(at, pos{i, s, x})
-			}
-
-			for i, v := range b.Insts {
-				try(i, v, v.State)
-
-				if v.Op == OpInitLocalRef {
-					initRef = true
-				}
-			}
-
-			if b.Term.Kind == TermThrow || b.Term.Kind == TermTailCall {
-				try(len(b.Insts), nil, b.Term.State)
-			}
-
-			for _, p := range slices.Backward(at) {
-				if p.x != nil {
-					c := b.InsertValueAt(p.i, OpCheckTag, int64(opt.CheckTag), p.x)
-					c.PC = p.s.PC
-					c.State = p.s
-
-					continue
-				}
-
-				c := b.InsertValueAt(p.i, OpStressCheck, 0)
-				c.PC = p.s.PC
-				d := b.InsertValueAt(p.i+1, OpDeoptIf, 0, c)
-				d.PC = p.s.PC
-				d.State = p.s
-			}
+			p.block(b)
 		}
 
 		if opt.Stats != nil {
-			for id, n := range why {
-				switch {
-				case guarded[id]:
-					st.Guards++
-					st.States++
-				case n != nil:
-					*n++
-					st.States++
-				}
-			}
-
-			opt.Stats.Add(st)
+			p.count()
+			opt.Stats.Add(p.st)
 		}
 
 		return nil
 	}}
+}
+
+// stressPlacer is DeoptStressPass's state for one function.
+type stressPlacer struct {
+	opt     DeoptStressOptions
+	f       *Func
+	st      DeoptStressStats
+	guarded []bool // by state ID
+	why     []*int // by state ID: the counter of the first reason it got no guard
+}
+
+// stressPos is a guard to insert before b.Insts[i] (or the terminator).
+type stressPos struct {
+	i int
+	s *FrameState
+	x *Value // CheckTag's operand, nil for a stress check
+}
+
+func (p *stressPlacer) miss(s *FrameState, n *int) {
+	if p.why[s.ID] == nil {
+		p.why[s.ID] = n
+	}
+}
+
+// block places b's guards.
+func (p *stressPlacer) block(b *Block) {
+	if len(b.Insts) > 0 && b.Insts[0].Op == OpCatch {
+		for _, v := range b.Insts {
+			if v.State != nil {
+				p.miss(v.State, &p.st.Pad)
+			}
+		}
+
+		if b.Term.State != nil {
+			p.miss(b.Term.State, &p.st.Pad)
+		}
+
+		return
+	}
+
+	var at []stressPos
+
+	initRef := false
+
+	for i, v := range b.Insts {
+		if pos, ok := p.try(b, i, v, v.State, initRef); ok {
+			at = append(at, pos)
+		}
+
+		if v.Op == OpInitLocalRef {
+			initRef = true
+		}
+	}
+
+	if b.Term.Kind == TermThrow || b.Term.Kind == TermTailCall {
+		if pos, ok := p.try(b, len(b.Insts), nil, b.Term.State, initRef); ok {
+			at = append(at, pos)
+		}
+	}
+
+	for _, pos := range slices.Backward(at) {
+		p.insert(b, pos)
+	}
+}
+
+// try decides whether state s gets a guard before position i of b (op v,
+// or the terminator if v is nil).
+func (p *stressPlacer) try(b *Block, i int, v *Value, s *FrameState, initRef bool) (stressPos, bool) {
+	switch {
+	case s == nil || p.guarded[s.ID]:
+		return stressPos{}, false
+	case !guardable(s):
+		p.miss(s, &p.st.NotResumable)
+	case s.Entry && initRef:
+		p.miss(s, &p.st.EntryAfterInit)
+	case p.opt.Filter != nil && !p.opt.Filter(b, v), p.opt.CheckTag != 0 && tagged(v) == nil:
+		p.miss(s, &p.st.Filtered)
+	case !CheckpointClear(p.f, b, i, s):
+		p.miss(s, &p.st.Checkpoint)
+	default:
+		p.guarded[s.ID] = true
+
+		pos := stressPos{i: i, s: s}
+		if p.opt.CheckTag != 0 {
+			pos.x = tagged(v)
+		}
+
+		return pos, true
+	}
+
+	return stressPos{}, false
+}
+
+// insert inserts a guard.
+func (p *stressPlacer) insert(b *Block, pos stressPos) {
+	if pos.x != nil {
+		c := b.InsertValueAt(pos.i, OpCheckTag, int64(p.opt.CheckTag), pos.x)
+		c.PC = pos.s.PC
+		c.State = pos.s
+
+		return
+	}
+
+	c := b.InsertValueAt(pos.i, OpStressCheck, 0)
+	c.PC = pos.s.PC
+	d := b.InsertValueAt(pos.i+1, OpDeoptIf, 0, c)
+	d.PC = pos.s.PC
+	d.State = pos.s
+}
+
+// count totals the states by outcome.
+func (p *stressPlacer) count() {
+	for id, n := range p.why {
+		switch {
+		case p.guarded[id]:
+			p.st.Guards++
+			p.st.States++
+		case n != nil:
+			*n++
+			p.st.States++
+		}
+	}
 }
 
 // tagged returns the first tagged operand of v, or nil.

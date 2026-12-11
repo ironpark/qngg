@@ -50,10 +50,12 @@ import (
 // Web Tooling bundles), packing the spill (no undefined stores, no inline
 // dups and frees with their branches) took the cost from +142% module
 // bytes and +166% Cranelift time to +35% and +22% (Web Tooling bundles
-// alone about +30..42% and +35..55%, about 150 B and 8 us a guard).
-// Leaving out the spill altogether, a lower bound for a cold stub per
-// state called with return_call (the guard would still pass the live
-// values), measured +16% and +19% on a subset; stubs were not built.
+// alone about +30..42% and +35..55%, about 150 B and 8 us a guard). On a
+// subset where packing measured +33% and +41%, leaving out the spill
+// altogether, a lower bound for a cold stub per state called with
+// return_call (the guard would still pass the live values to the stub),
+// measured +16% and +19%; stubs were not built (docs/research/mir-m0.md
+// E7).
 
 // DeoptExits gives the exits of a function's guards: the RC pass's result
 // (*rc.Result) implements it. Compile needs it when the function has
@@ -89,24 +91,6 @@ type deoptGen struct {
 func (g *gen) scanDeopts(dom *mir.DomTree) error {
 	d := &g.dx
 
-	check := func(s *mir.FrameState, what string) error {
-		if s == nil {
-			return fmt.Errorf("codegen: %s without a frame state", what)
-		}
-
-		if s.Mode != mir.ResumeAt || s.Outer != nil {
-			return fmt.Errorf("%w: %s resuming %v or in an inlined frame", ErrUnsupported, what, s.Mode)
-		}
-
-		for i := range s.NumSlots() {
-			if s.Slot(i).Kind == mir.SlotVirtual {
-				return fmt.Errorf("%w: %s with a virtual object", ErrUnsupported, what)
-			}
-		}
-
-		return nil
-	}
-
 	for _, b := range g.f.Blocks {
 		for _, v := range b.Insts {
 			if v.Info().Flags&mir.FMayDeopt == 0 {
@@ -119,7 +103,7 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 				return fmt.Errorf("%w: guard %v", ErrUnsupported, v.Op)
 			}
 
-			if err := check(v.State, v.String()); err != nil {
+			if err := checkDeoptState(v.State, v.String()); err != nil {
 				return err
 			}
 
@@ -127,7 +111,7 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 		}
 
 		if b.Term.Kind == mir.TermDeopt {
-			if err := check(b.Term.State, b.String()+" deopt"); err != nil {
+			if err := checkDeoptState(b.Term.State, b.String()+" deopt"); err != nil {
 				return err
 			}
 
@@ -150,6 +134,25 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 
 	d.exits = ex
 	d.inHandler = handlerBlocks(g.f, dom)
+
+	return nil
+}
+
+// checkDeoptState checks a guard can resume at s.
+func checkDeoptState(s *mir.FrameState, what string) error {
+	if s == nil {
+		return fmt.Errorf("codegen: %s without a frame state", what)
+	}
+
+	if s.Mode != mir.ResumeAt || s.Outer != nil {
+		return fmt.Errorf("%w: %s resuming %v or in an inlined frame", ErrUnsupported, what, s.Mode)
+	}
+
+	for i := range s.NumSlots() {
+		if s.Slot(i).Kind == mir.SlotVirtual {
+			return fmt.Errorf("%w: %s with a virtual object", ErrUnsupported, what)
+		}
+	}
 
 	return nil
 }
@@ -322,40 +325,9 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	d := g.deoptExit(b, v)
 	s := d.State
 	n := len(s.Args) + len(s.Vars) + len(s.Stack)
+	dupSlots, frees, unwritten := g.packDeopt(d, n)
 
-	var (
-		dups, frees []*mir.Value
-		dupSlots    []int
-		unwritten   bool
-	)
-
-	for k := range n {
-		sl := s.Slot(k)
-
-		switch {
-		case sl.Kind == mir.SlotCatchOffset || sl.Kind == mir.SlotRetPC:
-		case sl.V == nil || sl.Kind != mir.SlotValue && sl.Kind != mir.SlotConst:
-			unwritten = true
-		case !d.Move[k] && g.mayRC(sl.V):
-			dups = append(dups, sl.V)
-			dupSlots = append(dupSlots, k)
-		}
-	}
-
-	// This and new_target: the call's own are passed.
-	for k := n; k < n+2; k++ {
-		if d.Move[k] && g.mayRC(s.Slot(k).V) {
-			frees = append(frees, s.Slot(k).V)
-		}
-	}
-
-	for _, h := range d.Free {
-		if g.mayRC(h) {
-			frees = append(frees, h)
-		}
-	}
-
-	g.tempSP(n + 1 + len(dups) + len(frees))
+	g.tempSP(n + 1 + len(dupSlots) + len(frees))
 
 	if unwritten {
 		c.LocalGet(g.tmpPtr)
@@ -366,21 +338,17 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	}
 
 	for k := range n {
-		sl := s.Slot(k)
-		if sl.Kind != mir.SlotCatchOffset && sl.Kind != mir.SlotRetPC &&
-			(sl.V == nil || sl.Kind != mir.SlotValue && sl.Kind != mir.SlotConst) {
-			continue
+		if sl := s.Slot(k); spilled(sl) {
+			c.LocalGet(g.tmpPtr)
+			g.slotValue(sl)
+			g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
 		}
-
-		c.LocalGet(g.tmpPtr)
-		g.slotValue(sl)
-		g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
 	}
 
 	word := func(i int) uint32 { return uint32(n+i) * 8 }
 
 	c.LocalGet(g.tmpPtr)
-	c.U64Const(uint64(len(dups)) | uint64(len(frees))<<32)
+	c.U64Const(uint64(len(dupSlots)) | uint64(len(frees))<<32)
 	g.mem(wasmenc.OpI64Store, 3, word(0))
 
 	for i, k := range dupSlots {
@@ -392,7 +360,7 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	for i, h := range frees {
 		c.LocalGet(g.tmpPtr)
 		g.get(h)
-		g.mem(wasmenc.OpI64Store, 3, word(1+len(dups)+i))
+		g.mem(wasmenc.OpI64Store, 3, word(1+len(dupSlots)+i))
 	}
 
 	flags := int32(deoptFlagMIR | deoptFlagCaptured | deoptFlagPacked)
@@ -411,6 +379,52 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	c.I32Const(flags)
 	c.LocalSet(g.dx.flags)
 	c.Br(g.mustDepth(frameDeopt, 0))
+}
+
+// spilled reports whether the exit writes slot sl: a value, a constant,
+// a catch offset or a return pc (the others are dead or in a var_ref).
+func spilled(sl mir.Slot) bool {
+	switch sl.Kind {
+	case mir.SlotCatchOffset, mir.SlotRetPC:
+		return true
+	case mir.SlotValue, mir.SlotConst:
+		return sl.V != nil
+	default:
+		return false
+	}
+}
+
+// packDeopt returns the lists of the packed spill of exit d with n frame
+// slots: the slots the buffer borrows (to dup), the references to free,
+// and whether some slot is not written.
+func (g *gen) packDeopt(d rc.DeoptExit, n int) (dupSlots []int, frees []*mir.Value, unwritten bool) {
+	s := d.State
+
+	for k := range n {
+		sl := s.Slot(k)
+
+		switch {
+		case !spilled(sl):
+			unwritten = true
+		case sl.V != nil && !d.Move[k] && g.mayRC(sl.V):
+			dupSlots = append(dupSlots, k)
+		}
+	}
+
+	// This and new_target: the call's own are passed.
+	for k := n; k < n+2; k++ {
+		if d.Move[k] && g.mayRC(s.Slot(k).V) {
+			frees = append(frees, s.Slot(k).V)
+		}
+	}
+
+	for _, h := range d.Free {
+		if g.mayRC(h) {
+			frees = append(frees, h)
+		}
+	}
+
+	return dupSlots, frees, unwritten
 }
 
 // slotValue pushes the interpreter's value of a frame slot.
