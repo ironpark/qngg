@@ -221,3 +221,40 @@ func TestSpeculateConstShapePutFrozenParity(t *testing.T) {
 	assert.Positive(t, st.SpeculatedFunctions)
 	assert.Positive(t, st.ConstShapeSites)
 }
+
+func TestSpeculateConstShapeProtoEpochCell(t *testing.T) {
+	// o.k is a prototype hit of a constant-shape site. Unrelated prototype
+	// changes after tier-up move rt->proto_epoch; the site's epoch cell
+	// revalidates the lookup and keeps the value right, and the shadowing
+	// change at the end makes revalidation fail.
+	const script = `
+		function P() {}
+		P.prototype.k = 5;
+		P.prototype.get = function () { return this.v; };
+		function mk(v) { var o = new P(); o.v = v; return o; }
+		function run(o, n) { var s = 0; for (var i = 0; i < n; i++) s += o.k + o.get(); return s; }
+
+		function Q() {}
+		var q = new Q();
+
+		var o = mk(3), r = 0;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		Q.prototype.y = 2;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		Object.prototype.z = 3;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		var mid = Object.create(P.prototype);
+		mid.k = 7;
+		var o2 = Object.create(mid);
+		o2.v = 3;
+		r += run(o2, 20);
+		P.prototype.k = 6;
+		r += run(o, 20);
+		r + q.y + q.z;
+	`
+
+	st := evalEpochCellParity(t, script, "const_shape_epoch_cell.js")
+	// Two sites (the inlined get and the constant-shape o.k) revalidate
+	// once for each of the two unrelated changes.
+	assert.GreaterOrEqual(t, st.OK, 4, "the constant-shape site must revalidate through its cell")
+}

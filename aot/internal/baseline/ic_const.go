@@ -16,7 +16,7 @@ import (
 //	block $cmiss
 //	  obj is not JS_TAG_OBJECT              -> br $cmiss
 //	  obj->shape->shape_id != S             -> br $cmiss
-//	  [proto hit: rt->proto_epoch != E      -> br $cmiss]
+//	  [proto hit: epoch guard (epoch_cell.go) -> br $cmiss]
 //	  load/store *(holder->prop + off)      (holder = obj, or the constant proto)
 //	  br $done
 //	end
@@ -40,7 +40,9 @@ import (
 // filled it; the constant reuses them. Prototype hits load from the holder
 // the feedback saw, which is only valid while rt->proto_epoch is unchanged
 // (every prototype layout change and every prototype free bumps it), exactly
-// as the IC entry's own proto_epoch check.
+// as the IC entry's own proto_epoch check; with an epoch cell, while the cell
+// holds the current epoch, which qjs_rt_spec_revalidate stores only after
+// redoing the lookup from the live receiver (aot_rt_ops.c, "Epoch cells").
 
 // specConstField returns the feedback that lets the constant-shape path
 // compile the property access ci, or false.
@@ -104,11 +106,18 @@ func (fc *funcCompiler) emitConstGetFieldFast(fb SpecFieldFeedback, objReadSlot 
 	if fb.HolderPtr == 0 {
 		fc.c.LocalGet(fc.tmpPtr)
 	} else {
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-		fc.c.I32Const(int32(fb.ProtoEpoch))
-		fc.c.Op(opI32Ne)
-		fc.c.BrIf(0)
+		// The epoch cell revalidates the lookup from this receiver (whose
+		// shape the guard above compared) when the epoch moves, so one
+		// unrelated prototype change does not fail the site forever.
+		// get_length names no atom in the bytecode for revalidation to read.
+		ci := &fc.cfg.insts[fc.curInstIdx]
+
+		cell := fb.EpochCell
+		if ci.inst.Op != qjsbc.OpGetField && ci.inst.Op != qjsbc.OpGetField2 {
+			cell = 0
+		}
+
+		fc.emitEpochGuard(protoLookupGuard(cell, fb.ProtoEpoch, objReadSlot, 0, ci.inst.PC, fb.HolderPtr, fb.SlotOffset), 0)
 		fc.c.I32Const(int32(fb.HolderPtr))
 	}
 

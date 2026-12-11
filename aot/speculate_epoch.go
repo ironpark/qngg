@@ -170,7 +170,7 @@ func (rc *specReadCtx) funcIdentityCell(expected uint64, calleeBC uint32) uint32
 // assignEpochCells gives every site of fb, and of the feedback of the
 // callees it inlines, whose guard compares rt->proto_epoch an epoch cell.
 // Constructor and instanceof guards keep comparing with the baked epoch.
-func (rc *specReadCtx) assignEpochCells(fb *baseline.SpecFeedback, nested bool) {
+func (rc *specReadCtx) assignEpochCells(fb *baseline.SpecFeedback) {
 	if fb == nil {
 		return
 	}
@@ -199,14 +199,13 @@ func (rc *specReadCtx) assignEpochCells(fb *baseline.SpecFeedback, nested bool) 
 		}
 	}
 
-	// Only inlined bodies compile a prototype field load against feedback;
-	// the compiled function's own loads use their IC.
-	if nested {
-		for idx, f := range fb.Fields {
-			if f.HolderPtr > 1 {
-				f.EpochCell = rc.protoLookupCell(f.ShapeID, f.HolderPtr, f.SlotOffset, 0, 0)
-				fb.Fields[idx] = f
-			}
+	// Inlined bodies compile a prototype field load against feedback, and
+	// so do the compiled function's own monomorphic sites (the
+	// constant-shape path in front of their IC, ic_const.go).
+	for idx, f := range fb.Fields {
+		if f.HolderPtr > 1 {
+			f.EpochCell = rc.protoLookupCell(f.ShapeID, f.HolderPtr, f.SlotOffset, 0, 0)
+			fb.Fields[idx] = f
 		}
 	}
 }
@@ -219,5 +218,5 @@ func (rc *specReadCtx) assignInlineCell(t *baseline.SpecInlineTarget) {
 		t.EpochCell = rc.funcIdentityCell(t.ExpectedFunc, t.CalleeBC)
 	}
 
-	rc.assignEpochCells(t.CalleeFeedback, true)
+	rc.assignEpochCells(t.CalleeFeedback)
 }
