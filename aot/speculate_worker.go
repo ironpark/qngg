@@ -370,9 +370,10 @@ func selectProfitableBatchJobs(group []specJob, batchOut *baseline.SpecBatchOutp
 	}
 
 	for _, outItem := range batchOut.Items {
-		if outItem.InlinedSites > 0 || outItem.IntrinsicSites > 0 ||
-			outItem.SpecUnboxedFields >= 2 || outItem.DirectBatchCalls > 0 {
+		if isBatchItemProfitable(outItem) {
 			keepIdx[outItem.ItemIndex] = true
+
+			specGlobalConstSites.Add(int64(outItem.GlobalConstSites))
 		}
 	}
 

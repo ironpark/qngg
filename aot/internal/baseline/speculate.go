@@ -116,10 +116,23 @@ type SpecIntrinsicTarget struct {
 	ExpectedCFunc  uint64         // 8-byte u.cfunc.{c_function, length, cproto, magic} signature
 }
 
+// SpecGlobalConst describes an OpGetVar / OpGetVarUndef site whose global
+// variable Tier 1.5 code treats as a constant.
+type SpecGlobalConst struct {
+	// Value is the NaN-boxed value the site reads. It is never refcounted.
+	Value uint64
+	// CellAddr is the address of the valid word of the variable's guard cell
+	// in JSRuntime.aot_gconst: the site uses Value while it is non-zero and
+	// runs its global variable IC otherwise. 0 means the variable can never
+	// change (an initialized global lexical const) and needs no guard.
+	CellAddr uint32
+}
+
 // SpecFeedback supplies live runtime IC observations for speculative Tier 1.5
 // compilation of one hot function.
 type SpecFeedback struct {
 	Fields          map[int]SpecFieldFeedback      // icIndex -> monomorphic field/global/instanceof feedback
+	GlobalConsts    map[int]SpecGlobalConst        // icIndex -> global variable read as a constant
 	Inlines         map[int][]SpecInlineTarget     // CallInstIdx -> 1..4 guarded inline target arms
 	Intrinsics      map[int]SpecIntrinsicTarget    // CallInstIdx -> verified C builtin intrinsic target
 	Ctors           map[int]SpecCtorTarget         // OpCallConstructor instIdx -> guarded constructor target
@@ -401,6 +414,7 @@ type specCompileMetrics struct {
 	intrinsicSites    int
 	specUnboxedFields int
 	specMonoSites     int
+	globalConstSites  int
 	directBatchCalls  int
 	inlinedBCs        []uint32
 }

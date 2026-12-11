@@ -212,7 +212,7 @@ func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
 }
 
 func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
-	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 {
+	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 || len(fb.GlobalConsts) >= minGlobalConstSites {
 		return true
 	}
 
@@ -221,7 +221,18 @@ func isFeedbackProfitable(fb *baseline.SpecFeedback) bool {
 
 func isAsyncCandidate(fb *baseline.SpecFeedback) bool {
 	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.PolyDirectCalls) > 0 ||
-		len(fb.Intrinsics) > 0 || hasAtLeastTwoNumericFields(fb)
+		len(fb.Intrinsics) > 0 || len(fb.GlobalConsts) >= minGlobalConstSites || hasAtLeastTwoNumericFields(fb)
+}
+
+// minGlobalConstSites is the number of constant global variable reads that
+// makes a function worth a Tier 1.5 compile on their own.
+const minGlobalConstSites = 2
+
+// isBatchItemProfitable reports whether a compiled Tier 1.5 function gains
+// enough over its Tier 1 code to be installed.
+func isBatchItemProfitable(item baseline.SpecBatchFuncOutput) bool {
+	return item.InlinedSites > 0 || item.IntrinsicSites > 0 || item.SpecUnboxedFields >= 2 ||
+		item.DirectBatchCalls > 0 || item.GlobalConstSites >= minGlobalConstSites
 }
 
 func hasSelfDirectCall(bcPtr uint32, fb *baseline.SpecFeedback) bool {

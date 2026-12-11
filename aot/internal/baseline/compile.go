@@ -462,6 +462,7 @@ func compileFuncSpecWithBatch(
 		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
 		fc.deadCtors, metrics.inlinedBCs = prepareDeadCtorElision(cfg, spec, metrics.inlinedBCs)
 		metrics.specMonoSites = len(spec.Fields)
+		metrics.globalConstSites = countGlobalConstSites(cfg, spec)
 		metrics.inlinedBCs, metrics.directBatchCalls = fc.prepareBatchDirectCalls(metrics.inlinedBCs)
 	}
 
