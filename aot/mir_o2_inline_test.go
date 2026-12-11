@@ -377,6 +377,16 @@ Math.pow = pow;
 r.push(t(2, "3").toFixed(6));
 r.join()`,
 
+	// t's tail call is made an intrinsic call: its guards resume t at the
+	// tail call.
+	"tail": `
+function t(a) { return Math.sqrt(a); }
+const r = [];
+let s = 0;
+for (let k = 0; k < 200; k++) s += t(k);
+r.push(s.toFixed(6), t("16"), t({ valueOf() { return 25; } }), t(-1));
+r.join()`,
+
 	// The callee reads Math, a global: an IC site, which an inlined body
 	// cannot have yet. The results must match all the same.
 	"callee": `
@@ -403,6 +413,56 @@ func TestMIRO2Intrinsics(t *testing.T) {
 				t.Logf("compiled %d, inlined %d, intrinsics %d, rejects %v", after.Compiled-before.Compiled,
 					after.Inlined-before.Inlined, after.Intrinsics-before.Intrinsics, o2Counters.Rejects)
 			})
+		}
+	})
+}
+
+// TestMIRO2IntrinsicTailDeoptStress warms up a function whose tail call O2
+// makes intrinsic, then calls it with the deopt stress mode's guards
+// firing at random: each resumes it at its tail call.
+func TestMIRO2IntrinsicTailDeoptStress(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		src   = "function t(a) { return Math.sqrt(a); }\nfor (let k = 0; k < 200; k++) t(k);"
+		rerun = "let q = 0; for (let k = 0; k < 50; k++) q += t(k); q.toFixed(6) + ':' + t('9')"
+	)
+
+	withO2(func() {
+		o2StressGuards = true
+		defer func() { o2StressGuards = false }()
+
+		want := interpCase(t, src+"\n"+rerun)
+
+		for seed := range uint64(3) {
+			before := o2Snapshot()
+
+			rt, err := qngg.New()
+			require.NoError(t, err)
+
+			v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+				NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+			})
+			require.NoError(t, err)
+			v.Free()
+			assert.Positive(t, o2Snapshot().Intrinsics-before.Intrinsics, "no intrinsic call")
+
+			host, err := aotbridge.HostFor(rt)
+			require.NoError(t, err)
+
+			enableO2Stress(t, host, seed)
+
+			got, err := rt.Eval(ctx, rerun, qngg.WithNonStrict())
+			require.NoError(t, err)
+			assert.Equal(t, want, got.String(), "seed %d", seed)
+			got.Free()
+
+			st, err := DeoptStressStats(rt)
+			require.NoError(t, err)
+			assert.Positive(t, st["direct"], "seed %d: no stress deopt resumed", seed)
+
+			require.NoError(t, b.Close())
+			require.NoError(t, rt.Close())
 		}
 	})
 }

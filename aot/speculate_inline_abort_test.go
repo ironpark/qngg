@@ -217,7 +217,7 @@ func TestSpecInlineFloatModParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_float_mod.js", baseline.InlinePathFloatMod)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // esprima's Parser.match compares the value of a scanned punctuator (a
@@ -279,5 +279,5 @@ func TestSpecInlineStringConcatParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_string_concat.js", baseline.InlinePathStringConcat)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }

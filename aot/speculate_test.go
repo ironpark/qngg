@@ -297,7 +297,7 @@ func TestSpeculateErrorStackParity(t *testing.T) {
 	assert.Equal(t, want, got)
 	assert.True(t, strings.Contains(got, "boom") && strings.Contains(got, "callerFn"),
 		"stack trace must include both inlined callee and caller frames: %s", got)
-	pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites)
+	assert.Positive(t, binding.Stats().InlinedCallSites)
 }
 
 func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
