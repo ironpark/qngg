@@ -13,7 +13,7 @@
 | M0 E5/E6 빈도 측정 | 완료 | 같은 문서 (측정 브랜치는 병합 안 함) |
 | M0 E1, E4, E6 속도비 | 완료: E1 상한 +4~5%로 중단 기준에 걸림 | `docs/research/mir-m0.md` |
 | 범위 결정 (2026-12-11) | 병행: baseline 빠른 개선을 먼저 넣고, MIR은 유지보수(emitter 통합, baseline 교체)를 주목표로 M4까지 계속. M4 성능 목표는 Octane geomean +4% 수준 | |
-| baseline 빠른 개선 A (stale epoch, 항상 중단되는 인라인 본문) | 진행 중 | |
+| baseline 빠른 개선 A (stale epoch, 항상 중단되는 인라인 본문) | 완료: 사이트별 epoch 셀 + 재검증, 인라인 slow path 7종. babylon −7.7%, source-map −6.0%, esprima −5.3%, DeltaBlue −5.3%, babel −4.7% | `7db8692` |
 | baseline 빠른 개선 B (shape 검사 중복 제거, feedback 없는 loop versioning 금지) | 진행 중 | |
 | M0 E7 | M3로 연기 | |
 | M1 (rtabi, wasmmod 추출) | 완료 (바이트 동일, 지문 불변) | `acd9c1d` |
