@@ -117,9 +117,8 @@ static bool qjs_deopt_attach_var_ref(JSRuntime *rt, JSStackFrame *aot_sf,
     if (!vr)
         return false;
     aot_sf->var_refs[idx] = NULL;
-    /* The compiled code left a non-refcounted placeholder in the slot. The
-       value goes first: it shares a union with var_ref_idx/stack_frame. */
-    JS_FreeValueRT(rt, *pvalue);
+    /* The value goes first: it shares a union with var_ref_idx and
+       stack_frame. */
     *pvalue = vr->value;
     vr->value = JS_UNDEFINED;
     remove_gc_object(&vr->header);
@@ -148,8 +147,8 @@ static bool qjs_deopt_attach_var_ref(JSRuntime *rt, JSStackFrame *aot_sf,
  * operand stack values, all owned and in the interpreter's representation:
  * the operand stack's catch offsets carry their handler's pc and a finally
  * block's return address is the int the interpreter's gosub pushes. The
- * slots of captured variables hold a non-refcounted placeholder: their value
- * is in the var_ref the compiled frame aot_sf owns. Arguments past
+ * slots of captured variables are not written: their value is in the
+ * var_ref the compiled frame aot_sf owns. Arguments past
  * b->arg_count are read from argv. this_val, new_target, argc and argv are
  * the compiled call's and are borrowed.
  *
@@ -251,8 +250,10 @@ QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj
         for (i = 0; i < nargs + nvars; i++) {
             JSVarDef *vd = &b->vardefs[i];
             JSValue *pv = i < nargs ? &arg_buf[i] : &var_buf[i - nargs];
-            if (vd->is_captured && aot_sf &&
-                qjs_deopt_attach_var_ref(rt, aot_sf, sf, vd->var_ref_idx, pv))
+            if (!vd->is_captured)
+                continue;
+            *pv = JS_UNDEFINED;
+            if (aot_sf && qjs_deopt_attach_var_ref(rt, aot_sf, sf, vd->var_ref_idx, pv))
                 shared = true;
         }
         if (shared)

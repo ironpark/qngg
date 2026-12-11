@@ -26,9 +26,9 @@ import (
 // caller's argv), boxes unboxed i32/f64 locals and stack slots, writes each
 // try block's catch offset with its handler's pc (compiled code leaves 0
 // there) and each finally block's return address (compiled code pushes a
-// placeholder 0 since it clones finally blocks, see eliminateGosub), and
-// leaves a placeholder in the slots of captured variables, whose values the
-// helper takes from the compiled frame's var_refs.
+// placeholder 0 since it clones finally blocks, see eliminateGosub). It
+// leaves the slots of captured variables unwritten: the helper takes their
+// values from the compiled frame's var_refs.
 //
 // A compiled function's state at a boundary is the interpreter's only where
 // no optimization spans the boundary, so the mode turns off those that do:
@@ -459,9 +459,7 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 
 	for a := range fn.ArgCount {
 		if _, isCap := fc.argVarRef[a]; isCap {
-			store(a, func() { fc.c.u64Const(JSUndefined) })
-
-			continue
+			continue // the helper takes the value from the var_ref
 		}
 
 		if fc.argReadOnly[a] {
@@ -476,8 +474,6 @@ func (fc *funcCompiler) emitDeoptSpill(ci *cfgInst, types []valType, rets []gosu
 		slot := fn.ArgCount + v
 
 		if _, isCap := fc.locVarRef[v]; isCap {
-			store(slot, func() { fc.c.u64Const(JSUndefined) })
-
 			continue
 		}
 
