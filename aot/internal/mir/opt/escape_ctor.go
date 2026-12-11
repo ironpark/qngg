@@ -127,7 +127,7 @@ func validTemplate(t *CtorTemplate) bool {
 
 // MaxObjFields bounds the properties of an allocated object
 // (QJS_CTOR_SHAPE_MAX_PROPS).
-const MaxObjFields = 16
+const MaxObjFields = 8
 
 // templateConst returns the constant op of a template constant.
 func templateConst(bits uint64) (mir.Op, int64, bool) {

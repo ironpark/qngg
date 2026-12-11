@@ -58,7 +58,7 @@ func checkInlinedDeoptState(s *mir.FrameState, what string) error {
 
 		for i := range st.NumSlots() {
 			k := st.Slot(i).Kind
-			if k == mir.SlotVirtual || inner && (k == mir.SlotInVarRef || k == mir.SlotCatchOffset || k == mir.SlotRetPC) {
+			if inner && (k == mir.SlotInVarRef || k == mir.SlotCatchOffset || k == mir.SlotRetPC) {
 				return fmt.Errorf("%w: %s: a %v slot in an inlined frame chain", ErrUnsupported, what, k)
 			}
 		}
@@ -148,7 +148,9 @@ func (g *gen) deoptSpillInlined(b *mir.Block, d rc.DeoptExit) {
 		}
 	}
 
-	g.tempSP(depth + n + 1 + len(dupSlots) + len(frees))
+	vs := g.newVirtualSpill(d.State, frames)
+
+	g.tempSP(depth + n + 1 + len(dupSlots) + len(frees) + vs.size())
 
 	slotsOff := uint32(depth) * 8
 
@@ -192,8 +194,11 @@ func (g *gen) deoptSpillInlined(b *mir.Block, d rc.DeoptExit) {
 		g.mem(wasmenc.OpI64Store, 3, word(1+len(dupSlots)+i))
 	}
 
+	g.emitVirtualSpill(vs, word(1+len(dupSlots)+len(frees)))
+
 	outer := frames[0]
-	flags := int32(deoptFlagMIR|deoptFlagCaptured|deoptFlagPacked|deoptFlagInlined) | int32(depth)<<deoptDepthShift
+	flags := int32(deoptFlagMIR|deoptFlagCaptured|deoptFlagPacked|deoptFlagInlined) | int32(depth)<<deoptDepthShift |
+		vs.flag()
 
 	if outer.CopyID != 0 {
 		flags |= deoptFlagGosub

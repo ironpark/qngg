@@ -945,6 +945,8 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.freeVal(a[0])
 	case mir.OpStressCheck, mir.OpDeoptIf, mir.OpCheckTag:
 		g.deoptInst(b, v)
+	case mir.OpAllocObj:
+		g.allocObj(b, v)
 	default:
 		if isSpecOp(v.Op) {
 			g.specInst(v)
