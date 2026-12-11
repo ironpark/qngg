@@ -88,3 +88,40 @@ func TestSpecInlinePushGrowParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// babel's Scope.getOwnBinding returns this.bindings[name], a string-keyed
+// read of a dictionary object: the inlined get_array_el only knew int keys.
+func TestSpecInlineStringKeyGetParity(t *testing.T) {
+	const script = `
+		function Scope(parent) { this.bindings = Object.create(null); this.parent = parent; }
+		Scope.prototype.getOwnBinding = function (name) { return this.bindings[name]; };
+		function lookup(s, name) { var b = s.getOwnBinding(name); return b === undefined ? "-" : b; }
+
+		var root = new Scope(null), out = [];
+		var names = ["a", "b", "longer_name", "7", "0", "4294967295", "xé", "中", "toString", "__proto__", "missing" + 1];
+		for (var i = 0; i < names.length; i++) if (i % 3) root.bindings[names[i]] = i * 10;
+		root.bindings["k" + "ey"] = { v: 1 };
+		for (var r = 0; r < 200; r++) {
+			for (var i = 0; i < names.length; i++) out.push(lookup(root, names[i]));
+			out.push(lookup(root, "key").v, lookup(root, "nope" + r));
+		}
+		// Receivers the helper declines: inherited getters, proxies, arrays,
+		// string objects; and non-string keys.
+		var proto = { get g() { return "getter"; } };
+		var withProto = new Scope(null); withProto.bindings = Object.create(proto);
+		var tail = [lookup(withProto, "g"), lookup(withProto, "h")];
+		var px = new Scope(null); px.bindings = new Proxy({}, { get: function (t, k) { return "px:" + String(k); } });
+		tail.push(lookup(px, "q"));
+		var arr = new Scope(null); arr.bindings = [5, 6, 7];
+		tail.push(lookup(arr, "1"), lookup(arr, "length"), lookup(arr, 2));
+		var so = new Scope(null); so.bindings = new String("hey");
+		tail.push(lookup(so, "1"), lookup(so, "length"));
+		var obj = new Scope(null); obj.bindings = { 1.5: "f", true: "t" };
+		tail.push(lookup(obj, 1.5), lookup(obj, true), lookup(obj, Symbol.iterator));
+		out.length + ":" + out.slice(0, 13).join(",") + ":" + tail.join(",");
+	`
+
+	_, st := evalDiffParity(t, script, "inline_string_key_get.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}

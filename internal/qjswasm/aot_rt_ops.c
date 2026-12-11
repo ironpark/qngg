@@ -1196,6 +1196,59 @@ QJS_AOT_EXPORT int32_t qjs_rt_arr_reserve(JSContext *ctx, JSValueConst this_val)
     return 1;
 }
 
+/* obj[key] for a flat 8-bit string key, for Tier 1.5 code inlining a body
+   that reads a dictionary-like object (babel's Scope.getOwnBinding:
+   `this.bindings[name]`). It answers only when the lookup is a walk of data
+   properties: every object on the prototype chain is ordinary (not exotic,
+   not a fast array) and the property, if found, is a plain data property.
+   Otherwise it returns JS_UNINITIALIZED and the caller takes the generic
+   path. A key that is not an atom yet names no property of an ordinary
+   object. Never runs JS, allocates or throws. */
+QJS_AOT_EXPORT JSValue qjs_rt_get_str_el(JSContext *ctx, JSValueConst obj,
+                                         JSValueConst key)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_TAG(key) != JS_TAG_STRING)
+        return JS_UNINITIALIZED;
+    JSString *s = JS_VALUE_GET_STRING(key);
+    JSAtom atom;
+    uint32_t n;
+    bool free_atom = false;
+    if (is_num_string(&n, s) && n <= JS_ATOM_MAX_INT) {
+        atom = __JS_AtomFromUInt32(n);
+    } else {
+        if (s->is_wide_char)
+            return JS_UNINITIALIZED;
+        atom = __JS_FindAtom(ctx->rt, (const char *)str8(s), s->len,
+                             JS_ATOM_TYPE_STRING);
+        free_atom = atom != JS_ATOM_NULL;
+    }
+
+    JSValue ret = JS_UNINITIALIZED;
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    for (;;) {
+        if (p->is_exotic || p->fast_array)
+            break;
+        if (atom != JS_ATOM_NULL) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, atom);
+            if (prs) {
+                if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+                    ret = js_dup(pr->u.value);
+                break;
+            }
+        }
+        p = p->shape->proto;
+        if (!p) {
+            ret = JS_UNDEFINED;
+            break;
+        }
+    }
+    if (free_atom)
+        JS_FreeAtom(ctx, atom);
+    return ret;
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_get_var(JSContext *ctx, JSAtom atom,
                                       int32_t undef_ok)
 {

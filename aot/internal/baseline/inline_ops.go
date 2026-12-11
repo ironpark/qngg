@@ -800,7 +800,6 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	fc := em.fc
 	d := ci.depth
 	s := em.stack
-	abort := em.frameDepth(ctrlInlineAbort, -1)
 	borrowed := em.curBorrow.kind != inlineBorrowNone
 
 	if !borrowed {
@@ -813,13 +812,55 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 	keySlot := s[d-1]
 	readReg := em.borrowReadReg(objSlot)
 
-	fc.c.LocalGet(readReg)
-	fc.c.U64Const(rtabi.ObjectTagThreshold)
-	fc.c.Op(opI64LtU)
+	// An int key indexes a fast array below; any other key leaves the
+	// lookup to qjs_rt_get_str_el, which answers for a string key on a chain
+	// of ordinary objects holding data properties (dictionary reads such as
+	// babel's `this.bindings[name]`) and aborts the inlined body otherwise.
 	fc.c.LocalGet(keySlot)
 	fc.c.U64Const(1 << 32)
 	fc.c.Op(opI64GeU)
-	fc.c.Op(opI32Or)
+	fc.c.If(tVoid)
+	em.pushFrame(ctrlIf, -1)
+	em.emitInlineGetStrEl(readReg, objSlot, keySlot, borrowed)
+	fc.c.Else()
+	em.emitInlineGetIntEl(readReg, objSlot, keySlot, borrowed)
+	em.popFrame()
+	fc.c.End()
+
+	em.clearSlot(keySlot)
+}
+
+func (em *inlineEmitter) emitInlineGetStrEl(readReg, objSlot, keySlot uint32, borrowed bool) {
+	fc := em.fc
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.mod.UseRT(rtabi.GetStrEl)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(readReg)
+	fc.c.LocalGet(keySlot)
+	fc.c.CallRT(rtabi.GetStrEl)
+	fc.c.LocalTee(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSUninitialized)
+	fc.c.Op(opI64Eq)
+	fc.c.BrIf(abort)
+
+	fc.emitFreeIfRC(keySlot)
+
+	if !borrowed {
+		fc.emitFreeIfRC(objSlot)
+	}
+
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(objSlot)
+}
+
+func (em *inlineEmitter) emitInlineGetIntEl(readReg, objSlot, keySlot uint32, borrowed bool) {
+	fc := em.fc
+	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	fc.c.LocalGet(readReg)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
 	fc.c.BrIf(abort)
 
 	fc.c.LocalGet(readReg)
@@ -862,7 +903,6 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 
 	fc.c.LocalGet(fc.tmpRes)
 	fc.c.LocalSet(objSlot)
-	em.clearSlot(keySlot)
 }
 
 // emitInlinePutArrayEl lowers OpPutArrayEl (obj, idx, val ->) inside an
