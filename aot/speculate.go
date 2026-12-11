@@ -750,7 +750,7 @@ func (m *specManager) compileSync(
 		preps []*o2Prepared
 	)
 
-	if p := o2Prepare(fn, o2); p != nil {
+	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
 		alt, preps = p.alt(&m.abi, entry.opt), []*o2Prepared{p}
 	}
 

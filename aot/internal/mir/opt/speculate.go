@@ -25,9 +25,16 @@ const (
 // SpecOptions configures Speculate.
 type SpecOptions struct {
 	Mode GuardMode
-	// NoSpec lists the bytecode offsets of instructions to leave generic
-	// (where earlier O2 code deopted).
+	// NoSpec lists the bytecode offsets of instructions to leave generic.
 	NoSpec map[int32]bool
+	// SlowPCs lists the bytecode offsets of instructions whose guards
+	// take the slow path even with GuardDeopt (where earlier code
+	// deopted).
+	SlowPCs map[int32]bool
+	// SlowWays, if not 0, makes the guards of property sites with at
+	// least that many ways take the slow path even with GuardDeopt: a
+	// site that saw that many shapes is likely to see another.
+	SlowWays int
 	// Prune turns calls that never ran in Tier 1 code into deopts
 	// (GuardDeopt only).
 	Prune bool
@@ -47,6 +54,9 @@ type SpecStats struct {
 	Gets, Puts, PolyGets, ProtoWays, Deopting int
 	// GConsts counts global variable reads compiled as constants.
 	GConsts int
+	// Unboxed counts the gets whose value's tag is checked against the
+	// numeric types the inline cache saw (deopting).
+	Unboxed int
 	// Pruned counts the calls turned into deopts.
 	Pruned int
 }
@@ -59,6 +69,7 @@ func (s *SpecStats) Add(o SpecStats) {
 	s.ProtoWays += o.ProtoWays
 	s.Deopting += o.Deopting
 	s.GConsts += o.GConsts
+	s.Unboxed += o.Unboxed
 	s.Pruned += o.Pruned
 }
 
@@ -127,7 +138,7 @@ type speculator struct {
 // invariant).
 func (s *speculator) deopts(v *mir.Value) bool {
 	st := v.State
-	if s.o.Mode != GuardDeopt || st == nil || !mir.Guardable(st) {
+	if s.o.Mode != GuardDeopt || st == nil || !mir.Guardable(st) || s.o.SlowPCs[v.PC] {
 		return false
 	}
 
@@ -194,8 +205,8 @@ func (s *speculator) isolate(v *mir.Value) (pre, at, post *mir.Block) {
 
 // failBlock returns where v's failed guards go: v's own block (the slow
 // path), or a new deopt block at v's state.
-func (s *speculator) failBlock(v *mir.Value, at *mir.Block) *mir.Block {
-	if !s.deopts(v) {
+func (s *speculator) failBlock(v *mir.Value, at *mir.Block, ways int) *mir.Block {
+	if !s.deopts(v) || s.o.SlowWays > 0 && ways >= s.o.SlowWays {
 		return at
 	}
 
@@ -246,7 +257,7 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 
 	x := v.Args[0]
 	pre, at, post := s.isolate(v)
-	fail := s.failBlock(v, at)
+	fail := s.failBlock(v, at, len(ways))
 
 	var vals []*mir.Value
 
@@ -278,11 +289,44 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 	phi.Type = v.Type
 	replaceUses(v, phi, phi)
 
+	if ts := hintTypes(ways); ts != 0 && fail != at {
+		// Every way saw only numbers there: check the value's tag once,
+		// deopting at the get, so its uses know its type.
+		c := post.InsertValueAt(0, mir.OpCheckTag, int64(ts), phi)
+		c.PC = v.PC
+		c.State = s.f.CopyState(v.State)
+		replaceUses(phi, c, c)
+
+		s.o.Stats.Unboxed++
+	}
+
 	s.o.Stats.Gets++
 
 	if len(ways) > 1 {
 		s.o.Stats.PolyGets++
 	}
+}
+
+// hintTypes returns the types the value hints of own ways allow, or 0 if
+// a way is a prototype one or saw a non-number.
+func hintTypes(ways []Way) mir.TypeSet {
+	var ts mir.TypeSet
+
+	for _, w := range ways {
+		if w.Holder != 0 || w.ValHint == 0 || w.ValHint&^(rtabi.ValHintInt|rtabi.ValHintFloat64) != 0 {
+			return 0
+		}
+
+		if w.ValHint&rtabi.ValHintInt != 0 {
+			ts |= mir.TInt32
+		}
+
+		if w.ValHint&rtabi.ValHintFloat64 != 0 {
+			ts |= mir.TDouble
+		}
+	}
+
+	return ts
 }
 
 // putField speculates x.atom = val on own writable data properties.
@@ -294,7 +338,7 @@ func (s *speculator) putField(v *mir.Value, sf *SiteFeedback) {
 
 	x, val := v.Args[0], v.Args[1]
 	pre, at, post := s.isolate(v)
-	fail := s.failBlock(v, at)
+	fail := s.failBlock(v, at, len(ways))
 
 	s.dispatch(v, pre, fail, post, ways, func(hit *mir.Block, w Way) *mir.Block {
 		s.newValue(hit, mir.OpStoreSlot, int64(w.SlotOff), v, x, val)
@@ -336,7 +380,7 @@ func (s *speculator) globalConst(v *mir.Value, sf *SiteFeedback) {
 	}
 
 	pre, at, post := s.isolate(v)
-	fail := s.failBlock(v, at)
+	fail := s.failBlock(v, at, 1)
 	valid := s.newValue(pre, mir.OpCellValid, int64(gc.Cell), v)
 	hit := s.f.NewBlock()
 	setBranch(pre, valid, hit, fail, v.PC)

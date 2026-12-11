@@ -161,7 +161,38 @@ func withO2(f func()) {
 	mirOverride.Store(mirO2)
 	defer mirOverride.Store(0)
 
+	// The tests are about O2's code: it takes every function it can.
+	o2DeferToTier15 = false
+	defer func() { o2DeferToTier15 = true }()
+
 	f()
+}
+
+// TestMIRO2Defer checks that O2 leaves to Tier 1.5 a function whose loop
+// baseline versions and one where Tier 1.5 inlines a call.
+func TestMIRO2Defer(t *testing.T) {
+	withO2(func() {
+		o2DeferToTier15 = true
+
+		rejects := func() map[string]int {
+			o2Counters.mu.Lock()
+			defer o2Counters.mu.Unlock()
+
+			return maps.Clone(o2Counters.Rejects)
+		}
+
+		before := rejects()
+		src := o2Cases["loop"] + `
+function V(x) { this.x = x; } V.prototype.get = function () { return this.x; };
+function g(v) { return v.get() + v.x; }
+for (let i = 0; i < 40; i++) g(new V(i));
+`
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+
+		after := rejects()
+		assert.Positive(t, after["deferred: versioned loop"]-before["deferred: versioned loop"])
+		assert.Positive(t, after["deferred: tier 1.5 inlines"]-before["deferred: tier 1.5 inlines"])
+	})
 }
 
 // TestMIRO2Parity checks each case against the interpreter, and that O2
@@ -262,7 +293,7 @@ func o2Snapshot() o2Stats {
 
 // TestMIRO2Invalidation checks the policy: a function whose guards keep
 // failing is reverted to Tier 1, recompiled with the failing instruction
-// generic, and then stays put; results match the interpreter throughout.
+// with a slow-path guard, and then stays put; results match the interpreter throughout.
 func TestMIRO2Invalidation(t *testing.T) {
 	src := `
 function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
@@ -285,7 +316,7 @@ t()`
 		assert.Positive(t, after.Spec.Deopting-before.Spec.Deopting, "no deopting guard")
 		assert.Equal(t, 1, after.Invalidations-before.Invalidations, "invalidations")
 		assert.Equal(t, 1, after.Recompiles-before.Recompiles, "recompiles")
-		assert.Positive(t, after.NoSpec-before.NoSpec, "the failing get must be left generic")
+		assert.Positive(t, after.NoSpec-before.NoSpec, "the failing get must get a slow guard")
 	})
 }
 

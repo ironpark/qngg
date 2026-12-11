@@ -43,8 +43,27 @@
 // cost more than the IC they replace (E6: an always-failing guard is a
 // slow path, not a deopt loop), but the generic op at the join may run
 // JS, so a guard's facts do not reach past the join; deopting guards keep
-// them. Until the deopt exits of M3 are on main, aot compiles O2 with
-// GuardSlow.
+// them. aot compiles O2 with GuardDeopt; GuardSlow remains for sites
+// whose state no guard can resume at (an inlined frame, a resume-after
+// state, an observable write of the instruction already done: the
+// checkpoint invariant), which keep the generic op.
+//
+// Each deopt block resumes at its own copy of the instruction's frame
+// state (the RC pass orders a state's users against heap borrow windows),
+// and releases what the compiled code holds and the frame does not with
+// ordinary Frees the RC pass puts in the block, so the exits' own free
+// lists stay empty. With SpecOptions.DeoptLimit the block first counts
+// the deopt (OpDeoptCount, in the bytecode's spec budget, which is 0
+// while speculated code is installed); the limit-th reverts the function
+// to its Tier 1 code (qjs_rt_deopt) and re-arms the budget, and aot
+// recompiles it with the instructions that deopted (the runtime's
+// per-site counts) left generic, at most three times (plan §6.4; the
+// count is per function, not per site).
+//
+// A get whose ways are all own and whose inline cache only saw numbers
+// (the value hints of qjs_rt_get_field_ic) checks the loaded value's tag
+// (OpCheckTag, deopting at the get), so type inference and the lowering
+// of its uses know it is an int32 or a double.
 //
 // # Effects and guard elimination
 //
@@ -73,9 +92,9 @@
 //
 // # Not yet
 //
-// Field unboxing from the IC's value hints and int32 representation
-// selection need deopting guards (a slow path joins the speculated and
-// the generic value again, which undoes the narrowing); they follow M3.
-// Inlining (M4b), loop optimizations (M4c) and escape analysis (M4d) are
-// later milestones.
+// int32 representation selection (checked int32 arithmetic and loop
+// counters kept unboxed) and tag checks on arithmetic operands, which
+// need operand type feedback the inline caches do not record. Inlining
+// (M4b), loop optimizations (M4c) and escape analysis (M4d) are later
+// milestones.
 package opt
