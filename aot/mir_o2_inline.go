@@ -27,6 +27,8 @@ type specKnobs struct {
 	// o2Lines, if set, limits O2 to the functions starting at these
 	// source lines (o2OnlyLines).
 	o2Lines map[int]bool
+	// o2Fast: O2 code gets fast-ABI entries (o2FastEntries).
+	o2Fast bool
 }
 
 // Measurement knobs (tests), captured by captureSpecKnobs.
@@ -36,6 +38,7 @@ func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
 		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
+		o2Fast: o2FastEntries,
 	}
 }
 
@@ -154,23 +157,32 @@ func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int
 		return nil
 	}
 
+	// The export and the fast-ABI entry of p share the helpers.
+	if p.direct.calls != calls {
+		p.direct = o2DirectCalls{calls: calls, helpers: map[o2DirectKey]o2DirectHelper{}}
+	}
+
 	return func(v *mir.Value, n int) (uint32, bool) {
-		idx, ok := p.f.CallInst[v]
-		if !ok {
-			return 0, false
+		if h, ok := p.direct.helpers[o2DirectKey{v, n}]; ok {
+			return h.idx, h.ok
 		}
 
-		targets := p.bfb.PolyDirectCalls[idx]
-		if len(targets) == 0 {
-			dt, ok := p.bfb.DirectCalls[idx]
-			if !ok {
-				return 0, false
+		var h o2DirectHelper
+
+		if idx, ok := p.f.CallInst[v]; ok {
+			targets := p.bfb.PolyDirectCalls[idx]
+			if dt, ok := p.bfb.DirectCalls[idx]; ok && len(targets) == 0 {
+				targets = []baseline.SpecDirectCallTarget{dt}
 			}
 
-			targets = []baseline.SpecDirectCallTarget{dt}
+			if len(targets) > 0 {
+				h.idx, h.ok = calls.DirectCall(targets, n)
+			}
 		}
 
-		return calls.DirectCall(targets, n)
+		p.direct.helpers[o2DirectKey{v, n}] = h
+
+		return h.idx, h.ok
 	}
 }
 

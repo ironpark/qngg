@@ -489,13 +489,19 @@ func (g *gen) boxed(v *mir.Value) {
 func (g *gen) deoptSharedExit() {
 	c := g.c
 
+	if g.entry != nil {
+		g.entryDeoptExit()
+
+		return
+	}
+
 	c.LocalGet(paramCtx)
 	c.LocalGet(paramFuncObj)
 	c.LocalGet(paramThisVal)
 	c.LocalGet(g.fnRT)
 	g.mem(wasmenc.OpI64Load, 3, g.abi.OffRTAOTNewTarget)
-	c.LocalGet(paramArgc)
-	c.LocalGet(paramArgv)
+	c.LocalGet(g.pArgc)
+	c.LocalGet(g.pArgv)
 	c.LocalGet(g.tmpPtr)
 	c.LocalGet(g.dx.pc)
 	c.LocalGet(g.dx.nstack)

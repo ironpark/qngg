@@ -309,7 +309,7 @@ func o2Snapshot() o2Stats {
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
 		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
-		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
+		FastEntries: s.FastEntries, Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 		Loops: loops, Rejects: maps.Clone(s.Rejects),
 	}
 }

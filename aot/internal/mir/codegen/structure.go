@@ -201,6 +201,7 @@ func (g *gen) nodeWithin(x int, ys []int) error {
 	case mir.TermReturn:
 		g.get(b.Term.Args[0])
 		g.releaseVarRefSpill()
+		g.entryLeave(false)
 		g.op(wasmenc.OpReturn)
 	case mir.TermThrow:
 		return g.throwTerm(b)

@@ -139,7 +139,11 @@ type o2Stats struct {
 	Installed, Unverified int
 	// Capped counts functions O2 gave up to Tier 1.5 after
 	// o2MaxRecompiles invalidations.
-	Capped  int
+	Capped int
+	// FastEntries counts the fast-ABI entries of O2 code compiled
+	// (mir_o2_fastabi.go).
+	FastEntries int
+
 	Rejects map[string]int
 	Spec    opt.SpecStats
 	GVN     opt.GVNStats
@@ -184,6 +188,8 @@ type o2Prepared struct {
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
+	// direct caches the direct call helpers of the module being compiled.
+	direct o2DirectCalls
 }
 
 // funcStats maps p's statistics onto Tier 1.5's: speculated property
@@ -677,6 +683,10 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 			preps[i] = p
 			items[i].Alt = p.alt(&m.abi, job.opt)
 			items[i].AltGenCell = p.in.genCell
+
+			if m.knobs.o2Fast {
+				items[i].AltFast = p.altFast(&m.abi, job.opt)
+			}
 		}
 	}
 
@@ -758,6 +768,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 
 	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
+	fmt.Fprintf(w, "  fast-ABI entries %d\n", s.FastEntries)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
 		fmt.Fprintf(w, "  reject %-40s %d\n", k, s.Rejects[k])

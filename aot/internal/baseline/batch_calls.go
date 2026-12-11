@@ -41,7 +41,9 @@ func (bc *BatchCalls) NoteSpecialized(inlined, intrinsics int) {
 
 func newBatchCalls(mod *wasmModule, abi *rtabi.ABI, bctx *batchCompileCtx, self uint32, opt Options) *BatchCalls {
 	return &BatchCalls{
-		fc:    &funcCompiler{mod: mod, abi: abi, batchCtx: bctx, curBC: self, opt: opt},
+		fc: &funcCompiler{
+			mod: mod, abi: abi, batchCtx: bctx, curBC: self, opt: opt, lazyFrameHelper: &bctx.lazyFrameHelper,
+		},
 		self:  self,
 		bcSet: map[uint32]bool{},
 	}
@@ -279,6 +281,12 @@ func (bc *BatchCalls) fastCall(
 	emitEpochGuardCode(c, abi, funcIdentityGuard(t.EpochCell, t.ProtoEpoch, t.ExpectedFunc, t.CalleeBC),
 		pCtx, pCallerRT, nil, 0)
 
+	// With a fast cell, the generation cell's guard comes last (below).
+	viaCell := dc.fastCell != 0 && dc.genCell != 0 && !dc.isCompanion
+	if !viaCell {
+		emitGenCellGuard(c, dc.genCell, 0)
+	}
+
 	c.I32Const(int32(t.CalleeBC))
 	c.Mem(opI32Load, 2, abi.OffFuncBCAOTSlot)
 
@@ -301,27 +309,44 @@ func (bc *BatchCalls) fastCall(
 	c.Op(opI32Ne)
 	c.BrIf(0)
 
-	c.LocalGet(pCtx)
-	c.LocalGet(pFn)
-	c.LocalGet(pThis)
+	push := func() {
+		c.LocalGet(pCtx)
+		c.LocalGet(pFn)
+		c.LocalGet(pThis)
 
-	if spec.icInParam5 {
-		pushArg(0)
-		pushArg(1)
-		c.I32Const(int32(t.CalleeBC))
-		c.Mem(opI32Load, 2, abi.OffFuncBCAOTIC)
+		if spec.icInParam5 {
+			pushArg(0)
+			pushArg(1)
+			c.I32Const(int32(t.CalleeBC))
+			c.Mem(opI32Load, 2, abi.OffFuncBCAOTIC)
 
-		for i := 2; i < spec.argCount; i++ {
-			pushArg(i)
-		}
-	} else {
-		for i := range spec.argCount {
-			pushArg(i)
+			for i := 2; i < spec.argCount; i++ {
+				pushArg(i)
+			}
+		} else {
+			for i := range spec.argCount {
+				pushArg(i)
+			}
 		}
 	}
 
+	if !viaCell {
+		push()
+		c.CallExtraHelper(spec.extraIdx)
+		c.Op(opReturn)
+
+		return
+	}
+
+	c.I32Const(int32(dc.genCell))
+	c.Mem(opI32Load, 2, 0)
+	c.If(tVoid)
+	push()
 	c.CallExtraHelper(spec.extraIdx)
 	c.Op(opReturn)
+	c.End()
+
+	bc.emitFastCellCall(c, dc, spec, lSlot, push)
 }
 
 // interruptPoll charges the call to ctx->interrupt_counter and polls the

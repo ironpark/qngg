@@ -136,7 +136,7 @@ func (g *gen) fastDefineField(v *mir.Value) bool {
 
 // icEntry sets fx.i2 to the address of site's aot_ic entry.
 func (g *gen) icEntry(site int32) {
-	g.c.LocalGet(paramICData)
+	g.c.LocalGet(g.pIC)
 
 	if off := uint32(site) * g.abi.SizeofPropIC; off != 0 {
 		g.c.I32Const(int32(off))
@@ -214,7 +214,7 @@ func (g *gen) getFieldIC(v, x *mir.Value, slow, done int) {
 	c := g.c
 	abi := g.abi
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	g.op(wasmenc.OpI32Eqz)
 	g.brIf(slow)
 
@@ -335,7 +335,7 @@ func (g *gen) fastPutField(v *mir.Value) bool {
 	done := g.blk(wasmenc.TypeVoid)
 	slow := g.blk(wasmenc.TypeVoid)
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	g.op(wasmenc.OpI32Eqz)
 
 	if x.Type&^mir.TObject != 0 {
@@ -396,7 +396,7 @@ func (g *gen) fastInstanceof(v *mir.Value) bool {
 	done := g.blk(wasmenc.TypeVoid)
 	slow := g.blk(wasmenc.TypeVoid)
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	g.op(wasmenc.OpI32Eqz)
 	g.get(b)
 	c.U64Const(rtabi.ObjectTagThreshold)
@@ -513,7 +513,7 @@ func (g *gen) globalTarget(site int32, slow int) {
 	c := g.c
 	abi := g.abi
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	g.op(wasmenc.OpI32Eqz)
 	g.brIf(slow)
 	g.icEntry(site)

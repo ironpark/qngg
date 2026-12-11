@@ -919,6 +919,8 @@ func (fc *funcCompiler) emitFastDirectArmBodyGuards(
 			fc.emitFastDirectSlotGuard(arm.spec.bcPtr, arm.dc.tier1Slot, false, missDepth)
 		}
 
+		emitGenCellGuard(fc.c, arm.dc.genCell, missDepth)
+
 		return
 	}
 
@@ -929,6 +931,7 @@ func (fc *funcCompiler) emitFastDirectArmBodyGuards(
 	}
 
 	fc.emitFastDirectSlotGuard(arm.dc.target.CalleeBC, arm.dc.tier1Slot, arm.dc.isCompanion, missDepth)
+	emitGenCellGuard(fc.c, arm.dc.genCell, missDepth)
 
 	// CalleeBC->realm == ctx
 	fc.c.I32Const(int32(arm.dc.target.CalleeBC))
@@ -981,6 +984,8 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 			fc.emitFastDirectSlotGuard(targetSpec.bcPtr, dc.tier1Slot, false, 0)
 		}
 
+		emitGenCellGuard(fc.c, dc.genCell, 0)
+
 		return
 	}
 
@@ -995,8 +1000,10 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 	t := &dc.target
 	fc.emitEpochGuard(funcIdentityGuard(t.EpochCell, t.ProtoEpoch, t.ExpectedFunc, t.CalleeBC), 0)
 
-	// 3. CalleeBC->aot_slot active check
+	// 3. CalleeBC->aot_slot active check, and the generation of code Alt
+	//    compiled
 	fc.emitFastDirectSlotGuard(dc.target.CalleeBC, dc.tier1Slot, dc.isCompanion, 0)
+	emitGenCellGuard(fc.c, dc.genCell, 0)
 
 	// 4. CalleeBC->realm == ctx
 	fc.c.I32Const(int32(dc.target.CalleeBC))

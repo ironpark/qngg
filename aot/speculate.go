@@ -759,10 +759,16 @@ func (m *specManager) compileSync(
 		preps []*o2Prepared
 	)
 
-	var genCell uint32
+	var (
+		genCell uint32
+		altFast func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
+	)
 
 	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
 		alt, preps, genCell = p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
+		if m.knobs.o2Fast {
+			altFast = p.altFast(&m.abi, entry.opt)
+		}
 	}
 
 	if alt == nil && !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
@@ -778,6 +784,7 @@ func (m *specManager) compileSync(
 		Feedback:   fb,
 		Alt:        alt,
 		AltGenCell: genCell,
+		AltFast:    altFast,
 	})
 
 	for _, comp := range companions {
