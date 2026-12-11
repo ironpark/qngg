@@ -144,7 +144,11 @@ func (fc *funcCompiler) emitLiteralOp(ci *cfgInst) {
 		fc.c.localSet(dst)
 		fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	case qjsbc.OpPushThis:
-		fc.emitPushThis(ci, dst)
+		if fc.isBorrowedThisInit(fc.curInstIdx) {
+			fc.emitPushThisBorrowedInit(ci, dst)
+		} else {
+			fc.emitPushThis(ci, dst)
+		}
 	case qjsbc.OpObject:
 		if len(ci.litFields) > 0 && fc.abi.OffObjProp != 0 {
 			fc.emitFusedObjLiteral(ci, dst)

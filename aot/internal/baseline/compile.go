@@ -209,6 +209,10 @@ type storageState struct {
 	types          *funcTypeInfo
 	argLocal       []uint32
 	argReadOnly    []bool // true for non-captured formal args never written in the function
+	thisBorrowed   bool   // varLocal[thisLoc] aliases the caller-owned receiver (this_borrow.go)
+	thisLoc        int    // `this` local index (valid when thisBorrowed)
+	thisInitIdx    int    // instruction index of its entry push_this (valid when thisBorrowed)
+	thisOwned      uint32 // i32 local: 1 iff sloppy push_this boxed the receiver (valid when thisBorrowed && !Strict)
 	varLocal       []uint32
 	varI32         []uint32 // unboxed i32 locals (valid when types.varRep[i] == repI32)
 	varF64         []uint32 // unboxed f64 locals (valid when types.varRep[i] == repF64)
@@ -569,6 +573,7 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 	}
 
 	fc.analyzeVersionedLoops()
+	fc.detectBorrowedThisLoc()
 	fc.analyzeDirectABIPrologueNeeds()
 }
 
@@ -780,6 +785,10 @@ func (fc *funcCompiler) assignLocals() {
 
 	if fc.needIntCountdown {
 		fc.intCountdown = fc.allocLocal(tI32)
+	}
+
+	if fc.thisBorrowed && !fc.fn.Strict {
+		fc.thisOwned = fc.allocLocal(tI32)
 	}
 
 	fc.retVal = fc.allocLocal(tI64)
@@ -1092,6 +1101,12 @@ func (fc *funcCompiler) emitStackWaterfall() {
 
 func (fc *funcCompiler) emitFreeVarsAndArgs() {
 	for i := range fc.fn.VarCount {
+		if fc.thisBorrowed && i == fc.thisLoc {
+			fc.emitFreeBorrowedThisLoc()
+
+			continue
+		}
+
 		if _, isCap := fc.locVarRef[i]; !isCap && fc.varRepOf(i) == repAny {
 			fc.emitFreeIfRC(fc.varLocal[i])
 		}
