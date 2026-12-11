@@ -398,20 +398,25 @@ func repairSSA(f *mir.Func, region []*mir.Block, c *loopCopy) {
 	}
 }
 
-// indexStates records the block of every state's user.
+// indexStates records the block of every state's user. The callers'
+// states of an inlined body's (Outer, M4b) get a block of the body: the
+// body's blocks all see the same definitions of the callers' slots.
 func indexStates(f *mir.Func) map[*mir.FrameState]*mir.Block {
 	m := map[*mir.FrameState]*mir.Block{}
+	add := func(s *mir.FrameState, b *mir.Block) {
+		for ; s != nil; s = s.Outer {
+			if _, ok := m[s]; !ok {
+				m[s] = b
+			}
+		}
+	}
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Insts {
-			if v.State != nil {
-				m[v.State] = b
-			}
+			add(v.State, b)
 		}
 
-		if b.Term.State != nil {
-			m[b.Term.State] = b
-		}
+		add(b.Term.State, b)
 	}
 
 	return m

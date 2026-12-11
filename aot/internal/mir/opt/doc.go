@@ -120,7 +120,9 @@
 // a counting deopt block (OpDeoptCount) like Speculate's guards, and the
 // recompile that follows the limit treats the instruction as slow
 // (LoopOptions.SlowPCs); an element access that deopts again after that
-// (LoopOptions.AgainPCs) keeps its loop unversioned.
+// (LoopOptions.AgainPCs) keeps its loop unversioned. So does a state of
+// an inlined body (M4b) in the loop: the generic copy does not copy the
+// callers' states.
 //
 // Representation selection is optimistic over the loop: every value that
 // may be a number is one until an operand says otherwise; then every
