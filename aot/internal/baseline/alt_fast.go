@@ -174,3 +174,53 @@ func (bc *BatchCalls) emitFastCellCall(
 	c.CallIndirect(bc.fc.mod.IndirectType(spec.wasmSig()), 0)
 	c.Op(opReturn)
 }
+
+// viaFastCell reports whether a call of arm, a Tier 1.5 caller's direct
+// call of another function (its guards in fc.tmpI0 BC->aot_slot), falls
+// back to the target's fast cell when its generation cell misses.
+func (arm resolvedFastArm) viaFastCell() bool {
+	return !arm.isSelf && arm.dc.fastCell != 0 && arm.dc.genCell != 0 && !arm.dc.isCompanion
+}
+
+// emitFastArmCall calls arm's fast-ABI entry, whose guards passed (but
+// the generation cell's, viaFastCell), with the arguments push pushes,
+// and branches to doneDepth with the result, or to missDepth.
+func (fc *funcCompiler) emitFastArmCall(arm resolvedFastArm, push func(), missDepth, doneDepth uint32) {
+	c := fc.c
+
+	if !arm.viaFastCell() {
+		push()
+		c.CallExtraHelper(arm.spec.extraIdx)
+		c.Br(doneDepth)
+
+		return
+	}
+
+	cell := int32(arm.dc.fastCell)
+
+	c.I32Const(int32(arm.dc.genCell))
+	c.Mem(opI32Load, 2, 0)
+	c.If(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+	push()
+	c.CallExtraHelper(arm.spec.extraIdx)
+	c.Br(doneDepth + 1)
+	fc.popFrame()
+	c.End()
+
+	c.I32Const(cell)
+	c.Mem(opI32Load, 2, 0)
+	c.LocalGet(fc.tmpI0)
+	c.Op(opI32Ne)
+	c.BrIf(missDepth)
+	c.I32Const(cell)
+	c.Mem(opI32Load, 2, 4)
+	c.Op(opI32Eqz)
+	c.BrIf(missDepth)
+
+	push()
+	c.I32Const(cell)
+	c.Mem(opI32Load, 2, 4)
+	c.CallIndirect(fc.mod.IndirectType(arm.spec.wasmSig()), 0)
+	c.Br(doneDepth)
+}

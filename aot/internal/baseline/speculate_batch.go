@@ -62,7 +62,8 @@ type SpecBatchItem struct {
 	// calls is Alt's. When it reports false, baseline compiles the entry.
 	AltFast func(m *wasmmod.Module, calls *BatchCalls, e AltFastEntry) (wasmmod.Func, bool)
 	// AltFastCell is the address of the function's fast cell, or 0
-	// (alt_fast.go).
+	// (alt_fast.go). With a fast cell, the function gets a fast-ABI entry
+	// even when the batch does not call it: older modules may.
 	AltFastCell uint32
 }
 
@@ -307,7 +308,7 @@ func registerBatchFastTargets(
 					bctx.bcToFastCell[p.item.BC] = p.item.AltFastCell
 				}
 
-				if targetedBCs[p.item.BC] {
+				if targetedBCs[p.item.BC] || alt && p.item.AltFastCell != 0 {
 					if spec := memberFastSpec(p, abi); spec.eligible {
 						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 						bctx.bcToFastABI[p.item.BC] = spec
@@ -465,8 +466,16 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		opt := p.item.Opt
 		opt.EnableSpeculate = false
 
+		fb := p.item.Feedback
+		if ft.alt {
+			// AltFast declined: an entry without speculation (the batch
+			// neither pins nor checks the callees Tier 1.5 feedback names
+			// for an Alt member).
+			fb = nil
+		}
+
 		wfFast, err := compileFuncFastABI(
-			mod, p.cfg, abi, opt, p.item.Feedback, bctx, ft.spec, &bctx.lazyFrameHelper, ft.companion,
+			mod, p.cfg, abi, opt, fb, bctx, ft.spec, &bctx.lazyFrameHelper, ft.companion,
 		)
 		if err != nil {
 			return nil, ft.prepIdx

@@ -823,9 +823,9 @@ func (fc *funcCompiler) emitCallFastDirect(
 	if len(arms) == 1 {
 		arm := arms[0]
 		fc.emitFastDirectCallGuards(arm.spec, arm.dc, arm.isSelf, pushFunc)
-		fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
-		fc.c.CallExtraHelper(arm.spec.extraIdx)
-		fc.c.Br(1) // -> $fast_done
+		fc.emitFastArmCall(arm, func() {
+			fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
+		}, 0, 1) // -> $guard_miss, $fast_done
 	} else {
 		fc.emitPolyFastDirectDispatch(arms, pushFunc, thisSlot, hasThis, argc, argSlots, &info)
 	}
@@ -900,9 +900,9 @@ func (fc *funcCompiler) emitPolyFastDirectDispatch(
 
 		// Inside `if`: depth 1 = $guard_miss, depth 2 = $fast_done (result i64).
 		fc.emitFastDirectArmBodyGuards(arm, hasSharedEpoch, 1)
-		fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, info)
-		fc.c.CallExtraHelper(arm.spec.extraIdx)
-		fc.c.Br(2) // -> $fast_done
+		fc.emitFastArmCall(arm, func() {
+			fc.emitPushFastABIInvokeArgs(arm.spec, arm.dc, arm.isSelf, pushFunc, thisSlot, hasThis, argc, argSlots, info)
+		}, 1, 2) // -> $guard_miss, $fast_done
 
 		fc.popFrame()
 		fc.c.End()
@@ -931,7 +931,10 @@ func (fc *funcCompiler) emitFastDirectArmBodyGuards(
 	}
 
 	fc.emitFastDirectSlotGuard(arm.dc.target.CalleeBC, arm.dc.tier1Slot, arm.dc.isCompanion, missDepth)
-	emitGenCellGuard(fc.c, arm.dc.genCell, missDepth)
+
+	if !arm.viaFastCell() {
+		emitGenCellGuard(fc.c, arm.dc.genCell, missDepth)
+	}
 
 	// CalleeBC->realm == ctx
 	fc.c.I32Const(int32(arm.dc.target.CalleeBC))
@@ -1003,7 +1006,10 @@ func (fc *funcCompiler) emitFastDirectCallGuards(
 	// 3. CalleeBC->aot_slot active check, and the generation of code Alt
 	//    compiled
 	fc.emitFastDirectSlotGuard(dc.target.CalleeBC, dc.tier1Slot, dc.isCompanion, 0)
-	emitGenCellGuard(fc.c, dc.genCell, 0)
+
+	if !(resolvedFastArm{dc: dc}).viaFastCell() {
+		emitGenCellGuard(fc.c, dc.genCell, 0)
+	}
 
 	// 4. CalleeBC->realm == ctx
 	fc.c.I32Const(int32(dc.target.CalleeBC))

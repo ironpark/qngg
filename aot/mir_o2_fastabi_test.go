@@ -59,6 +59,22 @@ function t() {
   return r + ":" + (st.split("deep").length - 1);
 }
 t()`,
+	"unlinked": `
+function P(y) { this.y = y; }
+function peek(o, n) { return n > 0 ? peek(o, n - 1) : o.y + 1; }
+function after(o, k) {
+  const v = peek(o, 2);
+  if (k) throw new Error("e" + v);
+  return v;
+}
+function t() {
+  let r = 0, st = "", o = new P(3);
+  for (let i = 0; i < 200; i++) {
+    try { r += after(o, i % 9 === 8); } catch (e) { st = String(e.stack); }
+  }
+  return r + ":" + (st.indexOf("peek") >= 0) + ":" + (st.indexOf("after") >= 0);
+}
+t()`,
 	"overflow": `
 function inf(n) { return inf(n + 1) + 1; }
 function w(k) { return k > 0 ? w(k - 1) + 1 : 0; }
@@ -91,6 +107,30 @@ func TestMIRO2FastEntry(t *testing.T) {
 	})
 }
 
+// TestMIRO2FastEntryTier15Callers runs o2FastCases with O2 limited to
+// the callees (the functions at the given source lines), so that Tier
+// 1.5 code calls their fast-ABI entries, which unlink their frames
+// themselves: Tier 1.5's direct calls leave rt->current_stack_frame to
+// the callee.
+func TestMIRO2FastEntryTier15Callers(t *testing.T) {
+	withO2(func() {
+		for name, line := range map[string]int{"unlinked": 3, "throw": 2, "methods": 3} {
+			old := o2OnlyLines
+			o2OnlyLines = map[int]bool{line: true}
+
+			src := o2FastCases[name]
+			before := o2Snapshot()
+			got := runO2Case(t, src)
+			after := o2Snapshot()
+
+			o2OnlyLines = old
+
+			assert.Equal(t, interpCase(t, src), got, name)
+			assert.Positive(t, after.FastEntries-before.FastEntries, "%s: no fast-ABI entry of O2 code", name)
+		}
+	})
+}
+
 // TestMIRO2FastEntryDeoptStress reruns o2FastCases with the deopt stress
 // mode on: deopts from fast-ABI entries of O2 code resume nested.
 func TestMIRO2FastEntryDeoptStress(t *testing.T) {
@@ -100,12 +140,12 @@ func TestMIRO2FastEntryDeoptStress(t *testing.T) {
 		o2StressGuards = true
 		defer func() { o2StressGuards = false }()
 
-		var fast uint64
-
 		for _, name := range slices.Sorted(maps.Keys(o2FastCases)) {
 			src := o2FastCases[name]
 			defs, call := splitLastLine(src)
 			want := interpCase(t, src)
+
+			var fast uint64
 
 			for seed := range uint64(3) {
 				rt, err := qngg.New(qngg.WithLeakCheck())
@@ -131,9 +171,13 @@ func TestMIRO2FastEntryDeoptStress(t *testing.T) {
 				require.NoError(t, b.Close())
 				require.NoError(t, rt.Close())
 			}
-		}
 
-		assert.Positive(t, fast, "no deopt from a fast-ABI entry of O2 code")
+			// unlinked checks frames, not deopts: its stress deopts
+			// were not from a fast-ABI entry in these seeds.
+			if name != "unlinked" {
+				assert.Positive(t, fast, "%s: no deopt from a fast-ABI entry of O2 code", name)
+			}
+		}
 	})
 }
 
@@ -197,4 +241,36 @@ for (let i = 0; i < 20; i++) slowFib(12);`, BaselineConfig{
 		require.ErrorIs(t, err, qngg.ErrInterrupted)
 		assert.Less(t, time.Since(start), time.Second, "recursive O2 code must interrupt promptly")
 	})
+}
+
+// o2FastCellAt returns the fast cell of rt's O2 function at source line
+// line (the table slots of the export and of the fast-ABI entry) and the
+// function's live speculative slot.
+func o2FastCellAt(t *testing.T, rt *qngg.Runtime, line int) (slot, fast, live uint32) {
+	t.Helper()
+
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+
+	specManagersMu.Lock()
+	m := specManagers[host.Table()]
+	specManagersMu.Unlock()
+	require.NotNil(t, m)
+
+	for _, e := range m.bySlot {
+		if e.fn() == nil || e.fn().Line != line || e.o2.fast == 0 {
+			continue
+		}
+
+		slot, ok := m.readU32(e.o2.fast)
+		require.True(t, ok)
+		fast, ok = m.readU32(e.o2.fast + 4)
+		require.True(t, ok)
+
+		return slot, fast, e.specSlot
+	}
+
+	t.Fatalf("no O2 function with a fast cell at line %d", line)
+
+	return 0, 0, 0
 }

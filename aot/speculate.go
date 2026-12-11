@@ -323,6 +323,7 @@ type specBatchItemResult struct {
 	protoEpoch       uint32
 	alt              bool   // compiled by MIR O2
 	genCell          uint32 // its generation cell (O2), 0 if none
+	fastExport       string // the export of its fast-ABI entry (O2), for its fast cell, or ""
 }
 
 type specBatchResult struct {
@@ -760,14 +761,18 @@ func (m *specManager) compileSync(
 	)
 
 	var (
-		genCell uint32
-		altFast func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
+		genCell, fastCell uint32
+		altFast           func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
 	)
 
 	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
 		alt, preps, genCell = p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
 		if m.knobs.o2Fast {
 			altFast = p.altFast(&m.abi, entry.opt)
+
+			if o2.fastUsed {
+				fastCell = o2.fastCell
+			}
 		}
 	}
 
@@ -777,14 +782,15 @@ func (m *specManager) compileSync(
 
 	syncItems := make([]baseline.SpecBatchItem, 0, 1+len(companions))
 	syncItems = append(syncItems, baseline.SpecBatchItem{
-		BC:         bcPtr,
-		Tier1Slot:  entry.tier1Slot,
-		Func:       fn,
-		Opt:        entry.opt,
-		Feedback:   fb,
-		Alt:        alt,
-		AltGenCell: genCell,
-		AltFast:    altFast,
+		BC:          bcPtr,
+		Tier1Slot:   entry.tier1Slot,
+		Func:        fn,
+		Opt:         entry.opt,
+		Feedback:    fb,
+		Alt:         alt,
+		AltGenCell:  genCell,
+		AltFast:     altFast,
+		AltFastCell: fastCell,
 	})
 
 	for _, comp := range companions {
@@ -848,7 +854,12 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
-	slots, gen, err := m.host.Table().InstallFuncs([]*wasmtime.Func{wasmFn})
+	wasmFns := []*wasmtime.Func{wasmFn}
+	if fast := inst.GetFunc(m.host.Store(), item.FastExport); item.FastExport != "" && fast != nil {
+		wasmFns = append(wasmFns, fast)
+	}
+
+	slots, gen, err := m.host.Table().InstallFuncs(wasmFns)
 	if err != nil {
 		mod.Close()
 
@@ -858,6 +869,11 @@ func (m *specManager) compileSync(
 	newSlot := slots[0]
 	entry.specSlot = newSlot
 	entry.o2.live = item.Alt
+	entry.o2.readyFast = 0
+
+	if len(slots) > 1 {
+		entry.o2.readyFast = slots[1]
+	}
 
 	if item.Alt {
 		m.installedGen(entry, genCell)

@@ -29,6 +29,10 @@ type specKnobs struct {
 	o2Lines map[int]bool
 	// o2Fast: O2 code gets fast-ABI entries (o2FastEntries).
 	o2Fast bool
+	// o2FastCells: they get fast cells (o2FastCells).
+	o2FastCells bool
+	// o2Calls: the deferrals for calls (o2CallDeferrals).
+	o2Calls o2CallPolicy
 }
 
 // Measurement knobs (tests), captured by captureSpecKnobs.
@@ -38,7 +42,7 @@ func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
 		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
-		o2Fast: o2FastEntries,
+		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(),
 	}
 }
 
@@ -132,6 +136,15 @@ func (m *specManager) installedGen(entry *specEntry, cell uint32) {
 
 	entry.o2.genCell = cell
 	entry.o2.readyGen = 0
+
+	if cell != 0 {
+		m.setFastCell(entry, entry.specSlot, entry.o2.readyFast)
+		entry.o2.fastUsed = entry.o2.fastUsed || entry.o2.readyFast != 0
+	} else {
+		m.setFastCell(entry, 0, 0)
+	}
+
+	entry.o2.readyFast = 0
 }
 
 // retireGenCell invalidates entry's live generation (its O2 code was
@@ -139,6 +152,7 @@ func (m *specManager) installedGen(entry *specEntry, cell uint32) {
 func (m *specManager) retireGenCell(entry *specEntry) {
 	m.dropGenCell(entry.o2.genCell)
 	entry.o2.genCell = 0
+	m.setFastCell(entry, 0, 0)
 }
 
 // itemGenCell returns the generation cell of batch output item it of job.
@@ -570,14 +584,4 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 		o2Counters.M4aCallDefers++
 		o2Counters.mu.Unlock()
 	}
-}
-
-// o2CallsLeft reports whether Tier 1.5 would inline a call of the function
-// or call a function directly. By policy O2 leaves those to Tier 1.5 (and
-// takes those whose intrinsic calls it makes): Tier 1.5's direct calls use
-// the fast ABI, which O2 bodies lack (step 0: Richards is 1.26x slower
-// without it), and taking the functions O2 inlines into made Richards
-// 3-4% slower than on main, DeltaBlue no faster (interleaved runs).
-func o2CallsLeft(fb *baseline.SpecFeedback) bool {
-	return hasDirectTargets(fb) || fb != nil && len(fb.Inlines) > 0
 }

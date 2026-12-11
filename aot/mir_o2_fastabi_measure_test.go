@@ -116,8 +116,9 @@ func o2CallMicros() []o2CallMicro {
 		"function fib(n, p) {",
 		"  if (n < 2) return p.x;",
 		"  return (fib(n - 1, p) + fib(n - 2, p)) | 0;", "}",
-		"function loop() { let s = 0; for (let i = 0; i < 20; i++) s = (s + fib(15, o)) | 0; return s; }",
-		"function run() { return loop(); }",
+		// run's one call is noise; fib's self-calls are the measure (a
+		// loop calling fib would call a Tier 1.5 companion copy of it).
+		"function run() { return fib(18, o); }",
 	}
 	ms = append(ms, o2CallMicro{name: "selfrec", src: strings.Join(rec, "\n"), caller: 7, callee: 3})
 

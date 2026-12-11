@@ -282,6 +282,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			protoEpoch:       job.protoEpoch,
 			alt:              outItem.Alt,
 			genCell:          itemGenCell(outItem, job),
+			fastExport:       outItem.FastExport,
 		})
 	}
 
@@ -586,6 +587,8 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		wasmFuncs[i] = fn
 	}
 
+	fastAt := m.fastExports(inst, toInstall, &wasmFuncs)
+
 	slots, gen, err := m.host.Table().InstallFuncs(wasmFuncs)
 	if err != nil {
 		res.mod.Close()
@@ -606,6 +609,12 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		entry.readyProtoEpoch = it.protoEpoch
 		entry.o2.ready = it.alt
 		entry.o2.readyGen = it.genCell
+		entry.o2.readyFast = 0
+
+		if k := fastAt[i]; k > 0 {
+			entry.o2.readyFast = slots[k]
+		}
+
 		entry.state = specReady
 		m.bySlot[slot] = entry
 	}
