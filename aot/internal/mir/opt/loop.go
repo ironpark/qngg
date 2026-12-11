@@ -373,6 +373,12 @@ func (lp *loopPlan) analyze() string {
 		return "size"
 	}
 
+	// The generic copy would need copies of the callers' states (Outer)
+	// of an inlined body's too.
+	if slices.ContainsFunc(lp.region, inlinedStates) {
+		return "inlined frame"
+	}
+
 	// Optimistic: every value that may be a number is one, until an
 	// operand says otherwise; then every number that may be an int32 is
 	// one.
@@ -436,6 +442,20 @@ func (lp *loopPlan) numStores() bool {
 	}
 
 	return true
+}
+
+// inlinedStates reports whether a state of b's values or terminator is
+// an inlined body's (M4b).
+func inlinedStates(b *mir.Block) bool {
+	for _, v := range b.Insts {
+		if st := v.State; st != nil && (st.Outer != nil || st.Callee != nil) {
+			return true
+		}
+	}
+
+	st := b.Term.State
+
+	return st != nil && (st.Outer != nil || st.Callee != nil)
 }
 
 // optimistic computes the greatest set of the loop's values for which
