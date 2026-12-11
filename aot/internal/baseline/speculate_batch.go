@@ -263,7 +263,7 @@ func registerBatchFastTargets(
 				if targetedBCs[p.item.BC] {
 					spec := analyzeFastABI(p.cfg, abi, p.item.BC)
 					if spec.eligible {
-						spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+						spec.extraIdx = mod.AddExtraHelper(Func{})
 						bctx.bcToFastABI[p.item.BC] = spec
 						fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec})
 					}
@@ -314,7 +314,7 @@ func registerCompanionFastTarget(
 		return preparedFastTarget{}, false
 	}
 
-	spec.extraIdx = mod.addExtraHelper(wasmFunc{})
+	spec.extraIdx = mod.AddExtraHelper(Func{})
 	bctx.bcToFastABI[p.item.BC] = spec
 	bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 	bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
@@ -357,14 +357,14 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 
 		opt := p.item.Opt
 		opt.EnableSpeculate = false
-		exportName := fmt.Sprintf("f%d", len(mod.funcs))
+		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
 		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)
 		if err != nil {
 			return nil, idx
 		}
 
-		mod.funcs = append(mod.funcs, wf)
+		mod.Funcs = append(mod.Funcs, wf)
 		out.Funcs = append(out.Funcs, CompiledFunc{
 			PreorderIndex: p.itemIdx,
 			ExportName:    exportName,
@@ -398,17 +398,17 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 			return nil, ft.prepIdx
 		}
 
-		wfFast.debug = "item" + strconv.Itoa(p.itemIdx) + ".fast"
-		mod.extraHelpers[ft.spec.extraIdx] = wfFast
+		wfFast.Debug = "item" + strconv.Itoa(p.itemIdx) + ".fast"
+		mod.ExtraHelpers[ft.spec.extraIdx] = wfFast
 	}
 
-	wasmBytes, imports, names := mod.encode()
+	wasmBytes, imports, names := mod.Encode()
 	out.Wasm = wasmBytes
 	out.Imports = imports
 	out.FuncNames = names
-	out.NeedMemory = mod.needMemory
-	out.NeedStackPointer = mod.needSP
-	out.NeedTable = mod.needTable
+	out.NeedMemory = mod.NeedMemory
+	out.NeedStackPointer = mod.NeedSP
+	out.NeedTable = mod.NeedTable
 
 	return out, -1
 }

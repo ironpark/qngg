@@ -444,8 +444,8 @@ func TestCompileIrreducibleCFG(t *testing.T) {
 		t.Fatalf("compileFunc: %v", err)
 	}
 
-	mod.funcs = append(mod.funcs, wf)
-	wasmBytes, _, _ := mod.encode()
+	mod.Funcs = append(mod.Funcs, wf)
+	wasmBytes, _, _ := mod.Encode()
 
 	eng := wasmtime.NewEngine()
 	defer eng.Close()

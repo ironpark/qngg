@@ -332,21 +332,21 @@ func (fc *funcCompiler) emitInlineCtorGuards(
 	fullVirtual bool,
 ) {
 	// Guard: ctor == ExpectedCtor && new.target == ExpectedCtor.
-	fc.c.localGet(ctorReg)
-	fc.c.u64Const(ct.ExpectedCtor)
-	fc.c.op(opI64Ne)
-	fc.c.localGet(newTargetReg)
-	fc.c.u64Const(ct.ExpectedCtor)
-	fc.c.op(opI64Ne)
-	fc.c.op(opI32Or)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(ctorReg)
+	fc.c.U64Const(ct.ExpectedCtor)
+	fc.c.Op(opI64Ne)
+	fc.c.LocalGet(newTargetReg)
+	fc.c.U64Const(ct.ExpectedCtor)
+	fc.c.Op(opI64Ne)
+	fc.c.Op(opI32Or)
+	fc.c.BrIf(bailDepth)
 
 	// Guard: rt->proto_epoch == ProtoEpoch.
-	fc.c.localGet(fc.fnRT)
-	fc.c.mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
-	fc.c.i32Const(int32(ct.ProtoEpoch))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.fnRT)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffRTProtoEpoch)
+	fc.c.I32Const(int32(ct.ProtoEpoch))
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(bailDepth)
 
 	if !fullVirtual {
 		return
@@ -354,21 +354,21 @@ func (fc *funcCompiler) emitInlineCtorGuards(
 
 	// Guard: fn_p->shape->shape_id == CtorShapeID && *(fn_p->prop + ProtoSlotOffset) == ExpectedProto.
 	if ct.CtorShapeID != 0 {
-		fc.c.localGet(ctorReg)
-		fc.c.op(opI32WrapI64)
-		fc.c.localTee(fc.tmpPtr)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(ct.CtorShapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(ctorReg)
+		fc.c.Op(opI32WrapI64)
+		fc.c.LocalTee(fc.tmpPtr)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.I32Const(int32(ct.CtorShapeID))
+		fc.c.Op(opI32Ne)
+		fc.c.BrIf(bailDepth)
 
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.mem(opI64Load, 3, ct.ProtoSlotOffset+fc.abi.OffPropValue)
-		fc.c.u64Const(ct.ExpectedProto)
-		fc.c.op(opI64Ne)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.Mem(opI64Load, 3, ct.ProtoSlotOffset+fc.abi.OffPropValue)
+		fc.c.U64Const(ct.ExpectedProto)
+		fc.c.Op(opI64Ne)
+		fc.c.BrIf(bailDepth)
 	}
 
 	// Guard delegated Class.create() invariants:
@@ -376,30 +376,30 @@ func (fc *funcCompiler) emitInlineCtorGuards(
 	// init_p->shape->shape_id == InitShapeID,
 	// *(FnProto->prop + ApplySlotOffset) == ExpectedApply.
 	if ct.Delegated {
-		fc.c.i32Const(int32(ct.InitHolder))
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.mem(opI64Load, 3, ct.InitSlotOffset+fc.abi.OffPropValue)
-		fc.c.localTee(fc.tmpA)
-		fc.c.u64Const(ct.ExpectedInit)
-		fc.c.op(opI64Ne)
-		fc.c.brIf(bailDepth)
+		fc.c.I32Const(int32(ct.InitHolder))
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.Mem(opI64Load, 3, ct.InitSlotOffset+fc.abi.OffPropValue)
+		fc.c.LocalTee(fc.tmpA)
+		fc.c.U64Const(ct.ExpectedInit)
+		fc.c.Op(opI64Ne)
+		fc.c.BrIf(bailDepth)
 
 		if ct.InitShapeID != 0 {
-			fc.c.localGet(fc.tmpA)
-			fc.c.op(opI32WrapI64)
-			fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-			fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-			fc.c.i32Const(int32(ct.InitShapeID))
-			fc.c.op(opI32Ne)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalGet(fc.tmpA)
+			fc.c.Op(opI32WrapI64)
+			fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+			fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+			fc.c.I32Const(int32(ct.InitShapeID))
+			fc.c.Op(opI32Ne)
+			fc.c.BrIf(bailDepth)
 		}
 
-		fc.c.i32Const(int32(ct.FnProto))
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.mem(opI64Load, 3, ct.ApplySlotOffset+fc.abi.OffPropValue)
-		fc.c.u64Const(ct.ExpectedApply)
-		fc.c.op(opI64Ne)
-		fc.c.brIf(bailDepth)
+		fc.c.I32Const(int32(ct.FnProto))
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.Mem(opI64Load, 3, ct.ApplySlotOffset+fc.abi.OffPropValue)
+		fc.c.U64Const(ct.ExpectedApply)
+		fc.c.Op(opI64Ne)
+		fc.c.BrIf(bailDepth)
 	}
 }
 
@@ -436,40 +436,40 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	// returns JS_UNINITIALIZED on any non-direct-fill decline; consumes
 	// s[base..d) only on direct-fill hit (or OOM JS_EXCEPTION).
 	fc.emitUpdateCurPC()
-	fc.mod.useRT(rtabi.CallCtor)
+	fc.mod.UseRT(rtabi.CallCtor)
 
 	if argc == 0 {
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(s[base])
-		fc.c.localGet(s[base+1])
-		fc.c.i32Const(ctorDirectFillOnlyFlag)
-		fc.c.i32Const(0)
-		fc.c.callRT(rtabi.CallCtor)
-		fc.c.localSet(fc.tmpRes)
+		fc.c.LocalGet(paramCtx)
+		fc.c.LocalGet(s[base])
+		fc.c.LocalGet(s[base+1])
+		fc.c.I32Const(ctorDirectFillOnlyFlag)
+		fc.c.I32Const(0)
+		fc.c.CallRT(rtabi.CallCtor)
+		fc.c.LocalSet(fc.tmpRes)
 	} else {
 		fc.emitAllocTempSP(argc)
 
 		for i := range argc {
-			fc.c.localGet(fc.tmpPtr)
-			fc.c.localGet(s[base+2+i])
-			fc.c.mem(opI64Store, 3, uint32(i)*8)
+			fc.c.LocalGet(fc.tmpPtr)
+			fc.c.LocalGet(s[base+2+i])
+			fc.c.Mem(opI64Store, 3, uint32(i)*8)
 		}
 
-		fc.c.localGet(paramCtx)
-		fc.c.localGet(s[base])
-		fc.c.localGet(s[base+1])
-		fc.c.i32Const(int32(argc) | ctorDirectFillOnlyFlag)
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.callRT(rtabi.CallCtor)
-		fc.c.localSet(fc.tmpRes)
+		fc.c.LocalGet(paramCtx)
+		fc.c.LocalGet(s[base])
+		fc.c.LocalGet(s[base+1])
+		fc.c.I32Const(int32(argc) | ctorDirectFillOnlyFlag)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.CallRT(rtabi.CallCtor)
+		fc.c.LocalSet(fc.tmpRes)
 		fc.emitRestoreTempSP()
 	}
 
 	// Decline -> s[base..d) were NOT consumed; $inline_abort frees them cleanly.
-	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(rtabi.JSUninitialized)
-	fc.c.op(opI64Eq)
-	fc.c.brIf(abort)
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSUninitialized)
+	fc.c.Op(opI64Eq)
+	fc.c.BrIf(abort)
 
 	// Direct-fill executed -> qjs_rt_call_ctor consumed s[base..d).
 	for k := base; k < d; k++ {
@@ -477,10 +477,10 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	}
 
 	// Propagate OOM exceptions cleanly out to the caller's handler.
-	fc.c.localGet(fc.tmpRes)
-	fc.c.u64Const(rtabi.JSException)
-	fc.c.op(opI64Eq)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSException)
+	fc.c.Op(opI64Eq)
+	fc.c.If(tVoid)
 	em.pushFrame(ctrlIf, -1)
 
 	for k := range base {
@@ -489,13 +489,13 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	}
 
 	em.emitFreeVars()
-	fc.c.br(em.frameDepth(ctrlInlineExit, -1))
+	fc.c.Br(em.frameDepth(ctrlInlineExit, -1))
 
 	em.popFrame()
-	fc.c.end()
+	fc.c.End()
 
-	fc.c.localGet(fc.tmpRes)
-	fc.c.localSet(s[base])
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(s[base])
 
 	// If this constructor creates a tracked fresh-object local (e.g. Color.add:
 	// `var result = new Color(0,0,0); result.red = ...;`), verify its shape ONCE
@@ -504,22 +504,22 @@ func (em *inlineEmitter) emitInlineCallCtor(ci *cfgInst) {
 	if em.prep.freshObj != nil && em.curInstIdx == em.prep.freshObj.ctorInstIdx {
 		abortAfter := em.frameDepth(ctrlInlineAbort, -1)
 
-		fc.c.localGet(s[base])
-		fc.c.u64Const(rtabi.ObjectTagThreshold)
-		fc.c.op(opI64LtU)
-		fc.c.brIf(abortAfter)
+		fc.c.LocalGet(s[base])
+		fc.c.U64Const(rtabi.ObjectTagThreshold)
+		fc.c.Op(opI64LtU)
+		fc.c.BrIf(abortAfter)
 
-		fc.c.localGet(s[base])
-		fc.c.op(opI32WrapI64)
-		fc.c.localTee(fc.tmpPtr)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-		fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-		fc.c.i32Const(int32(em.prep.freshObj.shapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(abortAfter)
+		fc.c.LocalGet(s[base])
+		fc.c.Op(opI32WrapI64)
+		fc.c.LocalTee(fc.tmpPtr)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+		fc.c.I32Const(int32(em.prep.freshObj.shapeID))
+		fc.c.Op(opI32Ne)
+		fc.c.BrIf(abortAfter)
 
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.localSet(em.freshProp)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.LocalSet(em.freshProp)
 	}
 }

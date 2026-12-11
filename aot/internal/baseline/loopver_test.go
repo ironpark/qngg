@@ -40,7 +40,7 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 			fn:  cfg.fn,
 			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:   &wasmCode{},
+			c:   &Code{},
 		}
 		fc.argVarRef = make(map[int]int)
 		fc.locVarRef = make(map[int]int)
@@ -214,7 +214,7 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 				fn:  cfg.fn,
 				abi: new(rtabi.DefaultABI()),
 				opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-				c:   &wasmCode{},
+				c:   &Code{},
 			}
 			fc.argVarRef = make(map[int]int)
 			fc.locVarRef = make(map[int]int)
@@ -1472,7 +1472,7 @@ function loopWithMut(a, o) {
 			fn:  callerCFG.fn,
 			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:   &wasmCode{},
+			c:   &Code{},
 		}
 		fc.argVarRef = make(map[int]int)
 		fc.locVarRef = make(map[int]int)

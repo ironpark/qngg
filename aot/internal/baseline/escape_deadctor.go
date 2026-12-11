@@ -190,31 +190,31 @@ func (fc *funcCompiler) emitElidedDeadCtor(
 	base, argc int,
 	catches []catchFrame,
 ) {
-	fc.mod.needMemory = true
+	fc.mod.NeedMemory = true
 
-	fc.c.block(tVoid) // $done
+	fc.c.Block(tVoid) // $done
 	fc.pushFrame(ctrlBlock, -1)
 
-	fc.c.block(tVoid) // $slow
+	fc.c.Block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
 	fc.emitInlineCtorGuards(ct, s[base], s[base+1], 0, true)
 
 	for k := base; k < base+2+argc; k++ {
 		fc.emitFreeIfRC(s[k])
-		fc.c.u64Const(rtabi.JSUndefined)
-		fc.c.localSet(s[k])
+		fc.c.U64Const(rtabi.JSUndefined)
+		fc.c.LocalSet(s[k])
 	}
 
-	fc.c.u64Const(rtabi.JSUndefined)
-	fc.c.localSet(fc.tmpRes)
-	fc.c.br(1) // -> $done
+	fc.c.U64Const(rtabi.JSUndefined)
+	fc.c.LocalSet(fc.tmpRes)
+	fc.c.Br(1) // -> $done
 
 	fc.popFrame()
-	fc.c.end() // $slow
+	fc.c.End() // $slow
 
 	fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:base+2+argc], base, catches)
 
 	fc.popFrame()
-	fc.c.end() // $done
+	fc.c.End() // $done
 }

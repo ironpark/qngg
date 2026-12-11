@@ -193,7 +193,7 @@ func (fc *funcCompiler) isLoopPromotedVar(isArg bool, idx int) bool {
 func (fc *funcCompiler) emitVersionedLoop(lp *versionedLoop) {
 	for _, w := range lp.outerDomKids {
 		fc.versionedExit[w] = true
-		fc.c.block(tVoid)
+		fc.c.Block(tVoid)
 		fc.pushFrame(ctrlBlock, w)
 	}
 
@@ -207,25 +207,25 @@ func (fc *funcCompiler) emitVersionedLoop(lp *versionedLoop) {
 
 	// Fallback: standard baseline loop lowering.
 	fc.emittingLoopBody = lp.bodySet
-	fc.c.loop(tVoid)
+	fc.c.Loop(tVoid)
 	fc.pushFrame(ctrlLoop, lp.header)
 	fc.emitStructuredNodeWithin(lp.header, fc.cfg.blocks[lp.header].mergeKids)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 	fc.emittingLoopBody = nil
-	fc.c.op(opUnreachable)
+	fc.c.Op(opUnreachable)
 
 	// Close outer exit blocks and emit each post-loop subtree once.
 	for _, w := range slices.Backward(lp.outerDomKids) {
 		fc.popFrame()
-		fc.c.end()
+		fc.c.End()
 		fc.versionedExit[w] = false
 		fc.emitStructuredTree(w)
 	}
 }
 
 func (fc *funcCompiler) emitOneLoopVersion(lp *versionedLoop, kind loopVerKind) {
-	fc.c.block(tVoid) // $bail
+	fc.c.Block(tVoid) // $bail
 	fc.pushFrame(ctrlLoopBail, lp.header)
 
 	fc.emitLoopGuards(lp, kind)
@@ -240,28 +240,28 @@ func (fc *funcCompiler) emitOneLoopVersion(lp *versionedLoop, kind loopVerKind) 
 	}
 
 	if lp.specUnbox {
-		fc.c.block(tVoid) // $mid_bail: single shared restore+sync epilogue outside hot loop
+		fc.c.Block(tVoid) // $mid_bail: single shared restore+sync epilogue outside hot loop
 		fc.pushFrame(ctrlLoopMidBail, lp.header)
 	}
 
-	fc.c.loop(tVoid)
+	fc.c.Loop(tVoid)
 	fc.pushFrame(ctrlLoop, lp.header)
 	fc.emitStructuredNodeWithin(lp.header, fc.cfg.blocks[lp.header].mergeKids)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 
 	fc.opt.DisableInterrupts = origDisableInt
 
 	if lp.specUnbox {
-		fc.c.op(opUnreachable)
+		fc.c.Op(opUnreachable)
 		fc.popFrame()
-		fc.c.end() // $mid_bail
+		fc.c.End() // $mid_bail
 
 		fc.emitLoopRestoreSaves()
 		fc.emitLoopExitSync()
-		fc.c.br(fc.frameDepth(ctrlLoopBail, lp.header))
+		fc.c.Br(fc.frameDepth(ctrlLoopBail, lp.header))
 	} else {
-		fc.c.op(opUnreachable)
+		fc.c.Op(opUnreachable)
 	}
 
 	fc.activeLoop = nil
@@ -269,13 +269,13 @@ func (fc *funcCompiler) emitOneLoopVersion(lp *versionedLoop, kind loopVerKind) 
 	fc.emittingLoopBody = nil
 
 	fc.popFrame()
-	fc.c.end() // $bail
+	fc.c.End() // $bail
 }
 
 // emitLoopGuards emits all pre-loop invariant checks and caches pointers/counts/
 // unboxed values into lp's Wasm locals, branching to ctrlLoopBail on any failure.
 func (fc *funcCompiler) emitLoopGuards(lp *versionedLoop, kind loopVerKind) {
-	fc.mod.needMemory = true
+	fc.mod.NeedMemory = true
 	bailDepth := fc.frameDepth(ctrlLoopBail, lp.header)
 
 	for i := range lp.arrays {
@@ -289,10 +289,10 @@ func (fc *funcCompiler) emitLoopGuards(lp *versionedLoop, kind loopVerKind) {
 	}
 
 	for _, pair := range lp.aliasPairs {
-		fc.c.localGet(lp.arrays[pair.a].objPtrLocal)
-		fc.c.localGet(lp.arrays[pair.b].objPtrLocal)
-		fc.c.op(opI32Eq)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(lp.arrays[pair.a].objPtrLocal)
+		fc.c.LocalGet(lp.arrays[pair.b].objPtrLocal)
+		fc.c.Op(opI32Eq)
+		fc.c.BrIf(bailDepth)
 	}
 
 	for i := range lp.objs {
@@ -300,10 +300,10 @@ func (fc *funcCompiler) emitLoopGuards(lp *versionedLoop, kind loopVerKind) {
 	}
 
 	for _, pair := range lp.objAliasPairs {
-		fc.c.localGet(lp.objs[pair.a].objPtrLocal)
-		fc.c.localGet(lp.objs[pair.b].objPtrLocal)
-		fc.c.op(opI32Eq)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(lp.objs[pair.a].objPtrLocal)
+		fc.c.LocalGet(lp.objs[pair.b].objPtrLocal)
+		fc.c.Op(opI32Eq)
+		fc.c.BrIf(bailDepth)
 	}
 
 	if !lp.specUnbox {
@@ -338,11 +338,11 @@ func (fc *funcCompiler) emitLoopGuardNumSources(lp *versionedLoop, bailDepth uin
 
 		if i < len(lp.safeBoundNumSrc) && lp.safeBoundNumSrc[i] {
 			// Require bound <= INT32_MAX (and not NaN) so `i < bound` implies `i + 1` cannot overflow i32.
-			fc.c.localGet(ns.f64Local)
-			fc.c.f64Const(2147483647.0)
-			fc.c.op(opF64Le)
-			fc.c.op(opI32Eqz)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalGet(ns.f64Local)
+			fc.c.F64Const(2147483647.0)
+			fc.c.Op(opF64Le)
+			fc.c.Op(opI32Eqz)
+			fc.c.BrIf(bailDepth)
 		}
 	}
 }
@@ -351,8 +351,8 @@ func (fc *funcCompiler) emitLoopGuardPromotedVars(lp *versionedLoop, bailDepth u
 	for i := range lp.promoted {
 		pv := &lp.promoted[i]
 		if pv.isArg {
-			fc.c.localGet(fc.argLocal[pv.idx])
-			fc.c.localSet(fc.tmpA)
+			fc.c.LocalGet(fc.argLocal[pv.idx])
+			fc.c.LocalSet(fc.tmpA)
 
 			if pv.isI32 {
 				fc.emitUnboxI32OrBail(fc.tmpA, pv.i32Local, bailDepth)
@@ -371,25 +371,25 @@ func (fc *funcCompiler) emitLoopGuardPromotedLocal(pv *promotedVar, bailDepth ui
 	rep := fc.varRepOf(pv.idx)
 	if pv.isI32 && rep == repF64 {
 		if pv.liveIn {
-			fc.c.localGet(fc.varF64[pv.idx])
-			fc.c.fc(fcI32TruncSatF64S)
-			fc.c.localTee(pv.i32Local)
-			fc.c.op(opF64ConvertI32S)
-			fc.c.localGet(fc.varF64[pv.idx])
-			fc.c.op(opF64Ne)
-			fc.c.localGet(fc.varF64[pv.idx])
-			fc.c.op(opI64ReinterpretF64)
-			fc.c.u64Const(0x8000000000000000)
-			fc.c.op(opI64Eq)
-			fc.c.op(opI32Or)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalGet(fc.varF64[pv.idx])
+			fc.c.FC(fcI32TruncSatF64S)
+			fc.c.LocalTee(pv.i32Local)
+			fc.c.Op(opF64ConvertI32S)
+			fc.c.LocalGet(fc.varF64[pv.idx])
+			fc.c.Op(opF64Ne)
+			fc.c.LocalGet(fc.varF64[pv.idx])
+			fc.c.Op(opI64ReinterpretF64)
+			fc.c.U64Const(0x8000000000000000)
+			fc.c.Op(opI64Eq)
+			fc.c.Op(opI32Or)
+			fc.c.BrIf(bailDepth)
 		}
 
 		return
 	}
 
-	fc.c.localGet(fc.varLocal[pv.idx])
-	fc.c.localSet(fc.tmpA)
+	fc.c.LocalGet(fc.varLocal[pv.idx])
+	fc.c.LocalSet(fc.tmpA)
 
 	if pv.liveIn {
 		if pv.isI32 {
@@ -404,25 +404,25 @@ func (fc *funcCompiler) emitLoopGuardPromotedLocal(pv *promotedVar, bailDepth ui
 	if rep == repAny {
 		// Dead-out local: ensure canonical slot holds neither an RC value
 		// (so epilogue free is a no-op) nor JSUninitialized (preserving TDZ).
-		fc.c.localGet(fc.tmpA)
-		fc.c.u64Const(rtabi.RefCountThreshold)
-		fc.c.op(opI64GeU)
-		fc.c.localGet(fc.tmpA)
-		fc.c.u64Const(rtabi.JSUninitialized)
-		fc.c.op(opI64Eq)
-		fc.c.op(opI32Or)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(fc.tmpA)
+		fc.c.U64Const(rtabi.RefCountThreshold)
+		fc.c.Op(opI64GeU)
+		fc.c.LocalGet(fc.tmpA)
+		fc.c.U64Const(rtabi.JSUninitialized)
+		fc.c.Op(opI64Eq)
+		fc.c.Op(opI32Or)
+		fc.c.BrIf(bailDepth)
 	}
 }
 
 func (fc *funcCompiler) emitUnboxI32OrBail(srcI64, dstI32, bailDepth uint32) {
-	fc.c.localGet(srcI64)
-	fc.c.u64Const(1 << 32)
-	fc.c.op(opI64GeU)
-	fc.c.brIf(bailDepth)
-	fc.c.localGet(srcI64)
-	fc.c.op(opI32WrapI64)
-	fc.c.localSet(dstI32)
+	fc.c.LocalGet(srcI64)
+	fc.c.U64Const(1 << 32)
+	fc.c.Op(opI64GeU)
+	fc.c.BrIf(bailDepth)
+	fc.c.LocalGet(srcI64)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalSet(dstI32)
 }
 
 func (fc *funcCompiler) emitLoopGuardInterruptCounter(lp *versionedLoop, bailDepth uint32) {
@@ -430,94 +430,94 @@ func (fc *funcCompiler) emitLoopGuardInterruptCounter(lp *versionedLoop, bailDep
 	// first header check matches backedge-only decrement semantics). Check
 	// before emitLoopBCEGuards so countdown pre-extension never runs if this
 	// guard bails.
-	fc.c.localGet(paramCtx)
-	fc.c.mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.i32Const(0)
-	fc.c.op(opI32LeS)
-	fc.c.localGet(fc.tmpI0)
-	fc.c.i32Const(0x7fffffff)
-	fc.c.op(opI32Eq)
-	fc.c.op(opI32Or)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(paramCtx)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32LeS)
+	fc.c.LocalGet(fc.tmpI0)
+	fc.c.I32Const(0x7fffffff)
+	fc.c.Op(opI32Eq)
+	fc.c.Op(opI32Or)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(fc.tmpI0)
-	fc.c.i32Const(1)
-	fc.c.op(opI32Add)
-	fc.c.localSet(lp.intCntLocal)
+	fc.c.LocalGet(fc.tmpI0)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32Add)
+	fc.c.LocalSet(lp.intCntLocal)
 }
 
 func (fc *funcCompiler) emitLoadInvSource(src invSource, dstI64 uint32) {
 	switch src.kind {
 	case invArg:
-		fc.c.localGet(fc.argLocal[src.idx])
-		fc.c.localSet(dstI64)
+		fc.c.LocalGet(fc.argLocal[src.idx])
+		fc.c.LocalSet(dstI64)
 	case invLoc:
-		fc.c.localGet(fc.varLocal[src.idx])
-		fc.c.localSet(dstI64)
+		fc.c.LocalGet(fc.varLocal[src.idx])
+		fc.c.LocalSet(dstI64)
 	case invThis:
-		fc.c.localGet(paramThisVal)
-		fc.c.localSet(dstI64)
+		fc.c.LocalGet(paramThisVal)
+		fc.c.LocalSet(dstI64)
 	case invVarRef:
 		fc.emitLoadOuterVarRefPtr(src.idx)
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.mem(opI64Load, 3, 0)
-		fc.c.localSet(dstI64)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.Mem(opI64Load, 3, 0)
+		fc.c.LocalSet(dstI64)
 	}
 }
 
 func (fc *funcCompiler) emitGuardDenseArray(lp *versionedLoop, a *hoistedArray, allowEmpty bool, bailDepth uint32) {
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(a.objPtrLocal)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassArray))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(a.objPtrLocal)
+	fc.c.Mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.I32Const(int32(fc.abi.ClassArray))
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
-	fc.c.i32Const(int32(fc.abi.MaskObjFastArray))
-	fc.c.op(opI32And)
-	fc.c.op(opI32Eqz)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
+	fc.c.I32Const(int32(fc.abi.MaskObjFastArray))
+	fc.c.Op(opI32And)
+	fc.c.Op(opI32Eqz)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
-	fc.c.localTee(a.cntLocal)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayCount)
+	fc.c.LocalTee(a.cntLocal)
 
 	if (a.hasGet || a.hasPut) && !allowEmpty {
-		fc.c.op(opI32Eqz)
-		fc.c.brIf(bailDepth)
+		fc.c.Op(opI32Eqz)
+		fc.c.BrIf(bailDepth)
 	} else {
-		fc.c.op(opDrop)
+		fc.c.Op(opDrop)
 	}
 
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayValues)
-	fc.c.localSet(a.ptrLocal)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayValues)
+	fc.c.LocalSet(a.ptrLocal)
 
 	if a.hasLen {
-		fc.c.localGet(a.objPtrLocal)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
-		fc.c.localSet(a.lenLocal)
+		fc.c.LocalGet(a.objPtrLocal)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.Mem(opI64Load, 3, fc.abi.OffPropValue)
+		fc.c.LocalSet(a.lenLocal)
 
 		if lp.specUnbox {
-			fc.c.localGet(a.lenLocal)
-			fc.c.u64Const(1 << 32)
-			fc.c.op(opI64GeU)
-			fc.c.brIf(bailDepth)
-			fc.c.localGet(a.lenLocal)
-			fc.c.op(opI32WrapI64)
-			fc.c.localSet(a.lenI32Local)
+			fc.c.LocalGet(a.lenLocal)
+			fc.c.U64Const(1 << 32)
+			fc.c.Op(opI64GeU)
+			fc.c.BrIf(bailDepth)
+			fc.c.LocalGet(a.lenLocal)
+			fc.c.Op(opI32WrapI64)
+			fc.c.LocalSet(a.lenI32Local)
 		}
 	}
 }
@@ -525,88 +525,88 @@ func (fc *funcCompiler) emitGuardDenseArray(lp *versionedLoop, a *hoistedArray, 
 func (fc *funcCompiler) emitGuardTypedArray(lp *versionedLoop, a *hoistedArray, bailDepth uint32) {
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(a.objPtrLocal)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassUint8CArray))
-	fc.c.op(opI32Sub)
-	fc.c.localTee(a.kindLocal)
-	fc.c.i32Const(11)
-	fc.c.op(opI32GtU)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(a.objPtrLocal)
+	fc.c.Mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.I32Const(int32(fc.abi.ClassUint8CArray))
+	fc.c.Op(opI32Sub)
+	fc.c.LocalTee(a.kindLocal)
+	fc.c.I32Const(11)
+	fc.c.Op(opI32GtU)
+	fc.c.BrIf(bailDepth)
 
 	if lp.specI32 {
 		// Speculative i32 loops only accept signed-i32-safe TypedArrays (Uint8C..Int32).
-		fc.c.localGet(a.kindLocal)
-		fc.c.i32Const(5)
-		fc.c.op(opI32GtU)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(a.kindLocal)
+		fc.c.I32Const(5)
+		fc.c.Op(opI32GtU)
+		fc.c.BrIf(bailDepth)
 
 		if lp.hasPostMutPut && a.hasPut {
 			// Uint8C store can still bail on non-int32; reject it when post-mutation stores must be bailout-free.
-			fc.c.localGet(a.kindLocal)
-			fc.c.op(opI32Eqz)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalGet(a.kindLocal)
+			fc.c.Op(opI32Eqz)
+			fc.c.BrIf(bailDepth)
 		}
 	} else {
 		// Reject BigInt64 (7), BigUint64 (8), Float16 (9).
-		fc.c.localGet(a.kindLocal)
-		fc.c.i32Const(7)
-		fc.c.op(opI32Sub)
-		fc.c.i32Const(3)
-		fc.c.op(opI32LtU)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(a.kindLocal)
+		fc.c.I32Const(7)
+		fc.c.Op(opI32Sub)
+		fc.c.I32Const(3)
+		fc.c.Op(opI32LtU)
+		fc.c.BrIf(bailDepth)
 
 		if lp.hasPostMutPut && a.hasPut {
 			// Require Float32Array (10) or Float64Array (11) so post-mutation TA stores cannot bail.
-			fc.c.localGet(a.kindLocal)
-			fc.c.i32Const(10)
-			fc.c.op(opI32LtU)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalGet(a.kindLocal)
+			fc.c.I32Const(10)
+			fc.c.Op(opI32LtU)
+			fc.c.BrIf(bailDepth)
 		}
 	}
 
 	// Require 0 < count < 0x80000000 (signed > 0; rejects empty/detached/shrunk).
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
-	fc.c.localTee(a.cntLocal)
-	fc.c.i32Const(0)
-	fc.c.op(opI32LeS)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayCount)
+	fc.c.LocalTee(a.cntLocal)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32LeS)
+	fc.c.BrIf(bailDepth)
 
 	// Check ArrayBuffer not detached (and not immutable if written).
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayTypedArray)
-	fc.c.mem(opI32Load, 2, fc.abi.OffTypedArrayBuffer)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayBuffer)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load8U, 0, fc.abi.OffArrayBufferDetached)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayTypedArray)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffTypedArrayBuffer)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayBuffer)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load8U, 0, fc.abi.OffArrayBufferDetached)
+	fc.c.BrIf(bailDepth)
 
 	if a.hasPut {
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.mem(opI32Load8U, 0, fc.abi.OffArrayBufferImmutable)
-		fc.c.brIf(bailDepth)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.Mem(opI32Load8U, 0, fc.abi.OffArrayBufferImmutable)
+		fc.c.BrIf(bailDepth)
 	}
 
-	fc.c.localGet(a.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayPtr)
-	fc.c.localSet(a.ptrLocal)
+	fc.c.LocalGet(a.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayPtr)
+	fc.c.LocalSet(a.ptrLocal)
 
 	if a.hasLen {
 		if lp.specUnbox {
-			fc.c.localGet(a.cntLocal)
-			fc.c.localSet(a.lenI32Local)
+			fc.c.LocalGet(a.cntLocal)
+			fc.c.LocalSet(a.lenI32Local)
 		} else {
-			fc.c.localGet(a.cntLocal)
-			fc.c.op(opI64ExtendI32U)
-			fc.c.localSet(a.lenLocal)
+			fc.c.LocalGet(a.cntLocal)
+			fc.c.Op(opI64ExtendI32U)
+			fc.c.LocalSet(a.lenLocal)
 		}
 	}
 }
@@ -614,60 +614,60 @@ func (fc *funcCompiler) emitGuardTypedArray(lp *versionedLoop, a *hoistedArray, 
 func (fc *funcCompiler) emitGuardHoistedObj(o *hoistedObj, bailDepth uint32) {
 	fc.emitLoadInvSource(o.src, fc.tmpA)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(bailDepth)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(bailDepth)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(o.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
-	fc.c.localTee(fc.tmpI0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(o.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.LocalTee(fc.tmpI0)
 
 	if o.shapeID != 0 {
-		fc.c.i32Const(int32(o.shapeID))
-		fc.c.op(opI32Ne)
-		fc.c.brIf(bailDepth)
+		fc.c.I32Const(int32(o.shapeID))
+		fc.c.Op(opI32Ne)
+		fc.c.BrIf(bailDepth)
 	} else {
-		fc.c.op(opI32Eqz)
-		fc.c.localGet(paramICData)
-		fc.c.op(opI32Eqz)
-		fc.c.op(opI32Or)
-		fc.c.brIf(bailDepth)
+		fc.c.Op(opI32Eqz)
+		fc.c.LocalGet(paramICData)
+		fc.c.Op(opI32Eqz)
+		fc.c.Op(opI32Or)
+		fc.c.BrIf(bailDepth)
 
-		fc.c.localGet(fc.tmpI0)
-		fc.c.localSet(o.sidLocal)
+		fc.c.LocalGet(fc.tmpI0)
+		fc.c.LocalSet(o.sidLocal)
 
 		for j := range o.sites {
 			s := &o.sites[j]
 
-			fc.c.localGet(paramICData)
+			fc.c.LocalGet(paramICData)
 
 			if off := uint32(s.icIndex) * fc.abi.SizeofPropIC; off != 0 {
-				fc.c.i32Const(int32(off))
-				fc.c.op(opI32Add)
+				fc.c.I32Const(int32(off))
+				fc.c.Op(opI32Add)
 			}
 
-			fc.c.localTee(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
-			fc.c.localGet(o.sidLocal)
-			fc.c.op(opI32Ne)
-			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
-			fc.c.op(opI32Or)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalTee(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICShapeID)
+			fc.c.LocalGet(o.sidLocal)
+			fc.c.Op(opI32Ne)
+			fc.c.LocalGet(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICHolderPtr)
+			fc.c.Op(opI32Or)
+			fc.c.BrIf(bailDepth)
 
-			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
-			fc.c.localSet(s.slotOffLocal)
+			fc.c.LocalGet(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICSlotOffset)
+			fc.c.LocalSet(s.slotOffLocal)
 		}
 	}
 
-	fc.c.localGet(o.objPtrLocal)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-	fc.c.localSet(o.propPtrLocal)
+	fc.c.LocalGet(o.objPtrLocal)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.LocalSet(o.propPtrLocal)
 }
 
 func (fc *funcCompiler) mutVarStorageReg(lp *versionedLoop, sm *savedMutVar) uint32 {
@@ -700,19 +700,19 @@ func (fc *funcCompiler) emitLoopHeaderSaves() {
 
 	for i := range lp.savedMuts {
 		sm := &lp.savedMuts[i]
-		fc.c.localGet(fc.mutVarStorageReg(lp, sm))
-		fc.c.localSet(sm.saveLocal)
+		fc.c.LocalGet(fc.mutVarStorageReg(lp, sm))
+		fc.c.LocalSet(sm.saveLocal)
 	}
 
 	for i := range lp.sunkFields {
 		sf := &lp.sunkFields[i]
 		if sf.isI32 {
-			fc.c.localGet(sf.i32Local)
+			fc.c.LocalGet(sf.i32Local)
 		} else {
-			fc.c.localGet(sf.f64Local)
+			fc.c.LocalGet(sf.f64Local)
 		}
 
-		fc.c.localSet(sf.saveLocal)
+		fc.c.LocalSet(sf.saveLocal)
 	}
 }
 
@@ -729,48 +729,48 @@ func hasInnerBackedge(cfg *funcCFG, lp *versionedLoop) bool {
 }
 
 func (fc *funcCompiler) emitFlushLoopInterruptCounter(lp *versionedLoop) {
-	fc.mod.needMemory = true
-	fc.c.localGet(paramCtx)
-	fc.c.localGet(lp.intCntLocal)
-	fc.c.mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
+	fc.mod.NeedMemory = true
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(lp.intCntLocal)
+	fc.c.Mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
 }
 
 func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
-	fc.mod.needMemory = true
-	fc.mod.useRT(rtabi.PollInterrupt)
+	fc.mod.NeedMemory = true
+	fc.mod.UseRT(rtabi.PollInterrupt)
 
-	fc.c.localGet(lp.intCntLocal)
-	fc.c.i32Const(1)
-	fc.c.op(opI32Sub)
-	fc.c.localTee(lp.intCntLocal)
-	fc.c.i32Const(0)
-	fc.c.op(opI32LeS)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(lp.intCntLocal)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32Sub)
+	fc.c.LocalTee(lp.intCntLocal)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32LeS)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 
-	fc.c.localGet(paramCtx)
-	fc.c.i32Const(0)
-	fc.c.mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
+	fc.c.LocalGet(paramCtx)
+	fc.c.I32Const(0)
+	fc.c.Mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
 
 	fc.emitLoopSpecBudgetAccelerate()
 
 	fc.curPC = fc.cfg.insts[fc.cfg.blocks[lp.header].start].inst.PC
 	fc.emitUpdateCurPC()
-	fc.c.localGet(paramCtx)
-	fc.c.callRT(rtabi.PollInterrupt)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(paramCtx)
+	fc.c.CallRT(rtabi.PollInterrupt)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitLoopExitSync()
 	fc.emitOnException(0, nil)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 
-	fc.c.localGet(paramCtx)
-	fc.c.mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
-	fc.c.localSet(lp.intCntLocal)
+	fc.c.LocalGet(paramCtx)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
+	fc.c.LocalSet(lp.intCntLocal)
 
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 }
 
 func (fc *funcCompiler) emitLoopSpecBudgetAccelerate() {
@@ -779,33 +779,33 @@ func (fc *funcCompiler) emitLoopSpecBudgetAccelerate() {
 	}
 
 	off := fc.abi.OffFuncBCAOTSpecBudget
-	fc.c.localGet(fc.fnBytecode)
-	fc.c.mem(opI32Load, 2, off)
-	fc.c.i32Const(1)
-	fc.c.op(opI32GtU)
-	fc.c.ifOpen(tVoid)
-	fc.c.localGet(fc.fnBytecode)
-	fc.c.i32Const(1)
-	fc.c.mem(opI32Store, 2, off)
-	fc.c.end()
+	fc.c.LocalGet(fc.fnBytecode)
+	fc.c.Mem(opI32Load, 2, off)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32GtU)
+	fc.c.If(tVoid)
+	fc.c.LocalGet(fc.fnBytecode)
+	fc.c.I32Const(1)
+	fc.c.Mem(opI32Store, 2, off)
+	fc.c.End()
 }
 
 func (fc *funcCompiler) emitLoopRestoreSaves() {
 	lp := fc.activeLoop
 	for i := range lp.savedMuts {
 		sm := &lp.savedMuts[i]
-		fc.c.localGet(sm.saveLocal)
-		fc.c.localSet(fc.mutVarStorageReg(lp, sm))
+		fc.c.LocalGet(sm.saveLocal)
+		fc.c.LocalSet(fc.mutVarStorageReg(lp, sm))
 	}
 
 	for i := range lp.sunkFields {
 		sf := &lp.sunkFields[i]
-		fc.c.localGet(sf.saveLocal)
+		fc.c.LocalGet(sf.saveLocal)
 
 		if sf.isI32 {
-			fc.c.localSet(sf.i32Local)
+			fc.c.LocalSet(sf.i32Local)
 		} else {
-			fc.c.localSet(sf.f64Local)
+			fc.c.LocalSet(sf.f64Local)
 		}
 	}
 }
@@ -826,20 +826,20 @@ func (fc *funcCompiler) emitLoopExitSync() {
 
 		if pv.isI32 {
 			if !pv.isArg && fc.varRepOf(pv.idx) == repF64 {
-				fc.c.localGet(pv.i32Local)
-				fc.c.op(opF64ConvertI32S)
-				fc.c.localSet(fc.varF64[pv.idx])
+				fc.c.LocalGet(pv.i32Local)
+				fc.c.Op(opF64ConvertI32S)
+				fc.c.LocalSet(fc.varF64[pv.idx])
 
 				continue
 			}
 
-			fc.c.localGet(pv.i32Local)
-			fc.c.op(opI64ExtendI32U)
+			fc.c.LocalGet(pv.i32Local)
+			fc.c.Op(opI64ExtendI32U)
 
 			if pv.isArg {
-				fc.c.localSet(fc.argLocal[pv.idx])
+				fc.c.LocalSet(fc.argLocal[pv.idx])
 			} else {
-				fc.c.localSet(fc.varLocal[pv.idx])
+				fc.c.LocalSet(fc.varLocal[pv.idx])
 			}
 
 			continue
@@ -848,9 +848,9 @@ func (fc *funcCompiler) emitLoopExitSync() {
 		fc.emitBoxNumberF64(pv.f64Local)
 
 		if pv.isArg {
-			fc.c.localSet(fc.argLocal[pv.idx])
+			fc.c.LocalSet(fc.argLocal[pv.idx])
 		} else {
-			fc.c.localSet(fc.varLocal[pv.idx])
+			fc.c.LocalSet(fc.varLocal[pv.idx])
 		}
 	}
 
@@ -869,36 +869,36 @@ func (fc *funcCompiler) emitLoopGuardSunkFields(lp *versionedLoop, bailDepth uin
 		if sf.shapeID == 0 {
 			// Verify PutField IC entry 0 matches observed shape_id (guarantees
 			// own writable non-length JS_PROP_NORMAL data property).
-			fc.c.localGet(paramICData)
+			fc.c.LocalGet(paramICData)
 
 			if off := uint32(sf.putICIndex) * fc.abi.SizeofPropIC; off != 0 {
-				fc.c.i32Const(int32(off))
-				fc.c.op(opI32Add)
+				fc.c.I32Const(int32(off))
+				fc.c.Op(opI32Add)
 			}
 
-			fc.c.localTee(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICShapeID)
-			fc.c.localGet(o.sidLocal)
-			fc.c.op(opI32Ne)
-			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICHolderPtr)
-			fc.c.op(opI32Or)
-			fc.c.brIf(bailDepth)
+			fc.c.LocalTee(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICShapeID)
+			fc.c.LocalGet(o.sidLocal)
+			fc.c.Op(opI32Ne)
+			fc.c.LocalGet(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICHolderPtr)
+			fc.c.Op(opI32Or)
+			fc.c.BrIf(bailDepth)
 
-			fc.c.localGet(fc.tmpI1)
-			fc.c.mem(opI32Load, 2, rtabi.OffICSlotOffset)
-			fc.c.localSet(sf.slotOffLocal)
+			fc.c.LocalGet(fc.tmpI1)
+			fc.c.Mem(opI32Load, 2, rtabi.OffICSlotOffset)
+			fc.c.LocalSet(sf.slotOffLocal)
 
-			fc.c.localGet(o.propPtrLocal)
-			fc.c.localGet(sf.slotOffLocal)
-			fc.c.op(opI32Add)
-			fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
+			fc.c.LocalGet(o.propPtrLocal)
+			fc.c.LocalGet(sf.slotOffLocal)
+			fc.c.Op(opI32Add)
+			fc.c.Mem(opI64Load, 3, fc.abi.OffPropValue)
 		} else {
-			fc.c.localGet(o.propPtrLocal)
-			fc.c.mem(opI64Load, 3, sf.slotOffset+fc.abi.OffPropValue)
+			fc.c.LocalGet(o.propPtrLocal)
+			fc.c.Mem(opI64Load, 3, sf.slotOffset+fc.abi.OffPropValue)
 		}
 
-		fc.c.localSet(fc.tmpA)
+		fc.c.LocalSet(fc.tmpA)
 
 		if sf.isI32 {
 			fc.emitUnboxI32OrBail(fc.tmpA, sf.i32Local, bailDepth)
@@ -913,30 +913,30 @@ func (fc *funcCompiler) emitFlushSunkFields(lp *versionedLoop) {
 		return
 	}
 
-	fc.mod.needMemory = true
+	fc.mod.NeedMemory = true
 
 	for i := range lp.sunkFields {
 		sf := &lp.sunkFields[i]
 		o := &lp.objs[sf.objIdx]
 
-		fc.c.localGet(o.propPtrLocal)
+		fc.c.LocalGet(o.propPtrLocal)
 
 		if sf.shapeID == 0 {
-			fc.c.localGet(sf.slotOffLocal)
-			fc.c.op(opI32Add)
+			fc.c.LocalGet(sf.slotOffLocal)
+			fc.c.Op(opI32Add)
 		}
 
 		if sf.isI32 {
-			fc.c.localGet(sf.i32Local)
-			fc.c.op(opI64ExtendI32U)
+			fc.c.LocalGet(sf.i32Local)
+			fc.c.Op(opI64ExtendI32U)
 		} else {
 			fc.emitBoxNumberF64(sf.f64Local)
 		}
 
 		if sf.shapeID != 0 {
-			fc.c.mem(opI64Store, 3, sf.slotOffset+fc.abi.OffPropValue)
+			fc.c.Mem(opI64Store, 3, sf.slotOffset+fc.abi.OffPropValue)
 		} else {
-			fc.c.mem(opI64Store, 3, fc.abi.OffPropValue)
+			fc.c.Mem(opI64Store, 3, fc.abi.OffPropValue)
 		}
 	}
 }
@@ -955,7 +955,7 @@ func (fc *funcCompiler) emitLoopBailout(unwindDepth int) {
 		}
 	}
 
-	fc.c.br(fc.frameDepth(ctrlLoopMidBail, fc.activeLoop.header))
+	fc.c.Br(fc.frameDepth(ctrlLoopMidBail, fc.activeLoop.header))
 }
 
 func (fc *funcCompiler) hasLiveRCStackBefore(unwindDepth, skipSlot int) bool {
@@ -977,16 +977,16 @@ func (fc *funcCompiler) hasLiveRCStackBefore(unwindDepth, skipSlot int) bool {
 // need freeing.
 func (fc *funcCompiler) emitLoopBailIf(unwindDepth int) {
 	if !fc.hasLiveRCStackBefore(unwindDepth, -1) {
-		fc.c.brIf(fc.frameDepth(ctrlLoopMidBail, fc.activeLoop.header))
+		fc.c.BrIf(fc.frameDepth(ctrlLoopMidBail, fc.activeLoop.header))
 
 		return
 	}
 
-	fc.c.ifOpen(tVoid)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitLoopBailout(unwindDepth)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 }
 
 // emitRefreshHoisted re-validates and reloads cached pointers/counts/lengths
@@ -997,7 +997,7 @@ func (fc *funcCompiler) emitRefreshHoisted() {
 		return
 	}
 
-	fc.mod.needMemory = true
+	fc.mod.NeedMemory = true
 
 	for i := range lp.arrays {
 		a := &lp.arrays[i]
@@ -1016,160 +1016,160 @@ func (fc *funcCompiler) emitRefreshHoisted() {
 func (fc *funcCompiler) emitRefreshDenseArray(a *hoistedArray) {
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
-	fc.c.block(tVoid) // $done
-	fc.c.block(tVoid) // $invalid
+	fc.c.Block(tVoid) // $done
+	fc.c.Block(tVoid) // $invalid
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassArray))
-	fc.c.op(opI32Ne)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.I32Const(int32(fc.abi.ClassArray))
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
-	fc.c.i32Const(int32(fc.abi.MaskObjFastArray))
-	fc.c.op(opI32And)
-	fc.c.op(opI32Eqz)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load8U, 0, fc.abi.OffObjFastArrayByte)
+	fc.c.I32Const(int32(fc.abi.MaskObjFastArray))
+	fc.c.Op(opI32And)
+	fc.c.Op(opI32Eqz)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.localSet(a.objPtrLocal)
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
-	fc.c.localSet(a.cntLocal)
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayValues)
-	fc.c.localSet(a.ptrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.LocalSet(a.objPtrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayCount)
+	fc.c.LocalSet(a.cntLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayValues)
+	fc.c.LocalSet(a.ptrLocal)
 
 	if a.hasLen {
-		fc.c.localGet(fc.tmpPtr)
-		fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-		fc.c.mem(opI64Load, 3, fc.abi.OffPropValue)
-		fc.c.localSet(a.lenLocal)
+		fc.c.LocalGet(fc.tmpPtr)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+		fc.c.Mem(opI64Load, 3, fc.abi.OffPropValue)
+		fc.c.LocalSet(a.lenLocal)
 	}
 
-	fc.c.br(1) // -> $done
-	fc.c.end() // $invalid
+	fc.c.Br(1) // -> $done
+	fc.c.End() // $invalid
 
-	fc.c.i32Const(0)
-	fc.c.localSet(a.cntLocal)
-	fc.c.i32Const(0)
-	fc.c.localSet(a.objPtrLocal)
+	fc.c.I32Const(0)
+	fc.c.LocalSet(a.cntLocal)
+	fc.c.I32Const(0)
+	fc.c.LocalSet(a.objPtrLocal)
 
-	fc.c.end() // $done
+	fc.c.End() // $done
 }
 
 func (fc *funcCompiler) emitRefreshTypedArray(a *hoistedArray) {
 	fc.emitLoadInvSource(a.src, fc.tmpA)
 
-	fc.c.block(tVoid) // $done
-	fc.c.block(tVoid) // $invalid
+	fc.c.Block(tVoid) // $done
+	fc.c.Block(tVoid) // $invalid
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load16U, 1, fc.abi.OffObjClassID)
-	fc.c.i32Const(int32(fc.abi.ClassUint8CArray))
-	fc.c.op(opI32Sub)
-	fc.c.localGet(a.kindLocal)
-	fc.c.op(opI32Ne)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load16U, 1, fc.abi.OffObjClassID)
+	fc.c.I32Const(int32(fc.abi.ClassUint8CArray))
+	fc.c.Op(opI32Sub)
+	fc.c.LocalGet(a.kindLocal)
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayTypedArray)
-	fc.c.mem(opI32Load, 2, fc.abi.OffTypedArrayBuffer)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayBuffer)
-	fc.c.localTee(fc.tmpI0)
-	fc.c.mem(opI32Load8U, 0, fc.abi.OffArrayBufferDetached)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayTypedArray)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffTypedArrayBuffer)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayBuffer)
+	fc.c.LocalTee(fc.tmpI0)
+	fc.c.Mem(opI32Load8U, 0, fc.abi.OffArrayBufferDetached)
+	fc.c.BrIf(0)
 
 	if a.hasPut {
-		fc.c.localGet(fc.tmpI0)
-		fc.c.mem(opI32Load8U, 0, fc.abi.OffArrayBufferImmutable)
-		fc.c.brIf(0)
+		fc.c.LocalGet(fc.tmpI0)
+		fc.c.Mem(opI32Load8U, 0, fc.abi.OffArrayBufferImmutable)
+		fc.c.BrIf(0)
 	}
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.localSet(a.objPtrLocal)
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayCount)
-	fc.c.localTee(a.cntLocal)
-	fc.c.i32Const(0)
-	fc.c.op(opI32LeS)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.LocalSet(a.objPtrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayCount)
+	fc.c.LocalTee(a.cntLocal)
+	fc.c.I32Const(0)
+	fc.c.Op(opI32LeS)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjArrayPtr)
-	fc.c.localSet(a.ptrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjArrayPtr)
+	fc.c.LocalSet(a.ptrLocal)
 
 	if a.hasLen {
-		fc.c.localGet(a.cntLocal)
-		fc.c.op(opI64ExtendI32U)
-		fc.c.localSet(a.lenLocal)
+		fc.c.LocalGet(a.cntLocal)
+		fc.c.Op(opI64ExtendI32U)
+		fc.c.LocalSet(a.lenLocal)
 	}
 
-	fc.c.br(1) // -> $done
-	fc.c.end() // $invalid
+	fc.c.Br(1) // -> $done
+	fc.c.End() // $invalid
 
-	fc.c.i32Const(0)
-	fc.c.localSet(a.cntLocal)
-	fc.c.i32Const(0)
-	fc.c.localSet(a.objPtrLocal)
+	fc.c.I32Const(0)
+	fc.c.LocalSet(a.cntLocal)
+	fc.c.I32Const(0)
+	fc.c.LocalSet(a.objPtrLocal)
 
-	fc.c.end() // $done
+	fc.c.End() // $done
 }
 
 func (fc *funcCompiler) emitRefreshHoistedObj(o *hoistedObj) {
 	fc.emitLoadInvSource(o.src, fc.tmpA)
 
-	fc.c.block(tVoid) // $done
-	fc.c.block(tVoid) // $invalid
+	fc.c.Block(tVoid) // $done
+	fc.c.Block(tVoid) // $invalid
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64LtU)
-	fc.c.brIf(0)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64LtU)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpA)
-	fc.c.op(opI32WrapI64)
-	fc.c.localTee(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjShape)
-	fc.c.mem(opI32Load, 2, fc.abi.OffShapeID)
+	fc.c.LocalGet(fc.tmpA)
+	fc.c.Op(opI32WrapI64)
+	fc.c.LocalTee(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjShape)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffShapeID)
 
 	if o.shapeID != 0 {
-		fc.c.i32Const(int32(o.shapeID))
+		fc.c.I32Const(int32(o.shapeID))
 	} else {
-		fc.c.localGet(o.sidLocal)
+		fc.c.LocalGet(o.sidLocal)
 	}
 
-	fc.c.op(opI32Ne)
-	fc.c.brIf(0)
+	fc.c.Op(opI32Ne)
+	fc.c.BrIf(0)
 
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.localSet(o.objPtrLocal)
-	fc.c.localGet(fc.tmpPtr)
-	fc.c.mem(opI32Load, 2, fc.abi.OffObjProp)
-	fc.c.localSet(o.propPtrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.LocalSet(o.objPtrLocal)
+	fc.c.LocalGet(fc.tmpPtr)
+	fc.c.Mem(opI32Load, 2, fc.abi.OffObjProp)
+	fc.c.LocalSet(o.propPtrLocal)
 
-	fc.c.br(1) // -> $done
-	fc.c.end() // $invalid
+	fc.c.Br(1) // -> $done
+	fc.c.End() // $invalid
 
-	fc.c.i32Const(0)
-	fc.c.localSet(o.propPtrLocal)
+	fc.c.I32Const(0)
+	fc.c.LocalSet(o.propPtrLocal)
 
-	fc.c.end() // $done
+	fc.c.End() // $done
 }
 
 // loopL1OpMayCallJS reports whether ci inside a Level 1 (non-specUnbox) fast
@@ -1215,12 +1215,12 @@ func (fc *funcCompiler) emitLoopL1PreCheck(ci *cfgInst) bool {
 	first := true
 
 	emitCheckObj := func(reg uint32) {
-		fc.c.localGet(reg)
-		fc.c.u64Const(rtabi.ObjectTagThreshold)
-		fc.c.op(opI64GeU)
+		fc.c.LocalGet(reg)
+		fc.c.U64Const(rtabi.ObjectTagThreshold)
+		fc.c.Op(opI64GeU)
 
 		if !first {
-			fc.c.op(opI32Or)
+			fc.c.Op(opI32Or)
 		}
 
 		first = false
@@ -1262,8 +1262,8 @@ func (fc *funcCompiler) emitLoopL1PreCheck(ci *cfgInst) bool {
 	case qjsbc.OpCall, qjsbc.OpCallMethod:
 		// An inlined call's $inline_bailout fallback may execute arbitrary JS;
 		// always refresh hoisted caches after the call in Level 1.
-		fc.c.i32Const(1)
-		fc.c.localSet(lp.needRefreshLocal)
+		fc.c.I32Const(1)
+		fc.c.LocalSet(lp.needRefreshLocal)
 
 		return true
 	}
@@ -1272,16 +1272,16 @@ func (fc *funcCompiler) emitLoopL1PreCheck(ci *cfgInst) bool {
 		return false
 	}
 
-	fc.c.localSet(lp.needRefreshLocal)
+	fc.c.LocalSet(lp.needRefreshLocal)
 
 	return true
 }
 
 func (fc *funcCompiler) emitLoopL1PostRefresh() {
-	fc.c.localGet(fc.activeLoop.needRefreshLocal)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(fc.activeLoop.needRefreshLocal)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
 	fc.emitRefreshHoisted()
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 }

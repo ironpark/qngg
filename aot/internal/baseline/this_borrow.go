@@ -106,32 +106,32 @@ func (fc *funcCompiler) isBorrowedThisInit(idx int) bool {
 // local into dst without taking a reference (see the file comment).
 func (fc *funcCompiler) emitPushThisBorrowedInit(ci *cfgInst, dst uint32) {
 	if fc.fn.Strict {
-		fc.c.localGet(paramThisVal)
-		fc.c.localSet(dst)
+		fc.c.LocalGet(paramThisVal)
+		fc.c.LocalSet(dst)
 
 		return
 	}
 
-	fc.mod.useRT(rtabi.PushThis)
-	fc.c.localGet(paramThisVal)
-	fc.c.u64Const(rtabi.ObjectTagThreshold)
-	fc.c.op(opI64GeU)
-	fc.c.ifOpen(tVoid)
+	fc.mod.UseRT(rtabi.PushThis)
+	fc.c.LocalGet(paramThisVal)
+	fc.c.U64Const(rtabi.ObjectTagThreshold)
+	fc.c.Op(opI64GeU)
+	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
-	fc.c.localGet(paramThisVal)
-	fc.c.localSet(dst)
-	fc.c.elseOp()
+	fc.c.LocalGet(paramThisVal)
+	fc.c.LocalSet(dst)
+	fc.c.Else()
 	fc.emitUpdateCurPC()
-	fc.c.localGet(paramCtx)
-	fc.c.localGet(paramThisVal)
-	fc.c.callRT(rtabi.PushThis)
-	fc.c.localTee(fc.tmpRes)
-	fc.c.localSet(dst)
-	fc.c.i32Const(1)
-	fc.c.localSet(fc.thisOwned)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(paramThisVal)
+	fc.c.CallRT(rtabi.PushThis)
+	fc.c.LocalTee(fc.tmpRes)
+	fc.c.LocalSet(dst)
+	fc.c.I32Const(1)
+	fc.c.LocalSet(fc.thisOwned)
 	fc.emitCheckException(fc.tmpRes, ci.depth, ci.catches)
 	fc.popFrame()
-	fc.c.end()
+	fc.c.End()
 }
 
 // emitFreeBorrowedThisLoc releases the `this` local in the epilogue: never in
@@ -142,8 +142,8 @@ func (fc *funcCompiler) emitFreeBorrowedThisLoc() {
 		return
 	}
 
-	fc.c.localGet(fc.thisOwned)
-	fc.c.ifOpen(tVoid)
+	fc.c.LocalGet(fc.thisOwned)
+	fc.c.If(tVoid)
 	fc.emitFreeIfRC(fc.varLocal[fc.thisLoc])
-	fc.c.end()
+	fc.c.End()
 }

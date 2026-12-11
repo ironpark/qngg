@@ -40,11 +40,11 @@ func (fc *funcCompiler) emitReserveVarRefSpill() {
 		return
 	}
 
-	fc.c.globalGet(0) // imported __stack_pointer is global 0
-	fc.c.i32Const(fc.varRefSpillBytes())
-	fc.c.op(opI32Sub)
-	fc.c.localTee(fc.vrBase)
-	fc.c.globalSet(0)
+	fc.c.GlobalGet(0) // imported __stack_pointer is global 0
+	fc.c.I32Const(fc.varRefSpillBytes())
+	fc.c.Op(opI32Sub)
+	fc.c.LocalTee(fc.vrBase)
+	fc.c.GlobalSet(0)
 }
 
 // emitReleaseVarRefSpill restores __stack_pointer reserved by
@@ -58,10 +58,10 @@ func (fc *funcCompiler) emitReleaseVarRefSpill() {
 		return
 	}
 
-	fc.c.localGet(fc.vrBase)
-	fc.c.i32Const(fc.varRefSpillBytes())
-	fc.c.op(opI32Add)
-	fc.c.globalSet(0)
+	fc.c.LocalGet(fc.vrBase)
+	fc.c.I32Const(fc.varRefSpillBytes())
+	fc.c.Op(opI32Add)
+	fc.c.GlobalSet(0)
 }
 
 // emitVarRefPtr pushes the JSVarRef pointer of var ref vrIdx (an i32).
@@ -71,14 +71,14 @@ func (fc *funcCompiler) emitReleaseVarRefSpill() {
 // use sees the same value the per-variable local would hold.
 func (fc *funcCompiler) emitVarRefPtr(vrIdx int) {
 	if !fc.vrSpill {
-		fc.c.localGet(fc.capVR[vrIdx])
+		fc.c.LocalGet(fc.capVR[vrIdx])
 
 		return
 	}
 
-	fc.mod.needMemory = true
-	fc.c.localGet(fc.vrBase)
-	fc.c.mem(opI32Load, 2, uint32(vrIdx)*4)
+	fc.mod.NeedMemory = true
+	fc.c.LocalGet(fc.vrBase)
+	fc.c.Mem(opI32Load, 2, uint32(vrIdx)*4)
 }
 
 // emitTeeVarRefPtr records the new JSVarRef pointer of var ref vrIdx on top
@@ -88,12 +88,12 @@ func (fc *funcCompiler) emitVarRefPtr(vrIdx int) {
 // failed qjs_rt_close_loc leaves the previous (still valid) pointer.
 func (fc *funcCompiler) emitTeeVarRefPtr(vrIdx int) {
 	if !fc.vrSpill {
-		fc.c.localTee(fc.capVR[vrIdx])
+		fc.c.LocalTee(fc.capVR[vrIdx])
 
 		return
 	}
 
-	fc.c.localTee(fc.tmpI0)
+	fc.c.LocalTee(fc.tmpI0)
 }
 
 // emitStoreVarRefPtr completes emitTeeVarRefPtr for spilled var refs.
@@ -102,8 +102,8 @@ func (fc *funcCompiler) emitStoreVarRefPtr(vrIdx int) {
 		return
 	}
 
-	fc.mod.needMemory = true
-	fc.c.localGet(fc.vrBase)
-	fc.c.localGet(fc.tmpI0)
-	fc.c.mem(opI32Store, 2, uint32(vrIdx)*4)
+	fc.mod.NeedMemory = true
+	fc.c.LocalGet(fc.vrBase)
+	fc.c.LocalGet(fc.tmpI0)
+	fc.c.Mem(opI32Store, 2, uint32(vrIdx)*4)
 }
