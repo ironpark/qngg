@@ -1,6 +1,7 @@
 package opt
 
 import (
+	"fmt"
 	"github.com/ironpark/qngg/aot/internal/mir"
 )
 
@@ -103,19 +104,19 @@ func GVN(f *mir.Func, o GVNOptions) error {
 
 	for _, v := range g.removed {
 		if err := f.RemoveValue(v); err != nil {
-			return err
+			return fmt.Errorf("gvn: %w", err)
 		}
 	}
 
 	if err := mir.Finalize(f); err != nil {
-		return err
+		return fmt.Errorf("gvn: %w", err)
 	}
 
 	removeTrivialPhis(f)
 	mergeBlocks(f)
 
 	if err := mir.Finalize(f); err != nil {
-		return err
+		return fmt.Errorf("gvn: %w", err)
 	}
 
 	return DCE(f)
@@ -343,6 +344,7 @@ func (g *gvn) foldBranch(b *mir.Block) {
 	}
 
 	b.SetTerm(mir.Term{Kind: mir.TermJump, PC: b.Term.PC, Site: -1})
+
 	g.o.Stats.Branches++
 }
 
@@ -453,7 +455,7 @@ func DCE(f *mir.Func) error {
 				}
 
 				if err := f.RemoveValue(v); err != nil {
-					return err
+					return fmt.Errorf("dce: %w", err)
 				}
 
 				changed = true

@@ -1,6 +1,7 @@
 package opt
 
 import (
+	"fmt"
 	"math"
 	"slices"
 
@@ -104,7 +105,11 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 		}
 	}
 
-	return mir.Finalize(f)
+	if err := mir.Finalize(f); err != nil {
+		return fmt.Errorf("speculate: %w", err)
+	}
+
+	return nil
 }
 
 type speculator struct {
@@ -148,6 +153,7 @@ func (s *speculator) isolate(v *mir.Value) (pre, at, post *mir.Block) {
 	pre = v.Block
 	at = splitBefore(s.f, pre, slices.Index(pre.Insts, v))
 	post = splitAfter(s.f, at, v)
+
 	clearTerm(pre)
 
 	return pre, at, post
@@ -173,7 +179,9 @@ func (s *speculator) failBlock(v *mir.Value, at *mir.Block) *mir.Block {
 // starting in pre, and calls arm for each way with the block it starts in;
 // arm returns the block it ends in (which then jumps to post). The last
 // way's miss goes to fail.
-func (s *speculator) dispatch(v *mir.Value, pre, fail, post *mir.Block, ways []Way, arm func(*mir.Block, Way) *mir.Block) {
+func (s *speculator) dispatch(
+	v *mir.Value, pre, fail, post *mir.Block, ways []Way, arm func(*mir.Block, Way) *mir.Block,
+) {
 	sid := s.newValue(pre, mir.OpShapeOf, 0, v, v.Args[0])
 	cur := pre
 
