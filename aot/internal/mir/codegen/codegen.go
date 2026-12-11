@@ -57,8 +57,8 @@ type Input struct {
 	ABI    *rtabi.ABI
 	Fn     *qjsbc.Func // the bytecode F was built from
 	F      *mir.Func   // after the RC pass
-	// Unwind gives the owned values to free on exception exits; nil means
-	// OwnershipUnwind(F).
+	// Unwind gives the owned values to free on exception exits: the RC
+	// pass's result (required).
 	Unwind  Unwind
 	Options Options
 	Name    string // export name
