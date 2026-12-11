@@ -1319,10 +1319,86 @@ func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
 	fc.c.Op(opF64Ne)
 	fc.c.Op(opI32And)
 	fc.c.Else()
-	// String/symbol/BigInt: bail out to real call (inside 3 nested if blocks).
-	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + 3)
-	fc.c.I32Const(0)
+
+	if fc.abi.StrLenMask == 0 {
+		// String/symbol/BigInt: bail out to real call (inside 3 nested if blocks).
+		fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + 3)
+		fc.c.I32Const(0)
+	} else {
+		em.emitToBoolStringSymbol(valLocal, 3)
+	}
+
 	fc.c.End()
+	fc.c.End()
+	fc.c.End()
+}
+
+// emitToBoolStringSymbol pushes the truthiness of valLocal, a string (length
+// != 0) or a symbol (true); anything else (BigInt) aborts the inlined body.
+// depth is the number of blocks the caller has opened inside the inline
+// body's innermost frame.
+func (em *inlineEmitter) emitToBoolStringSymbol(valLocal uint32, depth uint32) {
+	fc := em.fc
+
+	pushTag := func() {
+		fc.c.LocalGet(valLocal)
+		fc.c.I64Const(32)
+		fc.c.Op(opI64ShrU)
+		fc.c.Op(opI32WrapI64)
+	}
+
+	// TagString (-7) and TagStringRope (-6) form a contiguous 2-tag range.
+	pushTag()
+	fc.c.I32Const(rtabi.TagString)
+	fc.c.Op(opI32Sub)
+	fc.c.I32Const(1)
+	fc.c.Op(opI32LeU)
+	fc.c.If(tI32)
+
+	if fc.abi.OffStrLen == fc.abi.OffRopeLen && fc.abi.StrLenShift == 0 && fc.abi.StrLenMask == 0x7fffffff {
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffStrLen)
+		fc.c.I32Const(0x7fffffff)
+		fc.c.Op(opI32And)
+	} else {
+		pushTag()
+		fc.c.I32Const(rtabi.TagString)
+		fc.c.Op(opI32Eq)
+		fc.c.If(tI32)
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffStrLen)
+
+		if fc.abi.StrLenShift != 0 {
+			fc.c.I32Const(int32(fc.abi.StrLenShift))
+			fc.c.Op(opI32ShrU)
+		}
+
+		if fc.abi.StrLenMask != 0xffffffff {
+			fc.c.I32Const(int32(fc.abi.StrLenMask))
+			fc.c.Op(opI32And)
+		}
+
+		fc.c.Else()
+		fc.c.LocalGet(valLocal)
+		fc.c.Op(opI32WrapI64)
+		fc.c.Mem(opI32Load, 2, fc.abi.OffRopeLen)
+		fc.c.End()
+	}
+
+	fc.c.I32Const(0)
+	fc.c.Op(opI32Ne)
+	fc.c.Else()
+	pushTag()
+	fc.c.I32Const(rtabi.TagSymbol)
+	fc.c.Op(opI32Eq)
+	fc.c.If(tI32)
+	fc.c.I32Const(1)
+	fc.c.Else()
+	// BigInt: bail out to the real call.
+	fc.c.Br(em.frameDepth(ctrlInlineAbort, -1) + depth + 2)
+	fc.c.I32Const(0)
 	fc.c.End()
 	fc.c.End()
 }

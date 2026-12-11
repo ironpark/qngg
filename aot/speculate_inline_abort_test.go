@@ -35,3 +35,29 @@ func TestSpecInlineOwnLengthParity(t *testing.T) {
 	assert.Positive(t, st.InlinedCallSites)
 	assert.Positive(t, baseline.InlineOwnLengthSites()-before, "the inlined get_length must have an own-property path")
 }
+
+// babel's Buffer.hasContent returns `... || !!this._last`, where _last is a
+// one-character string: the inlined to-boolean aborted on every string.
+func TestSpecInlineStringTruthinessParity(t *testing.T) {
+	const script = `
+		function Buf() { this._queue = []; this._last = ""; }
+		Buf.prototype.hasContent = function () { return this._queue.length > 0 || !!this._last; };
+		Buf.prototype.empty = function () { return !this._last; };
+		function check(b) { return b.hasContent() ? 1 : 0; }
+		function check2(b) { return b.empty() ? 1 : 0; }
+
+		var b = new Buf(), n = 0, m = 0;
+		var vals = ["", "x", "abc".slice(1), "a" + "b".repeat(3), Symbol("s"), 0, 1, null, {}, 0.5, NaN, -0];
+		for (var i = 0; i < 2000; i++) {
+			b._last = vals[i % vals.length];
+			n += check(b);
+			m += check2(b);
+		}
+		b._last = 10n;
+		n + ":" + m + ":" + check(b) + check2(b);
+	`
+
+	_, st := evalDiffParity(t, script, "inline_string_truthy.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}
