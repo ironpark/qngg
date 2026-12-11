@@ -484,6 +484,15 @@ func (s *FrameState) NumSlots() int { return len(s.Args) + len(s.Vars) + len(s.S
 // Slot returns slot i in the order of NumSlots.
 func (s *FrameState) Slot(i int) Slot { return *s.slotAt(i) }
 
+// SetSlot replaces the value of slot i (in the order of NumSlots) by v,
+// keeping the use lists exact; the slot keeps its kind.
+func (s *FrameState) SetSlot(i int, v *Value) {
+	sl := s.slotAt(i)
+	sl.V.removeUse(Use{State: s, Index: i})
+	sl.V = v
+	v.addUse(Use{State: s, Index: i})
+}
+
 func (s *FrameState) slotAt(i int) *Slot {
 	switch {
 	case i < len(s.Args):
