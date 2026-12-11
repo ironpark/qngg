@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/stretchr/testify/require"
 )
@@ -110,6 +111,9 @@ func TestMIRO2Measure(t *testing.T) {
 
 		t.Logf("%-14s calls: direct %d, inlined %d, intrinsics %d; deferred for calls %d (M4a's rule %d)",
 			"", o2.o2.DirectCalls, o2.o2.Inlined, o2.o2.Intrinsics, callDefers, o2.o2.M4aCallDefers)
+		t.Logf("%-14s escape: allocations %d, candidates %d, virtual %d (dead %d), loads %d, stores %d; throw deopts %d",
+			"", o2.o2.Ctors, o2.o2.Escape.Candidates, o2.o2.Escape.Virtual, o2.o2.Escape.Dead,
+			o2.o2.Escape.Loads, o2.o2.Escape.Stores, o2.o2.ThrowDeopts)
 
 		if os.Getenv("QNGG_MIR_MEASURE_REPORT") != "" {
 			for _, k := range slices.Sorted(maps.Keys(o2.rejects)) {
@@ -227,6 +231,12 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 		NoSpec: oAfter.NoSpec - oBefore.NoSpec, Funcs: oAfter.Funcs - oBefore.Funcs,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
+	l.o2.Ctors, l.o2.ThrowDeopts = oAfter.Ctors-oBefore.Ctors, oAfter.ThrowDeopts-oBefore.ThrowDeopts
+	l.o2.Escape = opt.EscapeStats{
+		Candidates: oAfter.Escape.Candidates - oBefore.Escape.Candidates, Virtual: oAfter.Escape.Virtual - oBefore.Escape.Virtual,
+		Dead: oAfter.Escape.Dead - oBefore.Escape.Dead, Loads: oAfter.Escape.Loads - oBefore.Escape.Loads,
+		Stores: oAfter.Escape.Stores - oBefore.Escape.Stores,
+	}
 	l.rejects = o2Rejects()
 
 	for k, n := range rBefore {

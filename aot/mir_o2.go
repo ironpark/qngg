@@ -792,6 +792,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 		fmt.Fprintf(w, "  loop reject %-35s %d\n", k, s.Loops.Rejects[k])
 	}
 
+	fmt.Fprintf(w, "  allocations %d, escape %+v, throw deopts %d\n", s.Ctors, s.Escape, s.ThrowDeopts)
 	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
 

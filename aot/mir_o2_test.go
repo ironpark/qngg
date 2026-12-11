@@ -303,6 +303,8 @@ func o2Snapshot() o2Stats {
 
 	loops := s.Loops
 	loops.Rejects = maps.Clone(s.Loops.Rejects)
+	esc := s.Escape
+	esc.Escapes = maps.Clone(s.Escape.Escapes)
 
 	return o2Stats{
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
@@ -311,6 +313,7 @@ func o2Snapshot() o2Stats {
 		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 		Loops: loops, Rejects: maps.Clone(s.Rejects),
+		Ctors: s.Ctors, Escape: esc, ThrowDeopts: s.ThrowDeopts,
 	}
 }
 
