@@ -21,7 +21,8 @@ import (
 // times, the speculative modules' bytes and Cranelift time, O2's own
 // compile time, and the deopts and invalidations of O2 code. It only runs
 // with QNGG_MIR_O2_MEASURE=1 (QNGG_MIR_MEASURE_ROUNDS sets the rounds,
-// QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads).
+// QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads;
+// QNGG_MIR_MEASURE_REPORT=1 prints O2's statistics per workload).
 func TestMIRO2Measure(t *testing.T) {
 	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
 		t.Skip("set QNGG_MIR_O2_MEASURE=1")
@@ -88,6 +89,10 @@ func TestMIRO2Measure(t *testing.T) {
 		logT1 = append(logT1, math.Log(r15))
 
 		deopts := o2.deopts()
+
+		if os.Getenv("QNGG_MIR_MEASURE_REPORT") != "" {
+			o2.o2.report(os.Stderr)
+		}
 
 		t.Logf("%-14s %8.3f %8.3f | %9d %9d %7v %7v | %4d/%-3d %8v | %6d %6d %6d %6d %5d",
 			w.name, rO2, r15, t15.spec.WasmBytes, o2.spec.WasmBytes,
@@ -198,14 +203,20 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 	l.spec = specCompileStats{
 		Modules: sAfter.Modules - sBefore.Modules, Funcs: sAfter.Funcs - sBefore.Funcs,
 		AltFuncs: sAfter.AltFuncs - sBefore.AltFuncs, WasmBytes: sAfter.WasmBytes - sBefore.WasmBytes,
-		Cranelift: sAfter.Cranelift - sBefore.Cranelift,
+		Cranelift: sAfter.Cranelift - sBefore.Cranelift, Rejected: sAfter.Rejected - sBefore.Rejected,
 	}
+
+	if l.spec.Rejected > 0 {
+		t.Errorf("%s: Wasmtime rejected %d speculative modules", w.name, l.spec.Rejected)
+	}
+
 	l.o2 = o2Stats{
 		Build: oAfter.Build - oBefore.Build, Passes: oAfter.Passes - oBefore.Passes, Codegen: oAfter.Codegen - oBefore.Codegen,
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
 		Capped: oAfter.Capped - oBefore.Capped, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
 		Inlined: oAfter.Inlined - oBefore.Inlined, Intrinsics: oAfter.Intrinsics - oBefore.Intrinsics,
 		Compiled: oAfter.Compiled - oBefore.Compiled, M4aCallDefers: oAfter.M4aCallDefers - oBefore.M4aCallDefers,
+		NoSpec: oAfter.NoSpec - oBefore.NoSpec, Funcs: oAfter.Funcs - oBefore.Funcs,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
 	l.rejects = o2Rejects()
@@ -215,6 +226,16 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 			delete(l.rejects, k)
 		}
 	}
+
+	lb := oBefore.Loops
+	for k, n := range lb.Rejects {
+		lb.Rejects[k] = -n
+	}
+
+	lb.Loops, lb.Versioned, lb.Int32, lb.Guards = -lb.Loops, -lb.Versioned, -lb.Int32, -lb.Guards
+	lb.Hoisted, lb.Elems, lb.Ranges, lb.PreExtends = -lb.Hoisted, -lb.Elems, -lb.Ranges, -lb.PreExtends
+	l.o2.Loops.Add(oAfter.Loops)
+	l.o2.Loops.Add(lb)
 
 	mirOverride.Store(0)
 

@@ -117,6 +117,7 @@ func runO2Case(t *testing.T, src string) string {
 	t.Helper()
 
 	ctx := context.Background()
+	rejected := specCompiles.snapshot().Rejected
 
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
@@ -130,6 +131,7 @@ func runO2Case(t *testing.T, src string) string {
 	v.Free()
 	require.NoError(t, b.Close())
 	require.NoError(t, rt.Close())
+	require.Equal(t, rejected, specCompiles.snapshot().Rejected, "Wasmtime rejected a speculative module")
 
 	return got
 }
@@ -174,8 +176,8 @@ func withO2(f func()) {
 }
 
 // TestMIRO2Defer checks that O2's policy leaves to Tier 1.5 a function
-// whose loop baseline versions and ones where Tier 1.5 inlines a call
-// (o2CallsLeft).
+// with a loop baseline versions and O2 does not (a remainder), and ones
+// where Tier 1.5 inlines a call (o2CallsLeft).
 func TestMIRO2Defer(t *testing.T) {
 	withO2(func() {
 		o2DeferToTier15 = true
@@ -189,6 +191,9 @@ func TestMIRO2Defer(t *testing.T) {
 
 		before, sBefore := rejects(), o2Snapshot()
 		src := o2Cases["loop"] + `
+function M(a) { this.a = a; }
+function rem(m) { const xs = m.a; let s = 0; for (let i = 0; i < xs.length; i++) s += xs[i] % 3; return s; }
+for (let i = 0; i < 40; i++) rem(new M([1, 2, 3, 4, 5]));
 function V(x) { this.x = x; } V.prototype.get = function () { return this.x; };
 V.prototype.kind = function () { return typeof this.x; };
 function g(v) { return v.get() + v.x; }
@@ -296,12 +301,16 @@ func o2Snapshot() o2Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	loops := s.Loops
+	loops.Rejects = maps.Clone(s.Loops.Rejects)
+
 	return o2Stats{
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
 		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
+		Loops: loops, Rejects: maps.Clone(s.Rejects),
 	}
 }
 

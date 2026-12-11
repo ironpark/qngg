@@ -238,7 +238,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	t0 := time.Now()
 	mod, err := wasmtime.NewModule(m.engine, batchOut.Wasm)
 
-	specCompiles.add(batchOut, time.Since(t0))
+	specCompiles.add(batchOut, time.Since(t0), err)
 
 	if specBatchObserver != nil {
 		specBatchObserver(m, group, items, batchOut, time.Since(t0))

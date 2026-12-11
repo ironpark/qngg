@@ -170,6 +170,15 @@ function tearDown() { for (let i = 0; i < __suite.benchmarks.length; i++) __suit
 		})
 	}
 
+	// QNGG_MIR_MEASURE_FILE adds a workload of one's own: a script
+	// defining run().
+	if p := os.Getenv("QNGG_MIR_MEASURE_FILE"); p != "" {
+		b, err := os.ReadFile(p)
+		require.NoError(t, err)
+
+		ws = append(ws, mirWorkload{name: "file", file: filepath.Base(p), src: string(b)})
+	}
+
 	return ws
 }
 
