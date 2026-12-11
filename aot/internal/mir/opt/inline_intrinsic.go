@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // Intrinsic calls (M4b): a call whose feedback is a numeric C builtin
@@ -175,4 +176,15 @@ func intrinsicAt(f *mir.Func, v *mir.Value, args []*mir.Value, ic *IntrinsicCall
 	}
 
 	return nil
+}
+
+// objConstOf returns the constant op of a NaN-boxed object: a global
+// variable holding an object (a function, a namespace) is a constant
+// while its cell is valid (M4b: inlined bodies cannot read globals).
+func objConstOf(bits uint64) (mir.Op, int64, bool) {
+	if bits < rtabi.ObjectTagThreshold {
+		return mir.OpInvalid, 0, false
+	}
+
+	return mir.OpConstObj, int64(bits), true
 }

@@ -16,7 +16,7 @@ func isSpecOp(op mir.Op) bool {
 	switch op {
 	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
 		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount, mir.OpBitsNe,
-		mir.OpCFuncNe, mir.OpMathF64:
+		mir.OpCFuncNe, mir.OpMathF64, mir.OpConstObj:
 		return true
 	default:
 		return false

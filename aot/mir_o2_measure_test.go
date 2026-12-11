@@ -2,6 +2,7 @@ package aot
 
 import (
 	"context"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -116,6 +117,16 @@ type o2Load struct {
 	once time.Duration // one run, after warm-up
 	spec specCompileStats
 	o2   o2Stats
+	// rejects are the O2 rejects (o2Counters.Rejects) of the load.
+	rejects map[string]int
+}
+
+// o2Rejects returns a copy of o2Counters.Rejects.
+func o2Rejects() map[string]int {
+	o2Counters.mu.Lock()
+	defer o2Counters.mu.Unlock()
+
+	return maps.Clone(o2Counters.Rejects)
 }
 
 // o2MeasureLoad loads w with MIR mode mode (-1 off) and speculation on or
@@ -127,6 +138,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 	mirOverride.Store(mode)
 
 	sBefore, oBefore := specCompiles.snapshot(), o2Snapshot()
+	rBefore := o2Rejects()
 
 	var opts []qngg.Option
 	if w.stack > 0 {
@@ -180,9 +192,18 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 	l.o2 = o2Stats{
 		Build: oAfter.Build - oBefore.Build, Passes: oAfter.Passes - oBefore.Passes, Codegen: oAfter.Codegen - oBefore.Codegen,
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
-		Capped: oAfter.Capped - oBefore.Capped,
+		Capped: oAfter.Capped - oBefore.Capped, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
+		Inlined: oAfter.Inlined - oBefore.Inlined, Intrinsics: oAfter.Intrinsics - oBefore.Intrinsics,
+		Compiled: oAfter.Compiled - oBefore.Compiled,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
+	l.rejects = o2Rejects()
+
+	for k, n := range rBefore {
+		if l.rejects[k] -= n; l.rejects[k] == 0 {
+			delete(l.rejects, k)
+		}
+	}
 
 	mirOverride.Store(0)
 

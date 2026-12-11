@@ -987,7 +987,25 @@
          val = JS_UNDEFINED;
      }
      prs = find_own_property1(p, prop);
-@@ -17840,6 +18334,41 @@ static JSValue js_closure(JSContext *ctx, JSValue bfun
+@@ -11976,6 +12470,17 @@ static int JS_DefineGlobalFunction(JSContext *ctx, JSAtom
+     if (JS_DefineProperty(ctx, ctx->global_obj, prop, func,
+                           JS_UNDEFINED, JS_UNDEFINED, flags) < 0)
+         return -1;
++    /* a new global function is watched like a var: compiled code may
++       embed it while it does not change */
++    if (!prs && !p->is_exotic) {
++        prs = find_own_property1(p, prop);
++        if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
++            !(prs->flags & QJS_PROP_AOT_WATCH)) {
++            if (js_shape_prepare_update(ctx, p, &prs))
++                return -1;
++            prs->flags |= QJS_PROP_AOT_WATCH;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -17840,6 +18345,41 @@ static JSValue js_closure(JSContext *ctx, JSValue bfun
      JSAtom name_atom;
  
      b = JS_VALUE_GET_PTR(bfunc);
@@ -1029,7 +1047,7 @@
      func_obj = JS_NewObjectClass(ctx, func_kind_to_class_id[b->func_kind]);
      if (JS_IsException(func_obj)) {
          JS_FreeValue(ctx, bfunc);
-@@ -18301,57 +18830,84 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
+@@ -18301,57 +18841,84 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
                           argv, flags);
      }
      b = p->u.func.function_bytecode;
@@ -1118,7 +1136,7 @@
  
  #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
      if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))
-@@ -18834,7 +19390,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
+@@ -18834,7 +19401,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
                  sf->cur_pc = pc;
                  if (JS_IsUndefined(new_target))
                      goto non_ctor_call;
@@ -1130,7 +1148,7 @@
                  if (JS_IsException(super))
                      goto exception;
                  ret = JS_CallConstructor2(ctx, super, new_target, argc, argv);
-@@ -20158,6 +20717,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
+@@ -20158,6 +20728,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
                          p = JS_VALUE_GET_OBJ(sp[-3]);
                          if (likely(p->class_id == JS_CLASS_ARRAY &&
                                     idx < (uint32_t)p->u.array.count)) {
@@ -1138,7 +1156,7 @@
                              set_value(ctx, &p->u.array.u.values[idx], val);
                              JS_FreeValue(ctx, sp[-3]);
                              sp -= 3;
-@@ -20175,6 +20735,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
+@@ -20175,6 +20746,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
                                  uint32_t new_len = idx + 1;
                                  array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
                                  if (likely(new_len <= p->u.array.u1.size)) {
@@ -1146,7 +1164,7 @@
                                      p->u.array.u.values[idx] = val;
                                      p->u.array.count = new_len;
                                      if (new_len > array_len)
-@@ -21029,6 +21590,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
+@@ -21029,6 +21601,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, 
                          break;
                      }
                      pc += diff - 5;
@@ -1158,7 +1176,7 @@
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
-@@ -25335,8 +25901,10 @@ static int js_parse_skip_parens_token(JSParseState *s,
+@@ -25335,8 +25912,10 @@ static int js_parse_skip_parens_token(JSParseState *s,
                  s->got_lf = false;
                  s->last_line_num = s->token.line_num;
                  s->last_col_num = s->token.col_num;
@@ -1170,7 +1188,7 @@
                  goto handle_template;
              } else if (c != '{') {
                  goto done;
-@@ -25377,7 +25945,7 @@ static int js_parse_skip_parens_token(JSParseState *s,
+@@ -25377,7 +25956,7 @@ static int js_parse_skip_parens_token(JSParseState *s,
              if (is_regexp_allowed(last_tok)) {
                  s->buf_ptr -= tok_len;
                  if (js_parse_regexp(s)) {
@@ -1179,7 +1197,7 @@
                      goto done;
                  }
              }
-@@ -25392,7 +25960,7 @@ static int js_parse_skip_parens_token(JSParseState *s,
+@@ -25392,7 +25971,7 @@ static int js_parse_skip_parens_token(JSParseState *s,
              last_tok = s->token.val;
          }
          if (next_token(s)) {
@@ -1188,7 +1206,7 @@
              break;
          }
          if (level <= 1) {
-@@ -37545,6 +38113,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFu
+@@ -37545,6 +38124,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFu
      JS_FreeAtomRT(rt, b->filename);
      js_free_rt(rt, b->pc2line_buf);
      js_free_rt(rt, b->source);
@@ -1199,7 +1217,7 @@
  
      remove_gc_object(&b->header);
      if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
-@@ -43782,6 +44354,7 @@ static JSValue js_array_with(JSContext *ctx, JSValueCo
+@@ -43782,6 +44365,7 @@ static JSValue js_array_with(JSContext *ctx, JSValueCo
          }
      }
  
@@ -1207,7 +1225,7 @@
      ret = arr;
      arr = JS_UNDEFINED;
  
-@@ -44583,6 +45156,7 @@ static JSValue js_array_push(JSContext *ctx, JSValueCo
+@@ -44583,6 +45167,7 @@ static JSValue js_array_push(JSContext *ctx, JSValueCo
                              return JS_EXCEPTION;
                      }
                      for(i = 0; i < argc; i++) {
@@ -1215,7 +1233,7 @@
                          p->u.array.u.values[array_len + i] = js_dup(argv[i]);
                      }
                      p->u.array.count = new_len;
-@@ -44730,6 +45304,7 @@ static JSValue js_array_toReversed(JSContext *ctx, JSV
+@@ -44730,6 +45315,7 @@ static JSValue js_array_toReversed(JSContext *ctx, JSV
          }
      }
  
@@ -1223,7 +1241,7 @@
      ret = arr;
      arr = JS_UNDEFINED;
  
-@@ -44914,6 +45489,7 @@ done:
+@@ -44914,6 +45500,7 @@ done:
      assert(pval == last);
  
  done:
@@ -1231,7 +1249,7 @@
      ret = arr;
      arr = JS_UNDEFINED;
  
-@@ -45267,6 +45843,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSVal
+@@ -45267,6 +45854,7 @@ static JSValue js_array_toSorted(JSContext *ctx, JSVal
          goto exception;
      JS_FreeValue(ctx, ret);
  
@@ -1239,7 +1257,7 @@
      ret = arr;
      arr = JS_UNDEFINED;
  
-@@ -45320,6 +45897,7 @@ static JSValue js_create_array(JSContext *ctx, int len
+@@ -45320,6 +45908,7 @@ static JSValue js_create_array(JSContext *ctx, int len
          p->u.array.count = len;
          for(i = 0; i < len; i++)
              p->u.array.u.values[i] = js_dup(tab[i]);
@@ -1247,7 +1265,7 @@
          /* update the 'length' field */
          set_value(ctx, &p->prop[0].u.value, js_int32(len));
      }
-@@ -47932,6 +48510,10 @@ static JSValue js_string_match(JSContext *ctx, JSValue
+@@ -47932,6 +48521,10 @@ static JSValue js_string_match(JSContext *ctx, JSValue
          return JS_ThrowTypeError(ctx, "cannot convert to object");
  
      if (JS_IsObject(regexp)) {
@@ -1258,7 +1276,7 @@
          matcher = JS_GetProperty(ctx, regexp, atom);
          if (JS_IsException(matcher))
              return JS_EXCEPTION;
-@@ -48099,6 +48681,12 @@ static JSValue js_string_replace(JSContext *ctx, JSVal
+@@ -48099,6 +48692,12 @@ static JSValue js_string_replace(JSContext *ctx, JSVal
  
      if (JS_IsObject(searchValue)) {
          JSValue replacer;
@@ -1271,7 +1289,7 @@
          if (is_replaceAll) {
              if (check_regexp_g_flag(ctx, searchValue) < 0)
                  return JS_EXCEPTION;
-@@ -48210,6 +48798,11 @@ static JSValue js_string_split(JSContext *ctx, JSValue
+@@ -48210,6 +48809,11 @@ static JSValue js_string_split(JSContext *ctx, JSValue
  
      if (JS_IsObject(separator)) {
          JSValue splitter;
@@ -1283,7 +1301,7 @@
          splitter = JS_GetProperty(ctx, separator, JS_ATOM_Symbol_split);
          if (JS_IsException(splitter))
              return JS_EXCEPTION;
-@@ -50101,6 +50694,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50101,6 +50705,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
      JSValue indices, indices_groups;
      uint8_t *re_bytecode;
      uint8_t **capture, *str_buf;
@@ -1291,7 +1309,7 @@
      int64_t last_index;
      const char *group_name_ptr;
      JSAtom group_name;
-@@ -50121,9 +50715,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50121,9 +50726,18 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
      group_name = JS_ATOM_NULL;
      capture = NULL;
  
@@ -1313,7 +1331,7 @@
  
      re_bytecode = str8(re->bytecode);
      re_flags = lre_get_flags(re_bytecode);
-@@ -50135,25 +50738,32 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50135,25 +50749,32 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
      // capture[] also holds the registers
      alloc_count = lre_get_alloc_count(re_bytecode);
      if (alloc_count > 0) {
@@ -1354,7 +1372,7 @@
              }
          } else {
              switch(rc) {
-@@ -50173,9 +50783,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50173,9 +50794,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
          }
      } else {
          if (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) {
@@ -1371,7 +1389,7 @@
          }
          group_name_ptr = lre_get_groupnames(re_bytecode);
          if (group_name_ptr) {
-@@ -50203,6 +50818,11 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50203,6 +50829,11 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
                                      JS_CLASS_ARRAY, props);
          if (JS_IsException(obj))
              goto fail;
@@ -1383,7 +1401,7 @@
          prop_flags = JS_PROP_C_W_E | JS_PROP_THROW;
          for(i = 0; i < capture_count; i++) {
              uint8_t **match = &capture[2 * i];
-@@ -50284,8 +50904,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
+@@ -50284,8 +50915,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
                  group_name = JS_ATOM_NULL;
              }
  
@@ -1395,7 +1413,7 @@
          }
  
          if (!JS_IsUndefined(indices)) {
-@@ -50310,7 +50931,8 @@ fail:
+@@ -50310,7 +50942,8 @@ fail:
      JS_FreeValue(ctx, str_val);
      JS_FreeValue(ctx, groups);
      JS_FreeValue(ctx, obj);
@@ -1405,7 +1423,7 @@
      return ret;
  }
  
-@@ -50323,6 +50945,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
+@@ -50323,6 +50956,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
      uint8_t *re_bytecode;
      int ret;
      uint8_t **capture, *str_buf;
@@ -1413,7 +1431,7 @@
      int alloc_count, shift, re_flags;
      int next_src_pos, start, end;
      int64_t last_index;
-@@ -50338,9 +50961,18 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
+@@ -50338,9 +50972,18 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
      if (JS_IsException(str_val))
          goto fail;
      str = JS_VALUE_GET_STRING(str_val);
@@ -1435,7 +1453,7 @@
      re_bytecode = str8(re->bytecode);
      re_flags = lre_get_flags(re_bytecode);
      if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0) {
-@@ -50349,9 +50981,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
+@@ -50349,9 +50992,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
      // capture[] also holds the registers
      alloc_count = lre_get_alloc_count(re_bytecode);
      if (alloc_count > 0) {
@@ -1452,7 +1470,7 @@
      }
      shift = str->is_wide_char;
      str_buf = str8(str);
-@@ -50360,8 +50996,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
+@@ -50360,8 +51007,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
          if (last_index > str->len)
              break;
  
@@ -1463,7 +1481,7 @@
          if (ret != 1) {
              if (ret >= 0) {
                  if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
-@@ -50413,11 +51049,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
+@@ -50413,11 +51060,13 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValue
      if (string_buffer_concat(b, str, next_src_pos, str->len))
          goto fail;
      JS_FreeValue(ctx, str_val);
@@ -1479,7 +1497,7 @@
      string_buffer_free(b);
      return JS_EXCEPTION;
  }
-@@ -50449,6 +51087,10 @@ static JSValue js_regexp_test(JSContext *ctx, JSValueC
+@@ -50449,6 +51098,10 @@ static JSValue js_regexp_test(JSContext *ctx, JSValueC
      JSValue val;
      bool ret;
  
@@ -1490,7 +1508,7 @@
      val = JS_RegExpExec(ctx, this_val, argv[0]);
      if (JS_IsException(val))
          return JS_EXCEPTION;
-@@ -50469,6 +51111,10 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, 
+@@ -50469,6 +51122,10 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, 
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
  
@@ -1501,7 +1519,7 @@
      A = JS_UNDEFINED;
      flags = JS_UNDEFINED;
      result = JS_UNDEFINED;
-@@ -50788,6 +51434,12 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx
+@@ -50788,6 +51445,12 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
  
@@ -1514,7 +1532,7 @@
      string_buffer_init(ctx, b, 0);
      value_buffer_init(ctx, results);
  
-@@ -51035,6 +51687,12 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, 
+@@ -51035,6 +51698,12 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, 
  
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -1527,7 +1545,7 @@
  
      ctor = JS_UNDEFINED;
      splitter = JS_UNDEFINED;
-@@ -59212,6 +59870,26 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
+@@ -59212,6 +59881,26 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
      if (js_new_shape_with(ctx, &ctx->mapped_arguments_shape,
                            ctx->class_proto[JS_CLASS_OBJECT],
                            countof(mapped_arguments_props), mapped_arguments_props)) {
@@ -1554,7 +1572,7 @@
          return -1;
      }
  
-@@ -65390,3 +66068,5 @@ uintptr_t js_std_cmd(int cmd, ...) {
+@@ -65390,3 +66079,5 @@ uintptr_t js_std_cmd(int cmd, ...) {
  #undef malloc
  #undef free
  #undef realloc

@@ -150,13 +150,22 @@ func TestMIRO2CallMeasure(t *testing.T) {
 			line += " " + v.name + "=" + strconv.FormatFloat(med, 'f', 3, 64)
 
 			if v.mode == mirO2 {
-				line += fmt.Sprintf(" (%d/%d O2, inval %d recomp %d capped %d, deopts %d)",
-					loads[i].spec.AltFuncs, loads[i].spec.Funcs, loads[i].o2.Invalidations, loads[i].o2.Recompiles,
-					loads[i].o2.Capped, loads[i].deopts())
+				o := &loads[i].o2
+				line += fmt.Sprintf(" (%d/%d O2, inval %d recomp %d capped %d, deopts %d, direct %d inlined %d intrinsics %d)",
+					loads[i].spec.AltFuncs, loads[i].spec.Funcs, o.Invalidations, o.Recompiles,
+					o.Capped, loads[i].deopts(), o.DirectCalls, o.Inlined, o.Intrinsics)
 			}
 		}
 
 		t.Log(line)
+
+		if os.Getenv("QNGG_MIR_O2_REJECTS") != "" {
+			for i, v := range variants {
+				if v.mode == mirO2 {
+					t.Logf("  %s rejects: %v", v.name, loads[i].rejects)
+				}
+			}
+		}
 
 		if os.Getenv("QNGG_MIR_O2_DEOPT_SITES") != "" {
 			for i, v := range variants {

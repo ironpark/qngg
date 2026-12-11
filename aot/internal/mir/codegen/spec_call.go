@@ -275,6 +275,10 @@ func (g *gen) callSpecInst(v *mir.Value) {
 		}
 
 		g.set(v)
+	case mir.OpConstObj:
+		c.U64Const(uint64(v.Aux))
+		g.set(v)
+		g.dupVal(v)
 	default:
 	}
 }

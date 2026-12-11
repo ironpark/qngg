@@ -361,6 +361,10 @@ const (
 	// (uint64(Aux)) differs (the address was reused).
 	OpCFuncNe
 	OpMathF64 // Aux MathOp: Math.sqrt, ... of Args, or a JS_CFUNC_f_f[_f] (see MathOp)
+	// OpConstObj: the object whose bits are uint64(Aux), a global
+	// variable's value, which a dominating OpCellValid of its cell keeps
+	// alive (or an immutable global const's); owned (a dup).
+	OpConstObj
 
 	NumOps
 )
@@ -714,8 +718,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpDup:  {Name: "dup", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResOwned},
 	OpFree: {Name: "free", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRelease},
 
-	OpBitsNe:  {Name: "bitsne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
-	OpCFuncNe: {Name: "cfuncne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpBitsNe:   {Name: "bitsne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpCFuncNe:  {Name: "cfuncne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpConstObj: {Name: "constobj", Result: RepTagged, Type: TObject, ResOwn: ResOwned, Aux: AuxInt},
 	OpMathF64: {
 		Name: "mathf64", Args: Variadic, MinArgs: 1, ArgRep: RepFloat64, Result: RepFloat64, Type: TNumber,
 		Aux: AuxInt, Pure: true,

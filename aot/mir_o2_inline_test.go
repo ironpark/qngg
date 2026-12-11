@@ -120,6 +120,16 @@ for (let k = 0; k < 30; k++) r[0] = t(v, 20);
 r.push(t(new V({ j: 0, k: null }), 5));
 r.join()`,
 
+	"global-object": `
+var cfg = { k: 3 };
+const h = { f(o) { return o.x + cfg.k; } };
+function t(o, n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(o); return s; }
+const r = [], p = { x: 1 };
+for (let k = 0; k < 30; k++) r[0] = t(p, 20);
+cfg = { j: 0, k: 10 };
+r.push(t(p, 20));
+r.join()`,
+
 	"other-function": `
 const o = { f: function (x) { return x + 1; } };
 function t(n) { let s = 0; for (let i = 0; i < n; i++) s += o.f(i); return s; }
@@ -151,6 +161,7 @@ var o2InlineDeopts = map[string][]string{
 	"try-finally":         {"mir_inlined", "mir_try"},
 	"throw-after-deopt":   {"mir_inlined", "mir_exception"},
 	"argc":                {"mir_inlined"},
+	"global-object":       {"mir_inlined"},
 	"throw-nested":        {"mir_inlined", "mir_inlined_nested", "mir_exception"},
 }
 
@@ -212,6 +223,7 @@ var o2InlineReruns = map[string]string{
 	"effect-before-deopt": "t(p, 20) + ':' + h.n",
 	"nested-effects":      "t(v, 20) + ':' + v.c + ':' + v.m",
 	"argc":                "t(p, 20)",
+	"global-object":       "t(p, 20)",
 	"throw-nested":        "t(v, 20)",
 	"other-function":      "t(20)",
 	"throw-after-deopt":   "t(p, 10)",
