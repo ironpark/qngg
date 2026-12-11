@@ -117,13 +117,26 @@ func (f Flags) String() string {
 	return s
 }
 
-// Own is how an op treats one operand's reference (plan D4).
+// Own is how an op treats one operand's reference (plan D4). It holds on
+// every exit of the op, normal and exceptional alike.
+//
+// The table mirrors the runtime helper each op lowers to (aot_rt_ops.c,
+// aot_rt_ctor.c): an operand is Consume iff the helper frees it (or keeps
+// it in its result) on success and on error, so the lowering passes the
+// operands straight through and an inline fast path must release a
+// Consume operand itself (a no-op for the non-refcounted values such fast
+// paths handle). The exceptions are the Pure ops that cannot throw
+// (ToBool, LNot, TypeTest): their operands are Borrow, and a lowering that
+// reaches a consuming helper (qjs_rt_to_bool, qjs_rt_typeof_is) dups the
+// operand on that path, as baseline's emitToBoolBorrowed does.
 type Own uint8
 
 const (
-	// Borrow: the op uses the value without taking its reference.
+	// Borrow: the op uses the value without taking its reference; the
+	// value must stay valid until the op has finished.
 	Borrow Own = iota
-	// Consume: the op takes the reference (the operand must be owned).
+	// Consume: the op takes the reference (the operand must be owned) on
+	// every exit.
 	Consume
 )
 
@@ -136,7 +149,10 @@ const (
 	// ResOwned: the op returns a new reference.
 	ResOwned
 	// ResBorrowFrame: borrowed from the caller (parameters, this,
-	// new_target, the function object); valid for the whole call.
+	// new_target, the function object) or from the function itself (the
+	// constants: constant pool entries live as long as the function
+	// object, atoms' strings as long as the runtime); valid for the whole
+	// call and never freed by the function.
 	ResBorrowFrame
 	// ResBorrowHeap: borrowed from a heap location of the op's read
 	// categories; the borrow ends at a write to one of them or at an op
@@ -479,18 +495,18 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Pure: true},
 	OpFuncObj:          {Name: "funcobj", Result: RepTagged, Type: TObject, ResOwn: ResBorrowFrame, Pure: true},
 	OpArgCount:         {Name: "argc", Result: RepInt32, Type: TInt32, Pure: true},
-	OpConstUndef:       {Name: "undef", Result: RepTagged, Type: TUndefined, ResOwn: ResOwned, Pure: true},
-	OpConstNull:        {Name: "null", Result: RepTagged, Type: TNull, ResOwn: ResOwned, Pure: true},
-	OpConstUninit:      {Name: "uninit", Result: RepTagged, Type: TUninit, ResOwn: ResOwned, Pure: true},
-	OpConstBool:        {Name: "constbool", Result: RepTagged, Type: TBool, ResOwn: ResOwned, Aux: AuxBool, Pure: true},
-	OpConstInt32:       {Name: "int", Result: RepTagged, Type: TInt32, ResOwn: ResOwned, Aux: AuxInt, Pure: true},
-	OpConstFloat64:     {Name: "float", Result: RepTagged, Type: TNumber, ResOwn: ResOwned, Aux: AuxFloat, Pure: true},
-	OpConstBigInt32:    {Name: "bigint", Result: RepTagged, Type: TBigInt, ResOwn: ResOwned, Aux: AuxInt, Pure: true},
-	OpConstEmptyString: {Name: "emptystr", Result: RepTagged, Type: TString, ResOwn: ResOwned, Pure: true},
+	OpConstUndef:       constant("undef", TUndefined, AuxNone),
+	OpConstNull:        constant("null", TNull, AuxNone),
+	OpConstUninit:      constant("uninit", TUninit, AuxNone),
+	OpConstBool:        constant("constbool", TBool, AuxBool),
+	OpConstInt32:       constant("int", TInt32, AuxInt),
+	OpConstFloat64:     constant("float", TNumber, AuxFloat),
+	OpConstBigInt32:    constant("bigint", TBigInt, AuxInt),
+	OpConstEmptyString: constant("emptystr", TString, AuxNone),
 	// An atom's string may have to be allocated (integer atoms).
 	OpConstAtom: {Name: "atom", Result: RepTagged, Type: TString | TSymbol, ResOwn: ResOwned, Aux: AuxAtom,
 		Writes: EAlloc, Flags: thr},
-	OpConstPool: {Name: "cpool", Result: RepTagged, Type: TJS, ResOwn: ResOwned, Aux: AuxCPool, Pure: true},
+	OpConstPool: constant("cpool", TJS, AuxCPool),
 
 	OpPhi:  {Name: "phi", Args: Variadic, Result: RepTagged, Type: TAny, Own: []Own{cons}, ResOwn: ResOwned, Pure: true},
 	OpProj: {Name: "proj", Args: 1, Result: RepTagged, Type: TAny, ResOwn: ResOwned, Aux: AuxProj, Pure: true},
@@ -512,52 +528,54 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpToThis: {Name: "tothis", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
 		Reads: EGlobals, Writes: EAlloc, Flags: thr},
 
-	OpBinary:  generic("binary", 2, TNumeric|TString, AuxBinary),
-	OpCompare: generic("compare", 2, TBool, AuxCompare),
+	OpBinary:  consuming(generic("binary", 2, TNumeric|TString, AuxBinary)),
+	OpCompare: consuming(generic("compare", 2, TBool, AuxCompare)),
 	OpStrictEq: {Name: "stricteq", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
-		Aux: AuxBool, Flags: thr},
-	OpUnary:      generic("unary", 1, TNumeric, AuxUnary),
-	OpPostIncDec: withExtra(generic("postincdec", 1, TNumeric, AuxUnary), TNumeric),
+		Own: []Own{cons}, Aux: AuxBool, Flags: thr},
+	OpUnary:      consuming(generic("unary", 1, TNumeric, AuxUnary)),
+	OpPostIncDec: consuming(withExtra(generic("postincdec", 1, TNumeric, AuxUnary), TNumeric)),
 	OpLNot:       {Name: "lnot", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned, Pure: true},
 	OpTypeTest: {Name: "typetest", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
 		Aux: AuxTest, Pure: true},
 	OpTypeof: {Name: "typeof", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TString, ResOwn: ResOwned,
-		Flags: thr},
-	OpToPropKey:  generic("topropkey", 1, TJS, AuxNone),
-	OpToPropKey2: generic("topropkey2", 2, TJS, AuxNone),
+		Own: []Own{cons}, Flags: thr},
+	OpToPropKey:  consuming(generic("topropkey", 1, TJS, AuxNone)),
+	OpToPropKey2: withOwn(generic("topropkey2", 2, TJS, AuxNone), []Own{borr, cons}),
 	OpToObject: {Name: "toobject", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
-		Writes: EAlloc, Flags: thr},
-	OpIn:         generic("in", 2, TBool, AuxNone),
-	OpInstanceof: withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired),
-	OpDelete:     generic("delete", 2, TBool, AuxNone),
+		Own: []Own{cons}, Writes: EAlloc, Flags: thr},
+	OpIn:         consuming(generic("in", 2, TBool, AuxNone)),
+	OpInstanceof: consuming(withSite(generic("instanceof", 2, TBool, AuxNone), SiteRequired)),
+	OpDelete:     consuming(generic("delete", 2, TBool, AuxNone)),
 	OpPrivateIn: {Name: "privatein", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TBool, ResOwn: ResOwned,
-		Reads: EObjSlots, Flags: thr},
+		Own: []Own{cons}, Reads: EObjSlots, Flags: thr},
 	OpGetField:             withSite(generic("getfield", 1, TJS, AuxAtom), SiteRequired),
 	OpGetLength:            withSite(generic("getlength", 1, TJS, AuxNone), SiteRequired),
-	OpPutField:             withSite(effect("putfield", 2, []Own{borr, cons}, AuxAtom), SiteRequired),
-	OpGetElem:              generic("getelem", 2, TJS, AuxNone),
-	OpPutElem:              effect("putelem", 3, []Own{borr, borr, cons}, AuxNone),
+	OpPutField:             withSite(effect("putfield", 2, []Own{cons, cons}, AuxAtom), SiteRequired),
+	OpGetElem:              withOwn(generic("getelem", 2, TJS, AuxNone), []Own{borr, cons}),
+	OpPutElem:              effect("putelem", 3, []Own{cons, cons, cons}, AuxNone),
 	OpDefineField:          effect("definefield", 2, []Own{borr, cons}, AuxAtom),
 	OpDefineMethod:         effect("definemethod", 2, []Own{borr, cons}, AuxAtomFlags),
-	OpDefineMethodComputed: effect("definemethodcomputed", 3, []Own{borr, borr, cons}, AuxInt),
+	OpDefineMethodComputed: effect("definemethodcomputed", 3, []Own{borr, cons, cons}, AuxInt),
 	OpDefineArrayEl: {Name: "definearrayel", Args: 3, ArgRep: RepTagged, Own: []Own{borr, borr, cons},
 		Writes: EElements | EArrayLen | EObjSlots | EAlloc, Flags: thr},
-	OpAppend: generic("append", 3, TJS, AuxNone),
+	OpAppend: withOwn(generic("append", 3, TJS, AuxNone), []Own{borr, borr, cons}),
 	OpSetName: {Name: "setname", Args: 1, ArgRep: RepTagged, Aux: AuxAtom,
 		Writes: EObjSlots | EAlloc, Flags: thr},
 	OpSetNameComputed: {Name: "setnamecomputed", Args: 2, ArgRep: RepTagged,
 		Writes: EObjSlots | EAlloc, Flags: thr},
 	OpSetHomeObject: {Name: "sethomeobject", Args: 2, ArgRep: RepTagged, Writes: EObjSlots},
-	OpSetProto:      {Name: "setproto", Args: 2, ArgRep: RepTagged, Writes: EShapesProto, Flags: thr},
+	OpSetProto: {Name: "setproto", Args: 2, ArgRep: RepTagged, Own: []Own{borr, cons}, Writes: EShapesProto,
+		Flags: thr},
 	OpGetSuper: {Name: "getsuper", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject | TNull,
-		ResOwn: ResOwned, Reads: EShapesProto, Flags: thr},
+		Own: []Own{cons}, ResOwn: ResOwned, Reads: EShapesProto, Flags: thr},
 	OpGetPrivateField: {Name: "getprivatefield", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TJS,
-		ResOwn: ResOwned, Reads: EObjSlots, Flags: thr},
-	OpPutPrivateField: {Name: "putprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{borr, cons, borr},
+		Own: []Own{cons}, ResOwn: ResOwned, Reads: EObjSlots, Flags: thr},
+	OpPutPrivateField: {Name: "putprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{cons},
 		Writes: EObjSlots, Flags: thr},
-	OpDefinePrivateField: {Name: "defineprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{borr, borr, cons},
+	OpDefinePrivateField: {Name: "defineprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{borr, cons, cons},
 		Writes: EObjSlots | EAlloc, Flags: thr},
-	OpAddBrand:   {Name: "addbrand", Args: 2, ArgRep: RepTagged, Writes: EObjSlots | EAlloc, Flags: thr},
+	OpAddBrand: {Name: "addbrand", Args: 2, ArgRep: RepTagged, Own: []Own{cons}, Writes: EObjSlots | EAlloc,
+		Flags: thr},
 	OpCheckBrand: {Name: "checkbrand", Args: 2, ArgRep: RepTagged, Reads: EObjSlots, Flags: thr},
 	OpPrivateSymbol: {Name: "privatesymbol", Result: RepTagged, Type: TSymbol, ResOwn: ResOwned, Aux: AuxAtom,
 		Writes: EAlloc, Flags: thr},
@@ -572,10 +590,10 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpDefineGlobalFunc: {Name: "defineglobalfunc", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Aux: AuxAtomFlags,
 		Reads: EGlobals, Writes: EGlobals | EShapesProto | EAlloc, Flags: thr},
 	OpDeleteGlobal: generic("deleteglobal", 0, TBool, AuxAtom),
-	OpCall:         withSite(variadic(generic("call", Variadic, TJS, AuxInt), 1), SiteOptional),
-	OpCallMethod:   variadic(generic("callmethod", Variadic, TJS, AuxInt), 2),
-	OpConstruct:    variadic(generic("construct", Variadic, TObject, AuxInt), 2),
-	OpApply:        generic("apply", 3, TJS, AuxInt),
+	OpCall:         consuming(withSite(variadic(generic("call", Variadic, TJS, AuxInt), 1), SiteOptional)),
+	OpCallMethod:   consuming(variadic(generic("callmethod", Variadic, TJS, AuxInt), 2)),
+	OpConstruct:    consuming(variadic(generic("construct", Variadic, TObject, AuxInt), 2)),
+	OpApply:        consuming(generic("apply", 3, TJS, AuxInt)),
 	OpNewObject: {Name: "newobject", Result: RepTagged, Type: TObject, ResOwn: ResOwned, Site: SiteOptional,
 		Writes: EAlloc, Flags: thr},
 	OpNewArray: {Name: "newarray", Args: Variadic, ArgRep: RepTagged, Result: RepTagged, Type: TObject,
@@ -587,16 +605,16 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpRest: {Name: "rest", Result: RepTagged, Type: TObject, ResOwn: ResOwned, Aux: AuxInt,
 		Writes: EAlloc, Flags: thr},
 	OpRegexp: {Name: "regexp", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
-		Writes: EAlloc, Flags: thr},
-	OpDefineClass: withExtra(withOwn(generic("defineclass", 2, TObject, AuxAtomFlags), []Own{borr, cons}), TObject),
+		Own: []Own{cons}, Writes: EAlloc, Flags: thr},
+	OpDefineClass: withExtra(consuming(generic("defineclass", 2, TObject, AuxAtomFlags)), TObject),
 	OpInitCtor:    generic("initctor", 0, TObject, AuxNone),
 	OpCheckCtor:   {Name: "checkctor", Args: 1, ArgRep: RepTagged, Flags: thr},
 	OpCheckCtorReturn: {Name: "checkctorreturn", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TBool,
 		ResOwn: ResOwned, Flags: thr},
 	OpCheckObject:        {Name: "checkobject", Args: 1, ArgRep: RepTagged, Flags: thr},
-	OpForInStart:         generic("forinstart", 1, TObject, AuxNone),
+	OpForInStart:         consuming(generic("forinstart", 1, TObject, AuxNone)),
 	OpForInNext:          withExtra(generic("forinnext", 1, TJS, AuxNone), TBool),
-	OpForOfStart:         withExtra(generic("forofstart", 1, TJS, AuxNone), TJS),
+	OpForOfStart:         withExtra(consuming(generic("forofstart", 1, TJS, AuxNone)), TJS),
 	OpForOfNext:          withExtra(withOwn(generic("forofnext", 2, TJS, AuxNone), []Own{cons, borr}), TBool, TJS),
 	OpIteratorClose:      withOwn(effect("iteratorclose", 1, nil, AuxNone), []Own{cons}),
 	OpIteratorCloseThrow: {Name: "iteratorclosethrow", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRunJS},
@@ -616,6 +634,12 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpDup:  {Name: "dup", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResOwned},
 	OpFree: {Name: "free", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRelease},
 })
+
+// constant is a constant op: borrowed from the function (see
+// ResBorrowFrame), pure.
+func constant(name string, typ TypeSet, aux AuxKind) OpInfo {
+	return OpInfo{Name: name, Result: RepTagged, Type: typ, ResOwn: ResBorrowFrame, Aux: aux, Pure: true}
+}
 
 // generic is a runtime-helper op that may run JavaScript and returns an
 // owned value (or nothing if typ is TNone).
@@ -647,6 +671,9 @@ func withExtra(in OpInfo, extra ...TypeSet) OpInfo {
 
 	return in
 }
+
+// consuming makes every operand of in Consume.
+func consuming(in OpInfo) OpInfo { return withOwn(in, []Own{cons}) }
 
 func withOwn(in OpInfo, own []Own) OpInfo {
 	in.Own = own

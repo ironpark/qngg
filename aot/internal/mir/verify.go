@@ -783,8 +783,8 @@ func hasCatchMarker(s *FrameState) (anyMarker, try bool, iters int) {
 //   - a TermThrow has a landing pad iff its state has a catch offset;
 //   - landing pads are the handler successors of TermTry and TermThrow,
 //     have only such predecessors, start with Catch, then hold only
-//     iterator closes (one per iterator marker above the try marker) and
-//     end in a Jump (to the handler) or a rethrowing Throw (no try
+//     iterator closes (one per iterator marker above the try marker), Dups
+//     and Frees, and end in a Jump (to the handler) or a rethrowing Throw (no try
 //     marker); Catch appears nowhere else;
 //   - the trying op's result is used only where the normal successor,
 //     which has no other predecessor, dominates.
@@ -915,7 +915,9 @@ func (vf *verifier) checkPad(pad *Block, preds []*Block) {
 	closes := 0
 
 	for _, v := range pad.Insts[1:] {
-		if v.Op != OpIteratorCloseThrow && !v.Op.IsConst() {
+		// Dup and Free are the RC pass's (plan D4): it releases there what
+		// the frame holds and the handler does not use.
+		if v.Op != OpIteratorCloseThrow && v.Op != OpDup && v.Op != OpFree && !v.Op.IsConst() {
 			vf.errorf("%v: %v in a landing pad", pad, v)
 		}
 

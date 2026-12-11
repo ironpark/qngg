@@ -1,0 +1,42 @@
+func f args=1 vars=2 stack=1 captured=[0 1]
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = undef : undef tagged
+  stackcheck @0 s0
+  v7 = dup v4 : js tagged
+  initlocalref[arg0] v7 @0 s0
+  initlocalref[var0] v5 @0 s0
+  v10 = uninit : uninit tagged
+  v11 = int[0] : int32 tagged
+  jump -> b1
+b1: <- b0 pc=0
+  storelocalref[var0] v10 @3
+  storelocalref[var0] v11 @7
+  v14 = newclosure[cpool0] @8 s1 : object tagged
+  setname["inc"] v14 @10 s2
+  v16 = checkinit[var1] v14 @16 s3 : js tagged
+  v17 = call[0] v16 ic0 @19 s4 : js tagged
+  free v17 @19
+  v19 = loadlocalref[var0] @21 : any tagged
+  v20 = checkinit[var0] v19 @21 s5 : js tagged
+  v21 = dup v20 @21 : js tagged
+  return v21 @24
+s0 pc=0 at entry args=[v4] vars=[dead dead] stack=[] this=v0 nt=v1
+s1 pc=8 at args=[varref] vars=[varref dead] stack=[] this=v0 nt=v1
+s2 pc=10 at args=[varref] vars=[varref dead] stack=[v14] this=v0 nt=v1
+s3 pc=16 at args=[varref] vars=[varref v14] stack=[] this=v0 nt=v1
+s4 pc=19 at args=[varref] vars=[varref dead] stack=[v16] this=v0 nt=v1
+s5 pc=21 at args=[varref] vars=[varref dead] stack=[] this=v0 nt=v1
+site 0 call pc=19 copy=0 inst=8
+unwind v6 stackcheck: []
+unwind v8 initlocalref: []
+unwind v9 initlocalref: []
+unwind v14 newclosure: []
+unwind v15 setname: [v14]
+unwind v16 checkinit: [v14]
+unwind v17 call: []
+unwind v20 checkinit: []

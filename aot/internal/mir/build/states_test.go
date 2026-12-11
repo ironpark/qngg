@@ -9,6 +9,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
@@ -204,7 +205,7 @@ func TestFrameStatesMatchDeoptStress(t *testing.T) {
 
 	sc := &stateCheck{unmatched: map[string]int{}, skipped: map[string]int{}}
 
-	for _, cf := range loadCorpus(t) {
+	for _, cf := range mirtest.LoadCorpus(t) {
 		sc.checkFile(t, cf)
 	}
 
@@ -228,14 +229,14 @@ func TestFrameStatesMatchDeoptStress(t *testing.T) {
 	}
 }
 
-func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
+func (sc *stateCheck) checkFile(t *testing.T, cf mirtest.CorpusFile) {
 	t.Helper()
 
-	out, err := baseline.Compile(cf.file, rtabi.DefaultABI(), baseline.Options{
+	out, err := baseline.Compile(cf.File, rtabi.DefaultABI(), baseline.Options{
 		EnableArrayFastPath: true, EnableICFastPath: true, DeoptStress: true,
 	})
 	if err != nil {
-		t.Fatalf("%s: baseline.Compile: %v", cf.name, err)
+		t.Fatalf("%s: baseline.Compile: %v", cf.Name, err)
 	}
 
 	if len(out.Funcs) == 0 {
@@ -244,13 +245,13 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 
 	m, err := parseWasm(out.Wasm)
 	if err != nil {
-		t.Fatalf("%s: %v", cf.name, err)
+		t.Fatalf("%s: %v", cf.Name, err)
 	}
 
 	check, ok := m.importIdx["qjs_rt_deopt_stress_check"]
 	if !ok {
 		if len(out.Funcs) > 0 && out.DeoptStress.Sites > 0 {
-			t.Fatalf("%s: no stress check import", cf.name)
+			t.Fatalf("%s: no stress check import", cf.Name)
 		}
 
 		return
@@ -269,7 +270,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 	for i, body := range m.bodies {
 		ss, err := stressSites(body, uint64(check))
 		if err != nil {
-			t.Fatalf("%s body %d: %v", cf.name, i, err)
+			t.Fatalf("%s body %d: %v", cf.Name, i, err)
 		}
 
 		total += len(ss)
@@ -279,7 +280,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 
 			fi, ok := preorder[name]
 			if !ok {
-				t.Fatalf("%s: stress sites in %q", cf.name, out.FuncNames[i])
+				t.Fatalf("%s: stress sites in %q", cf.Name, out.FuncNames[i])
 			}
 
 			start := len(sites[fi])
@@ -297,7 +298,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 	sc.alignLiveCounts(out, bodies)
 
 	if total != out.DeoptStress.Sites || total == 0 && len(out.Funcs) > 0 {
-		t.Fatalf("%s: parsed %d stress sites, baseline reports %d", cf.name, total, out.DeoptStress.Sites)
+		t.Fatalf("%s: parsed %d stress sites, baseline reports %d", cf.Name, total, out.DeoptStress.Sites)
 	}
 
 	sc.files++
@@ -313,7 +314,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 		compiled[f.PreorderIndex] = true
 	}
 
-	for fi, fn := range cf.file.Funcs() {
+	for fi, fn := range cf.File.Funcs() {
 		b, rej := build(fn, Options{})
 		if rej != nil {
 			continue
@@ -326,7 +327,7 @@ func (sc *stateCheck) checkFile(t *testing.T, cf corpusFile) {
 			continue
 		}
 
-		sc.checkFunc(t, fmt.Sprintf("%s func %d", cf.name, fi), fn, b, sites[fi])
+		sc.checkFunc(t, fmt.Sprintf("%s func %d", cf.Name, fi), fn, b, sites[fi])
 	}
 }
 

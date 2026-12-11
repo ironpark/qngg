@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 )
 
@@ -61,23 +61,7 @@ var goldenSources = []struct {
 func compileSource(t *testing.T, src string) *qjsbc.File {
 	t.Helper()
 
-	rt, err := qngg.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rt.Close()
-
-	prog, err := rt.Compile(src, qngg.WithNonStrict())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	file, err := qjsbc.Decode(prog.Bytes(), corpusLimits)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return file
+	return mirtest.CompileSource(t, src)
 }
 
 func TestGoldenPrinter(t *testing.T) {

@@ -473,8 +473,16 @@ func (b *builder) makeState(i int, pc int32, mode mir.ResumeMode, depth int, cat
 			}
 
 			s.Stack[k] = mir.Slot{Kind: mir.SlotCatchOffset}
+
 			if !fr.isIter {
-				s.Stack[k].Aux = int64(b.c.insts[fr.targetInst].inst.PC)
+				pc := b.c.insts[fr.targetInst].inst.PC
+				if pc == 0 {
+					// The runtime's marker for an iterator (only mutated
+					// bytecode catches at the function's first byte).
+					bailf(ReasonBadBytecode, "catch handler at pc 0 at inst %d", i)
+				}
+
+				s.Stack[k].Aux = int64(pc)
 			}
 		case retAt(rets, k) >= 0:
 			if v != b.retAddr {

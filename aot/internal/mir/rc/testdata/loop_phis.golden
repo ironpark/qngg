@@ -1,0 +1,109 @@
+func f args=2 vars=3 stack=3
+b0:
+  v0 = this : js tagged
+  v1 = newtarget : undef|object tagged
+  v2 = funcobj : object tagged
+  v3 = argc : int32 i32
+  v4 = param[0] : js tagged
+  v5 = param[1] : js tagged
+  v6 = undef : undef tagged
+  stackcheck @0 s0
+  v8 = uninit : uninit tagged
+  v9 = emptystr : string tagged
+  v10 = int[0] : int32 tagged
+  jump -> b1
+b1: <- b0 pc=0
+  v11 = dup v9 : string tagged
+  v12 = dup v4 : js tagged
+  jump -> b2
+b2: <- b1 b5 pc=15
+  v13 = phi v11 v27 : any tagged
+  v14 = phi v12 v39 : any tagged
+  v15 = phi v10 v43 : any tagged
+  interruptpoll @15 s1
+  v17 = checkinit[var2] v15 @15 s1 : js tagged
+  v18 = getlength v4 ic0 @19 s2 : js tagged
+  v19 = dup v17 @15 : js tagged
+  v20 = compare[lt] v19 v18 @20 s3 : bool tagged
+  v21 = tobool v20 @21 : bool bool
+  branch v21 -> b3 b6 @21
+b3: <- b2 pc=23
+  v22 = checkinit[var0] v13 @23 s4 : js tagged
+  v23 = checkinit[var2] v15 @27 s5 : js tagged
+  v24 = dup v23 @27 : js tagged
+  v25 = getelem v4 v24 @30 s6 : js tagged
+  v26 = dup v22 @23 : js tagged
+  v27 = binary[add] v26 v25 @31 s7 : int32|double|string|bigint tagged
+  v28 = checkinit[var0] v13 @33 s8 : js tagged
+  free v13
+  v30 = checkinit[var0] v27 @37 s9 : js tagged
+  v31 = getlength v30 ic1 @40 s10 : js tagged
+  v32 = dup v5 : js tagged
+  v33 = compare[gt] v31 v32 @42 s11 : bool tagged
+  v34 = tobool v33 @43 : bool bool
+  branch v34 -> b4 b5 @43
+b4: <- b3 pc=45
+  v35 = checkinit[var0] v27 @45 s12 : js tagged
+  v36 = checkinit[var1] v14 @49 s13 : js tagged
+  free v14
+  v38 = dup v35 @45 : js tagged
+  jump -> b5
+b5: <- b3 b4 pc=53
+  v39 = phi v14 v38 : any tagged
+  v40 = checkinit[var2] v15 @53 s14 : js tagged
+  v41 = dup v40 @53 : js tagged
+  v42 = postincdec[inc] v41 @56 s15 : int32|double|bigint tagged
+  v43 = proj[1] v42 @56 : int32|double|bigint tagged
+  v44 = checkinit[var2] v15 @57 s16 : js tagged
+  free v15
+  free v42 @56
+  jump -> b2
+b6: <- b2 pc=63
+  free v15
+  v48 = checkinit[var1] v14 @63 s17 : js tagged
+  v49 = checkinit[var0] v13 @66 s18 : js tagged
+  v50 = binary[add] v48 v49 @69 s19 : int32|double|string|bigint tagged
+  return v50 @70
+s0 pc=0 at entry args=[v4 v5] vars=[dead dead dead] stack=[] this=v0 nt=v1
+s1 pc=15 at args=[v4 v5] vars=[v13 v14 v15] stack=[] this=v0 nt=v1
+s2 pc=19 at args=[v4 v5] vars=[v13 v14 v15] stack=[v17 v4] this=v0 nt=v1
+s3 pc=20 at args=[v4 v5] vars=[v13 v14 v15] stack=[v17 v18] this=v0 nt=v1
+s4 pc=23 at args=[v4 v5] vars=[v13 v14 v15] stack=[] this=v0 nt=v1
+s5 pc=27 at args=[v4 v5] vars=[v13 v14 v15] stack=[v22 v4] this=v0 nt=v1
+s6 pc=30 at args=[v4 v5] vars=[v13 v14 v15] stack=[v22 v4 v23] this=v0 nt=v1
+s7 pc=31 at args=[v4 v5] vars=[v13 v14 v15] stack=[v22 v25] this=v0 nt=v1
+s8 pc=33 at args=[v4 v5] vars=[v13 v14 v15] stack=[v27 v27] this=v0 nt=v1
+s9 pc=37 at args=[v4 v5] vars=[v27 v14 v15] stack=[] this=v0 nt=v1
+s10 pc=40 at args=[v4 v5] vars=[v27 v14 v15] stack=[v30] this=v0 nt=v1
+s11 pc=42 at args=[v4 v5] vars=[v27 v14 v15] stack=[v31 v5] this=v0 nt=v1
+s12 pc=45 at args=[v4 v5] vars=[v27 v14 v15] stack=[] this=v0 nt=v1
+s13 pc=49 at args=[v4 v5] vars=[v27 v14 v15] stack=[v35 v35] this=v0 nt=v1
+s14 pc=53 at args=[v4 v5] vars=[v27 v39 v15] stack=[] this=v0 nt=v1
+s15 pc=56 at args=[v4 v5] vars=[v27 v39 v15] stack=[v40] this=v0 nt=v1
+s16 pc=57 at args=[v4 v5] vars=[v27 v39 v15] stack=[v42 v43] this=v0 nt=v1
+s17 pc=63 at args=[dead dead] vars=[v13 v14 dead] stack=[] this=v0 nt=v1
+s18 pc=66 at args=[dead dead] vars=[v13 dead dead] stack=[v48] this=v0 nt=v1
+s19 pc=69 at args=[dead dead] vars=[dead dead dead] stack=[v48 v49] this=v0 nt=v1
+site 0 getlength pc=19 copy=0 inst=11
+site 1 getlength pc=40 copy=0 inst=23
+unwind v7 stackcheck: []
+unwind v16 interruptpoll: [v15 v14 v13]
+unwind v17 checkinit: [v15 v14 v13]
+unwind v18 getlength: [v15 v14 v13]
+unwind v20 compare: [v15 v14 v13]
+unwind v22 checkinit: [v15 v14 v13]
+unwind v23 checkinit: [v15 v14 v13]
+unwind v25 getelem: [v15 v14 v13]
+unwind v27 binary: [v15 v14 v13]
+unwind v28 checkinit: [v27 v15 v14 v13]
+unwind v30 checkinit: [v27 v15 v14]
+unwind v31 getlength: [v27 v15 v14]
+unwind v33 compare: [v27 v15 v14]
+unwind v35 checkinit: [v27 v15 v14]
+unwind v36 checkinit: [v27 v15 v14]
+unwind v40 checkinit: [v39 v27 v15]
+unwind v42 postincdec: [v39 v27 v15]
+unwind v44 checkinit: [v43 v42 v39 v27 v15]
+unwind v48 checkinit: [v14 v13]
+unwind v49 checkinit: [v14 v13]
+unwind v50 binary: []
