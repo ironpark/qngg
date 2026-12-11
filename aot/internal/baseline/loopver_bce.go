@@ -1184,6 +1184,24 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 func (fc *funcCompiler) emitDenseArrayNumericPrescan(lp *versionedLoop, rg bceArrayRange) {
 	plan := lp.bce
 	a := &lp.arrays[rg.arrIdx]
+
+	// A number-only array (aot_num_elems) needs no scan unless the loop
+	// speculates int32 elements.
+	if !lp.specI32 {
+		fc.c.localGet(a.objPtrLocal)
+		fc.c.mem(opI32Load8U, 0, fc.abi.OffObjNumElemsByte)
+		fc.c.i32Const(int32(fc.abi.MaskObjNumElems))
+		fc.c.op(opI32And)
+		fc.c.op(opI32Eqz)
+		fc.c.ifOpen(tVoid)
+		fc.pushFrame(ctrlIf, -1)
+
+		defer func() {
+			fc.popFrame()
+			fc.c.end()
+		}()
+	}
+
 	bailDepth := fc.frameDepth(ctrlLoopBail, lp.header)
 
 	fc.emitLoadLoopVarI64(lp, rg.v, fc.tmpA, bailDepth)
