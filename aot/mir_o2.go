@@ -646,7 +646,19 @@ func (m *specManager) o2Prepare(
 func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) []*o2Prepared {
 	var preps []*o2Prepared
 
+	targets := directCallTargets(group)
+
 	for i, job := range group {
+		if o2DeferToTier15 && targets[job.bcPtr] && job.o2 != nil {
+			// Tier 1.5's direct calls in the batch reach Tier 1.5 code
+			// through its fast ABI, O2 code through a generic call (no
+			// fast ABI entry yet): Crypto's am3 in O2 behind its Tier
+			// 1.5 callers ran 1.33x Tier 1.5 (M4c).
+			o2Counters.reject("deferred: direct call target")
+
+			continue
+		}
+
 		if p := m.o2Prepare(job.fn, job.o2, job.fb, job.opt); p != nil {
 			if preps == nil {
 				preps = make([]*o2Prepared, len(items))
@@ -659,6 +671,30 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 	}
 
 	return preps
+}
+
+// directCallTargets returns the bytecode of the functions group's jobs
+// call directly.
+func directCallTargets(group []specJob) map[uint32]bool {
+	targets := map[uint32]bool{}
+
+	for _, job := range group {
+		if job.fb == nil {
+			continue
+		}
+
+		for _, dt := range job.fb.DirectCalls {
+			targets[dt.CalleeBC] = true
+		}
+
+		for _, arms := range job.fb.PolyDirectCalls {
+			for _, dt := range arms {
+				targets[dt.CalleeBC] = true
+			}
+		}
+	}
+
+	return targets
 }
 
 // itemStats returns the statistics of batch output item it.
