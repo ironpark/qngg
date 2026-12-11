@@ -93,7 +93,7 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 
 	st := binding.Stats()
 	assert.Positive(t, st.SpeculatedFunctions)
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites, "4-way polymorphic method site must inline")
+	assert.Positive(t, st.InlinedCallSites, "4-way polymorphic method site must inline")
 
 	// Unseen 5th shape must cleanly fall back to Tier 1 call.
 	r = eval(`sumAll([new SubA(1), new OtherE(9), new SubB("x", 2)]);`)
@@ -655,7 +655,7 @@ func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
 
 	st := binding.Stats()
 	assert.GreaterOrEqual(t, st.SpeculatedFunctions, 1, "expected async batch to install Tier 1.5 hotStep")
-	pendingO2(t, o2Inlining).GreaterOrEqual(st.InlinedCallSites, 2, "expected both Vec.add (with ctor) and 3-way items[i].score() to inline")
+	assert.GreaterOrEqual(t, st.InlinedCallSites, 2, "expected both Vec.add (with ctor) and 3-way items[i].score() to inline")
 
 	// Mutate both a polymorphic arm prototype method and Vec constructor to verify
 	// aot_inlined / proto_epoch invalidation works after async installation.

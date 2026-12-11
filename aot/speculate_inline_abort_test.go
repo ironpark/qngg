@@ -3,6 +3,8 @@ package aot_test
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/ironpark/qngg/aot"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 )
@@ -15,7 +17,7 @@ func evalInlinePathParity(t *testing.T, script, filename string, p baseline.Inli
 	before := baseline.InlinePathSites(p)
 	_, st := evalDiffParity(t, script, filename)
 
-	pendingO2(t, o2Inlining).Positive(baseline.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
+	assert.Positive(t, baseline.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
 
 	return st
 }
@@ -44,7 +46,7 @@ func TestSpecInlineOwnLengthParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_own_length.js", baseline.InlinePathOwnLength)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // babel's Buffer.hasContent returns `... || !!this._last`, where _last is a
@@ -70,7 +72,7 @@ func TestSpecInlineStringTruthinessParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_string_truthy.js", baseline.InlinePathStringTruthy)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // DeltaBlue's OrderedCollection.add pushes onto an array that grows: the
@@ -97,7 +99,7 @@ func TestSpecInlinePushGrowParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_push_grow.js", baseline.InlinePathPushGrow)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // babel's Scope.getOwnBinding returns this.bindings[name], a string-keyed
@@ -134,7 +136,7 @@ func TestSpecInlineStringKeyGetParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_string_key_get.js", baseline.InlinePathStringKeyGet)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // esprima's Parser.match reads this.lookahead.type of tokens built by
@@ -185,10 +187,10 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 	before := baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)
 	st := evalInlinePathParity(t, script, "inline_poly_field.js", baseline.InlinePathPolyOwnField)
 
-	pendingO2(t, o2Inlining).Positive(baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
+	assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
 		"type and flag sit at different slots in different shapes")
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // RayTrace's Material.wrapUp takes t % 2.0 of a float: the inlined % handled
@@ -247,7 +249,7 @@ func TestSpecInlineStringEqualityParity(t *testing.T) {
 
 	st := evalInlinePathParity(t, script, "inline_string_eq.js", baseline.InlinePathStringEq)
 
-	pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+	assert.Positive(t, st.InlinedCallSites)
 }
 
 // buble's Chunk.toString returns this.intro + this.content + this.outro:

@@ -44,7 +44,7 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	st, err := aot.SpecEpochCellStats(rtAOT)
 	require.NoError(t, err)
 
-	pendingO2(t, o2Inlining).Positive(binding.Stats().InlinedCallSites, "the test needs an inlined call site")
+	assert.Positive(t, binding.Stats().InlinedCallSites, "the test needs an inlined call site")
 	require.NoError(t, binding.Close())
 	require.NoError(t, rtAOT.Close(), "Tier 1.5 AOT leak check must report zero leaks")
 	assert.Equal(t, want, got, "Tier 1.5 AOT must match QuickJS interpreter bit-for-bit")

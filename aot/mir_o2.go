@@ -127,6 +127,9 @@ type o2Stats struct {
 	// Intrinsics counts the intrinsic calls of O2 code (inlined bodies'
 	// included).
 	Intrinsics int
+	// M4aCallDefers counts the functions M4a's policy would have left to
+	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
+	M4aCallDefers int
 	// Installed counts O2 code installed; Unverified O2 code dropped
 	// because a callee it pinned failed its live check.
 	Installed, Unverified int
@@ -536,6 +539,8 @@ func (m *specManager) o2Prepare(
 		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
 		return nil
 	}
+
+	o2CountM4aCallDefer(in, fb)
 
 	if why := o2Defer(fn, in, fb, &m.abi, bo); why != "" {
 		o2Counters.reject("deferred: " + why)

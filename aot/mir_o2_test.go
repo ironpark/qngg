@@ -301,7 +301,7 @@ func o2Snapshot() o2Stats {
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
-		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics,
+		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 	}
 }

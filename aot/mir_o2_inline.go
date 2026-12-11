@@ -539,3 +539,20 @@ const (
 	passDCE   = "dce"
 	passTypes = "types"
 )
+
+// o2CountM4aCallDefer counts a function the deferral policy of M4a would
+// have left to Tier 1.5 for its call sites (any inlining, intrinsic,
+// direct call or constructor target), for comparison with M4b's
+// (o2Stats.M4aCallDefers against the "deferred: tier 1.5 ..." rejects).
+func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
+	if in.all || !o2Speculative(in.fb) || fb == nil {
+		return
+	}
+
+	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 || len(fb.DirectCalls) > 0 ||
+		len(fb.PolyDirectCalls) > 0 || len(fb.Ctors) > 0 {
+		o2Counters.mu.Lock()
+		o2Counters.M4aCallDefers++
+		o2Counters.mu.Unlock()
+	}
+}

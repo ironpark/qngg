@@ -94,6 +94,17 @@ func TestMIRO2Measure(t *testing.T) {
 			t15.spec.Cranelift.Round(time.Millisecond), o2.spec.Cranelift.Round(time.Millisecond),
 			o2.spec.AltFuncs, o2.spec.Funcs, (o2.o2.Build + o2.o2.Passes + o2.o2.Codegen).Round(time.Millisecond),
 			deopts, o2.o2.Invalidations, o2.o2.Recompiles, o2.o2.Capped, o2.o2.Spec.Deopting)
+
+		callDefers := 0
+
+		for k, n := range o2.rejects {
+			if strings.HasPrefix(k, "deferred: tier 1.5") {
+				callDefers += n
+			}
+		}
+
+		t.Logf("%-14s calls: direct %d, inlined %d, intrinsics %d; deferred for calls %d (M4a's rule %d)",
+			"", o2.o2.DirectCalls, o2.o2.Inlined, o2.o2.Intrinsics, callDefers, o2.o2.M4aCallDefers)
 	}
 
 	if len(logO2) > 0 {
@@ -194,7 +205,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
 		Capped: oAfter.Capped - oBefore.Capped, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
 		Inlined: oAfter.Inlined - oBefore.Inlined, Intrinsics: oAfter.Intrinsics - oBefore.Intrinsics,
-		Compiled: oAfter.Compiled - oBefore.Compiled,
+		Compiled: oAfter.Compiled - oBefore.Compiled, M4aCallDefers: oAfter.M4aCallDefers - oBefore.M4aCallDefers,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
 	l.rejects = o2Rejects()

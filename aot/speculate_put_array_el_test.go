@@ -30,7 +30,7 @@ func TestSpeculateInlinedPutArrayEl(t *testing.T) {
 			want := evalInterpString(t, script)
 			got, st := evalAOTSpecString(t, "inlined_put_array_el.js", script)
 			assert.Equal(t, want, got)
-			pendingO2(t, o2Inlining).GreaterOrEqual(st.InlinedCallSites, 2, "expected Store.set and Store.setRet to inline")
+			assert.GreaterOrEqual(t, st.InlinedCallSites, 2, "expected Store.set and Store.setRet to inline")
 		})
 	}
 }
