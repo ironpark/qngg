@@ -298,6 +298,14 @@ type EpochGuard struct {
 	// not read.
 	Expected uint64
 	CalleeBC uint32
+	// Atom is the runtime atom of the property a prototype way loads (0 if
+	// unknown), which escape analysis matches against layouts (M4d).
+	Atom uint32
+	// Virtual marks a copy of a prototype way's guard whose receiver is a
+	// virtual object (M4d): Args[0] is the object's prototype, which is
+	// Holder, and revalidation checks Holder alone without refreshing the
+	// cell (qjs_rt_spec_revalidate_holder).
+	Virtual bool
 }
 
 // Func is one function in MIR form.
@@ -335,6 +343,10 @@ type Func struct {
 	// TailCallInst maps the blocks ending in a TermTailCall, as built, to
 	// the call's instruction index (opt.Untail makes calls of them).
 	TailCallInst map[*Block]int
+	// Layouts are the object layouts of OpAllocObj values and virtual
+	// objects (M4d); Ctors the immediates of the OpCtorOK values.
+	Layouts []ObjLayout
+	Ctors   []CtorGuard
 
 	nextBlock int
 }
@@ -455,7 +467,8 @@ const (
 	SlotValue
 	// SlotConst: the constant V (a constant op), rematerialized.
 	SlotConst
-	// SlotVirtual: a scalar-replaced object (O2; not built yet).
+	// SlotVirtual: a scalar-replaced object (O2, M4d): Aux is the ID of a
+	// VirtualObject of the state the chain belongs to (the innermost).
 	SlotVirtual
 	// SlotInVarRef: the value lives in the frame's var_ref of this slot.
 	SlotInVarRef
@@ -510,11 +523,106 @@ type FrameState struct {
 	// it on its operand stack). Such a state's Args and Vars are the
 	// callee's, and Outer is its caller's state at the call, ResumeAfter.
 	Callee *Value
+	// Objects are the virtual objects the SlotVirtual slots of the chain
+	// starting at s name, with their contents at the op s belongs to
+	// (M4d): only the innermost state of a chain, the one an op or
+	// terminator holds, has them. Their slots follow This and NewTarget in
+	// the order of NumAllSlots.
+	Objects []VirtualObject
+}
+
+// VirtualObject is an object escape analysis scalar-replaced (O2, M4d), as
+// a frame state holds it: a deopt at the state materializes it
+// (internal/qjswasm/aot_rt_escape.c) before resuming, once however many
+// slots name it.
+type VirtualObject struct {
+	// ID is the object's allocation: SlotVirtual slots name it by ID, in
+	// every state of the function.
+	ID int
+	// Layout is the index of its layout in Func.Layouts.
+	Layout int
+	// Proto is its prototype, a reference the virtual object holds
+	// while it lives.
+	Proto Slot
+	// Fields are the values of its properties in layout order: values,
+	// constants, or SlotVirtual for a nested virtual object.
+	Fields []Slot
+}
+
+// Object returns the virtual object id of s, or nil.
+func (s *FrameState) Object(id int) *VirtualObject {
+	for i := range s.Objects {
+		if s.Objects[i].ID == id {
+			return &s.Objects[i]
+		}
+	}
+
+	return nil
+}
+
+// ObjLayout is the layout of the plain objects O2 allocates (OpAllocObj)
+// and of virtual objects (M4d): prototype Proto and an own configurable,
+// writable, enumerable data property per atom of Atoms (runtime atoms),
+// in that order, as a constructor template's assignments create them.
+type ObjLayout struct {
+	Proto uint64
+	Atoms []uint32
+}
+
+// Field returns the index of atom in l, or -1.
+func (l *ObjLayout) Field(atom uint32) int {
+	if atom == 0 {
+		return -1
+	}
+
+	return slices.Index(l.Atoms, atom)
+}
+
+// CtorGuard is the immediate of an OpCtorOK (M4d): what a constructor must
+// still be for new to create an object of Layout from its template
+// without running it. Expected is its bits and CtorBC its bytecode; its
+// shape_id ShapeID, whose prototype property, at ProtoSlotOff of its
+// properties, holds Proto; a delegated constructor (Class.create's
+// this.initialize.apply(this, arguments)) also finds the initializer Init
+// of bytecode InitBC at InitSlotOff of InitHolder, of shape InitShapeID,
+// and Function.prototype.apply (Apply) at ApplySlotOff of FnProto. The
+// rest (the prototype chain lets each assignment create its property)
+// holds while the epoch cell Cell holds rt->proto_epoch, which
+// qjs_rt_ctor_revalidate refreshes.
+type CtorGuard struct {
+	Expected     uint64
+	CtorBC       uint32
+	ShapeID      uint32
+	ProtoSlotOff uint32
+	Proto        uint64
+	Cell         uint32
+	Layout       int
+	Delegated    bool
+	InitBC       uint32
+	InitHolder   uint32
+	InitSlotOff  uint32
+	Init         uint64
+	InitShapeID  uint32
+	FnProto      uint32
+	ApplySlotOff uint32
+	Apply        uint64
 }
 
 // NumSlots returns the number of slots of s: Args, Vars, Stack, This and
 // NewTarget, in that order.
 func (s *FrameState) NumSlots() int { return len(s.Args) + len(s.Vars) + len(s.Stack) + 2 }
+
+// NumAllSlots returns NumSlots plus the slots of s's virtual objects: each
+// object's Proto, then its Fields, in the order of Objects.
+func (s *FrameState) NumAllSlots() int {
+	n := s.NumSlots()
+
+	for i := range s.Objects {
+		n += 1 + len(s.Objects[i].Fields)
+	}
+
+	return n
+}
 
 // Slot returns slot i in the order of NumSlots.
 func (s *FrameState) Slot(i int) Slot { return *s.slotAt(i) }
@@ -550,8 +658,56 @@ func (s *FrameState) slotAt(i int) *Slot {
 		return &s.Stack[i-len(s.Args)-len(s.Vars)]
 	case i == s.NumSlots()-2:
 		return &s.This
-	default:
+	case i == s.NumSlots()-1:
 		return &s.NewTarget
+	default:
+		k := i - s.NumSlots()
+
+		for j := range s.Objects {
+			o := &s.Objects[j]
+			if k == 0 {
+				return &o.Proto
+			}
+
+			if k <= len(o.Fields) {
+				return &o.Fields[k-1]
+			}
+
+			k -= 1 + len(o.Fields)
+		}
+
+		panic(fmt.Sprintf("mir: s%d has no slot %d", s.ID, i))
+	}
+}
+
+// MakeVirtual makes slot i (in the order of NumAllSlots) name virtual
+// object id, dropping its value's use.
+func (s *FrameState) MakeVirtual(i, id int) {
+	sl := s.slotAt(i)
+	if sl.V != nil {
+		sl.V.removeUse(Use{State: s, Index: i})
+	}
+
+	*sl = Slot{Kind: SlotVirtual, Aux: int64(id)}
+}
+
+// SetObjects replaces the virtual objects of s, a registered state, keeping
+// the use lists exact.
+func (s *FrameState) SetObjects(objs []VirtualObject) {
+	n := s.NumSlots()
+
+	for i := n; i < s.NumAllSlots(); i++ {
+		if sl := s.slotAt(i); sl.V != nil {
+			sl.V.removeUse(Use{State: s, Index: i})
+		}
+	}
+
+	s.Objects = objs
+
+	for i := n; i < s.NumAllSlots(); i++ {
+		if sl := s.slotAt(i); sl.V != nil {
+			sl.V.addUse(Use{State: s, Index: i})
+		}
 	}
 }
 
@@ -562,7 +718,7 @@ func (f *Func) NewState(s *FrameState) *FrameState {
 	s.ID = len(f.States)
 	f.States = append(f.States, s)
 
-	for i := range s.NumSlots() {
+	for i := range s.NumAllSlots() {
 		if sl := s.slotAt(i); sl.V != nil {
 			sl.V.addUse(Use{State: s, Index: i})
 		}

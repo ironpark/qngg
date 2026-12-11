@@ -125,7 +125,7 @@ func ComputeLiveness(f *Func) *Liveness {
 func transferBlock(b *Block, live BitSet) {
 	useState := func(s *FrameState) {
 		for ; s != nil; s = s.Outer {
-			for i := range s.NumSlots() {
+			for i := range s.NumAllSlots() {
 				if v := s.slotAt(i).V; v != nil {
 					live.Add(v.ID)
 				}

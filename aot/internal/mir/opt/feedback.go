@@ -8,6 +8,9 @@ type Feedback struct {
 	// Sites is indexed by IC site number (Value.Site); a missing entry
 	// (beyond the slice) is SiteUnknown.
 	Sites []SiteFeedback
+	// Ctors are the constructor templates of the function's new
+	// expressions, by call instruction (mir.Func.CallInst; M4d).
+	Ctors map[int]*CtorTemplate
 }
 
 // Site returns the feedback of IC site i.
@@ -75,4 +78,7 @@ type SiteFeedback struct {
 	Ways  []Way
 	// GConst, for a get_var site, is the constant the variable holds.
 	GConst *GConst
+	// Atom, for a property site, is the runtime atom of its property (0
+	// if unknown): escape analysis matches it with object layouts (M4d).
+	Atom uint32
 }

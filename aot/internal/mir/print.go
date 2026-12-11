@@ -252,6 +252,10 @@ func formatState(b *strings.Builder, s *FrameState) {
 		fmt.Fprintf(b, " outer=s%d", s.Outer.ID)
 	}
 
+	for _, o := range s.Objects {
+		fmt.Fprintf(b, " obj%d=L%d{%s: %s}", o.ID, o.Layout, formatSlot(o.Proto), formatSlots(o.Fields))
+	}
+
 	b.WriteString("\n")
 }
 
@@ -274,6 +278,8 @@ func formatSlot(sl Slot) string {
 		return "catch:" + strconv.FormatInt(sl.Aux, 10)
 	case SlotRetPC:
 		return "ret:" + strconv.FormatInt(sl.Aux, 10)
+	case SlotVirtual:
+		return "obj" + strconv.FormatInt(sl.Aux, 10)
 	default:
 		return sl.Kind.String()
 	}

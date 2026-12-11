@@ -268,9 +268,17 @@ func (sp *splicer) clone() (*mir.Block, []inlineReturn, error) {
 	f, cf := sp.f, sp.cf
 	sp.sm = map[*mir.FrameState]*mir.FrameState{}
 
-	// The callee's epoch guards follow the caller's.
+	// The callee's epoch guards follow the caller's, as do its layouts and
+	// constructor guards (M4d).
 	guardBase := len(f.EpochGuards)
 	f.EpochGuards = append(f.EpochGuards, cf.EpochGuards...)
+	layoutBase, ctorBase := len(f.Layouts), len(f.Ctors)
+	f.Layouts = append(f.Layouts, cf.Layouts...)
+
+	for _, c := range cf.Ctors {
+		c.Layout += layoutBase
+		f.Ctors = append(f.Ctors, c)
+	}
 
 	for _, cb := range cf.Blocks {
 		nb := f.NewBlock()
@@ -300,8 +308,14 @@ func (sp *splicer) clone() (*mir.Block, []inlineReturn, error) {
 			nx := nb.NewValue(x.Op, x.Aux)
 			nx.Type, nx.Rep, nx.PC, nx.Site = x.Type, x.Rep, x.PC, x.Site
 
-			if x.Op == mir.OpEpochOK {
+			switch x.Op {
+			case mir.OpEpochOK:
 				nx.Aux += int64(guardBase)
+			case mir.OpAllocObj:
+				nx.Aux += int64(layoutBase)
+			case mir.OpCtorOK:
+				nx.Aux += int64(ctorBase)
+			default:
 			}
 
 			sp.vm[x] = nx

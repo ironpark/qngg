@@ -210,7 +210,7 @@ func pruneStates(f *Func) {
 			continue
 		}
 
-		for i := range s.NumSlots() {
+		for i := range s.NumAllSlots() {
 			if sl := s.slotAt(i); sl.V != nil {
 				sl.V.removeUse(Use{State: s, Index: i})
 			}

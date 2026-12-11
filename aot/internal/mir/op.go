@@ -412,6 +412,19 @@ const (
 	OpArrayPreExtend
 	OpNumToInt32 // ToInt32 of number Args[0] (exact for every number, NaN and infinities 0)
 
+	// Constructor templates and escape analysis (O2, M4d: package mir/opt
+	// escape*.go).
+
+	// OpCtorOK: whether constructor Args[0] still creates its objects as
+	// the template of Func.Ctors[Aux] does (see CtorGuard).
+	OpCtorOK
+	// OpAllocObj: a new plain object of layout Func.Layouts[Aux] with
+	// prototype Args[0] (borrowed, which the layout's Proto names) and
+	// property values Args[1:] (borrowed: the object takes references of
+	// its own). It deopts at its state when the allocation fails (the
+	// interpreter then makes the object, or throws).
+	OpAllocObj
+
 	NumOps
 )
 
@@ -805,6 +818,13 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpArrayPreExtend: {Name: "arraypreextend", Args: 2, Result: RepBool, Type: TBool,
 		Reads: EElements, Writes: EElements | EArrayLen | EAlloc, Flags: thr},
 	OpNumToInt32: {Name: "numtoi32", Args: 1, ArgRep: RepTagged, Result: RepInt32, Type: TInt32, Pure: true},
+
+	// Revalidation (qjs_rt_ctor_revalidate) writes only the cell, as
+	// OpEpochOK's.
+	OpCtorOK: {Name: "ctorok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt,
+		Reads: EShapesProto | EProtoEpoch | EObjSlots},
+	OpAllocObj: {Name: "allocobj", Args: Variadic, MinArgs: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject,
+		ResOwn: ResOwned, Aux: AuxInt, Writes: EAlloc, Flags: FMayDeopt},
 })
 
 // constant is a constant op: borrowed from the function (see

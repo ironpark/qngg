@@ -597,6 +597,63 @@ func (vf *verifier) checkState(s *FrameState) {
 	for i := range s.NumSlots() {
 		vf.checkSlot(s, i)
 	}
+
+	vf.checkObjects(s)
+}
+
+// checkObjects checks the virtual objects of s (M4d): unique IDs, known
+// layouts, prototypes and fields with values (or nested objects of s).
+func (vf *verifier) checkObjects(s *FrameState) {
+	ids := map[int]bool{}
+
+	for _, o := range s.Objects {
+		if ids[o.ID] {
+			vf.errorf("s%d: virtual object %d twice", s.ID, o.ID)
+		}
+
+		ids[o.ID] = true
+	}
+
+	for _, o := range s.Objects {
+		if o.Layout < 0 || o.Layout >= len(vf.f.Layouts) || len(vf.f.Layouts[o.Layout].Atoms) != len(o.Fields) {
+			vf.errorf("s%d: virtual object %d: bad layout %d", s.ID, o.ID, o.Layout)
+		}
+
+		if k := o.Proto.Kind; k != SlotValue && k != SlotConst || o.Proto.V == nil {
+			vf.errorf("s%d: virtual object %d: prototype slot %v", s.ID, o.ID, o.Proto.Kind)
+		}
+
+		for k, sl := range o.Fields {
+			switch sl.Kind {
+			case SlotValue, SlotConst:
+				if sl.V == nil {
+					vf.errorf("s%d: virtual object %d field %d without a value", s.ID, o.ID, k)
+				}
+			case SlotVirtual:
+				if sl.V != nil || !ids[int(sl.Aux)] {
+					vf.errorf("s%d: virtual object %d field %d names object %d, not of the state", s.ID, o.ID, k, sl.Aux)
+				}
+			default:
+				vf.errorf("s%d: virtual object %d field %d: %v slot", s.ID, o.ID, k, sl.Kind)
+			}
+		}
+	}
+}
+
+// checkVirtualChain checks that the virtual objects the chain of s names
+// are objects of s, the state an op or terminator holds.
+func (vf *verifier) checkVirtualChain(s *FrameState, what string) {
+	for o := s; o != nil; o = o.Outer {
+		if o != s && len(o.Objects) > 0 {
+			vf.errorf("%s: s%d, an outer state, has virtual objects", what, o.ID)
+		}
+
+		for i := range o.NumSlots() {
+			if sl := o.slotAt(i); sl.Kind == SlotVirtual && s.Object(int(sl.Aux)) == nil {
+				vf.errorf("%s: s%d slot %d names virtual object %d, not of s%d", what, o.ID, i, sl.Aux, s.ID)
+			}
+		}
+	}
 }
 
 func (vf *verifier) checkSlot(s *FrameState, i int) {
@@ -628,6 +685,10 @@ func (vf *verifier) checkSlot(s *FrameState, i int) {
 		if sl.V != nil || !isStack {
 			vf.errorf("s%d slot %d: %v slot off the stack, or with a value", s.ID, i, sl.Kind)
 		}
+	case SlotVirtual:
+		if sl.V != nil {
+			vf.errorf("s%d slot %d: virtual slot with a value", s.ID, i)
+		}
 	default:
 		vf.errorf("s%d slot %d: unsupported kind %v", s.ID, i, sl.Kind)
 	}
@@ -652,7 +713,7 @@ func (vf *verifier) dominates(def *Value, b *Block, pos int) bool {
 // stateDominates checks that the values of s dominate position pos of b.
 func (vf *verifier) stateDominates(s *FrameState, b *Block, pos int, what string) {
 	for ; s != nil; s = s.Outer {
-		for i := range s.NumSlots() {
+		for i := range s.NumAllSlots() {
 			if v := s.slotAt(i).V; v != nil && !vf.dominates(v, b, pos) {
 				vf.errorf("%s: s%d slot %d value %v does not dominate it", what, s.ID, i, v)
 			}
@@ -678,6 +739,7 @@ func (vf *verifier) verifyDominance() {
 			}
 
 			vf.stateDominates(v.State, b, i, v.String())
+			vf.checkVirtualChain(v.State, v.String())
 		}
 
 		for k, a := range b.Term.Args {
@@ -687,6 +749,7 @@ func (vf *verifier) verifyDominance() {
 		}
 
 		vf.stateDominates(b.Term.State, b, len(b.Insts), b.String()+" terminator")
+		vf.checkVirtualChain(b.Term.State, b.String()+" terminator")
 	}
 }
 
@@ -716,7 +779,7 @@ func (vf *verifier) verifyUses() {
 	}
 
 	for _, s := range vf.f.States {
-		for i := range s.NumSlots() {
+		for i := range s.NumAllSlots() {
 			if v := s.slotAt(i).V; v != nil {
 				add(v, Use{State: s, Index: i})
 			}
@@ -1070,9 +1133,11 @@ func (vf *verifier) checkInlinedState(s *FrameState) {
 			if sl.V == nil {
 				vf.errorf("s%d slot %d: %v slot without a value", s.ID, i, sl.Kind)
 			}
-		case SlotDead:
+		case SlotDead, SlotVirtual:
 		default:
 			vf.errorf("s%d slot %d: %v slot in an inlined frame", s.ID, i, sl.Kind)
 		}
 	}
+
+	vf.checkObjects(s)
 }

@@ -147,9 +147,26 @@ func IsTryOp(v *mir.Value) bool {
 // MayThrow reports whether v may raise an exception (catchable or not).
 func MayThrow(v *mir.Value) bool { return v.Info().Flags&mir.FMayThrow != 0 }
 
-// stateValues calls fn with every slot value of s and its outer states.
+// stateValues calls fn with every slot value of s and its outer states,
+// then with the values of s's virtual objects (M4d), numbered from the
+// chain's slot count on: a deopt borrows those (the materialized object
+// takes references of its own), so they extend liveness but no exit moves
+// them.
 func stateValues(s *mir.FrameState, fn func(slot int, v *mir.Value)) {
 	base := 0
+	inner := s
+
+	defer func() {
+		if inner == nil {
+			return
+		}
+
+		for i := inner.NumSlots(); i < inner.NumAllSlots(); i++ {
+			if v := inner.Slot(i).V; v != nil {
+				fn(base+i-inner.NumSlots(), v)
+			}
+		}
+	}()
 
 	for ; s != nil; s = s.Outer {
 		// The slots in NumSlots order (FrameState.Slot), read in place.
