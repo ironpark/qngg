@@ -1213,6 +1213,27 @@ QJS_AOT_EXPORT int32_t qjs_rt_str_eq(JSValueConst a, JSValueConst b)
     return js_string_eq(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b));
 }
 
+/* a + b of two strings (flat or ropes), for Tier 1.5 code inlining a body
+   that concatenates strings (buble's Chunk.toString: this.intro +
+   this.content + this.outro). Does not consume a or b; returns the new
+   string, or JS_UNINITIALIZED (the exception, a RangeError or an
+   out-of-memory error, dropped) when a or b is not a string or the
+   concatenation failed, and the caller takes the generic path, which
+   fails again and throws. Runs no JS. */
+QJS_AOT_EXPORT JSValue qjs_rt_str_concat(JSContext *ctx, JSValueConst a,
+                                         JSValueConst b)
+{
+    if (!tag_is_string(JS_VALUE_GET_TAG(a)) ||
+        !tag_is_string(JS_VALUE_GET_TAG(b)))
+        return JS_UNINITIALIZED;
+    JSValue r = JS_ConcatString(ctx, js_dup(a), js_dup(b));
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNINITIALIZED;
+    }
+    return r;
+}
+
 /* obj[key] for a flat 8-bit string key, for Tier 1.5 code inlining a body
    that reads a dictionary-like object (babel's Scope.getOwnBinding:
    `this.bindings[name]`). It answers only when the lookup is a walk of data

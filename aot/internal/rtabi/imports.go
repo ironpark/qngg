@@ -147,6 +147,8 @@ const (
 	Fmod
 	// StrEq: content equality of two strings inside an inlined body.
 	StrEq
+	// StrConcat: + of two strings inside an inlined body.
+	StrConcat
 
 	// NewObjectProto: escape analysis.
 	NewObjectProto
@@ -312,6 +314,7 @@ var specs = [ImportCount]funcSpec{
 	GetStrEl:             {name: "qjs_rt_get_str_el", sig: sigValILL},
 	Fmod:                 {name: "qjs_rt_fmod", sig: sigF64FF},
 	StrEq:                {name: "qjs_rt_str_eq", sig: sigIntLL},
+	StrConcat:            {name: "qjs_rt_str_concat", sig: sigValILL},
 	DeoptStressCheck:     {name: "qjs_rt_deopt_stress_check", sig: sigIntII},
 	DeoptResume: {name: "qjs_rt_deopt_resume", sig: FuncSig{
 		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},

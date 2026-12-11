@@ -1372,6 +1372,10 @@ func (em *inlineEmitter) emitBinaryArithOp(ci *cfgInst) {
 		fc.c.End()
 	}
 
+	if op == qjsbc.OpAdd {
+		em.emitInlineStringConcat(s[d-2], s[d-1])
+	}
+
 	// Number (int32/float64) f64 path; bails out on non-number.
 	em.emitUnboxNumberInline(s[d-2])
 	fc.c.LocalSet(fc.tmpF0)
@@ -1399,6 +1403,52 @@ func (em *inlineEmitter) emitBinaryArithOp(ci *cfgInst) {
 
 	em.popFrame()
 	fc.c.End() // $arith_done
+}
+
+// emitInlineStringConcat stores a + b in a and branches to the enclosing
+// $arith_done when a and b are both strings (flat or ropes), and falls
+// through otherwise. The concatenation is qjs_rt_str_concat's; if it fails
+// (a too long result, out of memory) the body aborts before changing
+// anything.
+func (em *inlineEmitter) emitInlineStringConcat(a, b uint32) {
+	fc := em.fc
+
+	// tag - TagString is 0 for a flat string and 1 for a rope; their OR is
+	// at most 1 only when both are strings.
+	for _, v := range []uint32{a, b} {
+		fc.c.LocalGet(v)
+		fc.c.I64Const(32)
+		fc.c.Op(opI64ShrU)
+		fc.c.Op(opI32WrapI64)
+		fc.c.I32Const(rtabi.TagString)
+		fc.c.Op(opI32Sub)
+	}
+
+	fc.c.Op(opI32Or)
+	fc.c.I32Const(rtabi.TagStringRope - rtabi.TagString)
+	fc.c.Op(opI32LeU)
+	fc.c.If(tVoid)
+	em.pushFrame(ctrlIf, -1)
+
+	fc.mod.UseRT(rtabi.StrConcat)
+	fc.c.LocalGet(paramCtx)
+	fc.c.LocalGet(a)
+	fc.c.LocalGet(b)
+	fc.c.CallRT(rtabi.StrConcat)
+	fc.c.LocalTee(fc.tmpRes)
+	fc.c.U64Const(rtabi.JSUninitialized)
+	fc.c.Op(opI64Eq)
+	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
+
+	fc.emitFreeIfRC(a)
+	fc.emitFreeIfRC(b)
+	fc.c.LocalGet(fc.tmpRes)
+	fc.c.LocalSet(a)
+	em.clearSlot(b)
+	fc.c.Br(1) // -> $arith_done
+
+	em.popFrame()
+	fc.c.End()
 }
 
 func (em *inlineEmitter) emitBinaryModOp(d int) {

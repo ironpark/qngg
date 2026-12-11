@@ -212,3 +212,33 @@ func TestSpecInlineStringEqualityParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// buble's Chunk.toString returns this.intro + this.content + this.outro:
+// the inlined + handled only numbers and aborted the body for strings.
+func TestSpecInlineStringConcatParity(t *testing.T) {
+	const script = `
+		function Chunk(i) { this.intro = i % 3 ? "" : "/*" + i + "*/"; this.content = "x" + i; this.outro = i % 2 ? ";" : ""; }
+		Chunk.prototype.toString = function () { return this.intro + this.content + this.outro; };
+		Chunk.prototype.append = function (s) { this.outro = this.outro + s; };
+		function str(c) { return c.toString(); }
+		function app(c, s) { c.append(s); }
+
+		var out = 0, last = "";
+		var chunks = [];
+		for (var i = 0; i < 300; i++) chunks.push(new Chunk(i));
+		for (var k = 0; k < 40; k++) {
+			for (var i = 0; i < chunks.length; i++) { last = str(chunks[i]); out += last.length; }
+		}
+		var big = new Chunk(1);
+		for (var i = 0; i < 400; i++) app(big, "abcdefghijklmnopqrstuvwxyz0123456789"); // grows into a rope
+		var odd = new Chunk(2);
+		odd.content = 42; // number + string goes through the generic path
+		var wide = new Chunk(3);
+		wide.content = "é中";
+		out + ":" + last + ":" + str(big).length + ":" + str(odd) + ":" + str(wide) + ":" + str(big).slice(-40);
+	`
+
+	_, st := evalDiffParity(t, script, "inline_string_concat.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}

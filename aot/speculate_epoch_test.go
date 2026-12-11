@@ -85,6 +85,35 @@ func TestSpecEpochCellRefreshAfterUnrelatedProtoChange(t *testing.T) {
 	assert.Less(t, st.OK+st.Fail+st.Skip, 20)
 }
 
+// Many unrelated prototype changes (more than the cell's re-pin budget)
+// must keep revalidating: the budget limits re-pinning a callee, not
+// refreshing a cell whose callee is still pinned.
+func TestSpecEpochCellManyRefreshes(t *testing.T) {
+	const script = `
+		function P() {}
+		P.prototype.get = function () { return this.v; };
+		function run(o, n) { var s = 0; for (var i = 0; i < n; i++) s += o.get(); return s; }
+
+		function Q() {}
+		var q = new Q(); // makes Q.prototype a prototype: its changes bump proto_epoch
+		var o = new P(), r = 0;
+		o.v = 3;
+		for (var k = 0; k < 3000; k++) r += run(o, 50); // compiled and installed before the changes
+		for (var e = 0; e < 60; e++) {
+			Q.prototype["p" + e] = e; // bumps proto_epoch
+			for (var k = 0; k < 20; k++) r += run(o, 50);
+		}
+		r + q.p59;
+	`
+
+	st := evalEpochCellParity(t, script, "epoch_many.js")
+
+	assert.Zero(t, st.Fail)
+	assert.Zero(t, st.Skip)
+	assert.GreaterOrEqual(t, st.OK, 60, "every epoch change revalidates once")
+	assert.Positive(t, st.Current)
+}
+
 // A prototype change that breaks what an inlined body assumed (a property it
 // reads from a prototype gets shadowed nearer the receiver) must fail
 // revalidation, and the body must read the new property.
