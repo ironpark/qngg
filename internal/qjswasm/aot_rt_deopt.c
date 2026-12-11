@@ -845,7 +845,9 @@ static void qjs_aot_deopt_discard(JSRuntime *rt, JSFunctionBytecode *b)
  * compiled function's own frame last, as qjs_rt_deopt_resume would. An
  * inlined caller at a tail call (OP_tail_call*, which MIR inlines as a
  * call and a return) is not resumed: its values are freed and the inner
- * result is its own. The compiled function's frame is never at one. The
+ * result is its own; so is the compiled function's frame (M4d: MIR O2
+ * inlines its tail calls when no closure captures its variables, which
+ * nothing then closes), whose result is the inner one. The
  * deopt is counted at the compiled function's call, so that a recompile
  * leaves the call to the interpreter (mir-m0 E6).
  */
@@ -943,8 +945,8 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
             assert(!"deopt: an inlined frame's caller is not at a call");
             abort();
         }
-        if (i == 0 && f->tail) {
-            assert(!"deopt: the compiled function is at a tail call");
+        if (i == 0 && f->tail && aot_sf && aot_sf->var_ref_count != 0) {
+            assert(!"deopt: the compiled function is at a tail call with captured variables");
             abort();
         }
         stk = f->buf + f->b->arg_count + f->b->var_count;
@@ -1015,7 +1017,7 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
                 JS_FreeValue(ctx, stk[j]);
             f->nstack -= npop;
             if (f->tail) {
-                /* Its tail call's result is its own (k >= 1). */
+                /* Its tail call's result is its own. */
                 uint32_t nb = f->b->arg_count + f->b->var_count + f->nstack;
 
                 for (j = 0; j < nb; j++)
@@ -1035,6 +1037,8 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
         ret = qjs_deopt_resume_nested(ctx, f->func, f->this_val, JS_UNDEFINED, f->argc, f->argv,
                                       f->buf, f->pc, f->nstack, NULL, flags, throw_flag);
     }
+    if (fr[0].tail)
+        return ret;
     if (throw_flag)
         return qjs_deopt_resume_nested(ctx, func_obj, this_val, new_target, argc, argv,
                                        fr[0].buf, fr[0].pc, fr[0].nstack, aot_sf, flags, true);

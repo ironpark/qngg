@@ -343,12 +343,15 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		return nil
 	}}
 
-	// Tail calls O2 makes intrinsic become calls. Not ones it would
-	// inline: a deopt in the body would resume this frame after its tail
-	// call, which the interpreter cannot (an inlined caller's can, see
-	// qjs_deopt_resume_inlined).
+	// Tail calls O2 makes intrinsic become calls, and ones it inlines
+	// when no closure captures the function's variables: a deopt in the
+	// body then returns the body's result as the function's (see
+	// qjs_deopt_resume_inlined), with no variable references to close.
+	captured := hasVarRefs(fn)
 	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
-		opt.Untail(f, func(idx int) bool { return in.intr[idx] != nil && in.callees[idx] == nil })
+		opt.Untail(f, func(idx int) bool {
+			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured
+		})
 
 		return nil
 	}}}
@@ -905,4 +908,21 @@ func (s *specCompileStats) snapshot() specCompileStats {
 		Modules: s.Modules, Funcs: s.Funcs, AltFuncs: s.AltFuncs, WasmBytes: s.WasmBytes, Cranelift: s.Cranelift,
 		Rejected: s.Rejected,
 	}
+}
+
+// hasVarRefs reports whether frames of fn may have variable references:
+// closures capture its variables, or it builds a mapped arguments object
+// (whose elements are references to its arguments).
+func hasVarRefs(fn *qjsbc.Func) bool {
+	if fn.VarRefCount > 0 {
+		return true
+	}
+
+	for i := range fn.Insts {
+		if in := &fn.Insts[i]; in.Op == qjsbc.OpSpecialObject && in.A == rtabi.SpecialObjectMappedArguments {
+			return true
+		}
+	}
+
+	return false
 }
