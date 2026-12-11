@@ -5,6 +5,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 const (
@@ -217,7 +218,7 @@ func fastABILeafFrameSize(abi *rtabi.ABI) uint32 {
 }
 
 func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
-	helper := func() Func {
+	helper := func() wasmmod.Func {
 		wf := buildLazyFrameEnterHelper(fc.mod, fc.abi)
 		wf.Debug = "$lazy_frame_enter"
 
@@ -322,7 +323,7 @@ func (fc *funcCompiler) nonInlinedCallPostDominatesEntry() bool {
 
 // emitPackedStackFrame writes every 8-byte word of JSStackFrame at baseLocal
 // exactly once with zero overlapping stores and zero branches.
-func emitPackedStackFrame(c *Code, abi *rtabi.ABI, baseLocal uint32, src packedSFSource) {
+func emitPackedStackFrame(c *wasmmod.Code, abi *rtabi.ABI, baseLocal uint32, src packedSFSource) {
 	type fieldSpec struct {
 		off  uint32
 		push func()
@@ -380,7 +381,7 @@ func emitPackedStackFrame(c *Code, abi *rtabi.ABI, baseLocal uint32, src packedS
 // (for leaf functions) and link a JSStackFrame into rt->current_stack_frame:
 //
 //	(rt i32, funcObj i64, bcBuf i32, pcOff i32, strict i32, preallocSF i32) -> (sf i32)
-func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) Func {
+func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) wasmmod.Func {
 	mod.NeedMemory = true
 	mod.NeedSP = true
 
@@ -395,7 +396,7 @@ func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) Func {
 		lSF uint32 = 6
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	leafBytes := fastABILeafFrameSize(abi)
 
 	// If preallocSF == 0 (leaf fast-ABI), reserve leafBytes on __stack_pointer;
@@ -492,7 +493,7 @@ func buildLazyFrameEnterHelper(mod *wasmModule, abi *rtabi.ABI) Func {
 
 	c.LocalGet(lSF)
 
-	return Func{
+	return wasmmod.Func{
 		Sig: rtabi.FuncSig{
 			Params:  []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I32},
 			Results: []rtabi.ValType{rtabi.I32},
@@ -993,7 +994,7 @@ func (fc *funcCompiler) emitCallFastDirect(
 	hid := directCallHelperID(argc)
 
 	if argc <= 3 {
-		fc.mod.UseHelper(hid, func() Func { return fc.buildDirectCallFixedHelper(argc) })
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return fc.buildDirectCallFixedHelper(argc) })
 	} else {
 		fc.mod.UseHelper(hid, fc.buildDirectCallVarHelper)
 	}
@@ -1287,14 +1288,14 @@ func compileFuncFastABI(
 	fastSpec fastABISpec,
 	lazyCache *lazyFrameHelperCache,
 	disableSpecDeopt bool,
-) (Func, error) {
+) (wasmmod.Func, error) {
 	fc := &funcCompiler{
 		mod:        mod,
 		cfg:        cfg,
 		fn:         cfg.fn,
 		abi:        abi,
 		opt:        opt,
-		c:          &Code{},
+		c:          &wasmmod.Code{},
 		paramCount: fastSpec.paramCount,
 	}
 	fc.argVarRef = make(map[int]int)
@@ -1332,7 +1333,7 @@ func compileFuncFastABI(
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
 		mod.stressReport.restore(stressSnap)
 
-		return Func{}, fmt.Errorf(
+		return wasmmod.Func{}, fmt.Errorf(
 			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
 	}
@@ -1343,10 +1344,10 @@ func compileFuncFastABI(
 	if err := fc.checkSSACost(); err != nil {
 		mod.stressReport.restore(stressSnap)
 
-		return Func{}, err
+		return wasmmod.Func{}, err
 	}
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    fastSpec.wasmSig(),
 		Locals: fc.locals,
 		Body:   fc.c,

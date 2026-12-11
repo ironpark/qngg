@@ -5,6 +5,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Loop-Entry Range Check Elimination (BCE) and Countdown-Fill Dense Array
@@ -1093,7 +1094,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 	}
 
 	// Grow in ascending order k = a.cntLocal .. iters-1 using $arr_append + rtPutArrayEl on realloc.
-	fc.mod.UseHelper(HelperArrAppend, func() Func { return buildArrAppendHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return buildArrAppendHelper(fc.abi) })
 	fc.mod.UseRT(rtabi.PutArrayEl)
 
 	fc.c.LocalGet(a.cntLocal)
@@ -1106,7 +1107,7 @@ func (fc *funcCompiler) emitCountdownPreExtend(lp *versionedLoop, dstIdx int) {
 	fc.c.LocalGet(a.objPtrLocal)
 	fc.c.LocalGet(plan.preGrowIdxLocal)
 	fc.c.I64Const(0) // BoxInt32(0)
-	fc.c.CallHelper(HelperArrAppend)
+	fc.c.CallHelper(wasmmod.HelperArrAppend)
 	fc.c.Op(opI32Eqz)
 	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)

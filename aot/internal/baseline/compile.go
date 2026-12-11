@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Fixed parameter indices matching JSAOTFunc:
@@ -359,7 +360,7 @@ type funcCompiler struct {
 	fn  *qjsbc.Func
 	abi *rtabi.ABI
 	opt Options
-	c   *Code
+	c   *wasmmod.Code
 
 	locals     []byte
 	paramCount uint32
@@ -368,7 +369,7 @@ type funcCompiler struct {
 	curPC int
 }
 
-func compileFunc(mod *wasmModule, cfg *funcCFG, abi *rtabi.ABI, opt Options, exportName string) (Func, error) {
+func compileFunc(mod *wasmModule, cfg *funcCFG, abi *rtabi.ABI, opt Options, exportName string) (wasmmod.Func, error) {
 	wf, _, err := compileFuncSpec(mod, cfg, abi, opt, exportName, nil)
 
 	return wf, err
@@ -381,7 +382,7 @@ func compileFuncTier1(
 	opt Options,
 	exportName string,
 	lazyCache *lazyFrameHelperCache,
-) (Func, error) {
+) (wasmmod.Func, error) {
 	var tier1Self *fastABISpec
 
 	stressSnap := mod.stressReport.snapshot()
@@ -389,7 +390,7 @@ func compileFuncTier1(
 	if (!opt.EnableSpeculate || cfg.icCount == 0) && cfgHasDirectCallOp(cfg) {
 		spec := analyzeFastABI(cfg, abi, 0)
 		if spec.eligible {
-			spec.extraIdx = mod.AddExtraHelper(Func{})
+			spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 
 			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache, false)
 			if err == nil {
@@ -412,7 +413,7 @@ func compileFuncTier1(
 	if err != nil && tier1Self != nil {
 		// Nothing calls the fast variant now. Stub it out rather than
 		// remove it: later helpers may already have been added after it.
-		mod.ExtraHelpers[tier1Self.extraIdx] = Func{
+		mod.ExtraHelpers[tier1Self.extraIdx] = wasmmod.Func{
 			Debug: exportName + ".fast",
 			Sig:   tier1Self.wasmSig(),
 			Body:  unreachableCode(),
@@ -423,8 +424,8 @@ func compileFuncTier1(
 }
 
 // unreachableCode returns a function body that traps.
-func unreachableCode() *Code {
-	c := &Code{}
+func unreachableCode() *wasmmod.Code {
+	c := &wasmmod.Code{}
 	c.Op(opUnreachable)
 
 	return c
@@ -448,7 +449,7 @@ func compileFuncSpec(
 	opt Options,
 	exportName string,
 	spec *SpecFeedback,
-) (Func, specCompileMetrics, error) {
+) (wasmmod.Func, specCompileMetrics, error) {
 	return compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, spec, nil, 0, nil)
 }
 
@@ -462,7 +463,7 @@ func compileFuncSpecWithBatch(
 	batchCtx *batchCompileCtx,
 	curBC uint32,
 	tier1SelfFast *fastABISpec,
-) (Func, specCompileMetrics, error) {
+) (wasmmod.Func, specCompileMetrics, error) {
 	var lazyCache *lazyFrameHelperCache
 	if batchCtx != nil {
 		lazyCache = &batchCtx.lazyFrameHelper
@@ -474,7 +475,7 @@ func compileFuncSpecWithBatch(
 		fn:         cfg.fn,
 		abi:        abi,
 		opt:        opt,
-		c:          &Code{},
+		c:          &wasmmod.Code{},
 		paramCount: numParams,
 	}
 	fc.argVarRef = make(map[int]int)
@@ -510,7 +511,7 @@ func compileFuncSpecWithBatch(
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
 		mod.stressReport.restore(stressSnap)
 
-		return Func{}, specCompileMetrics{}, fmt.Errorf(
+		return wasmmod.Func{}, specCompileMetrics{}, fmt.Errorf(
 			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
 	}
@@ -521,10 +522,10 @@ func compileFuncSpecWithBatch(
 	if err := fc.checkSSACost(); err != nil {
 		mod.stressReport.restore(stressSnap)
 
-		return Func{}, specCompileMetrics{}, err
+		return wasmmod.Func{}, specCompileMetrics{}, err
 	}
 
-	return Func{
+	return wasmmod.Func{
 		Name:   exportName,
 		Locals: fc.locals,
 		Body:   fc.c,

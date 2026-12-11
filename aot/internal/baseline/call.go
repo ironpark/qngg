@@ -3,6 +3,7 @@ package baseline
 import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Direct AOT -> AOT call_indirect dispatch (bypassing qjs_rt_call* ->
@@ -21,18 +22,18 @@ func (fc *funcCompiler) directCallEnabled() bool {
 	return fc.abi.HasDirectCall()
 }
 
-func directCallHelperID(argc int) HelperID {
+func directCallHelperID(argc int) wasmmod.HelperID {
 	switch argc {
 	case 0:
-		return HelperCall0
+		return wasmmod.HelperCall0
 	case 1:
-		return HelperCall1
+		return wasmmod.HelperCall1
 	case 2:
-		return HelperCall2
+		return wasmmod.HelperCall2
 	case 3:
-		return HelperCall3
+		return wasmmod.HelperCall3
 	default:
-		return HelperCallN
+		return wasmmod.HelperCallN
 	}
 }
 
@@ -42,7 +43,7 @@ func directCallHelperID(argc int) HelperID {
 //	(ctx i32, callerSF i32, callerRT i32, fn i64, thisV i64 [, a0..a{K-1} i64]) -> i64
 //
 // All JSValue parameters are borrowed. Returns JSUninitialized on decline.
-func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) Func {
+func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) wasmmod.Func {
 	abi := fc.abi
 
 	fc.mod.NeedMemory = true
@@ -77,7 +78,7 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) Func {
 	lRet := base + 7
 
 	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &Code{}
+	c := &wasmmod.Code{}
 
 	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
 	frameBytes := max((sfAligned+uint32(argc)*8+15)&^15, 96)
@@ -166,7 +167,7 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) Func {
 	c.End() // $decline
 	c.U64Const(rtabi.JSUninitialized)
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},
 		Locals: locals,
 		Body:   c,
@@ -177,7 +178,7 @@ func (fc *funcCompiler) buildDirectCallFixedHelper(argc int) Func {
 // argument direct AOT->AOT calls where argv is already laid out in memory:
 //
 //	(ctx i32, callerSF i32, callerRT i32, fn i64, thisV i64, argc i32, argvPtr i32) -> i64
-func (fc *funcCompiler) buildDirectCallVarHelper() Func {
+func (fc *funcCompiler) buildDirectCallVarHelper() wasmmod.Func {
 	abi := fc.abi
 
 	fc.mod.NeedMemory = true
@@ -204,7 +205,7 @@ func (fc *funcCompiler) buildDirectCallVarHelper() Func {
 	)
 
 	locals := []byte{tI32, tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &Code{}
+	c := &wasmmod.Code{}
 
 	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
 
@@ -277,7 +278,7 @@ func (fc *funcCompiler) buildDirectCallVarHelper() Func {
 	c.End() // $decline
 	c.U64Const(rtabi.JSUninitialized)
 
-	return Func{
+	return wasmmod.Func{
 		Sig: rtabi.FuncSig{
 			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64, rtabi.I32, rtabi.I32},
 			Results: []rtabi.ValType{rtabi.I64},
@@ -288,7 +289,7 @@ func (fc *funcCompiler) buildDirectCallVarHelper() Func {
 }
 
 func emitDirectCallGuards(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	pCtx, pCallerRT, pFn uint32,
 	lPtr, lBC, lSlot, lSavedSP, lNewSP uint32,
@@ -345,7 +346,7 @@ func emitDirectCallGuards(
 }
 
 func emitDirectCallSetupFrame(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	pCallerSF, pFn uint32,
 	lPtr, lBC, lNewSP uint32,
@@ -407,7 +408,7 @@ func emitDirectCallSetupFrame(
 }
 
 func emitDirectCallLinkAndInvoke(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,
 	lBC, lSlot, lSavedSP, lNewSP, lPrevNT, lRet uint32,
@@ -510,7 +511,7 @@ func (fc *funcCompiler) emitCallDirect(
 	hid := directCallHelperID(argc)
 
 	if argc <= 3 {
-		fc.mod.UseHelper(hid, func() Func { return fc.buildDirectCallFixedHelper(argc) })
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return fc.buildDirectCallFixedHelper(argc) })
 	} else {
 		fc.mod.UseHelper(hid, fc.buildDirectCallVarHelper)
 	}
@@ -804,7 +805,7 @@ func isDirectCallOp(op qjsbc.Op) bool {
 }
 
 func emitDirectCallStoreArgs(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	lNewSP, lPtr, sfAligned, pArgBase uint32,
 	argc int,
@@ -835,7 +836,7 @@ func emitDirectCallStoreArgs(
 func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
 	dc resolvedBatchDirectCall,
 	argc int,
-	fallbackHID HelperID,
+	fallbackHID wasmmod.HelperID,
 ) uint32 {
 	argcKey := argc
 	if argcKey > 3 {
@@ -855,7 +856,7 @@ func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
 		return idx
 	}
 
-	var wf Func
+	var wf wasmmod.Func
 	if argc <= 3 {
 		wf = fc.buildBatchDirectCallFixedHelper(dc, argc, fallbackHID)
 	} else {
@@ -872,8 +873,8 @@ func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
 func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 	dc resolvedBatchDirectCall,
 	argc int,
-	fallbackHID HelperID,
-) Func {
+	fallbackHID wasmmod.HelperID,
+) wasmmod.Func {
 	abi := fc.abi
 
 	fc.mod.NeedMemory = true
@@ -905,7 +906,7 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 	lRet := base + 5
 
 	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &Code{}
+	c := &wasmmod.Code{}
 
 	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
 	frameBytes := max((sfAligned+uint32(argc)*8+15)&^15, 96)
@@ -947,7 +948,7 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 
 	c.CallHelper(fallbackHID)
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},
 		Locals: locals,
 		Body:   c,
@@ -956,8 +957,8 @@ func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
 
 func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 	dc resolvedBatchDirectCall,
-	fallbackHID HelperID,
-) Func {
+	fallbackHID wasmmod.HelperID,
+) wasmmod.Func {
 	abi := fc.abi
 
 	fc.mod.NeedMemory = true
@@ -982,7 +983,7 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 	)
 
 	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &Code{}
+	c := &wasmmod.Code{}
 
 	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
 
@@ -1017,7 +1018,7 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 	c.LocalGet(pArgv)
 	c.CallHelper(fallbackHID)
 
-	return Func{
+	return wasmmod.Func{
 		Sig: rtabi.FuncSig{
 			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64, rtabi.I32, rtabi.I32},
 			Results: []rtabi.ValType{rtabi.I64},
@@ -1028,7 +1029,7 @@ func (fc *funcCompiler) buildBatchDirectCallVarHelper(
 }
 
 func emitBatchDirectCallGuards(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCtx, pCallerRT, pFn uint32,
@@ -1087,7 +1088,7 @@ func emitBatchDirectCallGuards(
 }
 
 func emitBatchDirectCallSetupFrame(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCallerSF, pFn uint32,
@@ -1140,7 +1141,7 @@ func emitBatchDirectCallSetupFrame(
 }
 
 func emitBatchDirectCallLinkAndInvoke(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	dc resolvedBatchDirectCall,
 	pCtx, pCallerSF, pCallerRT, pFn, pThis uint32,

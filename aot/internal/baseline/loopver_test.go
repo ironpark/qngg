@@ -9,6 +9,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func compileJSFuncForLoopVerTest(t *testing.T, src, funcName string, spec *SpecF
 			fn:  cfg.fn,
 			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:   &Code{},
+			c:   &wasmmod.Code{},
 		}
 		fc.argVarRef = make(map[int]int)
 		fc.locVarRef = make(map[int]int)
@@ -214,7 +215,7 @@ func TestLoopVersioningOctaneInspection(t *testing.T) {
 				fn:  cfg.fn,
 				abi: new(rtabi.DefaultABI()),
 				opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-				c:   &Code{},
+				c:   &wasmmod.Code{},
 			}
 			fc.argVarRef = make(map[int]int)
 			fc.locVarRef = make(map[int]int)
@@ -1472,7 +1473,7 @@ function loopWithMut(a, o) {
 			fn:  callerCFG.fn,
 			abi: new(rtabi.DefaultABI()),
 			opt: Options{EnableArrayFastPath: true, EnableICFastPath: true},
-			c:   &Code{},
+			c:   &wasmmod.Code{},
 		}
 		fc.argVarRef = make(map[int]int)
 		fc.locVarRef = make(map[int]int)

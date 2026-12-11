@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // jsPropWritableShift is the bit offset of JS_PROP_WRITABLE (bit 1 of the
@@ -477,9 +478,9 @@ func (fc *funcCompiler) emitCallCFuncF64(t *SpecIntrinsicTarget) {
 	fc.mod.NeedTable = true
 	fc.mod.NeedCFuncTypes = true
 
-	typeIdx := uint32(CFuncTypeFF)
+	typeIdx := uint32(wasmmod.CFuncTypeFF)
 	if t.Kind == IntrinsicCFuncFFF {
-		typeIdx = CFuncTypeFFF
+		typeIdx = wasmmod.CFuncTypeFFF
 	}
 
 	fc.c.I32Const(int32(CFuncSigFunc(t.ExpectedCFunc)))
@@ -597,14 +598,14 @@ func (fc *funcCompiler) emitOuterArrayPushIntrinsic(
 	argSlots []uint32,
 	info *borrowedCallInfo,
 ) {
-	fc.mod.UseHelper(HelperIntrArrPush, func() Func { return buildIntrArrPushHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return buildIntrArrPushHelper(fc.abi) })
 
 	arg0 := fc.callArgReg(0, argSlots, info)
 
 	fc.c.LocalGet(paramCtx)
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
 	fc.c.LocalGet(arg0)
-	fc.c.CallHelper(HelperIntrArrPush)
+	fc.c.CallHelper(wasmmod.HelperIntrArrPush)
 	fc.c.LocalTee(fc.tmpRes)
 	fc.c.U64Const(rtabi.JSUninitialized)
 	fc.c.Op(opI64Eq)
@@ -626,11 +627,11 @@ func (fc *funcCompiler) emitOuterArrayPopIntrinsic(
 	argStackBase int,
 	info *borrowedCallInfo,
 ) {
-	fc.mod.UseHelper(HelperIntrArrPop, func() Func { return buildIntrArrPopHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return buildIntrArrPopHelper(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.emitPushThisBorrowed(thisSlot, hasThis, info)
-	fc.c.CallHelper(HelperIntrArrPop)
+	fc.c.CallHelper(wasmmod.HelperIntrArrPop)
 	fc.c.LocalTee(fc.tmpRes)
 	fc.c.U64Const(rtabi.JSUninitialized)
 	fc.c.Op(opI64Eq)
@@ -654,7 +655,7 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 	hid := directCallHelperID(newArgc)
 
 	if newArgc <= 3 {
-		fc.mod.UseHelper(hid, func() Func { return fc.buildDirectCallFixedHelper(newArgc) })
+		fc.mod.UseHelper(hid, func() wasmmod.Func { return fc.buildDirectCallFixedHelper(newArgc) })
 	} else {
 		fc.mod.UseHelper(hid, fc.buildDirectCallVarHelper)
 	}
@@ -716,7 +717,7 @@ func (fc *funcCompiler) emitOuterFuncCallIntrinsic(
 // buildIntrArrPushHelper emits shared helper $intr_arr_push(ctx i32, thisVal i64, val i64) -> i64.
 // Returns BoxInt32(newLen) on fast-path dense append (caller handles RC ownership of val),
 // or JSUninitialized on any guard miss (including full capacity) with zero side effects.
-func buildIntrArrPushHelper(abi *rtabi.ABI) Func {
+func buildIntrArrPushHelper(abi *rtabi.ABI) wasmmod.Func {
 	const (
 		pCtx   uint32 = 0
 		pThis  uint32 = 1
@@ -728,7 +729,7 @@ func buildIntrArrPushHelper(abi *rtabi.ABI) Func {
 		lLen   uint32 = 7 // i64
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	c.Block(tVoid) // $miss
 
 	emitFastArrayCommonGuards(c, abi, pCtx, pThis, lPtr, lShape, lCount, lProp, lLen, true)
@@ -777,7 +778,7 @@ func buildIntrArrPushHelper(abi *rtabi.ABI) Func {
 	c.End() // $miss
 	c.U64Const(rtabi.JSUninitialized)
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
 		Locals: []byte{tI32, tI32, tI32, tI32, tI64},
 		Body:   c,
@@ -787,7 +788,7 @@ func buildIntrArrPushHelper(abi *rtabi.ABI) Func {
 // buildIntrArrPopHelper emits shared helper $intr_arr_pop(ctx i32, thisVal i64) -> i64.
 // Returns the popped element (with transferred RC ownership) or JSUndefined when empty,
 // or JSUninitialized on any guard miss with zero side effects.
-func buildIntrArrPopHelper(abi *rtabi.ABI) Func {
+func buildIntrArrPopHelper(abi *rtabi.ABI) wasmmod.Func {
 	const (
 		pCtx   uint32 = 0
 		pThis  uint32 = 1
@@ -798,7 +799,7 @@ func buildIntrArrPopHelper(abi *rtabi.ABI) Func {
 		lLen   uint32 = 6 // i64
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	c.Block(tVoid) // $miss
 
 	emitFastArrayCommonGuards(c, abi, pCtx, pThis, lPtr, lShape, lCount, lProp, lLen, false)
@@ -838,7 +839,7 @@ func buildIntrArrPopHelper(abi *rtabi.ABI) Func {
 	c.End() // $miss
 	c.U64Const(rtabi.JSUninitialized)
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I64}, Results: []rtabi.ValType{rtabi.I64}},
 		Locals: []byte{tI32, tI32, tI32, tI32, tI64},
 		Body:   c,
@@ -849,7 +850,7 @@ func buildIntrArrPopHelper(abi *rtabi.ABI) Func {
 // with standard Array.prototype, writable `length`, and boxed int32 `length == count`,
 // branching to label 0 ($miss) otherwise.
 func emitFastArrayCommonGuards(
-	c *Code,
+	c *wasmmod.Code,
 	abi *rtabi.ABI,
 	pCtx, pThis, lPtr, lShape, lCount, lProp, lLen uint32,
 	requireExtensible bool,
@@ -1353,12 +1354,12 @@ func (em *inlineEmitter) emitInlineArrayPushIntrinsic(
 	s := em.stack
 
 	em.ensureSlotBoxed(argBase)
-	fc.mod.UseHelper(HelperIntrArrPush, func() Func { return buildIntrArrPushHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPush, func() wasmmod.Func { return buildIntrArrPushHelper(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(s[base])
 	fc.c.LocalGet(s[argBase])
-	fc.c.CallHelper(HelperIntrArrPush)
+	fc.c.CallHelper(wasmmod.HelperIntrArrPush)
 	fc.c.LocalTee(fc.tmpRes)
 	fc.c.U64Const(rtabi.JSUninitialized)
 	fc.c.Op(opI64Eq)
@@ -1377,11 +1378,11 @@ func (em *inlineEmitter) emitInlineArrayPopIntrinsic(
 	fc := em.fc
 	s := em.stack
 
-	fc.mod.UseHelper(HelperIntrArrPop, func() Func { return buildIntrArrPopHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperIntrArrPop, func() wasmmod.Func { return buildIntrArrPopHelper(fc.abi) })
 
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(s[base])
-	fc.c.CallHelper(HelperIntrArrPop)
+	fc.c.CallHelper(wasmmod.HelperIntrArrPop)
 	fc.c.LocalTee(fc.tmpRes)
 	fc.c.U64Const(rtabi.JSUninitialized)
 	fc.c.Op(opI64Eq)

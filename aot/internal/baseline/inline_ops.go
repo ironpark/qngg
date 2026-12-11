@@ -3,6 +3,7 @@ package baseline
 import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 func (em *inlineEmitter) emitInst(ci *cfgInst) {
@@ -882,12 +883,12 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	em.popFrame()
 	fc.c.End()
 
-	fc.mod.UseHelper(HelperArrAppend, func() Func { return buildArrAppendHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return buildArrAppendHelper(fc.abi) })
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(fc.tmpPtr)
 	fc.c.LocalGet(fc.tmpI0)
 	fc.c.LocalGet(valSlot)
-	fc.c.CallHelper(HelperArrAppend)
+	fc.c.CallHelper(wasmmod.HelperArrAppend)
 	fc.c.Op(opI32Eqz)
 	fc.c.BrIf(em.frameDepth(ctrlInlineAbort, -1))
 	fc.c.Br(1) // -> $put_done
@@ -898,12 +899,12 @@ func (em *inlineEmitter) emitInlinePutArrayEl(ci *cfgInst) {
 	if fc.abi.HasContiguousTypedArrays() {
 		// $ta_put stores only numeric (non-RC) values and leaves the
 		// TypedArray untouched when it returns 0.
-		fc.mod.UseHelper(HelperTAPut, func() Func { return buildTAPutHelper(fc.abi) })
+		fc.mod.UseHelper(wasmmod.HelperTAPut, func() wasmmod.Func { return buildTAPutHelper(fc.abi) })
 		fc.c.LocalGet(fc.tmpPtr)
 		fc.c.LocalGet(fc.tmpI0)
 		fc.c.LocalGet(fc.tmpI1)
 		fc.c.LocalGet(valSlot)
-		fc.c.CallHelper(HelperTAPut)
+		fc.c.CallHelper(wasmmod.HelperTAPut)
 		fc.c.BrIf(0) // -> $put_done
 	}
 

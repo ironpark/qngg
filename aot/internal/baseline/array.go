@@ -1,6 +1,9 @@
 package baseline
 
-import "github.com/ironpark/qngg/aot/internal/rtabi"
+import (
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
+)
 
 // Phase 2 inline fast paths for OpGetArrayEl, OpGetArrayEl2, OpPutArrayEl, and
 // OpGetLength on dense JS_CLASS_ARRAY (fast_array == 1) and TypedArrays
@@ -80,11 +83,11 @@ func (fc *funcCompiler) emitGetArrayEl(ci *cfgInst, keepObj bool) {
 	fc.c.End()
 
 	if fc.abi.HasContiguousTypedArrays() {
-		fc.mod.UseHelper(HelperTAGet, func() Func { return buildTAGetHelper(fc.abi) })
+		fc.mod.UseHelper(wasmmod.HelperTAGet, func() wasmmod.Func { return buildTAGetHelper(fc.abi) })
 		fc.c.LocalGet(fc.tmpPtr)
 		fc.c.LocalGet(fc.tmpI0)
 		fc.c.LocalGet(fc.tmpI1)
-		fc.c.CallHelper(HelperTAGet)
+		fc.c.CallHelper(wasmmod.HelperTAGet)
 		fc.c.LocalTee(fc.tmpRes)
 		fc.c.U64Const(rtabi.JSUninitialized)
 		fc.c.Op(opI64Eq)
@@ -313,12 +316,12 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 
 	// Fast append helper (idx == count && capacity && standard Array.prototype).
 	fc.emitEnsureStackBoxed(valIdx, valT)
-	fc.mod.UseHelper(HelperArrAppend, func() Func { return buildArrAppendHelper(fc.abi) })
+	fc.mod.UseHelper(wasmmod.HelperArrAppend, func() wasmmod.Func { return buildArrAppendHelper(fc.abi) })
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(fc.tmpPtr)
 	fc.c.LocalGet(fc.tmpI0)
 	fc.c.LocalGet(valSlot)
-	fc.c.CallHelper(HelperArrAppend)
+	fc.c.CallHelper(wasmmod.HelperArrAppend)
 	fc.c.Op(opI32Eqz)
 	fc.c.BrIf(1) // -> $slow
 
@@ -331,12 +334,12 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 
 	if fc.abi.HasContiguousTypedArrays() {
 		fc.emitEnsureStackBoxed(valIdx, valT)
-		fc.mod.UseHelper(HelperTAPut, func() Func { return buildTAPutHelper(fc.abi) })
+		fc.mod.UseHelper(wasmmod.HelperTAPut, func() wasmmod.Func { return buildTAPutHelper(fc.abi) })
 		fc.c.LocalGet(fc.tmpPtr)
 		fc.c.LocalGet(fc.tmpI0)
 		fc.c.LocalGet(fc.tmpI1)
 		fc.c.LocalGet(valSlot)
-		fc.c.CallHelper(HelperTAPut)
+		fc.c.CallHelper(wasmmod.HelperTAPut)
 		fc.c.Op(opI32Eqz)
 		fc.c.BrIf(0) // -> $slow
 
@@ -552,7 +555,7 @@ func (fc *funcCompiler) emitGetPrimitiveStringLengthFast(
 
 // buildTAGetHelper emits internal helper $ta_get(objPtr i32, idx i32, cid i32) -> i64.
 // Returns the NaN-boxed int32/float64 element on hit, or JSUninitialized on miss.
-func buildTAGetHelper(abi *rtabi.ABI) Func {
+func buildTAGetHelper(abi *rtabi.ABI) wasmmod.Func {
 	const (
 		pObj uint32 = 0
 		pIdx uint32 = 1
@@ -561,7 +564,7 @@ func buildTAGetHelper(abi *rtabi.ABI) Func {
 		lF64 uint32 = 4 // f64
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	emitAddr := func(shift int32) {
 		c.LocalGet(pObj)
 		c.Mem(opI32Load, 2, abi.OffObjArrayPtr)
@@ -684,7 +687,7 @@ func buildTAGetHelper(abi *rtabi.ABI) Func {
 	c.End() // $miss
 	c.U64Const(rtabi.JSUninitialized)
 
-	return Func{
+	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32}, Results: []rtabi.ValType{rtabi.I64}},
 		Locals: []byte{tI32, tF64},
 		Body:   c,
@@ -693,7 +696,7 @@ func buildTAGetHelper(abi *rtabi.ABI) Func {
 
 // buildTAPutHelper emits internal helper $ta_put(objPtr i32, idx i32, cid i32, val i64) -> i32.
 // Returns 1 on fast-path store, 0 to fall back to qjs_rt_put_array_el.
-func buildTAPutHelper(abi *rtabi.ABI) Func {
+func buildTAPutHelper(abi *rtabi.ABI) wasmmod.Func {
 	const (
 		pObj uint32 = 0
 		pIdx uint32 = 1
@@ -703,7 +706,7 @@ func buildTAPutHelper(abi *rtabi.ABI) Func {
 		lF64 uint32 = 5 // f64
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	emitAddr := func(shift int32) {
 		c.LocalGet(pObj)
 		c.Mem(opI32Load, 2, abi.OffObjArrayPtr)
@@ -853,7 +856,7 @@ func buildTAPutHelper(abi *rtabi.ABI) Func {
 	c.End() // $miss
 	c.I32Const(0)
 
-	return Func{
+	return wasmmod.Func{
 		Sig: rtabi.FuncSig{Params: []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64},
 			Results: []rtabi.ValType{rtabi.I32}},
 		Locals: []byte{tI32, tF64},
@@ -863,7 +866,7 @@ func buildTAPutHelper(abi *rtabi.ABI) Func {
 
 // buildArrAppendHelper emits internal helper $arr_append(ctx i32, objPtr i32, idx i32, val i64) -> i32.
 // Implements QuickJS's dense JS_CLASS_ARRAY fast append (quickjs.c:20166-20187).
-func buildArrAppendHelper(abi *rtabi.ABI) Func {
+func buildArrAppendHelper(abi *rtabi.ABI) wasmmod.Func {
 	const (
 		pCtx   uint32 = 0
 		pObj   uint32 = 1
@@ -873,7 +876,7 @@ func buildArrAppendHelper(abi *rtabi.ABI) Func {
 		lOldLn uint32 = 5 // i64
 	)
 
-	c := &Code{}
+	c := &wasmmod.Code{}
 	c.Block(tVoid) // $miss
 
 	c.LocalGet(pIdx)
@@ -971,7 +974,7 @@ func buildArrAppendHelper(abi *rtabi.ABI) Func {
 	c.End() // $miss
 	c.I32Const(0)
 
-	return Func{
+	return wasmmod.Func{
 		Sig: rtabi.FuncSig{
 			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64},
 			Results: []rtabi.ValType{rtabi.I32},
@@ -986,7 +989,7 @@ func buildArrAppendHelper(abi *rtabi.ABI) Func {
 // bit says that every element of the array is a number: every store into
 // the element storage of a JS_CLASS_ARRAY whose value may not be a number
 // must run this first, like qjs_array_note_store in C.
-func emitClearNumElemsUnlessNumber(c *Code, abi *rtabi.ABI, objPtr, v uint32) {
+func emitClearNumElemsUnlessNumber(c *wasmmod.Code, abi *rtabi.ABI, objPtr, v uint32) {
 	c.LocalGet(v)
 	c.U64Const(1 << 32)
 	c.Op(opI64LtU)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // maxInlinedCalleeBCs matches the fixed buffer capacity of inlined_buf in
@@ -263,7 +264,7 @@ func registerBatchFastTargets(
 				if targetedBCs[p.item.BC] {
 					spec := analyzeFastABI(p.cfg, abi, p.item.BC)
 					if spec.eligible {
-						spec.extraIdx = mod.AddExtraHelper(Func{})
+						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 						bctx.bcToFastABI[p.item.BC] = spec
 						fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec})
 					}
@@ -314,7 +315,7 @@ func registerCompanionFastTarget(
 		return preparedFastTarget{}, false
 	}
 
-	spec.extraIdx = mod.AddExtraHelper(Func{})
+	spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 	bctx.bcToFastABI[p.item.BC] = spec
 	bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 	bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
