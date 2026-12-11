@@ -15,7 +15,7 @@ import (
 func isSpecOp(op mir.Op) bool {
 	switch op {
 	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
-		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid:
+		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount:
 		return true
 	default:
 		return false
@@ -24,8 +24,12 @@ func isSpecOp(op mir.Op) bool {
 
 // scanSpecNeeds adds what the prologue must load for the speculation ops.
 func (g *gen) scanSpecNeeds(v *mir.Value) {
-	if v.Op == mir.OpEpochOK {
+	switch v.Op {
+	case mir.OpEpochOK:
 		g.needs.rt, g.needs.bytecode = true, true
+	case mir.OpDeoptCount:
+		g.needs.bytecode = true
+	default:
 	}
 }
 
@@ -64,7 +68,7 @@ func (g *gen) specInst(v *mir.Value) {
 		g.op(wasmenc.OpI32Eq)
 		g.set(v)
 	case mir.OpTagIn:
-		g.typeIn(a[0], mir.TypeSet(v.Aux))
+		g.tagIn(a[0], mir.TypeSet(v.Aux))
 		g.set(v)
 	case mir.OpAssume:
 		g.get(a[0])
@@ -102,8 +106,39 @@ func (g *gen) specInst(v *mir.Value) {
 		g.mem(wasmenc.OpI32Load, 2, 0)
 		g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Eqz)
 		g.set(v)
+	case mir.OpDeoptCount:
+		g.deoptCount(uint32(v.Aux), uint32(v.Aux>>32))
 	default:
 	}
+}
+
+// deoptCount lowers OpDeoptCount: b->aot_spec_budget counts the deopts
+// (the speculated code runs no budget countdown, and installing it zeroed
+// the budget); the limit-th calls qjs_rt_deopt, which reverts b->aot_slot
+// to the fallback code, and re-arms the budget of that code's countdown.
+func (g *gen) deoptCount(rearm, limit uint32) {
+	c := g.c
+	off := g.abi.OffFuncBCAOTSpecBudget
+
+	c.LocalGet(g.fnBytecode)
+	c.LocalGet(g.fnBytecode)
+	g.mem(wasmenc.OpI32Load, 2, off)
+	c.I32Const(1)
+	g.op(wasmenc.OpI32Add)
+	c.LocalTee(g.tmpI0)
+	g.mem(wasmenc.OpI32Store, 2, off)
+
+	c.LocalGet(g.tmpI0)
+	c.I32Const(int32(limit))
+	g.op(wasmenc.OpI32GeU)
+	c.If(wasmenc.TypeVoid)
+	c.LocalGet(paramCtx)
+	c.LocalGet(paramFuncObj)
+	g.call(rtabi.Deopt)
+	c.LocalGet(g.fnBytecode)
+	c.I32Const(int32(rearm))
+	g.mem(wasmenc.OpI32Store, 2, off)
+	c.End()
 }
 
 // epochOK lowers OpEpochOK as baseline's emitEpochGuardCode does with a
@@ -148,42 +183,4 @@ func (g *gen) epochOK(v *mir.Value) {
 	c.End()
 	c.End()
 	g.set(v)
-}
-
-// typeIn pushes whether x's tag is one of the types in ts (i32 0 or 1).
-func (g *gen) typeIn(x *mir.Value, ts mir.TypeSet) {
-	c := g.c
-
-	// The tag's index from JS_TAG_FIRST, every float64 (NaN-boxed: a tag
-	// past JS_TAG_FLOAT64) clamped to that of JS_TAG_FLOAT64.
-	last := rtabi.TagFloat64 - rtabi.TagFirst
-	tagType := map[int32]mir.TypeSet{
-		rtabi.TagBigInt: mir.TBigInt, rtabi.TagShortBigInt: mir.TBigInt, rtabi.TagSymbol: mir.TSymbol,
-		rtabi.TagString: mir.TString, rtabi.TagStringRope: mir.TString, rtabi.TagObject: mir.TObject,
-		rtabi.TagInt: mir.TInt32, rtabi.TagBool: mir.TBool, rtabi.TagNull: mir.TNull,
-		rtabi.TagUndefined: mir.TUndefined, rtabi.TagUninitialized: mir.TUninit, rtabi.TagFloat64: mir.TDouble,
-	}
-
-	var mask uint32
-
-	for tag, t := range tagType {
-		if ts&t != 0 {
-			mask |= 1 << uint32(tag-rtabi.TagFirst)
-		}
-	}
-
-	c.I32Const(int32(mask))
-	g.get(x)
-	c.I64Const(32)
-	g.op(wasmenc.OpI64ShrU, wasmenc.OpI32WrapI64)
-	c.I32Const(rtabi.TagFirst)
-	g.op(wasmenc.OpI32Sub)
-	c.LocalTee(g.tmpI0)
-	c.I32Const(last)
-	c.LocalGet(g.tmpI0)
-	c.I32Const(last)
-	g.op(wasmenc.OpI32LtU, wasmenc.OpSelect)
-	g.op(wasmenc.OpI32ShrU)
-	c.I32Const(1)
-	g.op(wasmenc.OpI32And)
 }

@@ -322,6 +322,12 @@ const (
 	OpStoreSlot      // store Args[1] at byte offset Aux of object Args[0]'s prop array, releasing the old value
 	OpEpochOK        // whether Func.EpochGuards[Aux] holds for receiver Args[0] (see EpochGuard)
 	OpCellValid      // whether the global constant cell at address Aux is valid
+	// OpDeoptCount counts a deopt of the function in its bytecode's
+	// aot_spec_budget (0 while speculated code is installed); at Aux>>32
+	// it reverts the function to its fallback code (qjs_rt_deopt) and
+	// re-arms the budget with Aux&0xffffffff. Only deopt blocks hold it,
+	// before their TermDeopt (O2's invalidation policy).
+	OpDeoptCount
 
 	// Representations.
 
@@ -676,6 +682,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpEpochOK: {Name: "epochok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxEpochGuard,
 		Reads: EShapesProto | EProtoEpoch},
 	OpCellValid: {Name: "cellvalid", Result: RepBool, Type: TBool, Aux: AuxInt, Reads: EGlobals},
+	// The bytecode's tiering fields are not JavaScript state: ECurPC
+	// keeps the op (DCE) without an observable write before the deopt.
+	OpDeoptCount: {Name: "deoptcount", Aux: AuxInt, Writes: ECurPC},
 
 	OpToBool:       {Name: "tobool", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Pure: true},
 	OpBox:          {Name: "box", Args: 1, Result: RepTagged, Type: TNumber | TBool, ResOwn: ResOwned, Pure: true},

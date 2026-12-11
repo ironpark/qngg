@@ -281,6 +281,13 @@ func tagged(v *Value) *Value {
 	return nil
 }
 
+// Guardable reports whether a guard can resume at s.
+func Guardable(s *FrameState) bool { return guardable(s) }
+
+// CopyState registers and returns a copy of s, for a guard of its own (see
+// stressPlacer.insert).
+func (f *Func) CopyState(s *FrameState) *FrameState { return f.NewState(cloneState(s)) }
+
 // guardable reports whether a guard can resume at s.
 func guardable(s *FrameState) bool {
 	if s.Mode != ResumeAt || s.Outer != nil || s.Callee != nil {
