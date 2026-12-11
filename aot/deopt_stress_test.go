@@ -90,11 +90,15 @@ func deoptStressRun(
 var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "heap_mallocs", "heap_bytes"}
 
 // assertDeoptHeap checks a run left the heap as the run without deopts did.
-// With MIR O0 the byte total is not compared: MIR code itself leaves a
-// slightly smaller heap than the interpreter (and baseline) after some
-// runs, with the same counts (a throw caught in a function whose finally
-// block has a for-of loop: 236 bytes less in TestDeoptStressFinally), so
-// a resumed run can legitimately differ from the MIR run without deopts.
+// With MIR O0 the byte total is not compared. MIR code frees a value
+// when it dies (the RC pass), the interpreter when its slot is
+// overwritten or the call returns, so the peak of live values differs,
+// and with it the size a runtime table grows to: after a function catches
+// a new Error it does not use and then runs a for-of loop, MIR leaves
+// 236 bytes less than the interpreter and baseline, with the same counts
+// (keeping the error in a variable until the end removes the difference).
+// A run resumed in the interpreter then differs from the MIR run without
+// deopts in bytes only (TestDeoptStressFinally).
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 
@@ -684,4 +688,52 @@ max`
 
 	assert.GreaterOrEqual(t, depth(direct), depth(interp)*9/10, "direct resumes cost about one interpreter frame")
 	assert.Greater(t, depth(direct), depth(nested))
+}
+
+// TestDeoptSiteCounts checks the per-site deopt counts: with every stress
+// check firing, each call of f deopts at its first guard, so one pc of f
+// counts every call, and the counts of freed functions go.
+func TestDeoptSiteCounts(t *testing.T) {
+	t.Parallel()
+
+	rt, err := qngg.New()
+	require.NoError(t, err)
+
+	defer func() { _ = rt.Close() }()
+
+	require.NoError(t, aot.ConfigureDeoptStress(rt, 1, 1, 0, 0))
+
+	const calls = 50
+
+	script := `function f(x) { return x + 1; }
+let s = 0;
+for (let i = 0; i < ` + strconv.Itoa(calls) + `; i++) s = f(s);
+s`
+
+	val, b, err := aot.EvalBaseline(context.Background(), rt, script, aot.BaselineConfig{NonStrict: true, Filename: deoptTestFile})
+	require.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(calls), val.String())
+	val.Free()
+
+	defer func() { _ = b.Close() }()
+
+	sites, err := aot.DeoptSiteCounts(rt)
+	require.NoError(t, err)
+	t.Logf("sites: %+v", sites)
+
+	st, err := aot.DeoptStressStats(rt)
+	require.NoError(t, err)
+
+	var total, top uint32
+
+	for _, s := range sites {
+		total += s.Count
+		top = max(top, s.Count)
+	}
+
+	// The script's top-level code deopted once too, but its bytecode was
+	// freed after the eval, and its counts with it.
+	assert.EqualValues(t, st["resumes"]-1, total, "every resume of a live function is counted at its site")
+	assert.Len(t, sites, 1)
+	assert.EqualValues(t, calls, top, "f deopts at the same pc on every call")
 }
