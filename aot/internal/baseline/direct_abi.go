@@ -298,17 +298,11 @@ type packedSFSource struct {
 	pushStrict    func() // u8 (0 or MaskStackFrameIsStrict) zero-extended to i64 (nil -> 0)
 }
 
-// block0HasNonInlinedCall reports whether block 0 unconditionally executes a
-// non-inlined JS call before any branch or return, making eager packed
-// JSStackFrame initialization in the prologue strictly cheaper than lazy
-// materialization via $lazy_frame_enter.
-func (fc *funcCompiler) block0HasNonInlinedCall() bool {
-	if len(fc.cfg.blocks) == 0 {
-		return false
-	}
-
-	b0 := fc.cfg.blocks[0]
-	for i := b0.start; i < b0.end; i++ {
+// blockHasNonInlinedCall reports whether b executes a JS call that is neither
+// inlined nor lowered to a non-call intrinsic. A block only branches at its
+// end, so such a call runs whenever b is entered (or b throws before it).
+func (fc *funcCompiler) blockHasNonInlinedCall(b *cfgBlock) bool {
+	for i := b.start; i < b.end; i++ {
 		if !isFastABICallOp(fc.cfg.insts[i].inst.Op) {
 			continue
 		}
@@ -325,6 +319,53 @@ func (fc *funcCompiler) block0HasNonInlinedCall() bool {
 	}
 
 	return false
+}
+
+// nonInlinedCallPostDominatesEntry reports whether every path from the entry
+// to a return (throws are cold and do not count) passes through a block that makes a non-inlined JS call, so the
+// JSStackFrame is materialized on every normally completing call and eager
+// packed initialization in the prologue is strictly cheaper than lazy
+// materialization through $lazy_frame_enter at the first call site.
+func (fc *funcCompiler) nonInlinedCallPostDominatesEntry() bool {
+	blocks := fc.cfg.blocks
+	if len(blocks) == 0 {
+		return false
+	}
+
+	seen := make([]bool, len(blocks))
+	work := []*cfgBlock{blocks[0]}
+	seen[0] = true
+
+	for len(work) > 0 {
+		b := work[len(work)-1]
+		work = work[:len(work)-1]
+
+		if fc.blockHasNonInlinedCall(b) {
+			continue
+		}
+
+		if len(b.allSuccs) == 0 {
+			if b.end > b.start {
+				switch fc.cfg.insts[b.end-1].inst.Op {
+				case qjsbc.OpThrow, qjsbc.OpThrowError:
+					// Cold exit: lazy materialization would happen there anyway.
+					continue
+				}
+			}
+
+			// Reached a return without a call on the way.
+			return false
+		}
+
+		for _, succ := range b.allSuccs {
+			if !seen[succ.id] {
+				seen[succ.id] = true
+				work = append(work, succ)
+			}
+		}
+	}
+
+	return true
 }
 
 // emitPackedStackFrame writes every 8-byte word of JSStackFrame at baseLocal

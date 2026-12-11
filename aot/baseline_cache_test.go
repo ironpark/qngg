@@ -650,7 +650,7 @@ function kernelManyCaptured(a) {
 
 	// Pair baseline.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
 	const (
-		wantVersion = "baseline-v2.11-calls"
+		wantVersion = "baseline-v2.11-calls.2"
 		wantDigest  = "23ca1341ea31bcac7a6fd3a9f61e8b5c22348280ceb1c2a96a52010670afdad6"
 	)
 

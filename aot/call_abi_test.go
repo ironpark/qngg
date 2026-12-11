@@ -44,8 +44,16 @@ func runCallABICase(t *testing.T, tc callABICase) {
 	require.NoError(t, err)
 	v.Free()
 
-	want, err := refRT.EvalAs[string](ctx, `run()`)
+	// Call run the way the tiers below do, so Error.stack has the same frames.
+	refRun, err := refRT.Get("run")
 	require.NoError(t, err)
+
+	wantV, err := refRun.Call(ctx, nil)
+	require.NoError(t, err)
+
+	want := wantV.String()
+	wantV.Free()
+	refRun.Free()
 
 	configs := []struct {
 		name  string
@@ -295,6 +303,67 @@ func TestCallABIBorrowedThis(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range borrowedThisCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runCallABICase(t, tc)
+		})
+	}
+}
+
+// Fast-ABI callees materialize their JSStackFrame eagerly in the prologue when
+// a non-inlined call post-dominates the entry, and lazily otherwise. Both must
+// keep Error.stack (frames, lines and columns) identical to the interpreter.
+var frameCases = []callABICase{
+	{
+		name:      "eager_and_lazy_frames_stack_parity",
+		nonStrict: true,
+		src: `
+function C(n) { this.n = n; }
+C.prototype.leaf = function (x) {
+  for (var i = 0; i < 1; i++) x += 0;
+  if (x % 5 == 0) throw new Error("bad" + x);
+  return x + this.n;
+};
+C.prototype.allPathsCall = function (x) {
+  if (x & 1) {
+    return this.leaf(x) + 1;
+  } else {
+    var r = this.leaf(x + 1);
+    return r * 2;
+  }
+};
+C.prototype.somePathsCall = function (x) {
+  if (x > 1000) return 0;
+  return this.allPathsCall(x) + this.leaf(x + 2);
+};
+C.prototype.throwsWithoutCall = function (x) {
+  if (x % 7 == 3) throw "plain" + x;
+  return this.allPathsCall(x);
+};
+function attempt(out, c, m, i) {
+  try {
+    out.push(c[m](i));
+  } catch (e) {
+    out.push(typeof e === "string" ? e : e.stack.split("\\n").slice(0, 5).join("|"));
+  }
+}
+function run() {
+  var out = [];
+  var c = new C(3);
+  for (var i = 0; i < 40; i++) {
+    attempt(out, c, "allPathsCall", i);
+    attempt(out, c, "somePathsCall", i);
+    attempt(out, c, "throwsWithoutCall", i);
+  }
+  return out.join(",");
+}`,
+	},
+}
+
+func TestCallABIFrameMaterialization(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range frameCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			runCallABICase(t, tc)

@@ -606,7 +606,7 @@ func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
 		fc.needRT = true
 		fc.needBCBuf = true
 
-		if fc.lazyReserveSP && fc.block0HasNonInlinedCall() {
+		if fc.lazyReserveSP && fc.nonInlinedCallPostDominatesEntry() {
 			fc.eagerFastFrame = true
 		} else {
 			fc.lazyFrame = true
