@@ -19,8 +19,17 @@ import (
 // the public package API.
 type EscapeStats = escapeStats
 
-// SpecEscapeStats returns cumulative Tier 1.5 escape-analysis diagnostics.
+// SpecEscapeStats returns cumulative escape-analysis diagnostics (Tier
+// 1.5's and MIR O2's; only O2's with QNGG_TEST_O2_ESCAPE_ONLY=1, to see
+// what O2 does of the escape tests).
 func SpecEscapeStats() EscapeStats {
+	if os.Getenv("QNGG_TEST_O2_ESCAPE_ONLY") == "1" {
+		s := specEscapeStats()
+		s.VirtualizedObjects, s.DeadCtorsElided = o2VirtualObjects.Load(), o2DeadAllocs.Load()
+
+		return s
+	}
+
 	return specEscapeStats()
 }
 
