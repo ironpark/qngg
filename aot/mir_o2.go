@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
@@ -35,15 +36,62 @@ import (
 // baseline's (the feedback is baseline's), is compiled by baseline's Tier
 // 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
 
-// o2Mode is the guard mode O2 compiles with: guards fall back to the
-// generic op (opt.GuardSlow) until MIR code can take deopt exits.
-var o2Mode = opt.GuardSlow
+// o2Mode is the guard mode O2 compiles with (tests switch it).
+var o2Mode = opt.GuardDeopt
+
+// Invalidation policy (plan §6.4): the o2DeoptLimit-th deopt of a
+// function's O2 code reverts it to Tier 1 and re-arms its speculation
+// budget; the next compile leaves the instructions that deopted generic.
+// After o2MaxRecompiles invalidations the function stays in Tier 1.
+const (
+	o2DeoptLimit    = 8
+	o2MaxRecompiles = 3
+)
+
+// o2EntryState is the O2 state of a specEntry.
+type o2EntryState struct {
+	live       bool // the installed speculative code is O2's
+	ready      bool // the compiled, not yet installed code is O2's
+	recompiles int  // invalidations so far
+	// noSpec holds the pcs of the instructions that deopted.
+	noSpec map[int32]bool
+}
 
 // o2GVN configures GVN (tests set the mutation).
 var o2GVN opt.GVNOptions
 
 // o2Poison, if set, perturbs decoded feedback (tests).
 var o2Poison func(*opt.Feedback)
+
+// o2DropDeoptFree is a mutation for tests: the first Free of each deopt
+// block is dropped (dropDeoptFree).
+var (
+	o2DropDeoptFree    bool
+	o2DroppedDeoptFree atomic.Int64
+)
+
+// dropDeoptFree removes the first Free of every block of f that ends in a
+// deopt. The RC pass releases what a guard's deopt block holds but its
+// frame state does not take with Frees in the block (the values die on
+// the edge), so a TermDeopt's own free list (rc.DeoptExit.Free) stays
+// empty; these Frees are what an O2 deopt releases.
+func dropDeoptFree(f *mir.Func) {
+	for _, b := range f.Blocks {
+		if b.Term.Kind != mir.TermDeopt {
+			continue
+		}
+
+		for _, v := range b.Insts {
+			if v.Op == mir.OpFree {
+				_ = f.RemoveValue(v)
+
+				o2DroppedDeoptFree.Add(1)
+
+				break
+			}
+		}
+	}
+}
 
 // o2Stats counts what MIR O2 compiled, for tests and reports.
 type o2Stats struct {
@@ -52,9 +100,13 @@ type o2Stats struct {
 	// compiled; Rejects the rest by reason; SiteMismatch the functions
 	// whose MIR site numbering differed from baseline's.
 	Funcs, Compiled, SiteMismatch int
-	Rejects                       map[string]int
-	Spec                          opt.SpecStats
-	GVN                           opt.GVNStats
+	// Invalidations counts O2 functions reverted to Tier 1 by their
+	// deopts, Recompiles those compiled again, NoSpec the instructions
+	// left generic by recompiles.
+	Invalidations, Recompiles, NoSpec int
+	Rejects                           map[string]int
+	Spec                              opt.SpecStats
+	GVN                               opt.GVNStats
 	// Build, Passes and Codegen sum the time O2 spent; WasmBytes the
 	// code bytes of the functions it compiled.
 	Build, Passes, Codegen time.Duration
@@ -100,7 +152,7 @@ func (p *o2Prepared) o2Profitable() bool { return p.spec.Sites() > 0 }
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is baseline's
 // site map of fn, which the MIR sites must match.
-func mirO2Prepare(fn *qjsbc.Func, fb *opt.Feedback, sm *baseline.FuncSiteMap, noSpec map[int32]bool) *o2Prepared {
+func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 	s := o2Counters
 
 	s.mu.Lock()
@@ -119,7 +171,7 @@ func mirO2Prepare(fn *qjsbc.Func, fb *opt.Feedback, sm *baseline.FuncSiteMap, no
 		return nil
 	}
 
-	if !sitesMatch(f, sm) {
+	if !sitesMatch(f, in.siteMap) {
 		s.mu.Lock()
 		s.SiteMismatch++
 		s.mu.Unlock()
@@ -131,7 +183,7 @@ func mirO2Prepare(fn *qjsbc.Func, fb *opt.Feedback, sm *baseline.FuncSiteMap, no
 	t1 := time.Now()
 	p := &o2Prepared{fn: fn, f: f, build: t1.Sub(t0)}
 
-	res, err := o2Passes(p, fb, noSpec)
+	res, err := o2Passes(p, in)
 	if err != nil {
 		s.reject("passes")
 		s.mu.Lock()
@@ -176,7 +228,7 @@ func sitesMatch(f *mir.Func, sm *baseline.FuncSiteMap) bool {
 
 // o2Passes runs the O2 pipeline: DCE and types, speculation, GVN and
 // DCE, types again, then the RC pass.
-func o2Passes(p *o2Prepared, fb *opt.Feedback, noSpec map[int32]bool) (*rc.Result, error) {
+func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	f, fn := p.f, p.fn
 
 	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
@@ -196,8 +248,9 @@ func o2Passes(p *o2Prepared, fb *opt.Feedback, noSpec map[int32]bool) (*rc.Resul
 		mir.Pass{Name: "dce", Run: opt.DCE},
 		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
-			return opt.Speculate(f, fb, opt.SpecOptions{
-				Mode: o2Mode, NoSpec: noSpec, Prune: o2Mode == opt.GuardDeopt, Stats: &p.spec,
+			return opt.Speculate(f, in.fb, opt.SpecOptions{
+				Mode: o2Mode, NoSpec: in.noSpec, Prune: !in.noPrune, Stats: &p.spec,
+				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
 		mir.Pass{Name: "gvn", Run: func(f *mir.Func) error {
@@ -225,6 +278,10 @@ func o2Passes(p *o2Prepared, fb *opt.Feedback, noSpec map[int32]bool) (*rc.Resul
 		if err := rc.VerifyOwnership(f, res); err != nil {
 			return nil, fmt.Errorf("rc verify: %w", err)
 		}
+	}
+
+	if o2DropDeoptFree {
+		dropDeoptFree(f)
 	}
 
 	return res, nil
@@ -286,6 +343,8 @@ type o2Input struct {
 	fb      *opt.Feedback
 	siteMap *baseline.FuncSiteMap
 	noSpec  map[int32]bool // bytecode positions not to speculate on
+	noPrune bool           // a recompile: no call pruning
+	rearm   uint32         // the speculation budget invalidation re-arms
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -304,7 +363,10 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 		o2Poison(fb)
 	}
 
-	return &o2Input{fb: fb, siteMap: entry.siteMap}
+	return &o2Input{
+		fb: fb, siteMap: entry.siteMap, noSpec: entry.o2.noSpec,
+		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
+	}
 }
 
 // withO2Feedback returns Tier 1.5's feedback fb, or empty feedback when it
@@ -325,7 +387,7 @@ func o2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 		return nil
 	}
 
-	p := mirO2Prepare(fn, in.fb, in.siteMap, in.noSpec)
+	p := mirO2Prepare(fn, in)
 	if p == nil || !p.o2Profitable() {
 		return nil
 	}
@@ -394,6 +456,8 @@ func (s *o2Stats) report(w io.Writer) bool {
 	fmt.Fprintf(w, "MIR O2: %d/%d functions (%d site mismatches), %d wasm bytes; build %v, passes %v, codegen %v\n",
 		s.Compiled, s.Funcs, s.SiteMismatch, s.WasmBytes, s.Build, s.Passes, s.Codegen)
 	fmt.Fprintf(w, "  speculation %+v, gvn %+v\n", s.Spec, s.GVN)
+	fmt.Fprintf(w, "  invalidations %d, recompiles %d, instructions left generic %d\n",
+		s.Invalidations, s.Recompiles, s.NoSpec)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
 		fmt.Fprintf(w, "  reject %-40s %d\n", k, s.Rejects[k])
@@ -408,4 +472,46 @@ func (s *o2Stats) report(w io.Writer) bool {
 	}
 
 	return len(s.Errors) > 0
+}
+
+// o2Invalidated handles a function whose O2 code reverted it to Tier 1:
+// unless it was recompiled o2MaxRecompiles times already, the instructions
+// that deopted (by the runtime's per-site counts) are left generic and the
+// function may speculate again.
+func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
+	entry.o2.live = false
+
+	s := o2Counters
+	s.mu.Lock()
+	s.Invalidations++
+	s.mu.Unlock()
+
+	if entry.o2.recompiles >= o2MaxRecompiles || m.deoptState == 0 {
+		return
+	}
+
+	counts, err := deoptSiteCounts(m.host, m.deoptState)
+	if err != nil {
+		return
+	}
+
+	noSpec := maps.Clone(entry.o2.noSpec)
+	if noSpec == nil {
+		noSpec = map[int32]bool{}
+	}
+
+	for _, c := range counts {
+		if c.Bytecode == bcPtr && c.Count > 0 {
+			noSpec[int32(c.PC)] = true
+		}
+	}
+
+	s.mu.Lock()
+	s.Recompiles++
+	s.NoSpec += len(noSpec) - len(entry.o2.noSpec)
+	s.mu.Unlock()
+
+	entry.o2.noSpec = noSpec
+	entry.o2.recompiles++
+	entry.state = specIdle
 }

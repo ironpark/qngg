@@ -264,6 +264,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			inlinedCalleeBCs: outItem.InlinedCalleeBCs,
 			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
 			protoEpoch:       job.protoEpoch,
+			alt:              outItem.Alt,
 		})
 	}
 
@@ -586,6 +587,7 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		entry.readyInlinedBCs = it.inlinedCalleeBCs
 		entry.readyChecks = it.checks
 		entry.readyProtoEpoch = it.protoEpoch
+		entry.o2.ready = it.alt
 		entry.state = specReady
 		m.bySlot[slot] = entry
 	}

@@ -82,6 +82,17 @@ function t() {
   return r.join();
 }
 t()`,
+	"held-across-deopt": `
+function H(s) { this.x = s; }
+function P() { this.y = 1; }
+function f(o, p) { var a = typeof o.x; var b = p.y; return o.x + a + b; }
+function t() {
+  const r = []; const o = new H(["he", "ld"].join("")), q = new P();
+  for (let i = 0; i < 40; i++) r.push(f(o, q));
+  for (let i = 0; i < 3; i++) r.push(f(o, { z: i, y: 2 }), f(new H([i, "x"].join("")), q));
+  return r.join();
+}
+t()`,
 	"loop": `
 function Acc() { this.n = 0; this.s = 0; }
 function run(a, xs) { for (let i = 0; i < xs.length; i++) { a.s += xs[i]; a.n++; } return a.s / a.n; }
@@ -230,5 +241,95 @@ func TestMIRO2GVNMutation(t *testing.T) {
 
 		src := o2Cases["clobber"]
 		assert.NotEqual(t, interpCase(t, src), runO2Case(t, src), "the mutation must change a result")
+	})
+}
+
+// o2Snapshot returns a copy of the O2 counters.
+func o2Snapshot() o2Stats {
+	s := o2Counters
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return o2Stats{
+		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
+		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec,
+	}
+}
+
+// TestMIRO2Invalidation checks the policy: a function whose guards keep
+// failing is reverted to Tier 1, recompiled with the failing instruction
+// generic, and then stays put; results match the interpreter throughout.
+func TestMIRO2Invalidation(t *testing.T) {
+	src := `
+function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
+function get(o) { return o.x + 1; }
+function t() {
+  const r = []; let s = 0; const a = new A(), b = new B();
+  for (let i = 0; i < 40; i++) s += get(a);
+  r.push(s);
+  for (let i = 0; i < 400; i++) s += get(i & 1 ? a : b);
+  r.push(s);
+  return r.join();
+}
+t()`
+
+	withO2(func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+
+		assert.Positive(t, after.Spec.Deopting-before.Spec.Deopting, "no deopting guard")
+		assert.Equal(t, 1, after.Invalidations-before.Invalidations, "invalidations")
+		assert.Equal(t, 1, after.Recompiles-before.Recompiles, "recompiles")
+		assert.Positive(t, after.NoSpec-before.NoSpec, "the failing get must be left generic")
+	})
+}
+
+// TestMIRO2DeoptFreeMutation checks that an O2 deopt releases what the
+// compiled code held and the interpreter's frame does not: dropping those
+// releases (the Frees of the deopt blocks) must leak objects.
+func TestMIRO2DeoptFreeMutation(t *testing.T) {
+	// f reuses o.x past the guard of p.y; each deopt there holds a new
+	// object the frame does not.
+	const src = `
+function H(s) { this.x = s; }
+function P() { this.y = 1; }
+function f(o, p) { var a = typeof o.x; var b = p.y; return o.x.k + a + b; }
+const q = new P(), h = new H({ k: 0 });
+for (let i = 0; i < 40; i++) f(h, q);
+for (let i = 0; i < 20; i++) f(new H({ k: i }), { z: i, y: 2 });
+"done"`
+
+	objects := func() int64 {
+		rt, err := qngg.New()
+		require.NoError(t, err)
+
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{
+			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "done", v.String())
+		v.Free()
+		require.NoError(t, b.Close())
+
+		rt.GC()
+
+		return rt.MemoryUsage().ObjectCount
+	}
+
+	withO2(func() {
+		clean := objects()
+
+		o2DropDeoptFree = true
+		defer func() { o2DropDeoptFree = false }()
+
+		before := o2DroppedDeoptFree.Load()
+		mutated := objects()
+
+		require.Positive(t, o2DroppedDeoptFree.Load()-before, "no deopt had a value to free")
+		assert.GreaterOrEqual(t, mutated-clean, int64(4), "dropping a deopt's frees must leak (%d vs %d objects)",
+			mutated, clean)
 	})
 }

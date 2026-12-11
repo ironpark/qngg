@@ -211,6 +211,8 @@ type specEntry struct {
 	readyInlinedBCs []uint32
 	readyChecks     []liveTargetCheck
 	readyProtoEpoch uint32
+
+	o2 o2EntryState // MIR O2's state of the function
 }
 
 func (e *specEntry) fn() *qjsbc.Func {
@@ -319,6 +321,7 @@ type specBatchItemResult struct {
 	inlinedCalleeBCs []uint32
 	checks           []liveTargetCheck
 	protoEpoch       uint32
+	alt              bool // compiled by MIR O2
 }
 
 type specBatchResult struct {
@@ -345,6 +348,7 @@ type specManager struct {
 	builtinsLoaded bool
 	builtins       map[uint64]baseline.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
+	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -398,6 +402,10 @@ func getOrCreateSpecManager(
 			readyCh:   make(chan *specBatchResult, specReadyQueueCap),
 			stopCh:    make(chan struct{}),
 		}
+		if mirO2Enabled() {
+			mgr.deoptState = deoptStressStateAddr(host)
+		}
+
 		specManagers[tbl] = mgr
 	} else if threshold < mgr.threshold {
 		mgr.threshold = threshold
@@ -502,6 +510,12 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 		return 0, nil
 	}
 
+	if entry.state == specDone && entry.o2.live {
+		// O2 code deopted too often and reverted the function to Tier 1,
+		// re-arming its budget (OpDeoptCount).
+		m.o2Invalidated(bcPtr, entry)
+	}
+
 	switch entry.state {
 	case specDone:
 		return 0, nil
@@ -529,6 +543,7 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 	}
 
 	entry.owner.recordSpecFunc(entry.readyStats)
+	entry.o2.live = entry.o2.ready
 
 	return entry.specSlot, inlinedBCs
 }
@@ -817,6 +832,7 @@ func (m *specManager) compileSync(
 
 	newSlot := slots[0]
 	entry.specSlot = newSlot
+	entry.o2.live = item.Alt
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
 	entry.owner.recordSpecFunc(itemStats(item, preps))
