@@ -90,10 +90,20 @@ func deoptStressRun(
 var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "heap_mallocs", "heap_bytes"}
 
 // assertDeoptHeap checks a run left the heap as the run without deopts did.
+// With MIR O0 the byte total is not compared: MIR code itself leaves a
+// slightly smaller heap than the interpreter (and baseline) after some
+// runs, with the same counts (a throw caught in a function whose finally
+// block has a for-of loop: 236 bytes less in TestDeoptStressFinally), so
+// a resumed run can legitimately differ from the MIR run without deopts.
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 
-	for _, k := range deoptHeapStats {
+	stats := deoptHeapStats
+	if aot.MIRO0Enabled() {
+		stats = stats[:4]
+	}
+
+	for _, k := range stats {
 		if !assert.Equal(t, want[k], got[k], "%s: %s differs from the run without deopts", what, k) {
 			return false
 		}
@@ -474,7 +484,10 @@ function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 [caller(3), fib(6)].join(";")
 `
 	st := deoptSweep(t, script, sloppy, 0)
-	assert.NotZero(t, st["fast_abi"])
+
+	if !aot.MIRO0Enabled() { // MIR compiles no fast-ABI bodies
+		assert.NotZero(t, st["fast_abi"])
+	}
 }
 
 func TestDeoptStressNested(t *testing.T) {

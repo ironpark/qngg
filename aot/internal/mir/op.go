@@ -313,7 +313,9 @@ const (
 
 	// Guards.
 
-	OpCheckTag // Args[0], deopting unless its type is in Aux
+	OpCheckTag    // Args[0], deopting unless its type is in Aux
+	OpDeoptIf     // deopt at the op's state if Args[0] (a Bool) is true
+	OpStressCheck // whether the deopt stress mode deopts here (qjs_rt_deopt_stress_check)
 
 	// Reference counting (inserted by the RC pass only).
 
@@ -636,6 +638,10 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 
 	OpCheckTag: {Name: "checktag", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResBorrowArg,
 		Aux: AuxTypes, Flags: FMayDeopt},
+	OpDeoptIf: {Name: "deoptif", Args: 1, ArgRep: RepBool, Flags: FMayDeopt},
+	// The PRNG state it advances is not observable: no effects, but not
+	// Pure either (each check is a separate draw).
+	OpStressCheck: {Name: "stresscheck", Result: RepBool, Type: TBool},
 
 	OpDup:  {Name: "dup", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResOwned},
 	OpFree: {Name: "free", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRelease},

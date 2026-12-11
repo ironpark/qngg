@@ -161,6 +161,11 @@ var _ = func() struct{} {
 	return struct{}{}
 }()
 
+// MIRO0Enabled reports whether MIR O0 compiles Tier 1 code
+// (QNGG_AOT_MIR=o0): in the deopt stress mode, MIR code deopts at its own
+// guards.
+func MIRO0Enabled() bool { return mirO0Enabled() }
+
 // ActiveDeoptStress returns the QNGG_AOT_DEOPT_STRESS configuration.
 func ActiveDeoptStress() (seed uint64, rate float64, ok bool) {
 	cfg := activeDeoptStress()

@@ -106,6 +106,7 @@ const (
 	frameLoop                       // br continues at the loop header
 	frameIf                         // if/else arm; never a branch target
 	frameExit                       // br continues at an exception exit node
+	frameDeopt                      // br continues at the shared deopt exit
 	frameOther                      // a construct of an op's lowering
 )
 
@@ -205,6 +206,8 @@ func (g *gen) nodeWithin(x int, ys []int) error {
 		return g.throwTerm(b)
 	case mir.TermTailCall:
 		g.tailCall(b)
+	case mir.TermDeopt:
+		g.termDeopt(b)
 	default:
 		return fmt.Errorf("%w: terminator %v", ErrUnsupported, b.Term.Kind)
 	}

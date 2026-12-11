@@ -150,6 +150,8 @@ type gen struct {
 	exitOf map[exitKey]int
 	// projs[v] are the projections of multi-result op v, by result index.
 	projs map[*mir.Value][]*mir.Value
+	// dx is the state of the deopt exits (deopt.go).
+	dx deoptGen
 }
 
 type prologueNeeds struct {
@@ -191,10 +193,6 @@ func newGen(in Input) (*gen, error) {
 		for _, v := range b.Insts {
 			g.byID[v.ID] = v
 
-			if v.Op == mir.OpCheckTag {
-				return nil, fmt.Errorf("%w: %v (deopt exit)", ErrUnsupported, v.Op)
-			}
-
 			if v.Op == mir.OpProj && len(v.Args) == 1 {
 				p := v.Args[0]
 				k := int(v.Aux)
@@ -206,13 +204,13 @@ func newGen(in Input) (*gen, error) {
 				g.projs[p][k] = v
 			}
 		}
-
-		if b.Term.Kind == mir.TermDeopt {
-			return nil, fmt.Errorf("%w: deopt terminator", ErrUnsupported)
-		}
 	}
 
 	dom := mir.ComputeDominators(f)
+
+	if err := g.scanDeopts(dom); err != nil {
+		return nil, err
+	}
 
 	cfg, err := analyze(f, dom)
 	if err != nil {
@@ -228,6 +226,7 @@ func newGen(in Input) (*gen, error) {
 
 	g.layout(alloc)
 	g.scanNeeds()
+	g.layoutDeopt()
 	g.buildExits()
 
 	return g, nil
@@ -292,6 +291,8 @@ func (g *gen) exitUses() map[usePos][]*mir.Value {
 			m[usePos{b, len(b.Insts)}] = g.unwind.TermUnwindSet(b)
 		}
 	}
+
+	g.deoptUses(m)
 
 	return m
 }
@@ -450,6 +451,13 @@ func (g *gen) mem(o byte, align, off uint32) {
 func (g *gen) emit() error {
 	g.prologue()
 
+	// The deopt exit's block encloses the body and the exception exits;
+	// its code follows them (deopt.go).
+	if g.dx.guards > 0 {
+		g.c.Block(wasmenc.TypeVoid)
+		g.push(frameDeopt, 0)
+	}
+
 	// The exit blocks enclose the body: an exception exit branches to the
 	// node that frees its owned values (see exitTrie).
 	for i := range g.exits.nodes {
@@ -481,6 +489,12 @@ func (g *gen) emit() error {
 		if nd.parent != i-1 {
 			g.c.Br(uint32(i - 1 - nd.parent))
 		}
+	}
+
+	if g.dx.guards > 0 {
+		g.pop()
+		g.c.End()
+		g.deoptSharedExit()
 	}
 
 	return nil

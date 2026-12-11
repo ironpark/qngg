@@ -943,6 +943,8 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.dupVal(v)
 	case mir.OpFree:
 		g.freeVal(a[0])
+	case mir.OpStressCheck, mir.OpDeoptIf, mir.OpCheckTag:
+		g.deoptInst(b, v)
 	default:
 		return fmt.Errorf("%w: op %v", ErrUnsupported, v.Op)
 	}
