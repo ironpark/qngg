@@ -68,7 +68,8 @@ func pct(a, b int) float64 {
 }
 
 // TestBuildCorpus builds every function of the corpus: Build must not
-// panic and every built function must pass mir.Verify.
+// panic, every built function must pass mir.Verify, and no state may follow
+// an observable write of its own instruction.
 func TestBuildCorpus(t *testing.T) {
 	t.Parallel()
 
@@ -98,6 +99,10 @@ func TestBuildCorpus(t *testing.T) {
 			if err := mir.Verify(f); err != nil {
 				t.Errorf("%s func %d: %v", cf.name, fi, err)
 			}
+
+			if v := writeBeforeState(f); v != nil {
+				t.Errorf("%s func %d: %v writes before the state of a later op of its instruction", cf.name, fi, v)
+			}
 		}
 	}
 
@@ -106,4 +111,26 @@ func TestBuildCorpus(t *testing.T) {
 	}
 
 	t.Logf("total: %v", total)
+}
+
+// writeBeforeState returns an op with observable writes that precedes,
+// within the ops of one instruction in a block, an op carrying a ResumeAt
+// state: none may, so that every O0 state is also valid for a guard
+// (Verify checks this for guards only).
+func writeBeforeState(f *mir.Func) *mir.Value {
+	for _, b := range f.Blocks {
+		for i, v := range b.Insts {
+			if v.State == nil || v.State.Mode != mir.ResumeAt || v.State.Entry {
+				continue
+			}
+
+			for k := i - 1; k >= 0 && b.Insts[k].PC == v.PC; k-- {
+				if b.Insts[k].Info().ObservableWrites() != 0 {
+					return b.Insts[k]
+				}
+			}
+		}
+	}
+
+	return nil
 }

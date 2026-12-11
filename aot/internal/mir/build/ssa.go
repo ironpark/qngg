@@ -24,6 +24,7 @@ type builder struct {
 	blocks  []*binfo     // by mir block ID
 	head    []*mir.Block // by cfg block ID
 	pending []int        // unfilled sources of each cfg block
+	dead    []*cfgBlock  // cfg blocks no edge reaches (handlers of try blocks that cannot throw)
 	entry   *mir.Block
 
 	consts  map[constKey]*mir.Value

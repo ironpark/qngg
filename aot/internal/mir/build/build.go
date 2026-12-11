@@ -133,7 +133,17 @@ var errGosub = errors.New("finally specialization")
 // does not handle; it never panics on decoded bytecode, however malformed
 // its control flow or stack use. The result is finalized but not
 // verified: callers run mir.Verify.
-func Build(fn *qjsbc.Func, opts Options) (f *mir.Func, rej *Reject) {
+func Build(fn *qjsbc.Func, opts Options) (*mir.Func, *Reject) {
+	b, rej := build(fn, opts)
+	if rej != nil {
+		return nil, rej
+	}
+
+	return b.f, nil
+}
+
+// build is Build, returning the builder.
+func build(fn *qjsbc.Func, opts Options) (b *builder, rej *Reject) {
 	if fn == nil {
 		return nil, &Reject{Reason: ReasonEmpty, Detail: "nil function"}
 	}
@@ -167,11 +177,11 @@ func Build(fn *qjsbc.Func, opts Options) (f *mir.Func, rej *Reject) {
 				panic(x)
 			}
 
-			f, rej = nil, bo.rej
+			b, rej = nil, bo.rej
 		}
 	}()
 
-	b := newBuilder(fn, c, opts)
+	b = newBuilder(fn, c, opts)
 	b.build()
 
 	if err := mir.Finalize(b.f); err != nil {
@@ -180,7 +190,7 @@ func Build(fn *qjsbc.Func, opts Options) (f *mir.Func, rej *Reject) {
 
 	b.pruneSites()
 
-	return b.f, nil
+	return b, nil
 }
 
 // checkFunc applies baseline's function-level limits (unsupportedReason).

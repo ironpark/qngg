@@ -32,6 +32,7 @@ func (b *builder) build() {
 			}
 
 			b.f.Blocks = slices.DeleteFunc(b.f.Blocks, func(x *mir.Block) bool { return x == h })
+			b.dead = append(b.dead, cb)
 
 			continue
 		}
