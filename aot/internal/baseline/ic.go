@@ -149,7 +149,7 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	if fb, ok := fc.specConstField(ci, false); ok {
 		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
 		fc.pushFrame(ctrlBlock, -1)
-		fc.emitConstGetFieldFast(fb, objReadSlot)
+		fc.emitConstGetFieldFast(fb, objReadSlot, borrowed)
 		fc.emitGetFieldHitTail(ci, keepObj, borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
 		fc.popFrame()
 		fc.c.End() // $cmiss
@@ -192,6 +192,8 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 
 	fc.popFrame()
 	fc.c.End() // $slow
+
+	fc.emitClearShapeFacts()
 
 	if borrowed {
 		if keepObj {
@@ -342,7 +344,7 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	if fb, ok := fc.specConstField(ci, true); ok {
 		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
 		fc.pushFrame(ctrlBlock, -1)
-		fc.emitConstPutFieldFast(fb, objReadSlot, valSlot)
+		fc.emitConstPutFieldFast(fb, objReadSlot, valSlot, borrowed)
 		fc.emitPutFieldHitTail(borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
 		fc.popFrame()
 		fc.c.End() // $cmiss
@@ -371,6 +373,8 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 
 	fc.popFrame()
 	fc.c.End() // $slow
+
+	fc.emitClearShapeFacts()
 
 	if borrowed {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)

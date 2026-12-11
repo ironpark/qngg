@@ -1,6 +1,7 @@
 package aot_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,7 +9,8 @@ import (
 
 // Tier 1.5 constant-shape property access (baseline/ic_const.go): the
 // monomorphic sites compile to a constant shape check and slot offset in
-// front of the inline cache.
+// front of the inline cache, and a later site on the same receiver local in
+// the same block may reuse an earlier check.
 
 func TestSpeculateConstShapeGetPutPolymorphicParity(t *testing.T) {
 	const script = `
@@ -78,4 +80,82 @@ func TestSpeculateConstShapeProtoHitParity(t *testing.T) {
 	_, st := evalDiffParity(t, script, "const_shape_proto.js")
 	assert.Positive(t, st.SpeculatedFunctions)
 	assert.Positive(t, st.ConstShapeSites)
+}
+
+// shapeReuseScript builds a test whose hot function reads o.t, runs clobber
+// (a statement in the same basic block, which mutates o only once MUT is
+// set after Tier 1.5 compiled the function), then reads o.t again and
+// through a small method that gets inlined. The clobber takes the object out
+// of its shape so that a stale reuse of the first check reads a wrong value:
+// the property moves to another slot or to the prototype.
+func shapeReuseScript(clobber string) string {
+	return strings.ReplaceAll(`
+		var MUT = false;
+		function T(i) { this.t = "own" + i; this.u = "u"; }
+		T.prototype.t = "proto";
+		T.prototype.id = function () { return this.u; };
+		Object.defineProperty(T.prototype, "w", {
+			set: function (v) { if (MUT) { delete this.t; this.t = "moved"; } },
+		});
+		T.prototype.add = function () { if (MUT) { delete this.t; this.t = "moved"; } };
+		function redefine(o) { if (MUT) Object.defineProperty(o, "t", { get: function () { return "getter"; } }); }
+		function swap(o) { if (MUT) { delete o.t; Object.setPrototypeOf(o, { t: "swapped", id: T.prototype.id }); } }
+		var victim = null;
+		var px = new Proxy({}, {
+			get: function (tg, k) { if (MUT && victim) { delete victim.t; victim.t = "moved"; } return 1; },
+		});
+		var vo = { valueOf: function () { if (MUT && victim) { delete victim.t; victim.t = "moved"; } return 1; } };
+		var other = { x: 1, t: "other", u: "ou", id: function () { return "oid"; },
+			key: "zz", redefine: redefine, swap: swap, px: px, vo: vo };
+		function hot(o, p, q) {
+			victim = o;
+			var a = o.t;
+			CLOBBER;
+			var b = o.t;
+			return a + "|" + b + "|" + o.id();
+		}
+		var out = [];
+		for (var i = 0; i < 3000; i++) { var x = new T(i & 3); out[i & 3] = hot(x, other, x); }
+		MUT = true;
+		other.key = "t";
+		for (var i = 0; i < 4; i++) out.push(hot(new T(i), other, other));
+		out.join(",");
+	`, "CLOBBER", clobber)
+}
+
+func TestSpeculateShapeCheckReuseParity(t *testing.T) {
+	// Controls: nothing between the two reads can change a shape, so the
+	// second read reuses the first check.
+	controls := map[string]string{
+		"plain local store": `var c = a`,
+		"pure ops":          `var c = typeof a === "string"`,
+		"other receiver":    `var c = p.x`,
+	}
+	for name, clobber := range controls {
+		t.Run("control/"+name, func(t *testing.T) {
+			_, st := evalDiffParity(t, shapeReuseScript(clobber), "shape_reuse_control.js")
+			assert.Positive(t, st.ShapeChecksReused, "the second o.t must reuse the first check")
+		})
+	}
+
+	// Each of these mutates o between the reads once MUT is set. A reuse
+	// that ignored it would read the deleted slot (undefined) or the getter
+	// pair instead of the new value.
+	clobbers := map[string]string{
+		"setter on the same object":  `o.w = 1`,
+		"method call adding a prop":  `o.add()`,
+		"delete":                     `delete o[p.key]`,
+		"Object.defineProperty":      `p.redefine(o)`,
+		"prototype swap":             `p.swap(o)`,
+		"proxy trap on another obj":  `var c = p.px.foo`,
+		"valueOf of another operand": `var c = p.vo + 1`,
+		"receiver local reassigned":  `o = q; var c = 1`,
+	}
+	for name, clobber := range clobbers {
+		t.Run("clobber/"+name, func(t *testing.T) {
+			got, st := evalDiffParity(t, shapeReuseScript(clobber), "shape_reuse_clobber.js")
+			assert.Positive(t, st.ConstShapeSites)
+			assert.NotContains(t, got, "|undefined|")
+		})
+	}
 }

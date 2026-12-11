@@ -114,6 +114,10 @@ type TieredStats struct {
 	// sites compiled with a constant shape check and slot offset in front of
 	// the inline cache across speculated functions.
 	ConstShapeSites int
+	// ShapeChecksReused is the number of those sites that test the result
+	// of an earlier shape check of the same receiver in the same block
+	// instead of loading the shape again.
+	ShapeChecksReused int
 	// Tier2Functions is the number of hot numeric/TypedArray functions
 	// automatically promoted to shared-memory Tier 2 Wasm (SIMD128 / 4x unroll
 	// / FastMath).
@@ -316,6 +320,7 @@ func (c *TieredController) recordSpecFunc(st specFuncStats) {
 	c.stats.InlinedCallSites += st.inlined
 	c.stats.SpecUnboxedFields += st.unboxed
 	c.stats.ConstShapeSites += st.constShape
+	c.stats.ShapeChecksReused += st.shapeReuse
 }
 
 func (c *TieredController) isClosed() bool { return c == nil || c.closed }

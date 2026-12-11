@@ -350,6 +350,7 @@ type funcCompiler struct {
 	directABIState
 	borrowState
 	specState
+	shapeFactState
 	loopVerState
 	controlState
 	scratchLocals
@@ -527,6 +528,7 @@ func compileFuncSpecWithBatch(
 	}
 
 	metrics.constShapeSites = len(fc.constFieldInsts)
+	metrics.shapeChecksReused = len(fc.shapeReuseInst)
 
 	return wasmmod.Func{
 		Name:   exportName,
@@ -1325,6 +1327,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		fc.curUnwindTypes = fc.curInTypes
 
 		fc.emitDeoptStressSite(b, i)
+		fc.shapeFactsBeforeInst(b, i)
 
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
@@ -1378,6 +1381,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		}
 
 		fc.clearBlockBorrows()
+		fc.shapeFactsAfterInst(ci)
 	}
 
 	// Implicit fallthrough to b.succs[0] if not terminated.

@@ -122,6 +122,7 @@ type specFuncStats struct {
 	inlined    int // guarded inline call sites
 	unboxed    int // pure-prefix unboxed numeric field loads
 	constShape int // property sites with a constant-shape fast path
+	shapeReuse int // constant-shape sites reusing an earlier shape check
 }
 
 func specStatsOf(it baseline.SpecBatchFuncOutput) specFuncStats {
@@ -129,6 +130,7 @@ func specStatsOf(it baseline.SpecBatchFuncOutput) specFuncStats {
 		inlined:    it.InlinedSites,
 		unboxed:    it.SpecUnboxedFields,
 		constShape: it.ConstShapeSites,
+		shapeReuse: it.ShapeChecksReused,
 	}
 }
 

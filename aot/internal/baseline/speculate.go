@@ -340,6 +340,7 @@ type SpecOutput struct {
 	SpecUnboxedFields int
 	SpecMonoSites     int
 	ConstShapeSites   int
+	ShapeChecksReused int
 	InlinedCalleeBCs  []uint32
 }
 
@@ -388,6 +389,7 @@ func CompileSpeculative(fn *qjsbc.Func, abi rtabi.ABI, opt Options, fb *SpecFeed
 		SpecUnboxedFields: metrics.specUnboxedFields,
 		SpecMonoSites:     metrics.specMonoSites,
 		ConstShapeSites:   metrics.constShapeSites,
+		ShapeChecksReused: metrics.shapeChecksReused,
 		InlinedCalleeBCs:  metrics.inlinedBCs,
 	}
 	out.Wasm = wasmBytes
@@ -413,6 +415,7 @@ type specCompileMetrics struct {
 	specUnboxedFields int
 	specMonoSites     int
 	constShapeSites   int
+	shapeChecksReused int
 	globalConstSites  int
 	directBatchCalls  int
 	inlinedBCs        []uint32
