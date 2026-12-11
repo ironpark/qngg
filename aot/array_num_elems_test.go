@@ -49,7 +49,10 @@ func (p *numElemsProbe) read(addr, n uint32) []byte {
 func (p *numElemsProbe) state(v *qngg.Value) numElemsState {
 	p.t.Helper()
 
-	bits, err := p.host.Binder().ValueBits(v)
+	vi, ok := p.host.Binder().(aotbridge.ValueInspector)
+	require.True(p.t, ok, "Binder must implement ValueInspector")
+
+	bits, err := vi.ValueBits(v)
 	require.NoError(p.t, err)
 	require.Equal(p.t, uint64(0xffffffff), bits>>32, "not an object")
 

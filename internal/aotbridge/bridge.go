@@ -422,6 +422,11 @@ type Binder interface {
 	BytecodeCpoolCount(bcPtr uint32) (int, error)
 	// BytecodeCpool returns the borrowed raw JSValue at b->cpool[idx].
 	BytecodeCpool(bcPtr uint32, idx int) (uint64, error)
+}
+
+// ValueInspector is implemented by the Binder of qngg runtimes for tests
+// that inspect objects in linear memory.
+type ValueInspector interface {
 	// ValueBits returns the raw NaN-boxed JSValue a *qngg.Value holds,
 	// borrowed: it stays valid only while the Value is alive.
 	ValueBits(val any) (uint64, error)
