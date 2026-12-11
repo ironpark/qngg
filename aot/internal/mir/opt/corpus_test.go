@@ -97,7 +97,7 @@ func TestSpeculateCorpus(t *testing.T) {
 
 				pl := mir.NewPipeline(
 					mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
-						return Speculate(f, RandomFeedback(rng, f), SpecOptions{Mode: mode, Prune: true, Stats: &total})
+						return Speculate(f, RandomFeedback(rng, f), SpecOptions{Mode: mode, Prune: true, DeoptLimit: 8, Rearm: 100, Stats: &total})
 					}},
 					mir.Pass{Name: "gvn", Run: func(f *mir.Func) error { return GVN(f, GVNOptions{Stats: &gs}) }},
 					mir.Pass{Name: "types", Run: func(f *mir.Func) error { InferTypes(f, fn); return nil }},

@@ -31,6 +31,10 @@ type SpecOptions struct {
 	// Prune turns calls that never ran in Tier 1 code into deopts
 	// (GuardDeopt only).
 	Prune bool
+	// DeoptLimit, if not 0, makes every deopt block count its deopts
+	// (OpDeoptCount): the DeoptLimit-th reverts the function to its
+	// fallback code and re-arms its speculation budget with Rearm.
+	DeoptLimit, Rearm uint32
 	// Stats, if set, receives what was speculated.
 	Stats *SpecStats
 }
@@ -117,11 +121,40 @@ type speculator struct {
 	o SpecOptions
 }
 
-// deopts reports whether a failed guard of v deopts at v's state.
+// deopts reports whether a failed guard of v deopts at v's state: the
+// interpreter can resume there (a ResumeAt state of the function's own
+// frame) and nothing of v's instruction ran before v (the checkpoint
+// invariant).
 func (s *speculator) deopts(v *mir.Value) bool {
 	st := v.State
+	if s.o.Mode != GuardDeopt || st == nil || !mir.Guardable(st) {
+		return false
+	}
 
-	return s.o.Mode == GuardDeopt && st != nil && st.Mode == mir.ResumeAt && st.Outer == nil
+	b := v.Block
+
+	return mir.CheckpointClear(s.f, b, slices.Index(b.Insts, v), st)
+}
+
+// deoptBlock returns a new block deopting at a copy of v's state (each
+// deopt gets its own: the RC pass places a state's users relative to the
+// heap borrow windows, and v's may end one).
+func (s *speculator) deoptBlock(v *mir.Value) *mir.Block {
+	d := s.f.NewBlock()
+	d.PC = v.PC
+	s.endDeopt(d, v)
+
+	return d
+}
+
+// endDeopt ends b, which has no terminator, with a deopt at v's state.
+func (s *speculator) endDeopt(b *mir.Block, v *mir.Value) {
+	if s.o.DeoptLimit != 0 {
+		c := b.NewValue(mir.OpDeoptCount, int64(s.o.Rearm)|int64(s.o.DeoptLimit)<<32)
+		c.PC = v.PC
+	}
+
+	b.SetTerm(mir.Term{Kind: mir.TermDeopt, State: s.f.CopyState(v.State), PC: v.PC, Site: -1})
 }
 
 // usableWays returns the ways of a property site that a guard can check
@@ -168,11 +201,7 @@ func (s *speculator) failBlock(v *mir.Value, at *mir.Block) *mir.Block {
 
 	s.o.Stats.Deopting++
 
-	d := s.f.NewBlock()
-	d.PC = v.PC
-	d.SetTerm(mir.Term{Kind: mir.TermDeopt, State: v.State, PC: v.PC, Site: -1})
-
-	return d
+	return s.deoptBlock(v)
 }
 
 // dispatch emits the shape dispatch of a property access of x with ways,
@@ -349,7 +378,7 @@ func (s *speculator) prune(v *mir.Value, sf *SiteFeedback) {
 	b := v.Block
 	splitBefore(s.f, b, slices.Index(b.Insts, v))
 	clearTerm(b)
-	b.SetTerm(mir.Term{Kind: mir.TermDeopt, State: v.State, PC: v.PC, Site: -1})
+	s.endDeopt(b, v)
 
 	s.o.Stats.Pruned++
 }
