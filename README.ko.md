@@ -19,7 +19,7 @@
   <a href="README.md">English</a> | <strong>한국어</strong>
 </p>
 
-QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https://wasmtime.dev/) 기반의 cgo 없는(cgo-free) WebAssembly 샌드박스 ES2023 JavaScript(및 선택적 TypeScript) 런타임입니다. `~48 µs`의 빠른 기동, `~31 µs` 스냅샷 격리 리셋, `context.Context` 기반 강제 중단, 순수 Go AOT 컴파일을 간결한 Go API로 제공합니다.
+QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https://wasmtime.dev/) 기반의 cgo 없는(cgo-free) WebAssembly 샌드박스 ES2023 JavaScript(및 선택적 TypeScript) 런타임입니다. `~52 µs`의 빠른 기동, `~31 µs` 스냅샷 격리 리셋, `context.Context` 기반 강제 중단, 순수 Go AOT 컴파일을 간결한 Go API로 제공합니다.
 
 > `fastschema/qjs`에서 마이그레이션 중이신가요? [FORK.md](docs/FORK.md)(영문)를 참고하세요.
 
@@ -35,8 +35,8 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https:
 | 런타임별 메모리·스택 상한 | ✅ (Wasm 격리) | ✅ | ❌ |
 | `context.Context`로 `for (;;) {}` 중단 | ✅ | 수동 `Terminate` | 수동 `Interrupt` |
 | 격리 힙 스냅샷 리셋 | ✅ (**~31 µs**) | ❌ | ❌ |
-| 동적 JS 속도 (Octane 2.0, `goja` 기준) | `3.3×` (`aot` 적용 시 **`15.6×`**) | **`~147×`** (V8 JIT) | `1×` (기준) |
-| 기동 지연 | ~48 µs (`~31 µs` 복원) | ~542 µs | **~1.5 µs** |
+| 동적 JS 속도 (Octane 2.0, `goja` 기준) | `3.2×` (`aot` 적용 시 **`16.7×`**) | **`~144×`** (V8 JIT) | `1×` (기준) |
+| 기동 지연 | ~52 µs (`~31 µs` 복원) | ~542 µs | **~1.3 µs** |
 | 최소 Go 버전 | Go 1.27+ | Go 1.19+ | Go 1.26+ |
 
 **플러그인 시스템, 멀티테넌트 사용자 스크립트, 규칙·수식 엔진, 신뢰할 수 없는 코드 실행**처럼 cgo/V8 배포 부담 없이 최신 JS와 격리 보안을 함께 얻고 싶을 때 적합합니다.
@@ -116,9 +116,9 @@ func main() {
 
 ### 트레이드오프
 
-- **QNGG**: cgo 없이 런타임별 Wasm 격리·메모리 상한·`~48 µs` 기동/`~31 µs` 스냅샷 리셋·빠른 JS→Go 호출(`v8go` 대비 `4.7×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.3배**, [`aot`](#사전-컴파일-program과-aot) 적용 시 **약 15.6배**(QuickJS-NG 대비 **4.73배**) 빠르며, Tier 2 AOT + 4× 언롤링 + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다(`aot.WithFastMath()` 사용 시 `Trig100k`도 V8 대비 `2.2×`).
-- **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 9.4배**, 정확 0-ULP `Trig100k`에서는 **약 2.7배** 빠르지만, cgo·플랫폼별 V8 바이너리·느린 기동(`~542 µs`)·높은 Go↔V8 호출 비용이 따릅니다.
-- **goja**: 순수 Go로 기동 속도(**1.5 µs** vs 48 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 실행이 약 15.6배 느리고 스크립트별 메모리 상한이 없습니다.
+- **QNGG**: cgo 없이 런타임별 Wasm 격리·메모리 상한·`~52 µs` 기동/`~31 µs` 스냅샷 리셋·빠른 JS→Go 호출(`v8go` 대비 `12×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#사전-컴파일-program과-aot) 적용 시 **약 16.7배**(QuickJS-NG 대비 **5.28배**) 빠르며, Tier 2 AOT + 4× 언롤링 + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다(`aot.WithFastMath()` 사용 시 `Trig100k`도 V8 대비 `2.2×`).
+- **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 8.6배**, 정확 0-ULP `Trig100k`에서는 **약 2.6배** 빠르지만, cgo·플랫폼별 V8 바이너리·느린 기동(`~542 µs`)·높은 Go↔V8 호출 비용이 따릅니다.
+- **goja**: 순수 Go로 기동 속도(**1.3 µs** vs 52 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 실행이 약 16.7배 느리고 스크립트별 메모리 상한이 없습니다.
 
 > 상세 벤치마크 수치와 재현 방법: [benchmarks/README.md](benchmarks/README.md)
 
@@ -302,7 +302,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift 네이티브 코드로 직접 컴파일하며 QuickJS와 비트 일치하는 결과를 보장합니다:
 
-- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~4.7배(Octane 2.0 기준 `goja` 대비 **15.6배**) 가속하며 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
+- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~5.3배(Octane 2.0 기준 `goja` 대비 **16.7배**) 가속하며 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
 - **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go
