@@ -365,7 +365,7 @@ func (ins *inserter) consumeOperands(b *mir.Block, p int, op mir.Op, args []*mir
 func (ins *inserter) walk(b *mir.Block) error {
 	pl := ins.plans[b]
 	n := len(pl.orig)
-	d := scanDeaths(b, ins.live.out[b.ID], ins.f.NumValues)
+	d := ins.live.scanDeaths(b)
 	held := newHeldSet()
 
 	for _, id := range ins.live.in[b.ID].Members() {
