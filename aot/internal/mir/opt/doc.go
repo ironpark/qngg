@@ -56,9 +56,12 @@
 // the deopt (OpDeoptCount, in the bytecode's spec budget, which is 0
 // while speculated code is installed); the limit-th reverts the function
 // to its Tier 1 code (qjs_rt_deopt) and re-arms the budget, and aot
-// recompiles it with the instructions that deopted (the runtime's
-// per-site counts) left generic, at most three times (plan §6.4; the
-// count is per function, not per site).
+// recompiles it with slow-path guards at the instructions that deopted
+// (SpecOptions.SlowPCs, from the runtime's per-site counts), at most three
+// times (plan §6.4; the count is per function, not per site). Sites with
+// three or more ways get slow-path guards from the start
+// (SpecOptions.SlowWays): having seen that many shapes they are likely to
+// see another, and an invalidation costs a recompile.
 //
 // A get whose ways are all own and whose inline cache only saw numbers
 // (the value hints of qjs_rt_get_field_ic) checks the loaded value's tag

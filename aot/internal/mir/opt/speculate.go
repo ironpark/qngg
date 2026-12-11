@@ -291,11 +291,20 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 
 	if ts := hintTypes(ways); ts != 0 && fail != at {
 		// Every way saw only numbers there: check the value's tag once,
-		// deopting at the get, so its uses know its type.
-		c := post.InsertValueAt(0, mir.OpCheckTag, int64(ts), phi)
-		c.PC = v.PC
-		c.State = s.f.CopyState(v.State)
-		replaceUses(phi, c, c)
+		// deopting at the get (through a counting deopt block, like the
+		// shape guards), so its uses know its type.
+		rest := splitBefore(s.f, post, 0)
+		clearTerm(post)
+
+		c := s.newValue(post, mir.OpTagIn, int64(ts), v, phi)
+		setBranch(post, c, rest, s.deoptBlock(v), v.PC)
+
+		a := rest.InsertValueAt(0, mir.OpAssume, int64(ts), phi)
+		a.PC = v.PC
+		a.Type = phi.Type & ts
+		phi.ReplaceAllUsesWith(a)
+		a.SetArg(0, phi)
+		c.SetArg(0, phi)
 
 		s.o.Stats.Unboxed++
 	}

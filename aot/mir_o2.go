@@ -153,9 +153,20 @@ func (p *o2Prepared) funcStats() specFuncStats {
 	return specFuncStats{constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed}
 }
 
-// o2Profitable reports whether p speculated enough to replace Tier 1
-// code.
-func (p *o2Prepared) o2Profitable() bool { return p.spec.Sites() > 0 }
+// o2Profitable reports whether p gains enough over Tier 1 code to be
+// worth a compile, by Tier 1.5's measure (isFeedbackProfitable): a shape
+// guard or slot load GVN removed, two constant global reads, two numeric
+// gets whose uses know their type, or a pruned call. A speculated get or
+// put alone is about as fast as Tier 1's inline cache.
+func (p *o2Prepared) o2Profitable() bool {
+	if !o2DeferToTier15 {
+		return p.spec.Sites() > 0
+	}
+
+	st := &p.spec
+
+	return p.shapeReuse > 0 || p.gvn.Values > 0 || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 || st.Pruned > 0
+}
 
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is baseline's
@@ -384,8 +395,9 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
 }
 
 // o2DeferToTier15 makes O2 leave to Tier 1.5 the functions where Tier
-// 1.5 has what O2 lacks (o2Defer); off, O2 takes every function it can
-// speculate on (measurements).
+// 1.5 has what O2 lacks (o2Defer) and the functions where O2 gains too
+// little (o2Profitable); off, O2 takes every function it can speculate on
+// (tests, measurements).
 var o2DeferToTier15 = true
 
 // o2Defer returns why baseline should compile fn instead of O2, or "":
