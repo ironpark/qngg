@@ -996,6 +996,10 @@ func (fc *funcCompiler) emitLoopFastArrayStore(a *hoistedArray, valIdx int, valT
 		fc.c.mem(opI64Load, 3, 0)
 		fc.c.localSet(fc.tmpOld)
 
+		if !valT.isNum() {
+			emitClearNumElemsUnlessNumber(fc.c, fc.abi, a.objPtrLocal, fc.stackSlot[valIdx])
+		}
+
 		fc.c.localGet(fc.tmpI1)
 
 		if valT.isUnboxedF64() {

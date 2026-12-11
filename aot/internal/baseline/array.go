@@ -309,6 +309,10 @@ func (fc *funcCompiler) emitPutArrayEl(ci *cfgInst) {
 	fc.c.mem(opI64Load, 3, 0)
 	fc.c.localSet(fc.tmpOld)
 
+	if !valT.isNum() {
+		emitClearNumElemsUnlessNumber(fc.c, fc.abi, fc.tmpPtr, fc.stackSlot[valIdx])
+	}
+
 	fc.c.localGet(fc.tmpI1)
 	fc.emitPushStackBoxed(valIdx, valT)
 	fc.c.mem(opI64Store, 3, 0)
@@ -948,6 +952,8 @@ func buildArrAppendHelper(abi *ABI) wasmFunc {
 	c.brIf(0)
 
 	// Store val, update count, update length if newLen > arrayLen.
+	emitClearNumElemsUnlessNumber(c, abi, pObj, pVal)
+
 	c.localGet(pObj)
 	c.mem(opI32Load, 2, abi.OffObjArrayValues)
 	c.localGet(pIdx)
@@ -984,4 +990,30 @@ func buildArrAppendHelper(abi *ABI) wasmFunc {
 		locals: []byte{tI32, tI64},
 		body:   c,
 	}
+}
+
+// emitClearNumElemsUnlessNumber clears JSObject.aot_num_elems of the fast
+// array objPtr (i32 local) unless v (NaN-boxed i64 local) is a number. The
+// bit says that every element of the array is a number: every store into
+// the element storage of a JS_CLASS_ARRAY whose value may not be a number
+// must run this first, like qjs_array_note_store in C.
+func emitClearNumElemsUnlessNumber(c *wasmCode, abi *ABI, objPtr, v uint32) {
+	c.localGet(v)
+	c.u64Const(1 << 32)
+	c.op(opI64LtU)
+	c.localGet(v)
+	c.u64Const(Float64AddShift)
+	c.op(opI64Add)
+	c.u64Const(Float64Threshold)
+	c.op(opI64GeU)
+	c.op(opI32Or)
+	c.op(opI32Eqz)
+	c.ifOpen(tVoid)
+	c.localGet(objPtr)
+	c.localGet(objPtr)
+	c.mem(opI32Load8U, 0, abi.OffObjNumElemsByte)
+	c.i32Const(int32(^abi.MaskObjNumElems & 0xff))
+	c.op(opI32And)
+	c.mem(opI32Store8, 0, abi.OffObjNumElemsByte)
+	c.end()
 }

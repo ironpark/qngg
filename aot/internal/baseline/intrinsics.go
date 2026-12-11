@@ -772,6 +772,8 @@ func buildIntrArrPushHelper(abi *ABI) wasmFunc {
 	c.brIf(0)
 
 	// Store val into values[count], bump count and logical prop[0].u.value.
+	emitClearNumElemsUnlessNumber(c, abi, lPtr, pVal)
+
 	c.localGet(lPtr)
 	c.mem(opI32Load, 2, abi.OffObjArrayValues)
 	c.localGet(lCount)
