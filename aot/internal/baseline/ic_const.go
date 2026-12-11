@@ -110,6 +110,8 @@ func (fc *funcCompiler) emitConstGetFieldFast(fb SpecFieldFeedback, objReadSlot 
 		// shape the guard above compared) when the epoch moves, so one
 		// unrelated prototype change does not fail the site forever.
 		// get_length names no atom in the bytecode for revalidation to read.
+		// (Its feedback is own-only today, in LengthFields, so it never
+		// reaches this path; the check keeps that from becoming unsound.)
 		ci := &fc.cfg.insts[fc.curInstIdx]
 
 		cell := fb.EpochCell

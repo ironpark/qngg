@@ -258,3 +258,35 @@ func TestSpeculateConstShapeProtoEpochCell(t *testing.T) {
 	// once for each of the two unrelated changes.
 	assert.GreaterOrEqual(t, st.OK, 4, "the constant-shape site must revalidate through its cell")
 }
+
+func TestSpeculateConstShapeProtoLengthParity(t *testing.T) {
+	// o.length compiles to get_length, a prototype hit here. get_length
+	// feedback is own-only (LengthFields), so the site stays on its IC;
+	// unrelated prototype changes and the final change to the holder must
+	// not change the result, and nothing but the inlined get revalidates
+	// (get_length names no atom for revalidation to read).
+	const script = `
+		var base = { length: 4 };
+		function P() {}
+		P.prototype = Object.create(base);
+		P.prototype.get = function () { return this.v; };
+		function mk(v) { var o = new P(); o.v = v; return o; }
+		function run(o, n) { var s = 0; for (var i = 0; i < n; i++) s += o.length + o.get(); return s; }
+
+		function Q() {}
+		var q = new Q();
+
+		var o = mk(3), r = 0;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		Q.prototype.y = 2;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		Q.prototype.z = 3;
+		for (var k = 0; k < 200; k++) r += run(o, 20);
+		base.length = 9;
+		r += run(o, 20);
+		r + q.y + q.z;
+	`
+
+	st := evalEpochCellParity(t, script, "const_shape_proto_length.js")
+	assert.Zero(t, st.Fail, "only the inlined get revalidates, and it holds")
+}
