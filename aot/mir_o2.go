@@ -60,6 +60,10 @@ type o2EntryState struct {
 // o2GVN configures GVN (tests set the mutation).
 var o2GVN opt.GVNOptions
 
+// o2StressGuards adds the deopt stress mode's guards to O2 code (tests;
+// the runtime's stress state decides when they fire).
+var o2StressGuards bool
+
 // o2Poison, if set, perturbs decoded feedback (tests).
 var o2Poison func(*opt.Feedback)
 
@@ -264,6 +268,12 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		}},
 		types,
 	)
+
+	if o2StressGuards {
+		// Deopt stress (tests): a stress guard at every state O2 code
+		// can resume at.
+		passes = append(passes, mir.DeoptStressPass(mir.DeoptStressOptions{Terminators: true}))
+	}
 
 	if err := mir.NewPipeline(passes...).Run(f); err != nil {
 		return nil, err //nolint:wrapcheck // names the pass

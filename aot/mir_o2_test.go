@@ -2,13 +2,16 @@ package aot
 
 import (
 	"context"
+	"encoding/binary"
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -332,4 +335,80 @@ for (let i = 0; i < 20; i++) f(new H({ k: i }), { z: i, y: 2 });
 		assert.GreaterOrEqual(t, mutated-clean, int64(4), "dropping a deopt's frees must leak (%d vs %d objects)",
 			mutated, clean)
 	})
+}
+
+// TestMIRO2DeoptStress runs the cases with the deopt stress mode's guards
+// in O2 code firing at random: every resume from O2 code must keep the
+// interpreter's results. The stress state is configured once the
+// functions are compiled to Tier 1 (with it on, Tier 1 would not
+// speculate).
+func TestMIRO2DeoptStress(t *testing.T) {
+	ctx := context.Background()
+
+	withO2(func() {
+		o2StressGuards = true
+		defer func() { o2StressGuards = false }()
+
+		for _, name := range slices.Sorted(maps.Keys(o2Cases)) {
+			src := o2Cases[name]
+			defs := strings.TrimSuffix(strings.TrimSpace(src), "t()")
+			want := interpCase(t, src)
+
+			for seed := range uint64(4) {
+				rt, err := qngg.New()
+				require.NoError(t, err)
+
+				v, b, err := EvalBaseline(ctx, rt, defs+"\n0", BaselineConfig{
+					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+				})
+				require.NoError(t, err)
+				v.Free()
+
+				host, err := aotbridge.HostFor(rt)
+				require.NoError(t, err)
+
+				enableO2Stress(t, host, seed)
+
+				got, err := rt.Eval(ctx, "t()", qngg.WithNonStrict())
+				require.NoError(t, err, name)
+				assert.Equal(t, want, got.String(), "%s seed %d", name, seed)
+				got.Free()
+
+				fired := deoptStressFired(t, host)
+				require.NoError(t, b.Close())
+				require.NoError(t, rt.Close())
+				assert.Positive(t, fired, "%s: no stress deopt from MIR code", name)
+			}
+		}
+	})
+}
+
+// enableO2Stress seeds host's deopt stress state to fire a fifth of the
+// stress checks.
+func enableO2Stress(t *testing.T, host aotbridge.Host, seed uint64) {
+	t.Helper()
+
+	addr := deoptStressStateAddr(host)
+	require.NotZero(t, addr)
+
+	var buf [deoptStateOffDepth]byte
+
+	binary.LittleEndian.PutUint64(buf[deoptStateOffPRNG:], deoptStressPRNGSeed(seed+1))
+	binary.LittleEndian.PutUint64(buf[deoptStateOffThreshold:], uint64(1<<32)/5)
+	binary.LittleEndian.PutUint32(buf[deoptStateOffFlags:], deoptStressKnobEnabled)
+	require.NoError(t, host.Memory().Write(addr, buf[:]))
+}
+
+// deoptStressFired returns the resumes from MIR code host's stress state
+// counted.
+func deoptStressFired(t *testing.T, host aotbridge.Host) uint64 {
+	t.Helper()
+
+	addr := deoptStressStateAddr(host)
+	k := uint32(deoptStressNumStats + 1) // mir_resumes
+
+	raw, err := host.Memory().Read(addr+deoptStateOffStats+8*k, 8)
+	require.NoError(t, err)
+
+	return binary.LittleEndian.Uint64(raw)
 }
