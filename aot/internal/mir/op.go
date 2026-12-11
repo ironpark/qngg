@@ -40,11 +40,19 @@ const (
 	// pinned function): FMayRelease writes it. Facts that trust an address
 	// the code does not hold (a prototype holder) read it.
 	EProtoEpoch
+	// EElemValues: the element values of fast arrays (M4c). EElements is
+	// the rest of a fast array's element storage (the pointer, the count,
+	// the fast_array flag): an in-bounds store writes only the values, so
+	// the storage a loop reads stays invariant across it. Every write of
+	// EElements implies one of EElemValues. (The aot_num_elems flag an
+	// in-bounds store may clear is read by no MIR op, only by Tier 1's
+	// loop versions, which run behind a call.)
+	EElemValues
 )
 
 // EAll is every category.
 const EAll = EObjSlots | EElements | EArrayLen | ETAData | EGlobals | EVarRefs | EShapesProto |
-	EAlloc | EExcState | ECurPC | EProtoEpoch
+	EAlloc | EExcState | ECurPC | EProtoEpoch | EElemValues
 
 // unobservable are the categories whose writes a resumed interpreter
 // cannot tell apart from no write: re-executing an allocation, a cur_pc
@@ -55,6 +63,7 @@ const unobservable = EAlloc | ECurPC | EExcState | EProtoEpoch
 
 var effectNames = [...]string{
 	"slots", "elems", "alen", "tadata", "globals", "varrefs", "shapes", "alloc", "exc", "curpc", "epoch",
+	"evals",
 }
 
 func (e Effects) String() string {
@@ -365,6 +374,42 @@ const (
 	// variable's value, which a dominating OpCellValid of its cell keeps
 	// alive (or an immutable global const's); owned (a dup).
 	OpConstObj
+
+	// Loops and representations (O2, M4c: package mir/opt loop*.go and
+	// repr*.go). Int32 ops take and give untagged int32s; a speculated
+	// int32 op is an OK condition a guard branches on followed by the
+	// wrapping op. Array ops act on a fast JS_CLASS_ARRAY that a dominating
+	// OpArrayFastOK guard proved; they take the array as their first
+	// operand so it stays alive while they use its storage (plan D10).
+
+	OpI32Arith   // Args[0] op Args[1] wrapping (Aux BinaryOp: add, sub, mul, and, or, xor, shl, sar)
+	OpI32ArithOK // whether Args[0] op Args[1] (Aux add, sub, mul) is exact: no int32 overflow, no -0
+	OpI32NegOK   // whether -Args[0] is an int32 (not 0, whose negation is -0, nor INT32_MIN)
+	OpI32Cmp     // Args[0] cmp Args[1] (Aux CompareOp; eq and neq also stand for === and !==)
+	OpNumArith   // Args[0] op Args[1] on numbers (tagged, Aux add, sub, mul, div), boxed as the fast paths box
+	OpNumCmp     // Args[0] cmp Args[1] on numbers (tagged, Aux CompareOp)
+	OpIndexOK    // whether 0 <= Args[0] < Args[1] (int32s)
+	// OpLoopRangeOK checks a loop's element accesses at its entry: with
+	// the loop's trip test on an induction variable p (Args[0] its entry
+	// value, Args[1] the bound) and an index q+d of another induction
+	// variable (Args[2] its entry value), every index the loop can use is
+	// in [0, Args[3]). Aux packs the test and the steps (LoopRange).
+	OpLoopRangeOK
+	OpArrayFastOK // whether Args[0] is a fast JS_CLASS_ARRAY object
+	OpArrayNumsOK // whether every element of fast array Args[0] is a number (its aot_num_elems bit)
+	OpArrayCount  // u.array.count of fast array Args[0]
+	OpArrayValues // the element pointer of fast array Args[0]
+	OpArrayLength // the length property of fast array Args[0] (a number)
+	OpElemIsI32   // whether element Args[2] of Args[0] (values Args[1], in bounds) is an int32
+	OpLoadElem    // element Args[2] of Args[0] (values Args[1]), in bounds
+	OpLoadElemI32 // element Args[2] of Args[0] (values Args[1]), in bounds, known int32, untagged
+	OpLoadElemNum // element Args[2] of Args[0] (values Args[1]), in bounds, known a number
+	OpStoreElem   // element Args[2] of Args[0] (values Args[1]) = Args[3], in bounds; clears aot_num_elems unless a number
+	// OpArrayPreExtend appends zeros to fast array Args[0] until it has
+	// Args[1] elements (a countdown fill's pre-extension, baseline's
+	// emitCountdownPreExtend), and reports whether it did; false leaves
+	// the array fast, possibly longer, with zeros the fill overwrites.
+	OpArrayPreExtend
 
 	NumOps
 )
@@ -725,6 +770,39 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Name: "mathf64", Args: Variadic, MinArgs: 1, ArgRep: RepFloat64, Result: RepFloat64, Type: TNumber,
 		Aux: AuxInt, Pure: true,
 	},
+
+	OpI32Arith: {Name: "i32arith", Args: 2, ArgRep: RepInt32, Result: RepInt32, Type: TInt32, Aux: AuxBinary,
+		Pure: true},
+	OpI32ArithOK: {Name: "i32arithok", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxBinary,
+		Pure: true},
+	OpI32NegOK: {Name: "i32negok", Args: 1, ArgRep: RepInt32, Result: RepBool, Type: TBool, Pure: true},
+	OpI32Cmp: {Name: "i32cmp", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxCompare,
+		Pure: true},
+	OpNumArith: {Name: "numarith", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TNumber, ResOwn: ResOwned,
+		Aux: AuxBinary, Pure: true},
+	OpNumCmp: {Name: "numcmp", Args: 2, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxCompare,
+		Pure: true},
+	OpIndexOK:     {Name: "indexok", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Pure: true},
+	OpLoopRangeOK: {Name: "looprangeok", Args: 4, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpArrayFastOK: {Name: "arrayfastok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
+		Reads: EElements | EShapesProto},
+	OpArrayNumsOK: {Name: "arraynumsok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
+		Reads: EElemValues},
+	OpArrayCount:  {Name: "arraycount", Args: 1, ArgRep: RepTagged, Result: RepInt32, Type: TInt32, Reads: EElements},
+	OpArrayValues: {Name: "arrayvalues", Args: 1, ArgRep: RepTagged, Result: RepPtr, Type: TNone, Reads: EElements},
+	OpArrayLength: {Name: "arraylength", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TNumber,
+		ResOwn: ResOwned, Reads: EArrayLen},
+	OpElemIsI32: {Name: "elemisi32", Args: 3, Result: RepBool, Type: TBool, Reads: EElemValues},
+	// The element is dup'd: a borrow would end when the array is
+	// released, which Clobbers does not see (as OpLoadSlot).
+	OpLoadElem:    {Name: "loadelem", Args: 3, Result: RepTagged, Type: TJS, ResOwn: ResOwned, Reads: EElemValues},
+	OpLoadElemI32: {Name: "loadelemi32", Args: 3, Result: RepInt32, Type: TInt32, Reads: EElemValues},
+	OpLoadElemNum: {Name: "loadelemnum", Args: 3, Result: RepTagged, Type: TNumber, ResOwn: ResOwned,
+		Reads: EElemValues},
+	OpStoreElem: {Name: "storeelem", Args: 4, Own: []Own{borr, borr, borr, cons}, Writes: EElemValues,
+		Flags: FMayRelease},
+	OpArrayPreExtend: {Name: "arraypreextend", Args: 2, Result: RepBool, Type: TBool,
+		Reads: EElements, Writes: EElements | EArrayLen | EAlloc, Flags: thr},
 })
 
 // constant is a constant op: borrowed from the function (see
@@ -786,6 +864,10 @@ func variadic(in OpInfo, minArgs int) OpInfo {
 func normalizeOps(table [NumOps]OpInfo) [NumOps]OpInfo {
 	for op := range table {
 		in := &table[op]
+
+		if in.Writes&EElements != 0 {
+			in.Writes |= EElemValues
+		}
 
 		in.observable = in.Writes &^ unobservable
 

@@ -952,6 +952,10 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 			break
 		}
 
+		if isLoopOp(v.Op) {
+			return g.loopInst(v)
+		}
+
 		return fmt.Errorf("%w: op %v", ErrUnsupported, v.Op)
 	}
 
