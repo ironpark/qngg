@@ -353,6 +353,10 @@ const (
 	OpDup
 	OpFree
 
+	// Inlining (M4b).
+
+	OpBitsNe // whether Args[0]'s bits differ from uint64(Aux) (an inlined callee's function object)
+
 	NumOps
 )
 
@@ -704,6 +708,8 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 
 	OpDup:  {Name: "dup", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResOwned},
 	OpFree: {Name: "free", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRelease},
+
+	OpBitsNe: {Name: "bitsne", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
 })
 
 // constant is a constant op: borrowed from the function (see

@@ -230,6 +230,16 @@ func (b *builder) emitState(st *mir.FrameState, skipIter int, op mir.Op, aux int
 	v := b.cur.NewValue(op, aux, args...)
 	v.PC, v.State = b.pc(), st
 
+	switch op {
+	case mir.OpCall, mir.OpCallMethod, mir.OpConstruct:
+		if b.f.CallInst == nil {
+			b.f.CallInst = map[*mir.Value]int{}
+		}
+
+		b.f.CallInst[v] = b.idx
+	default:
+	}
+
 	in := op.Info()
 	if ci := &b.c.insts[b.idx]; ci.icIndex >= 0 && in.Site != mir.SiteNone {
 		v.Site = int32(ci.icIndex)

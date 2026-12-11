@@ -608,6 +608,15 @@ func emitBatchDirectCallGuards(
 	c.Op(opI32GeU)
 	c.Op(opI32Or)
 	c.BrIf(0)
+
+	// 6. A target Alt compiled: its generation cell is valid (it was not
+	//    recompiled since).
+	if dc.genCell != 0 {
+		c.I32Const(int32(dc.genCell))
+		c.Mem(opI32Load, 2, 0)
+		c.Op(opI32Eqz)
+		c.BrIf(0)
+	}
 }
 
 func emitBatchDirectCallSetupFrame(

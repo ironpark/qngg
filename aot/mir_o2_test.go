@@ -3,11 +3,13 @@ package aot
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
@@ -171,7 +173,9 @@ func withO2(f func()) {
 }
 
 // TestMIRO2Defer checks that O2 leaves to Tier 1.5 a function whose loop
-// baseline versions and one where Tier 1.5 inlines a call.
+// baseline versions, one where Tier 1.5 inlines a call O2 does not (a
+// body O2 cannot inline) and one where Tier 1.5 uses an intrinsic, and
+// takes one where it inlines what Tier 1.5 would.
 func TestMIRO2Defer(t *testing.T) {
 	withO2(func() {
 		o2DeferToTier15 = true
@@ -183,17 +187,23 @@ func TestMIRO2Defer(t *testing.T) {
 			return maps.Clone(o2Counters.Rejects)
 		}
 
-		before := rejects()
+		before, sBefore := rejects(), o2Snapshot()
 		src := o2Cases["loop"] + `
 function V(x) { this.x = x; } V.prototype.get = function () { return this.x; };
+V.prototype.kind = function () { return typeof this.x; };
 function g(v) { return v.get() + v.x; }
-for (let i = 0; i < 40; i++) g(new V(i));
+function k(v) { return v.kind() + v.x; }
+function m(v) { return Math.sqrt(v.x) + v.x; }
+for (let i = 0; i < 40; i++) { g(new V(i)); k(new V(i)); m(new V(i)); }
 `
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 
-		after := rejects()
-		assert.Positive(t, after["deferred: versioned loop"]-before["deferred: versioned loop"])
-		assert.Positive(t, after["deferred: tier 1.5 inlines"]-before["deferred: tier 1.5 inlines"])
+		after, sAfter := rejects(), o2Snapshot()
+		for _, why := range []string{"versioned loop", "tier 1.5 inlines more", "tier 1.5 intrinsics"} {
+			assert.Positive(t, after["deferred: "+why]-before["deferred: "+why], why)
+		}
+
+		assert.Positive(t, sAfter.Inlined-sBefore.Inlined, "O2 inlined nothing")
 	})
 }
 
@@ -289,6 +299,8 @@ func o2Snapshot() o2Stats {
 	return o2Stats{
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
+		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
+		Inlined: s.Inlined, InlinedValues: s.InlinedValues,
 		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 	}
 }
@@ -505,5 +517,127 @@ t()`
 		// The last compile is baseline's.
 		base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
 		assert.Positive(t, base, "Tier 1.5 must compile the function O2 gave up")
+	})
+}
+
+// TestMIRO2DirectCalls checks that O2 code calls the functions of its
+// batch directly (Tier 1.5's direct call targets: a callee with a loop,
+// which Tier 1.5 does not inline, and self recursion), with the
+// interpreter's results.
+func TestMIRO2DirectCalls(t *testing.T) {
+	src := `
+function sum(n, k) { let s = 0; for (let i = 0; i < n; i++) s += i * k; return s; }
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+function t() {
+  let s = 0;
+  for (let i = 0; i < 300; i++) s += sum(i & 7, 3);
+  return s + ":" + fib(18);
+}
+t()`
+
+	withO2(func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+		assert.Positive(t, after.DirectCalls-before.DirectCalls, "no direct call from O2 code")
+		assert.Positive(t, after.Installed-before.Installed, "no O2 code installed")
+		assert.Zero(t, after.Unverified-before.Unverified, "O2 code failed its live checks")
+	})
+}
+
+// TestMIRO2DirectCallRecompile checks that a direct call of O2 code calls
+// the callee's latest code. drive and get are compiled in one batch
+// (asynchronously: the test calls drive, and so get, from Go, so the two
+// get hot together), drive calling get directly; get then deopts on a new
+// shape, is invalidated and compiled again, and drive, whose module still
+// has get's first code, must not call that code: it would deopt on every
+// call with the new shape and invalidate get once more. get takes 5
+// arguments, more than Tier 1.5 inlines and than the fixed call helpers
+// take.
+func TestMIRO2DirectCallRecompile(t *testing.T) {
+	const src = `
+function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
+function get(o, n, p, q, r) { return o.x * o.x + o.x * n + p + q + r; }
+function drive(o, j) { return get(o, 3, j, 1, 2) + j; }
+var a = new A(), b = new B(), total = 0, j = 0;
+`
+
+	withO2(func() {
+		ctx := context.Background()
+
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+
+		defer func() { require.NoError(t, rt.Close()) }()
+
+		v, bind, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 64})
+		require.NoError(t, err)
+		v.Free()
+
+		defer func() { require.NoError(t, bind.Close()) }()
+
+		var calls strings.Builder
+
+		run := func(k int) {
+			call := fmt.Sprintf("total += drive(%s, j++);\n", map[bool]string{true: "a", false: "j & 1 ? a : b"}[k == 0])
+			calls.WriteString(call)
+
+			v, err := rt.Eval(ctx, call, qngg.WithNonStrict())
+			require.NoError(t, err)
+			v.Free()
+		}
+
+		before := o2Snapshot()
+		until := func(what string, k int, done func(d *o2Stats) bool) {
+			for range 400 {
+				run(k)
+
+				s := o2Snapshot()
+				if done(&o2Stats{
+					DirectCalls: s.DirectCalls - before.DirectCalls, Installed: s.Installed - before.Installed,
+					Invalidations: s.Invalidations - before.Invalidations, Recompiles: s.Recompiles - before.Recompiles,
+				}) {
+					return
+				}
+
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			t.Fatalf("timed out waiting for %s", what)
+		}
+
+		until("drive and get in O2 with a direct call", 0, func(d *o2Stats) bool {
+			return d.DirectCalls > 0 && d.Installed >= 2
+		})
+		until("get recompiled", 1, func(d *o2Stats) bool { return d.Recompiles > 0 && d.Installed >= 3 })
+
+		host, err := aotbridge.HostFor(rt)
+		require.NoError(t, err)
+
+		deopts := func() (n int) {
+			counts, err := deoptSiteCounts(host, deoptStressStateAddr(host))
+			require.NoError(t, err)
+
+			for _, c := range counts {
+				n += int(c.Count)
+			}
+
+			return n
+		}
+
+		d0 := deopts()
+
+		for range 50 {
+			run(1)
+		}
+
+		after := o2Snapshot()
+		assert.Equal(t, 1, after.Invalidations-before.Invalidations, "invalidations")
+		assert.Zero(t, deopts()-d0, "deopts after get's recompile (old code called)")
+
+		got, err := rt.Eval(ctx, "total", qngg.WithNonStrict())
+		require.NoError(t, err)
+		assert.Equal(t, interpCase(t, src+calls.String()+"total"), got.String())
+		got.Free()
 	})
 }

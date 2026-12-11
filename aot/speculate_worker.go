@@ -280,6 +280,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
 			protoEpoch:       job.protoEpoch,
 			alt:              outItem.Alt,
+			genCell:          itemGenCell(outItem, job),
 		})
 	}
 
@@ -603,6 +604,7 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		entry.readyChecks = it.checks
 		entry.readyProtoEpoch = it.protoEpoch
 		entry.o2.ready = it.alt
+		entry.o2.readyGen = it.genCell
 		entry.state = specReady
 		m.bySlot[slot] = entry
 	}

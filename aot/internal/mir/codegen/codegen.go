@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v4"
+const Version = "mir-v5"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -66,6 +66,11 @@ type Input struct {
 	Unwind  Unwind
 	Options Options
 	Name    string // export name
+	// DirectCall, if set, returns an extra helper of Module that call v
+	// (OpCall or OpCallMethod with n arguments) calls instead of the
+	// generic direct call helper (wasmmod.DirectCallHelperID(n)), with its
+	// signature: a call of known targets in the batch (O2, spec_call.go).
+	DirectCall func(v *mir.Value, n int) (uint32, bool)
 }
 
 // Compile lowers in.F to a JSAOTFunc. It changes in.Module (imports and

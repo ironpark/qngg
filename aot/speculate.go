@@ -321,7 +321,8 @@ type specBatchItemResult struct {
 	inlinedCalleeBCs []uint32
 	checks           []liveTargetCheck
 	protoEpoch       uint32
-	alt              bool // compiled by MIR O2
+	alt              bool   // compiled by MIR O2
+	genCell          uint32 // its generation cell (O2), 0 if none
 }
 
 type specBatchResult struct {
@@ -351,6 +352,7 @@ type specManager struct {
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
 	o2             bool                      // MIR O2 compiles (QNGG_AOT_MIR=o2 when the manager was made)
 	knobs          specKnobs                 // settings captured when the manager was made
+	genCells       uint64                    // generation cells allocated (genCell keys)
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -543,11 +545,14 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 
 	if (len(inlinedBCs) > 0 || len(checks) > 0) &&
 		!m.verifyLiveTargets(ctxPtr, entry.readyProtoEpoch, checks, inlinedBCs) {
+		m.o2Unverified(entry)
+
 		return 0, nil
 	}
 
 	entry.owner.recordSpecFunc(entry.readyStats)
 	entry.o2.live = entry.o2.ready
+	m.installedGen(entry, entry.o2.readyGen)
 
 	return entry.specSlot, inlinedBCs
 }
@@ -590,7 +595,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 
 	fb, checks := rctx.extractFeedbackForShape(bcPtr, entry, 0, make(map[uint32]bool), 0)
 	rctx.stripCallSpec(fb)
-	o2 := rctx.o2Input(bcPtr, entry)
+	o2 := rctx.o2Input(bcPtr, entry, fb)
 
 	fb = withO2Feedback(fb, o2)
 	if fb == nil {
@@ -720,7 +725,7 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
 		rctx.stripCallSpec(fb)
-		o2 := rctx.o2Input(cur.ref.bcPtr, e)
+		o2 := rctx.o2Input(cur.ref.bcPtr, e, fb)
 
 		if !m.enqueueSpecJob(cur.ref.bcPtr, e, fn, withO2Feedback(fb, o2), checks, rctx.companions, rctx.curEpoch, o2) {
 			return
@@ -750,12 +755,14 @@ func (m *specManager) compileSync(
 	entry.state = specDone
 
 	var (
-		alt   func(*wasmmod.Module, string) (wasmmod.Func, bool)
+		alt   func(*wasmmod.Module, string, *baseline.BatchCalls) (wasmmod.Func, bool)
 		preps []*o2Prepared
 	)
 
+	var genCell uint32
+
 	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
-		alt, preps = p.alt(&m.abi, entry.opt), []*o2Prepared{p}
+		alt, preps, genCell = p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
 	}
 
 	if alt == nil && !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
@@ -764,12 +771,13 @@ func (m *specManager) compileSync(
 
 	syncItems := make([]baseline.SpecBatchItem, 0, 1+len(companions))
 	syncItems = append(syncItems, baseline.SpecBatchItem{
-		BC:        bcPtr,
-		Tier1Slot: entry.tier1Slot,
-		Func:      fn,
-		Opt:       entry.opt,
-		Feedback:  fb,
-		Alt:       alt,
+		BC:         bcPtr,
+		Tier1Slot:  entry.tier1Slot,
+		Func:       fn,
+		Opt:        entry.opt,
+		Feedback:   fb,
+		Alt:        alt,
+		AltGenCell: genCell,
 	})
 
 	for _, comp := range companions {
@@ -843,6 +851,12 @@ func (m *specManager) compileSync(
 	newSlot := slots[0]
 	entry.specSlot = newSlot
 	entry.o2.live = item.Alt
+
+	if item.Alt {
+		m.installedGen(entry, genCell)
+	} else {
+		m.installedGen(entry, 0)
+	}
 	m.bySlot[newSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
 	entry.owner.recordSpecFunc(itemStats(item, preps))

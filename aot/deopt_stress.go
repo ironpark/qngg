@@ -119,6 +119,8 @@ var deoptStressBaseStats = [...]string{
 	"stack_overflow",
 	"direct",
 	"entry_state",
+	"inlined",
+	"inlined_nested",
 }
 
 const deoptStressNumStats = len(deoptStressBaseStats)

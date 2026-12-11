@@ -2,7 +2,11 @@ package aot
 
 import (
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
 // specKnobs are the settings a specManager compiles with, captured when
@@ -65,4 +69,309 @@ func (m *specManager) buildBatchItems(group []specJob) []baseline.SpecBatchItem 
 	}
 
 	return items
+}
+
+// Generation cells (baseline.SpecBatchItem.AltGenCell): a function O2
+// compiles may be compiled again after an invalidation, and code that
+// calls it directly (a $call helper of BatchCalls or of Tier 1.5) must
+// then call the new code, not the module's copy of the old: each compile
+// gets a word, 1 while its code is the one to call, which Go clears when
+// the function's code changes.
+
+// genCell allocates the generation cell of a compile of the function at
+// bcPtr (an epoch cell of its own), or returns 0.
+func (rc *specReadCtx) genCell(bcPtr uint32) uint32 {
+	rc.m.genCells++
+
+	addr := rc.epochCell(epochCellKey{calleeBC: bcPtr, expected: 1<<63 | uint64(rc.m.genCells)})
+	if addr == 0 || !rc.m.writeU32(addr, 1) {
+		return 0
+	}
+
+	return addr
+}
+
+// o2Unverified drops entry's compiled code, which failed its live checks.
+func (m *specManager) o2Unverified(entry *specEntry) {
+	if entry.o2.ready {
+		o2Counters.mu.Lock()
+		o2Counters.Unverified++
+		o2Counters.mu.Unlock()
+	}
+
+	m.dropGenCell(entry.o2.readyGen)
+	entry.o2.readyGen = 0
+}
+
+// dropGenCell invalidates a generation cell.
+func (m *specManager) dropGenCell(cell uint32) {
+	if cell != 0 {
+		_ = m.writeU32(cell, 0)
+	}
+}
+
+// installedGen records that entry's live code is now the code of
+// generation cell cell (0: not O2's), invalidating the previous one.
+func (m *specManager) installedGen(entry *specEntry, cell uint32) {
+	if entry.o2.live {
+		o2Counters.mu.Lock()
+		o2Counters.Installed++
+		o2Counters.mu.Unlock()
+	}
+
+	if entry.o2.genCell != cell {
+		m.dropGenCell(entry.o2.genCell)
+	}
+
+	entry.o2.genCell = cell
+	entry.o2.readyGen = 0
+}
+
+// retireGenCell invalidates entry's live generation (its O2 code was
+// reverted to Tier 1).
+func (m *specManager) retireGenCell(entry *specEntry) {
+	m.dropGenCell(entry.o2.genCell)
+	entry.o2.genCell = 0
+}
+
+// itemGenCell returns the generation cell of batch output item it of job.
+func itemGenCell(it baseline.SpecBatchFuncOutput, job specJob) uint32 {
+	if it.Alt && job.o2 != nil {
+		return job.o2.genCell
+	}
+
+	return 0
+}
+
+// directCall returns the codegen.Input.DirectCall hook of p: a call whose
+// Tier 1.5 feedback has direct call targets calls them through calls.
+func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int) (uint32, bool) {
+	if calls == nil || p.bfb == nil || len(p.bfb.DirectCalls)+len(p.bfb.PolyDirectCalls) == 0 {
+		return nil
+	}
+
+	return func(v *mir.Value, n int) (uint32, bool) {
+		idx, ok := p.f.CallInst[v]
+		if !ok {
+			return 0, false
+		}
+
+		targets := p.bfb.PolyDirectCalls[idx]
+		if len(targets) == 0 {
+			dt, ok := p.bfb.DirectCalls[idx]
+			if !ok {
+				return 0, false
+			}
+
+			targets = []baseline.SpecDirectCallTarget{dt}
+		}
+
+		return calls.DirectCall(targets, n)
+	}
+}
+
+// hasDirectTargets reports whether Tier 1.5's feedback fb has direct call
+// targets, which O2 calls directly too.
+func hasDirectTargets(fb *baseline.SpecFeedback) bool {
+	return fb != nil && len(fb.DirectCalls)+len(fb.PolyDirectCalls) > 0
+}
+
+// tier15Only returns what Tier 1.5's feedback fb specializes at call sites
+// that O2 does not (intrinsics, constructors, polymorphic inlining), or "".
+// O2 inlines monomorphic calls itself; when it inlines fewer than Tier 1.5
+// would, o2Prepare defers too.
+func tier15Only(fb *baseline.SpecFeedback) string {
+	switch {
+	case fb == nil:
+		return ""
+	case len(fb.Intrinsics) > 0:
+		return "tier 1.5 intrinsics"
+	case len(fb.Ctors) > 0:
+		return "tier 1.5 constructors"
+	}
+
+	for _, arms := range fb.Inlines {
+		if len(arms) > 1 {
+			return "tier 1.5 polymorphic inlines"
+		}
+	}
+
+	return ""
+}
+
+// Inlining (opt.Inline): the callees of Tier 1.5's inline targets, read on
+// the JS thread with their own O2 feedback, and built, speculated and
+// inlined by the worker.
+
+// o2InlineDepth bounds the depth of inlined calls.
+const o2InlineDepth = 3
+
+// o2Callee is a callee to inline at a call site.
+type o2Callee struct {
+	fn       *qjsbc.Func
+	bc       uint32
+	expected uint64
+	cell     uint32
+	fb       *opt.Feedback
+	siteMap  *baseline.FuncSiteMap
+	callees  map[int]*o2Callee // its own, by call instruction
+}
+
+// o2Callees returns the callees of Tier 1.5's inline targets of tfb, by
+// call instruction, with their O2 feedback.
+func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]*o2Callee {
+	if tfb == nil || len(tfb.Inlines) == 0 || depth >= o2InlineDepth || rc.m.knobs.noInline ||
+		rc.m.knobs.o2Mode != opt.GuardDeopt {
+		return nil
+	}
+
+	var out map[int]*o2Callee
+
+	for idx, arms := range tfb.Inlines {
+		// Monomorphic sites (polymorphic dispatch is not built).
+		if len(arms) != 1 {
+			continue
+		}
+
+		t := arms[0]
+		if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
+			continue
+		}
+
+		slot, ok := rc.m.readU32(t.CalleeBC + rc.m.abi.OffFuncBCAOTSlot)
+		if !ok {
+			continue
+		}
+
+		entry := rc.m.bySlot[slot]
+		if entry == nil || entry.owner.isClosed() {
+			continue
+		}
+
+		cfb := rc.o2Feedback(t.CalleeBC, entry)
+		if sm := entry.ensureSiteMap(); cfb == nil && sm != nil && sm.ICCount == 0 {
+			cfb = &opt.Feedback{} // no IC sites
+		}
+
+		if cfb == nil {
+			continue
+		}
+
+		if out == nil {
+			out = map[int]*o2Callee{}
+		}
+
+		out[idx] = &o2Callee{
+			fn: t.Callee, bc: t.CalleeBC, expected: t.ExpectedFunc, cell: t.EpochCell,
+			fb: cfb, siteMap: entry.siteMap, callees: rc.o2Callees(t.CalleeFeedback, depth+1),
+		}
+	}
+
+	return out
+}
+
+// inline is the O2 pipeline's inlining pass.
+func (p *o2Prepared) inline(f *mir.Func, in *o2Input) error {
+	if len(in.callees) == 0 || in.mode != opt.GuardDeopt {
+		return nil
+	}
+
+	return p.inlineInto(f, in.callees, in, 0)
+}
+
+// inlineInto inlines callees (by call instruction) into f.
+func (p *o2Prepared) inlineInto(f *mir.Func, callees map[int]*o2Callee, in *o2Input, depth int) error {
+	return opt.Inline(f, opt.InlineOptions{ //nolint:wrapcheck // the pipeline names the pass
+		Callee: func(v *mir.Value) *opt.InlineCallee {
+			idx, ok := f.CallInst[v]
+			if !ok {
+				return nil
+			}
+
+			c := callees[idx]
+			// A call where an inlined body deopted (counted at the
+			// outermost call): the interpreter's frames make it now.
+			if c == nil || depth == 0 && in.slowPCs[v.PC] {
+				return nil
+			}
+
+			cf := p.buildInlinee(c, in, depth+1)
+			if cf == nil {
+				return nil
+			}
+
+			p.inlined = append(p.inlined, c.bc)
+
+			if depth == 0 {
+				p.topInlined++
+			}
+
+			return &opt.InlineCallee{F: cf, Expected: c.expected, Cell: c.cell, CalleeBC: c.bc}
+		},
+		DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.inl,
+	})
+}
+
+// buildInlinee returns the MIR of callee c ready to inline, or nil.
+func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func {
+	cf, rej := build.Build(c.fn, build.Options{})
+	if rej != nil {
+		o2Counters.reject("inline build: " + rej.Key())
+
+		return nil
+	}
+
+	if !sitesMatch(cf, c.siteMap) {
+		o2Counters.reject("inline: site numbering")
+
+		return nil
+	}
+
+	var st opt.SpecStats
+
+	err := mir.NewPipeline(
+		mir.Pass{Name: "dce", Run: opt.DCE},
+		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
+		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
+			return opt.Speculate(f, c.fb, opt.SpecOptions{ //nolint:wrapcheck // the pipeline names the pass
+				Mode: opt.GuardDeopt, SlowWays: o2SlowWays, Prune: true, Stats: &st,
+				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
+			})
+		}},
+		mir.Pass{Name: "types", Run: func(f *mir.Func) error { opt.InferTypes(f, c.fn); return nil }},
+		mir.Pass{Name: "inline", Run: func(f *mir.Func) error {
+			if len(c.callees) == 0 {
+				return nil
+			}
+
+			return p.inlineInto(f, c.callees, in, depth)
+		}},
+		mir.Pass{Name: "numeric", Run: func(f *mir.Func) error { opt.InlineNumericGuards(f, c.fn); return nil }},
+		mir.Pass{Name: "dce", Run: opt.DCE},
+	).Run(cf)
+	if err != nil {
+		o2Counters.reject("inline: passes")
+
+		return nil
+	}
+
+	if why := opt.Inlinable(cf); why != "" {
+		o2Counters.reject("inline: " + why)
+
+		return nil
+	}
+
+	return cf
+}
+
+// pinInlined pins the bytecodes of the callees p inlined; false if the
+// function cannot pin them all.
+func (p *o2Prepared) pinInlined(calls *baseline.BatchCalls) bool {
+	for _, bc := range p.inlined {
+		if !calls.Pin(bc) {
+			return false
+		}
+	}
+
+	return true
 }

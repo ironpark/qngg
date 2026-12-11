@@ -15,7 +15,7 @@ import (
 func isSpecOp(op mir.Op) bool {
 	switch op {
 	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
-		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount:
+		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount, mir.OpBitsNe:
 		return true
 	default:
 		return false
@@ -108,6 +108,11 @@ func (g *gen) specInst(v *mir.Value) {
 		g.set(v)
 	case mir.OpDeoptCount:
 		g.deoptCount(uint32(v.Aux), uint32(v.Aux>>32))
+	case mir.OpBitsNe:
+		g.get(a[0])
+		c.U64Const(uint64(v.Aux))
+		g.op(wasmenc.OpI64Ne)
+		g.set(v)
 	default:
 	}
 }
@@ -171,13 +176,26 @@ func (g *gen) epochOK(v *mir.Value) {
 	c.Else()
 	c.LocalGet(paramCtx)
 	c.I32Const(int32(eg.Cell))
-	g.get(v.Args[0])
-	c.LocalGet(g.fnBytecode)
-	c.I32Const(eg.PC)
+
+	switch {
+	case eg.Expected != 0: // a function identity (spec_call.go)
+		c.U64Const(eg.Expected)
+		c.I32Const(0)
+		c.I32Const(0)
+	case eg.BC != 0: // an inlined callee's lookup
+		g.get(v.Args[0])
+		c.I32Const(int32(eg.BC))
+		c.I32Const(eg.PC)
+	default:
+		g.get(v.Args[0])
+		c.LocalGet(g.fnBytecode)
+		c.I32Const(eg.PC)
+	}
+
 	c.I32Const(int32(eg.Holder))
 	c.I32Const(int32(eg.SlotOff))
-	c.U64Const(0)
-	c.I32Const(0)
+	c.U64Const(eg.Expected)
+	c.I32Const(int32(eg.CalleeBC))
 	g.call(rtabi.SpecRevalidate)
 	g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Eqz)
 	c.End()
