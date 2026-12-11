@@ -13,21 +13,24 @@ import (
 //
 // A guard (an op that may deopt: CheckTag, DeoptIf, or a TermDeopt
 // terminator) leaves compiled code when it fails and resumes the call in
-// the interpreter at its frame state. Its exit, inline at the guard:
+// the interpreter at its frame state. Its exit, inline at the guard, is
+// straight-line code:
 //
-//  1. reserves a spill buffer on the C stack (__stack_pointer) and writes
-//     every slot of the state in the interpreter's representation: the
-//     arguments, variables and operand stack of the frame, boxed (Int32,
-//     Bool and Float64 values), undefined for dead slots and for slots
+//  1. reserves a spill buffer on the C stack (__stack_pointer), fills its
+//     slots with 0xff bytes if some slot has no value (memory.fill), and
+//     writes the slots of the state that have one, in the interpreter's
+//     representation: the arguments, variables and operand stack of the
+//     frame, boxed (Int32, Bool and Float64 values), the handler pc of a
+//     catch offset, the return pc of a finally block. Dead slots and slots
 //     whose value is in a var_ref (the helper takes those from the frame's
-//     var_refs), the handler pc of a catch offset, the return pc of a
-//     finally block. The buffer owns what it holds: the slots the RC pass's
-//     exit moves (rc.DeoptExit.Move) take the frame's reference, the others
-//     are dup'd. This and new_target are not written (the call's own are
-//     passed), so a reference the exit moves there is freed;
-//  2. frees the references the frame holds that no slot takes
-//     (rc.DeoptExit.Free), after writing the slots, which may borrow from
-//     them;
+//     var_refs) are left all-ones, which the helper reads as undefined;
+//  2. writes after the slots a header and two lists: the slots the buffer
+//     only borrows (the RC pass's exit moves the others,
+//     rc.DeoptExit.Move), which the helper dups, and the references the
+//     frame holds that no slot takes (rc.DeoptExit.Free, and this or
+//     new_target if moved: the call's own are passed), which it frees
+//     after the dups (QJS_DEOPT_F_PACKED, qjs_deopt_unpack in
+//     internal/qjswasm/aot_rt_deopt.c);
 //  3. sets the resume pc, the operand stack depth and the site flags, and
 //     branches to the function's shared deopt exit.
 //
@@ -42,7 +45,15 @@ import (
 // Per-site spill code plus one shared exit is M0 E7's cheaper encoding:
 // a br_table dispatch over spill sequences in a shared block cost Web
 // Tooling +215% Cranelift time against +69% for this form, at a guard per
-// instruction boundary. See DeoptEncodingStubs for the other candidate.
+// instruction boundary. For MIR (aot TestMIRDeoptExitCost: a CheckTag
+// before every op with an IC site and a tagged operand, Octane and eight
+// Web Tooling bundles), packing the spill (no undefined stores, no inline
+// dups and frees with their branches) took the cost from +142% module
+// bytes and +166% Cranelift time to +35% and +22% (Web Tooling bundles
+// alone about +30..42% and +35..55%, about 150 B and 8 us a guard).
+// Leaving out the spill altogether, a lower bound for a cold stub per
+// state called with return_call (the guard would still pass the live
+// values), measured +16% and +19% on a subset; stubs were not built.
 
 // DeoptExits gives the exits of a function's guards: the RC pass's result
 // (*rc.Result) implements it. Compile needs it when the function has
@@ -59,6 +70,7 @@ const (
 	deoptFlagCatchHandler = 1 << 2
 	deoptFlagMIR          = 1 << 6
 	deoptFlagCaptured     = 1 << 7
+	deoptFlagPacked       = 1 << 8
 )
 
 // deoptGen is the deopt state of one function's code generation.
@@ -304,37 +316,86 @@ func (g *gen) tagIn(x *mir.Value, ts mir.TypeSet) {
 }
 
 // deoptSpill emits the exit of the guard v (or of b's TermDeopt): the
-// spill into a new buffer, the frees, and the branch to the shared exit.
+// packed spill into a new buffer and the branch to the shared exit.
 func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	c := g.c
 	d := g.deoptExit(b, v)
 	s := d.State
 	n := len(s.Args) + len(s.Vars) + len(s.Stack)
 
-	g.tempSP(n)
+	var (
+		dups, frees []*mir.Value
+		dupSlots    []int
+		unwritten   bool
+	)
 
 	for k := range n {
-		c.LocalGet(g.tmpPtr)
-		g.slotValue(s.Slot(k))
-		g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
+		sl := s.Slot(k)
 
-		if sl := s.Slot(k); !d.Move[k] && sl.V != nil && (sl.Kind == mir.SlotValue || sl.Kind == mir.SlotConst) {
-			g.dupVal(sl.V)
+		switch {
+		case sl.Kind == mir.SlotCatchOffset || sl.Kind == mir.SlotRetPC:
+		case sl.V == nil || sl.Kind != mir.SlotValue && sl.Kind != mir.SlotConst:
+			unwritten = true
+		case !d.Move[k] && g.mayRC(sl.V):
+			dups = append(dups, sl.V)
+			dupSlots = append(dupSlots, k)
 		}
 	}
 
 	// This and new_target: the call's own are passed.
 	for k := n; k < n+2; k++ {
-		if d.Move[k] {
-			g.freeVal(s.Slot(k).V)
+		if d.Move[k] && g.mayRC(s.Slot(k).V) {
+			frees = append(frees, s.Slot(k).V)
 		}
 	}
 
 	for _, h := range d.Free {
-		g.freeVal(h)
+		if g.mayRC(h) {
+			frees = append(frees, h)
+		}
 	}
 
-	flags := int32(deoptFlagMIR | deoptFlagCaptured)
+	g.tempSP(n + 1 + len(dups) + len(frees))
+
+	if unwritten {
+		c.LocalGet(g.tmpPtr)
+		c.I32Const(0xff)
+		c.I32Const(int32(n * 8))
+		c.FC(wasmenc.FCMemoryFill)
+		c.U32(0)
+	}
+
+	for k := range n {
+		sl := s.Slot(k)
+		if sl.Kind != mir.SlotCatchOffset && sl.Kind != mir.SlotRetPC &&
+			(sl.V == nil || sl.Kind != mir.SlotValue && sl.Kind != mir.SlotConst) {
+			continue
+		}
+
+		c.LocalGet(g.tmpPtr)
+		g.slotValue(sl)
+		g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
+	}
+
+	word := func(i int) uint32 { return uint32(n+i) * 8 }
+
+	c.LocalGet(g.tmpPtr)
+	c.U64Const(uint64(len(dups)) | uint64(len(frees))<<32)
+	g.mem(wasmenc.OpI64Store, 3, word(0))
+
+	for i, k := range dupSlots {
+		c.LocalGet(g.tmpPtr)
+		c.U64Const(uint64(k))
+		g.mem(wasmenc.OpI64Store, 3, word(1+i))
+	}
+
+	for i, h := range frees {
+		c.LocalGet(g.tmpPtr)
+		g.get(h)
+		g.mem(wasmenc.OpI64Store, 3, word(1+len(dups)+i))
+	}
+
+	flags := int32(deoptFlagMIR | deoptFlagCaptured | deoptFlagPacked)
 	if s.CopyID != 0 {
 		flags |= deoptFlagGosub
 	}
@@ -363,8 +424,8 @@ func (g *gen) slotValue(sl mir.Slot) {
 		c.U64Const(uint64(uint32(rtabi.TagCatchOffset))<<32 | uint64(uint32(sl.Aux)))
 	case mir.SlotRetPC:
 		c.U64Const(rtabi.BoxInt32(int32(sl.Aux)))
-	default: // dead, or the value is in a var_ref
-		c.U64Const(rtabi.JSUndefined)
+	default:
+		panic(fmt.Sprintf("mir/codegen: spill of a %v slot", sl.Kind))
 	}
 }
 

@@ -70,6 +70,10 @@ enum {
    slot, undefined where the value is in a var_ref). Without it the slots of
    captured variables are not written (baseline). */
 #define QJS_DEOPT_F_CAPTURED      (1u << 7)
+/* The buffer is packed (MIR, see qjs_deopt_unpack): unwritten slots, a
+   list of the slots it borrows and the references to free after the
+   slots. */
+#define QJS_DEOPT_F_PACKED        (1u << 8)
 
 /* QJSDeoptStress.flags: test knobs. */
 #define QJS_DEOPT_KNOB_ENTRY_INTERRUPT (1u << 0) /* next resume polls an interrupt at entry (nested) */
@@ -635,6 +639,45 @@ static bool qjs_deopt_stash(JSFunctionBytecode *b, JSValue *buf, uint32_t pc,
  *
  * The helper consumes every value of buf, on every path.
  */
+/*
+ * Unpacks a QJS_DEOPT_F_PACKED buffer of n slots into the form the rest of
+ * the helper takes (every slot written, the buffer owning each value). MIR
+ * code packs its spill so that a guard's exit is straight-line stores
+ * (aot/internal/mir/codegen/deopt.go):
+ *
+ *   - Slots it does not write (dead, or the value is in a var_ref) hold
+ *     all-one bits: the code fills the slots with 0xff bytes first. No
+ *     JSValue has that bit pattern (an object at address 0xffffffff). They
+ *     become undefined.
+ *   - buf[n] is a header: the low 32 bits count the slots the buffer only
+ *     borrows (nd), the high 32 bits the references to free (nf).
+ *   - buf[n + 1 .. n + nd] are the indexes of the borrowed slots, which
+ *     are dup'd here.
+ *   - buf[n + 1 + nd .. n + nd + nf] are references the activation held
+ *     that no slot takes, freed here after the dups.
+ */
+static void qjs_deopt_unpack(JSContext *ctx, JSValue *buf, uint32_t n)
+{
+    uint64_t hdr, all_ones = ~(uint64_t)0;
+    uint32_t i, nd, nf;
+
+    for (i = 0; i < n; i++) {
+        if (memcmp(&buf[i], &all_ones, sizeof(all_ones)) == 0)
+            buf[i] = JS_UNDEFINED;
+    }
+    memcpy(&hdr, &buf[n], sizeof(hdr));
+    nd = (uint32_t)hdr;
+    nf = (uint32_t)(hdr >> 32);
+    for (i = 0; i < nd; i++) {
+        uint64_t k;
+        memcpy(&k, &buf[n + 1 + i], sizeof(k));
+        assert(k < n);
+        buf[k] = js_dup(buf[k]);
+    }
+    for (i = 0; i < nf; i++)
+        JS_FreeValue(ctx, buf[n + 1 + nd + i]);
+}
+
 QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj,
                                            JSValueConst this_val,
                                            JSValueConst new_target,
@@ -647,6 +690,8 @@ QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj
     QJSDeoptStress *st = &qjs_deopt_stress;
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
 
+    if (flags & QJS_DEOPT_F_PACKED)
+        qjs_deopt_unpack(ctx, buf, b->arg_count + b->var_count + nstack);
     qjs_deopt_count_site(st, b, pc);
     if (aot_sf && aot_sf == qjs_aot_dispatch_frame && rt->current_stack_frame == aot_sf &&
         !(flags & QJS_DEOPT_F_FAST_ABI) &&
