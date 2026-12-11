@@ -467,3 +467,43 @@ const w = { valueOf() { delete v.a; v.c = 0; v.a = 100; return 1; } };
 
 	assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 }
+
+// TestMIRO2RecompileCap checks that a function whose O2 code is
+// invalidated more than o2MaxRecompiles times is given up to baseline's
+// Tier 1.5 (deliverable of plan M4b), not left in Tier 1: each phase
+// makes another argument's get fail.
+func TestMIRO2RecompileCap(t *testing.T) {
+	src := `
+const K1 = 1, K2 = 2;
+function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
+function get(a, b, c, d) { return a.x + b.x + c.x + d.x + K1 + K2; }
+function t() {
+  const r = []; const a = new A(), b = new B();
+  let s = 0;
+  for (let i = 0; i < 40; i++) s += get(a, a, a, a);
+  r.push(s);
+  for (let k = 0; k < 4; k++) {
+    for (let i = 0; i < 400; i++) {
+      const o = i & 1 ? a : b;
+      s += get(k == 0 ? o : a, k == 1 ? o : a, k == 2 ? o : a, k == 3 ? o : a);
+    }
+    r.push(s);
+  }
+  return r.join();
+}
+t()`
+
+	withO2(func() {
+		before, sBefore := o2Snapshot(), specCompiles.snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after, sAfter := o2Snapshot(), specCompiles.snapshot()
+
+		assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
+		assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
+		assert.Equal(t, 1, after.Capped-before.Capped, "capped")
+
+		// The last compile is baseline's.
+		base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
+		assert.Positive(t, base, "Tier 1.5 must compile the function O2 gave up")
+	})
+}

@@ -44,8 +44,8 @@ var o2Mode = opt.GuardDeopt
 // Invalidation policy (plan §6.4): the o2DeoptLimit-th deopt of a
 // function's O2 code reverts it to Tier 1 and re-arms its speculation
 // budget; the next compile gives the instructions that deopted slow-path
-// guards. After o2MaxRecompiles invalidations the function stays in Tier
-// 1. Sites with o2SlowWays ways or more get slow-path guards from the
+// guards. After o2MaxRecompiles invalidations O2 gives the function up:
+// it speculates once more, with baseline's Tier 1.5. Sites with o2SlowWays ways or more get slow-path guards from the
 // start: a site that saw that many shapes is likely to see another.
 const (
 	o2DeoptLimit    = 8
@@ -58,6 +58,7 @@ type o2EntryState struct {
 	live       bool // the installed speculative code is O2's
 	ready      bool // the compiled, not yet installed code is O2's
 	recompiles int  // invalidations so far
+	off        bool // O2 gave the function up (o2MaxRecompiles): Tier 1.5 compiles it
 	// slow holds the pcs of the instructions that deopted.
 	slow map[int32]bool
 }
@@ -113,8 +114,8 @@ type o2Stats struct {
 	// deopts, Recompiles those compiled again, NoSpec the instructions
 	// recompiles gave slow-path guards.
 	Invalidations, Recompiles, NoSpec int
-	// Capped counts functions left in Tier 1 after o2MaxRecompiles
-	// invalidations.
+	// Capped counts functions O2 gave up to Tier 1.5 after
+	// o2MaxRecompiles invalidations.
 	Capped  int
 	Rejects map[string]int
 	Spec    opt.SpecStats
@@ -397,7 +398,7 @@ type o2Input struct {
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
 func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry) *o2Input {
-	if !rc.m.o2 || entry == nil {
+	if !rc.m.o2 || entry == nil || entry.o2.off {
 		return nil
 	}
 
@@ -540,7 +541,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 	fmt.Fprintf(w, "MIR O2: %d/%d functions (%d site mismatches), %d wasm bytes; build %v, passes %v, codegen %v\n",
 		s.Compiled, s.Funcs, s.SiteMismatch, s.WasmBytes, s.Build, s.Passes, s.Codegen)
 	fmt.Fprintf(w, "  speculation %+v, gvn %+v\n", s.Spec, s.GVN)
-	fmt.Fprintf(w, "  invalidations %d, recompiles %d, left in Tier 1 %d, instructions with slow guards %d\n",
+	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
@@ -561,7 +562,8 @@ func (s *o2Stats) report(w io.Writer) bool {
 // o2Invalidated handles a function whose O2 code reverted it to Tier 1:
 // unless it was recompiled o2MaxRecompiles times already, the instructions
 // that deopted (by the runtime's per-site counts) get slow-path guards and
-// the function may speculate again.
+// the function may speculate again; after that, it may speculate once
+// more with baseline's Tier 1.5 (O2 gives it up).
 func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.o2.live = false
 
@@ -574,6 +576,9 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 		s.mu.Lock()
 		s.Capped++
 		s.mu.Unlock()
+
+		entry.o2.off = true
+		entry.state = specIdle
 
 		return
 	}
