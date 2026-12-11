@@ -1144,6 +1144,7 @@ func (em *inlineEmitter) emitInlineArrayPushIntrinsic(
 	// A full array (the push helper has no room to grow it) gets room from
 	// C and the push is retried: aborting the whole inlined body would
 	// send every push that grows an array through the generic call.
+	countInlinePath(InlinePathPushGrow)
 	fc.mod.UseRT(rtabi.ArrReserve)
 	push()
 	fc.c.If(tVoid)

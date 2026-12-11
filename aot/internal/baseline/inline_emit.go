@@ -1340,6 +1340,8 @@ func (em *inlineEmitter) emitToBoolInline(valLocal uint32) {
 func (em *inlineEmitter) emitToBoolStringSymbol(valLocal uint32, depth uint32) {
 	fc := em.fc
 
+	countInlinePath(InlinePathStringTruthy)
+
 	pushTag := func() {
 		fc.c.LocalGet(valLocal)
 		fc.c.I64Const(32)

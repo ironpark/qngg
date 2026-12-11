@@ -3,9 +3,23 @@ package aot_test
 import (
 	"testing"
 
+	"github.com/ironpark/qngg/aot"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/stretchr/testify/assert"
 )
+
+// evalInlinePathParity runs script like evalDiffParity and checks that
+// Tier 1.5 compiled inline path p for it.
+func evalInlinePathParity(t *testing.T, script, filename string, p baseline.InlinePath) aot.BaselineStats {
+	t.Helper()
+
+	before := baseline.InlinePathSites(p)
+	_, st := evalDiffParity(t, script, filename)
+
+	assert.Positive(t, baseline.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
+
+	return st
+}
 
 // An inlined method reading this.length of a plain object (esprima's
 // Scanner.eof) used to abort the inlined body on every call: get_length's
@@ -29,11 +43,9 @@ func TestSpecInlineOwnLengthParity(t *testing.T) {
 		t + ":" + u.join(",");
 	`
 
-	before := baseline.InlineOwnLengthSites()
-	_, st := evalDiffParity(t, script, "inline_own_length.js")
+	st := evalInlinePathParity(t, script, "inline_own_length.js", baseline.InlinePathOwnLength)
 
 	assert.Positive(t, st.InlinedCallSites)
-	assert.Positive(t, baseline.InlineOwnLengthSites()-before, "the inlined get_length must have an own-property path")
 }
 
 // babel's Buffer.hasContent returns `... || !!this._last`, where _last is a
@@ -57,7 +69,7 @@ func TestSpecInlineStringTruthinessParity(t *testing.T) {
 		n + ":" + m + ":" + check(b) + check2(b);
 	`
 
-	_, st := evalDiffParity(t, script, "inline_string_truthy.js")
+	st := evalInlinePathParity(t, script, "inline_string_truthy.js", baseline.InlinePathStringTruthy)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -84,7 +96,7 @@ func TestSpecInlinePushGrowParity(t *testing.T) {
 		r.join(",");
 	`
 
-	_, st := evalDiffParity(t, script, "inline_push_grow.js")
+	st := evalInlinePathParity(t, script, "inline_push_grow.js", baseline.InlinePathPushGrow)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -121,7 +133,7 @@ func TestSpecInlineStringKeyGetParity(t *testing.T) {
 		out.length + ":" + out.slice(0, 13).join(",") + ":" + tail.join(",");
 	`
 
-	_, st := evalDiffParity(t, script, "inline_string_key_get.js")
+	st := evalInlinePathParity(t, script, "inline_string_key_get.js", baseline.InlinePathStringKeyGet)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -133,23 +145,49 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 	const script = `
 		function P() { this.lookahead = null; }
 		P.prototype.match = function (v) { return this.lookahead.type === 7 && this.lookahead.value === v; };
+		P.prototype.kind = function () { return this.lookahead.type * 100 + this.lookahead.flag; };
 		function check(p, v) { return p.match(v) ? 1 : 0; }
+		function kind(p) { return p.kind(); }
 
 		function tokA(i) { return { type: 7, value: "(", start: i }; }
 		function tokB(i) { return { type: 3, value: "id" + i, start: i, end: i + 2 }; }
-		function tokC(i) { return { type: 7, value: ")", octal: false, start: i }; }
-		function tokD(i) { return { value: "x", type: 7 }; }      // type at another slot
-		function tokE(i) { var o = Object.create({ type: 7 }); o.value = "("; return o; } // inherited
+		function tokC(i) { return { value: ")", octal: false, type: 7 }; }
+		function tokF(i) { return { start: i, value: "(", type: 7 }; }
+		var makers = [tokA, tokB, tokC, tokF], toks = [];
+		for (var i = 0; i < 400; i++) toks.push(makers[i % 4](i));
 
-		var p = new P(), n = 0, makers = [tokA, tokB, tokC];
-		for (var i = 0; i < 3000; i++) { p.lookahead = makers[i % 3](i); n += check(p, "(") + check(p, ")"); }
+		// type and flag sit at different slots in different shapes, between
+		// other numbers: a load from the wrong slot gives a wrong number.
+		function numA(i) { return { type: 1, flag: 2, start: i }; }
+		function numB(i) { return { flag: 3, type: 4, start: i, end: i }; }
+		function numC(i) { return { start: i, end: i, type: 5, flag: 6 }; }
+		function numD(i) { return { end: i, flag: 7, start: i, type: 8 }; }
+		var nmakers = [numA, numB, numC, numD], nums = [];
+		for (var i = 0; i < 400; i++) nums.push(nmakers[i % 4](i));
+
+		var p = new P(), q = new P(), n = 0, s = 0;
+		for (var i = 0; i < 4000; i++) {
+			p.lookahead = toks[i % 400];
+			q.lookahead = nums[i % 400];
+			n += check(p, "(") + check(p, ")");
+			s += kind(q);
+		}
+		// Shapes not seen in training, an inherited field and a getter.
 		var tail = [];
-		var extra = [tokD, tokE, function () { return { get type() { return 7; }, value: "(" }; }];
-		for (var i = 0; i < extra.length; i++) { p.lookahead = extra[i](i); tail.push(check(p, "("), check(p, "x")); }
-		n + ":" + tail.join(",");
+		var extra = [
+			function (i) { return { start: i, type: 7, value: "(", flag: 9 }; },
+			function () { var o = Object.create({ type: 7 }); o.value = "("; o.flag = 8; return o; },
+			function () { return { get type() { return 7; }, value: "(", flag: 7 }; },
+		];
+		for (var i = 0; i < extra.length; i++) { p.lookahead = extra[i](i); tail.push(check(p, "("), check(p, "x"), kind(p)); }
+		n + ":" + s + ":" + tail.join(",");
 	`
 
-	_, st := evalDiffParity(t, script, "inline_poly_field.js")
+	before := baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)
+	st := evalInlinePathParity(t, script, "inline_poly_field.js", baseline.InlinePathPolyOwnField)
+
+	assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
+		"type and flag sit at different slots in different shapes")
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -176,7 +214,7 @@ func TestSpecInlineFloatModParity(t *testing.T) {
 		s.toFixed(6) + ":" + out.join(",");
 	`
 
-	_, st := evalDiffParity(t, script, "inline_float_mod.js")
+	st := evalInlinePathParity(t, script, "inline_float_mod.js", baseline.InlinePathFloatMod)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -208,7 +246,7 @@ func TestSpecInlineStringEqualityParity(t *testing.T) {
 		n + ":" + k + ":" + m(p, "Ā") + d(p, "ā") + m(p, 7);
 	`
 
-	_, st := evalDiffParity(t, script, "inline_string_eq.js")
+	st := evalInlinePathParity(t, script, "inline_string_eq.js", baseline.InlinePathStringEq)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -238,7 +276,7 @@ func TestSpecInlineStringConcatParity(t *testing.T) {
 		out + ":" + last + ":" + str(big).length + ":" + str(odd) + ":" + str(wide) + ":" + str(big).slice(-40);
 	`
 
-	_, st := evalDiffParity(t, script, "inline_string_concat.js")
+	st := evalInlinePathParity(t, script, "inline_string_concat.js", baseline.InlinePathStringConcat)
 
 	assert.Positive(t, st.InlinedCallSites)
 }

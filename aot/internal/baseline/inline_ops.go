@@ -1,8 +1,6 @@
 package baseline
 
 import (
-	"sync/atomic"
-
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -622,6 +620,12 @@ func (em *inlineEmitter) emitInlinePolyGetField(ci *cfgInst, arms []SpecFieldFee
 		sameSlot = sameSlot && a.SlotOffset == arms[0].SlotOffset
 	}
 
+	countInlinePath(InlinePathPolyOwnField)
+
+	if !sameSlot {
+		countInlinePath(InlinePathPolyOwnFieldSlots)
+	}
+
 	fc.c.Block(tVoid) // $found
 	em.pushFrame(ctrlBlock, -1)
 
@@ -874,14 +878,8 @@ func (em *inlineEmitter) emitInlineGetLength(ci *cfgInst) {
 	em.popFrame()
 	fc.c.End() // $len_done
 
-	inlineOwnLengthCount.Add(1)
+	countInlinePath(InlinePathOwnLength)
 }
-
-var inlineOwnLengthCount atomic.Int64
-
-// InlineOwnLengthSites returns the cumulative number of get_length sites in
-// inlined bodies compiled with an own-property path (a test diagnostic).
-func InlineOwnLengthSites() int64 { return inlineOwnLengthCount.Load() }
 
 // ownLengthFeedback returns the callee feedback of the OpGetLength ci when
 // its IC saw a single object shape with an own `length` data property.
@@ -936,6 +934,8 @@ func (em *inlineEmitter) emitInlineGetArrayEl(ci *cfgInst) {
 func (em *inlineEmitter) emitInlineGetStrEl(readReg, objSlot, keySlot uint32, borrowed bool) {
 	fc := em.fc
 	abort := em.frameDepth(ctrlInlineAbort, -1)
+
+	countInlinePath(InlinePathStringKeyGet)
 
 	fc.mod.UseRT(rtabi.GetStrEl)
 	fc.c.LocalGet(paramCtx)
@@ -1430,6 +1430,7 @@ func (em *inlineEmitter) emitInlineStringConcat(a, b uint32) {
 	fc.c.If(tVoid)
 	em.pushFrame(ctrlIf, -1)
 
+	countInlinePath(InlinePathStringConcat)
 	fc.mod.UseRT(rtabi.StrConcat)
 	fc.c.LocalGet(paramCtx)
 	fc.c.LocalGet(a)
@@ -1496,6 +1497,7 @@ func (em *inlineEmitter) emitBinaryModOp(d int) {
 	fc.c.LocalSet(fc.tmpF0)
 	em.emitUnboxNumberInline(s[d-1])
 	fc.c.LocalSet(fc.tmpF1)
+	countInlinePath(InlinePathFloatMod)
 	fc.mod.UseRT(rtabi.Fmod)
 	fc.c.LocalGet(fc.tmpF0)
 	fc.c.LocalGet(fc.tmpF1)
@@ -2183,6 +2185,7 @@ func (em *inlineEmitter) emitInlineEqString(a, b uint32, isNeq bool, op qjsbc.Op
 	em.popFrame()
 	fc.c.End() // $str_cmp
 
+	countInlinePath(InlinePathStringEq)
 	fc.mod.UseRT(rtabi.StrEq)
 	fc.c.LocalGet(a)
 	fc.c.LocalGet(b)
