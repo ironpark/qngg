@@ -54,6 +54,48 @@
   4. Crypto `am3` 패턴 때문에 O2에 루프 단위 fallback 또는 루프 헤더 OSR 진입이 필요하다(M4c).
   5. DeltaBlue의 다형성은 다형 dispatch로 처리한다.
 
-## 남은 실험
+## E1 — 성능 상한 (건전하지 않은 제거 knob, 같은 라운드 interleaved A/B 5회, A/A 대조 ±0.2%)
 
-E1(상한), E4(컴파일 시간 분해), E6(인터프리터 대 Tier 1 속도비), E7(exit 인코딩 비교). 벽시계 측정이므로 다른 작업 없이 하나씩 돌린다.
+측정 브랜치 `worktree-agent-a5d46077fb3076096`(병합 안 함), knob은 `QNGG_M0_E1`.
+
+| knob | 제거하는 것 | Octane geomean | 비고 |
+|---|---|---|---|
+| epochk | 인라인/direct call의 `proto_epoch` 검사 | +0.5% | Web Tooling에서는 stale epoch 해소로 +2.6% |
+| epochic | IC 안의 epoch 검사 | −0.3% | Crypto −7.2% 재현됨(비건전성이 feedback을 바꾼 것으로 추정) |
+| callee | callee 동일성 guard | +0.5% | Web Tooling 결과가 틀려짐 → 무효 |
+| shape | 단형 상수 오프셋 로드 + 같은 블록 안 반복 shape 검사 제거 | **+2.6%** | Richards +11.5%, RayTrace +6.2% |
+| rcfield | 연쇄 `get_field`의 dup/free | +0.8% | |
+| 전부 | | **+4.05%** | Richards +20% |
+| epochic 제외 전부 | | +5.1% | 데이터를 보고 고른 부분집합 |
+
+- Web Tooling(babel, babylon, esprima, lebab, source-map): callee 제외 전부 +5.6%, stale epoch 해소만 +2.6%.
+- `wasm-opt -O3`: 모듈 14% 축소, 속도 +0.1%(Octane), +0.4%(Web Tooling).
+- **판정: 상한이 중단 기준(+5%)에 걸쳐 있다.** 이 상한은 guard·RC 제거만 잰 것이고, unboxing, LICM, 레지스터 승격, 다형 dispatch, escape analysis 확장은 포함하지 않는다. 계획의 +10% 가설은 이 제거들로는 뒷받침되지 않는다.
+
+## E4 — 컴파일 시간 분해 (cold EvalBaseline, Cranelift 병렬)
+
+| | Wasm | Go 코드 생성 | Cranelift(병렬 벽시계) | 미분류(파싱+top-level 실행 추정) |
+|---|---|---|---|---|
+| Web Tooling 18개 | 482 MB | 3.1 s (7%) | 29.3 s (70%) | 9.4 s (22%) |
+| Octane 8개 | 8.1 MB | 0.08 s | 13.4 s (95%) | 0.6 s |
+
+- Cranelift가 지배한다. Go 쪽 코드 생성은 작다. Web Tooling 직렬 Cranelift 합계는 234 s.
+- 상한은 총량이 아니라 거대한 단일 함수다(RegExp 스위트 2 MB 모듈에 10.8 s).
+
+## E6 (속도) — deopt 뒤 절벽
+
+| 커널 (ns/반복) | 인터프리터 | Tier 1 | Tier 1.5 |
+|---|---|---|---|
+| am3 범위 안 | 58.5 | 3.9 | 4.0 |
+| am3 append(진입 guard 실패) | 112 | 76 | 76 |
+| linSolve | 39.0 | 26.8 | 26.1 |
+| scan(charCodeAt) | 71.2 | 37.8 | 36.8 |
+| callLeaf | 23.5 | 10.2 | 3.3 |
+
+- 재개 비용: deopt당 약 26–32 ns.
+- Crypto: guard 실패 뒤 반복이 인터프리터로 가면 +20~29% 느려진다(Octane geomean −2.3~−3.2%). 스위트별 −2% 게이트를 크게 넘는다.
+- 실패 뒤 반복의 약 99%가 **루프 진입 시점** 실패 뒤에 돈다(중간 실패는 0.4%). → M4c는 루프 진입 시 선택하는 Tier 1 품질의 루프 단위 fallback이 필요하고, 루프 헤더 OSR은 필요 없다.
+
+## E7
+
+M3로 연기. 부분 데이터: 모든 경계에 사이트를 둘 때 (i) 공용 블록 + `br_table`은 Web Tooling Cranelift 시간 +215%, E2'의 사이트별 인라인 spill + 공용 exit는 +69%. (i)은 불리하다.

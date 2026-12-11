@@ -11,7 +11,10 @@
 | M0 E2' baseline deopt stress + 재개 헬퍼 | 완료 (go) | `0d36caf`, `docs/research/mir-m0.md` |
 | M0 E3 상태·코드 크기 | 완료 | 같은 문서 |
 | M0 E5/E6 빈도 측정 | 완료 | 같은 문서 (측정 브랜치는 병합 안 함) |
-| M0 E1, E4, E6 속도비, E7 | 진행 중 (벽시계, 한 번에 하나씩) | |
+| M0 E1, E4, E6 속도비 | 완료: **E1 상한 +4~5%로 중단 기준에 걸림 → 범위 결정 대기** | `docs/research/mir-m0.md` |
+| M0 E7 | M3로 연기 | |
+| M1 (rtabi, wasmmod 추출) | 진행 중 | |
+| M2a (mir 핵심 + builder) | 진행 중 | |
 | M1 ~ M4 | 대기 (M0 결과로 브리프 작성) | |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
