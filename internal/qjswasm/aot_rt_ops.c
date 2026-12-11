@@ -924,8 +924,23 @@ static int qjs_gconst_store(JSContext *ctx, JSObject *p, JSShapeProperty *prs,
         return 0;
     if (!qjs_gconst_clear(ctx->rt, p, prs->atom) && JS_IsUndefined(old_val))
         return 0; /* initializing store */
-    if (js_shape_prepare_update(ctx, p, &prs))
+
+    /* Clearing the watch flag only lets ICs cache the var for writing, and
+       no IC refers to it for writing yet, so the shape keeps its shape_id
+       when p is its only user: a var first changing late would otherwise
+       invalidate every global IC and Tier 1.5 global guard. A shape with a
+       twin (another live shape of the same layout, which may share its
+       shape_id) gets a new shape_id, and the shape leaves the hash table so
+       no later shape takes its now different layout's shape_id from it. */
+    JSShape *sh = p->shape;
+    if (JS_REF_COUNT(sh) == 1 && qjs_live_twin_shape_id(ctx->rt, sh) == 0) {
+        if (sh->is_hashed) {
+            js_shape_hash_unlink(ctx->rt, sh);
+            sh->is_hashed = false;
+        }
+    } else if (js_shape_prepare_update(ctx, p, &prs)) {
         return -1;
+    }
     prs->flags &= ~QJS_PROP_AOT_WATCH;
     return 0;
 }

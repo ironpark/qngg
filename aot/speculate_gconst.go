@@ -10,7 +10,7 @@ import (
 // Global constant speculation.
 //
 // A global variable read whose IC is monomorphic and whose variable holds a
-// number, boolean or null compiles to that value in Tier 1.5 code:
+// number or a boolean compiles to that value in Tier 1.5 code:
 //
 //   - An initialized global lexical `const` (in ctx->global_var_obj, not
 //     writable) can never change, so the value needs no guard.
@@ -93,15 +93,16 @@ func (rc *specReadCtx) recordGlobalConst(fb *baseline.SpecFeedback, icIndex int,
 	fb.GlobalConsts[icIndex] = baseline.SpecGlobalConst{Value: val, CellAddr: cell}
 }
 
-// isEmbeddableGlobalConst reports whether v is an int32, float64, boolean or
-// null: a value without a refcount that is worth embedding.
+// isEmbeddableGlobalConst reports whether v is an int32, float64 or boolean.
+// null and undefined are left out: a var holding them usually waits for its
+// real value (`var planner = null`).
 func isEmbeddableGlobalConst(v uint64) bool {
 	if v >= baseline.RefCountThreshold {
 		return false
 	}
 
 	switch int32(uint32(v >> 32)) {
-	case baseline.TagInt, baseline.TagBool, baseline.TagNull:
+	case baseline.TagInt, baseline.TagBool:
 		return true
 	}
 
