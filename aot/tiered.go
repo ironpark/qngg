@@ -497,6 +497,10 @@ func (c *TieredController) tryTierUpTier2(
 	skipPreorder *map[int]bool,
 	avail int,
 ) (outSlots, outIC []uint32, bound, hit bool) {
+	if c.deoptStress { // the deopt stress mode covers Tier 1 only
+		return nil, nil, false, false
+	}
+
 	t2, t2Hit := tryCompileTier2Shared(c.host, c.cache, c.abiOffsets, c.engineProfile, bcBytes, tier2AutoOptions{
 		detached:          true,
 		disableInterrupts: c.disableInts,

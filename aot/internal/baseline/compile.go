@@ -383,6 +383,8 @@ func compileFuncTier1(
 ) (wasmFunc, error) {
 	var tier1Self *fastABISpec
 
+	stressSnap := mod.stressReport.snapshot()
+
 	if (!opt.EnableSpeculate || cfg.icCount == 0) && cfgHasDirectCallOp(cfg) {
 		spec := analyzeFastABI(cfg, abi, 0)
 		if spec.eligible {
@@ -401,6 +403,11 @@ func compileFuncTier1(
 	}
 
 	wf, _, err := compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, nil, nil, 0, tier1Self)
+	if err != nil {
+		// Neither body is used.
+		mod.stressReport.restore(stressSnap)
+	}
+
 	if err != nil && tier1Self != nil {
 		// Nothing calls the fast variant now. Stub it out rather than
 		// remove it: later helpers may already have been added after it.
@@ -471,6 +478,8 @@ func compileFuncSpecWithBatch(
 
 	var metrics specCompileMetrics
 
+	stressSnap := mod.stressReport.snapshot()
+
 	if spec != nil {
 		pureBefore := analyzePurePrefix(cfg)
 		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
@@ -490,6 +499,8 @@ func compileFuncSpecWithBatch(
 	fc.assignLocals()
 
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
+		mod.stressReport.restore(stressSnap)
+
 		return wasmFunc{}, specCompileMetrics{}, fmt.Errorf(
 			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
@@ -499,6 +510,8 @@ func compileFuncSpecWithBatch(
 	fc.emitBodyAndEpilogue()
 
 	if err := fc.checkSSACost(); err != nil {
+		mod.stressReport.restore(stressSnap)
+
 		return wasmFunc{}, specCompileMetrics{}, err
 	}
 

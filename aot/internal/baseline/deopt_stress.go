@@ -3,6 +3,7 @@ package baseline
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -61,17 +62,28 @@ const (
 	// DeoptStressExclDeadHandler is an instruction of a catch handler whose
 	// try body cannot throw: it is emitted as unreachable.
 	DeoptStressExclDeadHandler = "dead catch handler"
+	// DeoptStressExclDispatcher is a boundary of a function with
+	// irreducible control flow, compiled in dispatcher mode. JavaScript
+	// source does not produce those (only hand-made or mutated bytecode
+	// does), so the mode leaves them alone rather than ship untested sites.
+	DeoptStressExclDispatcher = "dispatcher mode"
 	// DeoptStressExclGosubMismatch is a boundary where the finally return
-	// stack the gosub cloner recorded does not match the operand stack (see
-	// gosubRet.pos).
+	// stack the gosub cloner recorded does not fit the operand stack.
 	DeoptStressExclGosubMismatch = "finally return stack mismatch"
 )
 
 // DeoptStressReport describes the stress sites of a compiled module, for the
 // E3 measurements of docs/mir-plan.md (sizes only).
 type DeoptStressReport struct {
-	// Funcs counts the functions compiled with stress sites.
+	// Funcs counts the function bodies compiled with stress sites: a
+	// function with a fast-ABI variant has two (FastABIFuncs counts those
+	// variants), and the counts below include both.
 	Funcs int
+	// FastABIFuncs counts the fast-ABI bodies among Funcs.
+	FastABIFuncs int
+	// DispatcherFuncs counts the bodies with irreducible control flow
+	// (dispatcher mode) among Funcs.
+	DispatcherFuncs int
 	// Boundaries counts the instruction boundaries (instructions) of the
 	// reachable blocks of those functions, gosub clones included.
 	Boundaries int
@@ -80,9 +92,9 @@ type DeoptStressReport struct {
 	// Excluded counts the boundaries without one, by reason
 	// (DeoptStressExcl*).
 	Excluded map[string]int
-	// States counts the distinct resume states: (pc, finally return stack)
-	// pairs. Sites at gosub clones of one instruction with different return
-	// stacks are distinct states.
+	// States counts the distinct resume states of each body, summed:
+	// (pc, finally return stack) pairs. Sites at gosub clones of one
+	// instruction with different return stacks are distinct states.
 	States int
 	// LiveSlots[i] and LiveSlotsLiveness[i] are the values site i spills:
 	// arguments, non-captured variables and operand stack slots, before and
@@ -99,6 +111,33 @@ type DeoptStressReport struct {
 	CheckBytes int
 	SpillBytes int
 	ExitBytes  int
+}
+
+// snapshot returns a copy of r to restore if the function being compiled is
+// dropped (nil if r is nil).
+func (r *DeoptStressReport) snapshot() *DeoptStressReport {
+	if r == nil {
+		return nil
+	}
+
+	s := *r
+	s.Excluded = make(map[string]int, len(r.Excluded))
+
+	maps.Copy(s.Excluded, r.Excluded)
+
+	return &s
+}
+
+// restore resets r to snapshot s, dropping what was recorded since.
+func (r *DeoptStressReport) restore(s *DeoptStressReport) {
+	if r == nil || s == nil {
+		return
+	}
+
+	*r = *s
+	r.LiveSlots = r.LiveSlots[:len(s.LiveSlots):len(s.LiveSlots)]
+	r.LiveSlotsLiveness = r.LiveSlotsLiveness[:len(s.LiveSlotsLiveness):len(s.LiveSlotsLiveness)]
+	r.CapturedSlots = r.CapturedSlots[:len(s.CapturedSlots):len(s.CapturedSlots)]
 }
 
 func (r *DeoptStressReport) exclude(reason string) {
@@ -269,6 +308,12 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 
 	r.Boundaries++
 
+	if !fc.cfg.reducible {
+		r.exclude(DeoptStressExclDispatcher)
+
+		return
+	}
+
 	if i > 0 && ci.inst.Op != qjsbc.OpGoto {
 		prev := fc.cfg.insts[i-1].inst
 		if prev.PC == ci.inst.PC && prev.Op == qjsbc.OpGetLoc && ci.inst.Op == qjsbc.OpGetLoc {
@@ -299,7 +344,7 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 	}
 
 	for _, rt := range rets {
-		if rt.slot >= depth || rt.pos != depth {
+		if rt.slot < 0 || rt.slot >= depth {
 			r.exclude(DeoptStressExclGosubMismatch)
 
 			return
@@ -314,6 +359,36 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 		flags |= deoptFlagCatchHandler
 	}
 
+	fc.recordDeoptStressSite(i, pc, depth, rets)
+
+	start := len(fc.c.b)
+
+	fc.mod.useRT(rtDeoptStressCheck)
+	fc.c.localGet(paramCtx)
+	fc.c.i32Const(int32(ci.inst.PC))
+	fc.c.callRT(rtDeoptStressCheck)
+	fc.c.ifOpen(tVoid)
+	fc.pushFrame(ctrlIf, -1)
+
+	checkEnd := len(fc.c.b)
+
+	fc.emitDeoptSpill(ci, types, rets, int32(pc), flags)
+	fc.c.br(fc.frameDepth(ctrlDeoptStress, -1))
+
+	spillEnd := len(fc.c.b)
+
+	fc.popFrame()
+	fc.c.end()
+
+	r.CheckBytes += checkEnd - start + len(fc.c.b) - spillEnd // the call, if and end
+	r.SpillBytes += spillEnd - checkEnd
+	ds.usedExit = true
+}
+
+// recordDeoptStressSite adds the site before instruction i to the report.
+func (fc *funcCompiler) recordDeoptStressSite(i, pc, depth int, rets []gosubRet) {
+	ds := &fc.stress
+	r := ds.report
 	r.Sites++
 
 	key := make([]int, 0, 1+2*len(rets))
@@ -352,29 +427,6 @@ func (fc *funcCompiler) emitDeoptStressSite(b *cfgBlock, i int) {
 	r.LiveSlots = append(r.LiveSlots, live)
 	r.LiveSlotsLiveness = append(r.LiveSlotsLiveness, liveL)
 	r.CapturedSlots = append(r.CapturedSlots, captured)
-
-	start := len(fc.c.b)
-
-	fc.mod.useRT(rtDeoptStressCheck)
-	fc.c.localGet(paramCtx)
-	fc.c.i32Const(int32(ci.inst.PC))
-	fc.c.callRT(rtDeoptStressCheck)
-	fc.c.ifOpen(tVoid)
-	fc.pushFrame(ctrlIf, -1)
-
-	checkEnd := len(fc.c.b)
-
-	fc.emitDeoptSpill(ci, types, rets, int32(pc), flags)
-	fc.c.br(fc.frameDepth(ctrlDeoptStress, -1))
-
-	spillEnd := len(fc.c.b)
-
-	fc.popFrame()
-	fc.c.end()
-
-	r.CheckBytes += checkEnd - start + len(fc.c.b) - spillEnd + 2 // br is counted with the spill
-	r.SpillBytes += spillEnd - checkEnd
-	ds.usedExit = true
 }
 
 func intsKey(v []int) string {
@@ -554,6 +606,15 @@ func (fc *funcCompiler) emitDeoptStressExit() {
 	fc.c.op(opReturn)
 
 	ds.report.ExitBytes += len(fc.c.b) - start
+	ds.report.States += len(ds.states)
+
+	if fc.fastABI != nil {
+		ds.report.FastABIFuncs++
+	}
+
+	if !fc.cfg.reducible {
+		ds.report.DispatcherFuncs++
+	}
 }
 
 // deoptLiveVars computes, per instruction, which arguments and variables

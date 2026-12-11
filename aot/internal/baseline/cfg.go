@@ -121,9 +121,9 @@ type funcCFG struct {
 // OpGosub would have pushed: the cloned stream pushes a placeholder 0 in its
 // place (see eliminateGosub).
 type gosubRet struct {
-	slot  int // operand stack slot
+	push  int // index of the placeholder's push instruction
+	slot  int // operand stack slot (the push's depth; -1 if unknown)
 	retPC int // bytecode offset the interpreter's OpRet returns to
-	pos   int // the cloner's stack depth before the instruction (for checks)
 }
 
 // unsupportedReason reports why fn cannot be compiled by baseline, or "" if
@@ -224,7 +224,18 @@ func buildCFGOpts(fn *qjsbc.Func, deoptStress bool) (*funcCFG, error) {
 		return nil, err
 	}
 
-	if deoptStress {
+	if deoptStress && rets != nil {
+		// The cloner's stack positions are not exact (after OpNipCatch):
+		// take each return address's slot from its push's depth.
+		for _, rs := range rets {
+			for k := range rs {
+				rs[k].slot = -1
+				if p := rs[k].push; p >= 0 && p < len(cfg.insts) && cfg.insts[p].inst.Op == qjsbc.OpPushI32 {
+					rs[k].slot = cfg.insts[p].depth
+				}
+			}
+		}
+
 		cfg.gosubRets = rets
 	}
 
@@ -248,6 +259,9 @@ type gosubKey struct {
 	stackPos int
 	ret      [maxGosubDepth]int
 	retSlot  [maxGosubDepth]int
+	// push is the output index of each return address's push (for
+	// funcCFG.gosubRets). The other fields determine it.
+	push [maxGosubDepth]int
 }
 
 type gosubFixup struct {
@@ -315,7 +329,7 @@ func (cl *gosubCloner) noteRets(from int, k gosubKey) {
 			continue
 		}
 
-		rets = append(rets, gosubRet{slot: k.retSlot[d], retPC: cl.insts[ret].PC, pos: k.stackPos})
+		rets = append(rets, gosubRet{push: k.push[d], retPC: cl.insts[ret].PC})
 	}
 
 	for len(cl.outRets) < len(cl.out) {
@@ -415,6 +429,7 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		next := cur
 		next.ret[next.gDepth] = cur.idx + 1
 		next.retSlot[next.gDepth] = cur.stackPos
+		next.push[next.gDepth] = len(cl.out)
 		next.gDepth++
 		next.stackPos++
 		next.idx = in.Target
@@ -433,6 +448,7 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		retKey.stackPos = retKey.retSlot[retKey.gDepth]
 		retKey.ret[retKey.gDepth] = 0
 		retKey.retSlot[retKey.gDepth] = 0
+		retKey.push[retKey.gDepth] = 0
 
 		cl.out = append(cl.out, qjsbc.Inst{Op: qjsbc.OpDrop, PC: in.PC, Target: -1})
 
@@ -494,6 +510,7 @@ func advanceGosubStackPos(cur gosubKey, in qjsbc.Inst) gosubKey {
 		cur.gDepth--
 		cur.ret[cur.gDepth] = 0
 		cur.retSlot[cur.gDepth] = 0
+		cur.push[cur.gDepth] = 0
 	}
 
 	cur.stackPos = cur.stackPos - pop + push

@@ -470,7 +470,16 @@ func compileAndBindBaseline(
 	}
 
 	engineProfile := host.Loader().EngineProfile()
-	t2, t2Bind, t2Hit := prepareBaselineTier2(host, cache, abiOffsets, engineProfile, bcBytes, cfg, &opt)
+
+	var (
+		t2     *tier2Compiled
+		t2Bind []tier2CompiledFunc
+		t2Hit  bool
+	)
+
+	if !stress { // the deopt stress mode covers Tier 1 only
+		t2, t2Bind, t2Hit = prepareBaselineTier2(host, cache, abiOffsets, engineProfile, bcBytes, cfg, &opt)
+	}
 
 	parsedABI, specMgr := initBaselineSpeculate(host, abiOffsets, cfg, &opt)
 	regexpMgr := initBaselineRegExp(host, cfg, cache)
