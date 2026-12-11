@@ -674,6 +674,11 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 
 	deadline := time.Now().Add(20 * time.Second)
 
+	wantSpec := 2
+	if aot.MIRO2Enabled() {
+		wantSpec = 1
+	}
+
 	for time.Now().Before(deadline) {
 		r := eval(`(() => {
 			const it = new Item(2, 3);
@@ -686,14 +691,16 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 		assert.Equal(t, int64(64*15), r.Int64())
 		r.Free()
 
-		if binding.Stats().SpeculatedFunctions >= 2 {
+		if binding.Stats().SpeculatedFunctions >= wantSpec {
 			break
 		}
 
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	require.GreaterOrEqual(t, binding.Stats().SpeculatedFunctions, 2)
+	// With MIR O2, compute is O2's and callerFn's only gain, a direct call
+	// into it, is gone (no direct calls into O2 code before M4b).
+	require.GreaterOrEqual(t, binding.Stats().SpeculatedFunctions, wantSpec)
 
 	// 1. Error.stack parity when exception is thrown inside a batch direct-called callee.
 	r, err := rt.Eval(ctx, `throwViaDirect(new Item(10, 1n))`, qngg.WithFilename("boom.js"))
