@@ -28,6 +28,12 @@ type Options struct {
 	File *qjsbc.File
 	// Name names the function; by default its name atom or "anonymous".
 	Name string
+	// MappedArguments translates functions building a sloppy-mode
+	// (mapped) arguments object. Its elements alias the arguments, which
+	// the bytecode then captures and the function reaches through the
+	// var refs it creates at entry; the interpreter has no such frame to
+	// resume in, so pipelines that deoptimize must leave it unset.
+	MappedArguments bool
 }
 
 // Reason classifies why Build rejected a function.
@@ -166,7 +172,7 @@ func build(fn *qjsbc.Func, opts Options) (b *builder, rej *Reject) {
 		return nil, &Reject{Reason: ReasonIrreducible, Detail: "irreducible control flow or backward catch edge"}
 	}
 
-	if r := checkInsts(fn, c); r != nil {
+	if r := checkInsts(fn, c, opts); r != nil {
 		return nil, r
 	}
 
@@ -223,7 +229,7 @@ func checkFunc(fn *qjsbc.Func) *Reject {
 }
 
 // checkInsts rejects reachable instructions the builder does not handle.
-func checkInsts(fn *qjsbc.Func, c *funcCFG) *Reject {
+func checkInsts(fn *qjsbc.Func, c *funcCFG, opts Options) *Reject {
 	for i := range c.insts {
 		ci := &c.insts[i]
 		if ci.depth < 0 {
@@ -234,7 +240,14 @@ func checkInsts(fn *qjsbc.Func, c *funcCFG) *Reject {
 			return &Reject{Reason: ReasonUnsupportedOp, Op: ci.inst.Op}
 		}
 
-		if ci.inst.Op == qjsbc.OpSpecialObject && ci.inst.A == rtabi.SpecialObjectMappedArguments {
+		// The decoder splits get_loc0_loc1 into two get_locs at one PC
+		// (pcDepths); only mutated bytecode branches to the second.
+		if k := ci.inst.Target; k > 0 && k < len(c.insts) && c.insts[k].inst.Op == qjsbc.OpGetLoc &&
+			c.insts[k-1].inst.Op == qjsbc.OpGetLoc && c.insts[k].inst.PC == c.insts[k-1].inst.PC {
+			return &Reject{Reason: ReasonBadBytecode, Detail: fmt.Sprintf("branch into the middle of pc %d", c.insts[k].inst.PC)}
+		}
+
+		if ci.inst.Op == qjsbc.OpSpecialObject && ci.inst.A == rtabi.SpecialObjectMappedArguments && !opts.MappedArguments {
 			return &Reject{Reason: ReasonMappedArguments, Detail: "mapped arguments object"}
 		}
 
@@ -262,6 +275,7 @@ var builderOps = func() [qjsbc.OpCount]bool {
 		qjsbc.OpArrayFrom, qjsbc.OpApply, qjsbc.OpReturn, qjsbc.OpReturnUndef,
 		qjsbc.OpCheckCtorReturn, qjsbc.OpCheckCtor, qjsbc.OpInitCtor, qjsbc.OpCheckBrand, qjsbc.OpAddBrand,
 		qjsbc.OpThrow, qjsbc.OpThrowError, qjsbc.OpRegexp, qjsbc.OpGetSuper,
+		qjsbc.OpGetSuperValue, qjsbc.OpPutSuperValue, qjsbc.OpCopyDataProperties,
 		qjsbc.OpGetVarUndef, qjsbc.OpGetVar, qjsbc.OpPutVar, qjsbc.OpPutVarInit,
 		qjsbc.OpDefineVar, qjsbc.OpCheckDefineVar, qjsbc.OpDefineFunc,
 		qjsbc.OpGetField, qjsbc.OpGetField2, qjsbc.OpPutField,

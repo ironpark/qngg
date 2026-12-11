@@ -115,7 +115,9 @@
 // reads: compare and stricteq (all operands), getelem (both), putelem's
 // receiver and key and putfield's receiver; their slow paths dup the
 // operands the helper consumes (codegen's prep), so the cost of the
-// helper's convention moved from every execution to the slow one.
+// helper's convention moved from every execution to the slow one. The
+// same ops gained getsupervalue, putsupervalue (consuming, as their
+// helpers) and copydataproperties (borrowing).
 //
 // Rejections. As baseline: generators, async functions, with, eval and
 // the other opcodes baseline does not lower, its size limits, and the
@@ -125,10 +127,12 @@
 // maxBaselineSSACost) is a code generation limit: MIR builds those
 // functions (two in the corpus) and M2b must impose its own. Beyond
 // baseline:
-// sloppy-mode mapped arguments objects (they alias argument slots), the
-// opcodes the builder does not translate yet (make_*_ref,
-// get/put_ref_value, copy_data_properties, get/put_super_value,
-// define_class_computed, iterator_next/call/get_value_done; three corpus
-// functions use any of them), irreducible control flow and backward catch
-// edges, and functions whose liveness or frame states would be too large.
+// sloppy-mode mapped arguments objects unless build.Options.MappedArguments
+// is set (the arguments object aliases the arguments, which the bytecode
+// then captures: O0 sets it, a pipeline that resumes frames in the
+// interpreter must not), the opcodes the builder does not translate yet
+// (make_*_ref, get/put_ref_value, define_class_computed,
+// iterator_next/call/get_value_done), irreducible control flow and
+// backward catch edges, and functions whose liveness or frame states
+// would be too large.
 package mir

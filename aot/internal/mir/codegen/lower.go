@@ -737,6 +737,12 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.statusCall(v, rtabi.SetProto, cons1, func() { g.get(a[0]); g.get(a[1]) })
 	case mir.OpGetSuper:
 		g.valueCall(v, rtabi.GetSuper, consAll, get(0))
+	case mir.OpGetSuperValue:
+		g.valueCall(v, rtabi.GetSuperValue, consAll, func() { g.get(a[0]); g.get(a[1]); g.get(a[2]) })
+	case mir.OpPutSuperValue:
+		g.statusCall(v, rtabi.PutSuperValue, consAll, func() { g.get(a[0]); g.get(a[1]); g.get(a[2]); g.get(a[3]) })
+	case mir.OpCopyDataProperties:
+		g.statusCall(v, rtabi.CopyDataProperties, consNone, func() { g.get(a[0]); g.get(a[1]); g.get(a[2]) })
 	case mir.OpGetPrivateField:
 		g.valueCall(v, rtabi.GetPrivateField, consAll, func() { g.get(a[0]); g.get(a[1]) })
 	case mir.OpPutPrivateField:

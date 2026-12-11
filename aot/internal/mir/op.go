@@ -259,6 +259,9 @@ const (
 	OpSetHomeObject
 	OpSetProto
 	OpGetSuper
+	OpGetSuperValue      // Args[1][Args[2]] with receiver Args[0]
+	OpPutSuperValue      // Args[1][Args[2]] = Args[3] with receiver Args[0]
+	OpCopyDataProperties // copy Args[1]'s own enumerable properties to Args[0], excluding Args[2]'s
 	OpGetPrivateField
 	OpPutPrivateField
 	OpDefinePrivateField
@@ -568,6 +571,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Flags: thr},
 	OpGetSuper: {Name: "getsuper", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject | TNull,
 		Own: []Own{cons}, ResOwn: ResOwned, Reads: EShapesProto, Flags: thr},
+	OpGetSuperValue:      consuming(generic("getsupervalue", 3, TJS, AuxNone)),
+	OpPutSuperValue:      consuming(effect("putsupervalue", 4, nil, AuxNone)),
+	OpCopyDataProperties: effect("copydataproperties", 3, nil, AuxNone),
 	OpGetPrivateField: {Name: "getprivatefield", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TJS,
 		Own: []Own{cons}, ResOwn: ResOwned, Reads: EObjSlots, Flags: thr},
 	OpPutPrivateField: {Name: "putprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{cons},

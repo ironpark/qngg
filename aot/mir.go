@@ -116,7 +116,7 @@ func mirAlt(
 	) (wasmmod.Func, uint32, bool) {
 		t0 := time.Now()
 
-		f, rej := build.Build(fn, build.Options{})
+		f, rej := build.Build(fn, build.Options{MappedArguments: true})
 		if rej != nil {
 			mirCounters.reject(fn, "build: "+rej.Key())
 

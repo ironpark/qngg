@@ -176,7 +176,7 @@ function mk(x) {
     { a: x, b: [x], c: { d: x, e: { f: x } } },
     { r: 0.5, g: 0, b: 1, m: function() { return this.r; }, a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6 },
     { a: 1, a: x, b: 2 }, { 0: x, 1: "y", z: 2 }, { ["k" + x]: x, s: 1 }, { __proto__: { p: "proto" }, q: x },
-    { get g() { return x; }, h: 2 }, { a: (() => { if (x > 100) throw x; return x; })(), b: 2 },
+    { get g() { return x; }, h: 2 }, { a: x, ...{ b: 2 }, c: 3 }, { a: (() => { if (x > 100) throw x; return x; })(), b: 2 },
   ];
 }
 function t() {
@@ -208,6 +208,46 @@ function t() {
 const res = t();
 let gl = 5;
 res + "," + readl()`,
+	"mapped-arguments": `
+function m1(a, b) { arguments[0] = 10; return a + b; }
+function m2(a) { a = 7; return arguments[0]; }
+function m3(a, b) { arguments[1] = 3; return [b, arguments.length].join("/"); }
+function m4(a) { return arguments[1] + arguments.length; }
+function m5(a) { const f = () => a; arguments[0] = "c"; return f(); }
+function m6(a) { delete arguments[0]; a = 2; return arguments[0]; }
+function t() {
+  const r = [];
+  for (let k = 0; k < 3; k++) r.push(m1(1, 2), m2(1), m3(1), m3(1, 2), m4(1, 5), m5("x"), m6(1), m2());
+  return r.join();
+}
+t()`,
+	"copy-data-properties": `
+function t() {
+  const r = [];
+  for (let k = 0; k < 3; k++) {
+    const src = { a: 1, b: 2, c: 3, [Symbol.for("s")]: 4 };
+    const { a, ...rest } = src;
+    const spread = { ...src, b: 9, ...null, ...undefined, ..."hi" };
+    let n = 0; const g = { get x() { n++; return n; } };
+    const sp = { ...g, ...g };
+    r.push(a, JSON.stringify(rest), JSON.stringify(spread), sp.x, n, Object.getOwnPropertySymbols(rest).length);
+  }
+  return r.join();
+}
+t()`,
+	"super-value": `
+class A { get v() { return "A" + this.n; } set v(x) { this.n = x; } m(k) { return k; } }
+class B extends A {
+  constructor() { super(); this.n = 1; }
+  get(k) { return super[k]; } put(k, v) { super[k] = v; } call(k) { return super[k]("c"); }
+  plain() { super.q = 5; return this.q; }
+}
+function t() {
+  const r = []; const b = new B();
+  for (let k = 0; k < 3; k++) { r.push(b.get("v"), b.call("m")); b.put("v", k); r.push(b.n, b.plain()); }
+  return r.join();
+}
+t()`,
 }
 
 // TestMIRFastPaths checks each case against the interpreter with leak
