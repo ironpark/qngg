@@ -1,0 +1,109 @@
+package build
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/qngg/aot/internal/mir"
+)
+
+// coverage counts functions and bytecode instructions accepted.
+type coverage struct {
+	funcs, accepted   int
+	insts, instsBuilt int
+	reasons           map[string][2]int // key -> functions, instructions
+}
+
+func (c *coverage) add(n int, rej *Reject) {
+	c.funcs++
+	c.insts += n
+
+	if rej == nil {
+		c.accepted++
+		c.instsBuilt += n
+
+		return
+	}
+
+	if c.reasons == nil {
+		c.reasons = map[string][2]int{}
+	}
+
+	r := c.reasons[rej.Key()]
+	c.reasons[rej.Key()] = [2]int{r[0] + 1, r[1] + n}
+}
+
+func (c *coverage) String() string {
+	var sb strings.Builder
+
+	fmt.Fprintf(&sb, "functions %d/%d (%.1f%%), instructions %d/%d (%.1f%%)", c.accepted, c.funcs,
+		pct(c.accepted, c.funcs), c.instsBuilt, c.insts, pct(c.instsBuilt, c.insts))
+
+	keys := slices.SortedFunc(maps.Keys(c.reasons), func(a, b string) int {
+		return cmp.Or(cmp.Compare(c.reasons[b][1], c.reasons[a][1]), cmp.Compare(a, b))
+	})
+
+	for k, key := range keys {
+		if k == 12 {
+			break
+		}
+
+		r := c.reasons[key]
+		fmt.Fprintf(&sb, "\n    %-36s %6d funcs %9d insts", key, r[0], r[1])
+	}
+
+	return sb.String()
+}
+
+func pct(a, b int) float64 {
+	if b == 0 {
+		return 0
+	}
+
+	return 100 * float64(a) / float64(b)
+}
+
+// TestBuildCorpus builds every function of the corpus: Build must not
+// panic and every built function must pass mir.Verify.
+func TestBuildCorpus(t *testing.T) {
+	t.Parallel()
+
+	total := &coverage{}
+	groups := map[string]*coverage{}
+
+	for _, cf := range loadCorpus(t) {
+		g := groups[cf.group]
+		if g == nil {
+			g = &coverage{}
+			groups[cf.group] = g
+		}
+
+		for fi, fn := range cf.file.Funcs() {
+			f, rej := Build(fn, Options{File: cf.file})
+			g.add(len(fn.Insts), rej)
+			total.add(len(fn.Insts), rej)
+
+			if rej != nil {
+				if rej.Reason == ReasonInternal || rej.Reason == ReasonBadBytecode || rej.Reason == ReasonMarkerAsValue {
+					t.Errorf("%s func %d: %v", cf.name, fi, rej)
+				}
+
+				continue
+			}
+
+			if err := mir.Verify(f); err != nil {
+				t.Errorf("%s func %d: %v", cf.name, fi, err)
+			}
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		t.Logf("%s: %v", name, groups[name])
+	}
+
+	t.Logf("total: %v", total)
+}
