@@ -81,7 +81,8 @@ func tryCompileTier2Shared(
 	bcBytes []byte,
 	opt tier2AutoOptions,
 ) (*tier2Compiled, bool) {
-	if len(bcBytes) == 0 {
+	if len(bcBytes) == 0 || activeDeoptStress() != nil {
+		// The deopt stress mode covers Tier 1 only.
 		return nil, false
 	}
 

@@ -238,6 +238,19 @@ type ContextProvider interface {
 	ContextPtr() uint32
 }
 
+// DeoptStressProvider is optionally implemented by a Host to expose the wasm
+// address of qjs.wasm's deopt stress state (QJSDeoptStress in
+// internal/qjswasm/aot_rt_deopt.c), for the aot package's deopt stress mode.
+type DeoptStressProvider interface {
+	DeoptStressState() uint32
+}
+
+// CloseNotifier is optionally implemented by a Host to run a function when
+// the runtime closes, while its memory is still readable.
+type CloseNotifier interface {
+	OnClose(fn func())
+}
+
 // ScriptFlags selects compilation and evaluation semantics for Loader methods.
 type ScriptFlags uint32
 

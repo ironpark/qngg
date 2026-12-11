@@ -411,6 +411,32 @@ func (h aotHost) ABIOffsets() (_ aotbridge.ABIOffsets, err error) {
 // ContextPtr returns the wasm address of the runtime's JSContext.
 func (h aotHost) ContextPtr() uint32 { return uint32(h.rt.jsCtx) }
 
+// OnClose registers fn to run when the runtime closes, while its memory is
+// still readable.
+func (h aotHost) OnClose(fn func()) {
+	h.rt.extCleanups = append(h.rt.extCleanups, func() error {
+		fn()
+
+		return nil
+	})
+}
+
+// DeoptStressState returns the wasm address of qjs.wasm's deopt stress
+// state, or 0 if qjs.wasm has none.
+// It must not be called from a host callback (it calls into qjs.wasm).
+func (h aotHost) DeoptStressState() (ptr uint32) {
+	r := h.rt
+	if r.interruptErr() != nil || !r.hasExport(xDeoptStressState) {
+		return 0
+	}
+
+	var err error
+
+	defer recoverInterrupt(r, &err)
+
+	return uint32(r.call(xDeoptStressState))
+}
+
 // BuiltinFuncs queries and caches QJS_GetBuiltinFuncs from qjs.wasm.
 // Safe to call inside synchronous host callbacks once pre-warmed by setHotHook.
 func (h aotHost) BuiltinFuncs() (res []uint64, ok bool) {

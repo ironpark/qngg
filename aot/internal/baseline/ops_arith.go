@@ -2119,6 +2119,11 @@ const (
 // intra-block `typeof x === "lit"` (or !== / == / !=) check against one of the
 // 8 standard typeof result strings (encoded as predefined atoms).
 func (fc *funcCompiler) matchTypeofLitCmp(typeofIdx int) (typeofKind, bool, bool) {
+	if fc.deoptStressOn() {
+		// The fused comparison skips the string push: no boundary state.
+		return typeofUnknown, false, false
+	}
+
 	if typeofIdx < 0 || typeofIdx+2 >= len(fc.cfg.insts) {
 		return typeofUnknown, false, false
 	}

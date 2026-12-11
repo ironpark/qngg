@@ -308,7 +308,16 @@ func baselineCacheKey(p *baselineKeyParams) CacheKey {
 		flags[1] |= 1 << 4
 	}
 
+	if p.opt.DeoptStress {
+		flags[1] |= 1 << 5
+	}
+
 	h.Write(flags[:])
+
+	if p.opt.DeoptStress {
+		stressHash := baseline.DeoptStressManifestHash()
+		hashField(h, stressHash[:])
+	}
 
 	if len(p.opt.SkipPreorder) > 0 {
 		skipIdx := make([]int, 0, len(p.opt.SkipPreorder))

@@ -458,13 +458,15 @@ func compileAndBindBaseline(
 		return nil, fmt.Errorf("aot: baseline ABI offsets: %w", err)
 	}
 
-	enableSpec := !cfg.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets)
+	stress := enableDeoptStress(host)
+	enableSpec := !cfg.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets) && !stress
 	opt := baseline.Options{
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
 		EnableICFastPath:    canEnableBaselineIC(abiOffsets),
 		EnableSpeculate:     enableSpec,
+		DeoptStress:         stress,
 	}
 
 	engineProfile := host.Loader().EngineProfile()

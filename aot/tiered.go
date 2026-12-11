@@ -140,6 +140,7 @@ type TieredController struct {
 	enableIC      bool
 	enableSpec    bool
 	disableInts   bool
+	deoptStress   bool
 	specMgr       *specManager
 	regexpMgr     *regexpManager
 	gen           uint64
@@ -207,6 +208,11 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		enableIC:      canEnableBaselineIC(abiOffsets),
 		enableSpec:    !c.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets),
 		disableInts:   c.DisableInterrupts || host.Loader().DisableInterruption(),
+		deoptStress:   enableDeoptStress(host),
+	}
+
+	if ctrl.deoptStress {
+		ctrl.enableSpec = false
 	}
 
 	if ctrl.enableSpec {
@@ -357,6 +363,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		EnableICFastPath:    c.enableIC,
 		EnableSpeculate:     c.enableSpec,
 		SkipPreorder:        skipPreorder,
+		DeoptStress:         c.deoptStress,
 	}
 
 	return c.compileBaselineTierUp(bcBytes, existingSlots, opt, avail, outSlots, outIC, t2Bound, t2Hit)
