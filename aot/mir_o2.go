@@ -239,8 +239,10 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 
 	st := &p.spec
 
+	// Not for its versioned loops: Tier 1.5 versions them as well, and as
+	// fast (Crypto's am3 taken for its loop ran 1.06-1.15x Tier 1.5).
 	return max(p.shapeReuse, p.gvn.Values) >= o2MinRemoved || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 ||
-		o2PrunedAlone && st.Pruned > 0 || p.loops.Versioned > 0
+		o2PrunedAlone && st.Pruned > 0
 }
 
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
