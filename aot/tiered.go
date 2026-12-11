@@ -110,6 +110,10 @@ type TieredStats struct {
 	// SpecUnboxedFields is the total number of pure-prefix numeric property
 	// loads speculatively unboxed across speculated functions.
 	SpecUnboxedFields int
+	// ConstShapeSites is the total number of monomorphic property get/put
+	// sites compiled with a constant shape check and slot offset in front of
+	// the inline cache across speculated functions.
+	ConstShapeSites int
 	// Tier2Functions is the number of hot numeric/TypedArray functions
 	// automatically promoted to shared-memory Tier 2 Wasm (SIMD128 / 4x unroll
 	// / FastMath).
@@ -307,10 +311,11 @@ func (c *TieredController) addSpecModule(mod *wasmtime.Module, slots []uint32, g
 	c.gen = gen
 }
 
-func (c *TieredController) recordSpecFunc(inlined, unboxed int) {
+func (c *TieredController) recordSpecFunc(st specFuncStats) {
 	c.stats.SpeculatedFunctions++
-	c.stats.InlinedCallSites += inlined
-	c.stats.SpecUnboxedFields += unboxed
+	c.stats.InlinedCallSites += st.inlined
+	c.stats.SpecUnboxedFields += st.unboxed
+	c.stats.ConstShapeSites += st.constShape
 }
 
 func (c *TieredController) isClosed() bool { return c == nil || c.closed }

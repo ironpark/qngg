@@ -304,6 +304,7 @@ type specState struct {
 	inlinePool       inlineLocalPool
 	batchCtx         *batchCompileCtx
 	batchDirectCalls map[int][]resolvedBatchDirectCall
+	constFieldInsts  map[int]bool // property sites lowered by the constant-shape path (ic_const.go)
 }
 
 // loopVerState holds loop versioning and loop-wide speculative unboxing state.
@@ -524,6 +525,8 @@ func compileFuncSpecWithBatch(
 
 		return wasmmod.Func{}, specCompileMetrics{}, err
 	}
+
+	metrics.constShapeSites = len(fc.constFieldInsts)
 
 	return wasmmod.Func{
 		Name:   exportName,
