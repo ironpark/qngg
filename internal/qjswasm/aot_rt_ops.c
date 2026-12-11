@@ -1204,6 +1204,15 @@ QJS_AOT_EXPORT double qjs_rt_fmod(double a, double b)
     return fmod(a, b);
 }
 
+/* Whether two JS_TAG_STRING values have the same contents, for Tier 1.5
+   code inlining a body that compares strings of the same length that are
+   not both atoms (esprima's Parser.match: a scanned punctuator against a
+   literal). Reads only. */
+QJS_AOT_EXPORT int32_t qjs_rt_str_eq(JSValueConst a, JSValueConst b)
+{
+    return js_string_eq(JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b));
+}
+
 /* obj[key] for a flat 8-bit string key, for Tier 1.5 code inlining a body
    that reads a dictionary-like object (babel's Scope.getOwnBinding:
    `this.bindings[name]`). It answers only when the lookup is a walk of data

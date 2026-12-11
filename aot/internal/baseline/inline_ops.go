@@ -2067,7 +2067,7 @@ func (em *inlineEmitter) emitInlineEqCmp(ci *cfgInst) {
 
 	// Fast paths 2-3: shared object identity, null/undefined, and string equality.
 	fc.emitEqObjAndNullishFast(a, b, true, true, op, 0)
-	fc.emitEqStringFast(a, b, true, true, op, em.frameDepth(ctrlInlineAbort, -1), 0)
+	em.emitInlineEqString(a, b, isNeq, op)
 
 	// Fast path 4: both JS_TAG_BOOL -> value identity.
 	fc.c.LocalGet(a)
@@ -2111,6 +2111,41 @@ func (em *inlineEmitter) emitInlineEqCmp(ci *cfgInst) {
 	fc.emitBoxBool()
 	fc.c.LocalSet(a)
 	em.clearSlot(b)
+}
+
+// emitInlineEqString answers a == b, a != b, a === b or a !== b of two
+// JS_TAG_STRING values by branching to the enclosing $eq_done with the
+// result, and falls through for any other operands. emitEqStringFast
+// settles identical strings, different lengths and two different atoms; any
+// other pair of strings is compared by qjs_rt_str_eq instead of aborting
+// the body.
+func (em *inlineEmitter) emitInlineEqString(a, b uint32, isNeq bool, op qjsbc.Op) {
+	fc := em.fc
+
+	fc.c.Block(tVoid) // $not_str
+	em.pushFrame(ctrlBlock, -1)
+	fc.c.Block(tVoid) // $str_cmp
+	em.pushFrame(ctrlBlock, -1)
+
+	fc.emitEqStringFast(a, b, true, true, op, 0, 2)
+	fc.c.Br(1) // -> $not_str: not two strings
+
+	em.popFrame()
+	fc.c.End() // $str_cmp
+
+	fc.mod.UseRT(rtabi.StrEq)
+	fc.c.LocalGet(a)
+	fc.c.LocalGet(b)
+	fc.c.CallRT(rtabi.StrEq)
+
+	if isNeq {
+		fc.c.Op(opI32Eqz)
+	}
+
+	fc.c.Br(1) // -> $eq_done
+
+	em.popFrame()
+	fc.c.End() // $not_str
 }
 
 func (em *inlineEmitter) emitReturnOp(ci *cfgInst) {

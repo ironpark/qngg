@@ -180,3 +180,35 @@ func TestSpecInlineFloatModParity(t *testing.T) {
 
 	assert.Positive(t, st.InlinedCallSites)
 }
+
+// esprima's Parser.match compares the value of a scanned punctuator (a
+// fresh string) with a literal of the same length: the inlined === settled
+// only identical strings, different lengths and two atoms, and aborted the
+// body for every other pair.
+func TestSpecInlineStringEqualityParity(t *testing.T) {
+	const script = `
+		function P(src) { this.src = src; this.tok = null; }
+		P.prototype.match = function (v) { return this.tok.type === 7 && this.tok.value === v; };
+		P.prototype.differs = function (v) { return this.tok.value != v; };
+		function m(p, v) { return p.match(v); }
+		function d(p, v) { return p.differs(v); }
+
+		var src = "(){}[];,<>+-*/%&|^!~?:=.";
+		var p = new P(src), n = 0, k = 0;
+		for (var i = 0; i < 6000; i++) {
+			var j = i % src.length;
+			p.tok = { type: 7, value: src.slice(j, j + 1) + (i % 5 == 0 ? "=" : "") };
+			if (m(p, "(")) n++;
+			if (m(p, ")")) n++;
+			if (m(p, "+=")) n++;
+			if (d(p, "é")) k++;
+			if (d(p, "-=")) k++;
+		}
+		p.tok = { type: 7, value: "Ā" };
+		n + ":" + k + ":" + m(p, "Ā") + d(p, "ā") + m(p, 7);
+	`
+
+	_, st := evalDiffParity(t, script, "inline_string_eq.js")
+
+	assert.Positive(t, st.InlinedCallSites)
+}
