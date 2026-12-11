@@ -1096,7 +1096,7 @@ func compileFuncFastABI(
 
 	if spec != nil {
 		if !disableSpecDeopt {
-			pureBefore := analyzePurePrefix(cfg)
+			pureBefore := analyzePurePrefix(cfg, spec)
 			specFields, unboxed := computeSpecFieldTypes(cfg, pureBefore, spec)
 			fc.specFieldType = specFields
 			fc.hasSpecDeopt = unboxed > 0

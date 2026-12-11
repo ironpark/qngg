@@ -34,12 +34,6 @@ func TestAnalyzePurePrefixAndSpecFieldTypes(t *testing.T) {
 	cfg, err := buildCFG(fn)
 	require.NoError(t, err)
 
-	pure := analyzePurePrefix(cfg)
-	require.Len(t, pure, len(cfg.insts))
-	assert.True(t, pure[1], "first GetField is in pure prefix")
-	assert.True(t, pure[3], "second GetField is in pure prefix")
-	assert.False(t, pure[7], "GetField after PutVar must not be in pure prefix")
-
 	ic0 := cfg.insts[1].icIndex
 	ic1 := cfg.insts[3].icIndex
 	ic2 := cfg.insts[7].icIndex
@@ -54,6 +48,13 @@ func TestAnalyzePurePrefixAndSpecFieldTypes(t *testing.T) {
 			ic2: {ShapeID: 100, SlotOffset: 16, ValHint: rtabi.ValHintInt},
 		},
 	}
+
+	pure := analyzePurePrefix(cfg, fb)
+	require.Len(t, pure, len(cfg.insts))
+	assert.True(t, pure[1], "first GetField is in pure prefix")
+	assert.True(t, pure[3], "second GetField is in pure prefix")
+	assert.True(t, pure[4], "the add of two unboxed fields is in pure prefix")
+	assert.False(t, pure[7], "GetField after PutVar must not be in pure prefix")
 
 	types, count := computeSpecFieldTypes(cfg, pure, fb)
 	assert.Equal(t, 2, count)
@@ -195,4 +196,75 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 		},
 	}, 0, defaultMaxInlineDepth)
 	assert.False(t, ok, "post-mutation throwable op must be rejected")
+}
+
+// TestAnalyzePurePrefixRestartable checks which instructions
+// analyzePurePrefix lets run before an unboxed field load: f(o, w) runs
+// ops, then loads o.a (ic of the last get_field), which must be unboxed
+// only when ops are restartable.
+func TestAnalyzePurePrefixRestartable(t *testing.T) {
+	t.Parallel()
+
+	arg := func(n int32) qjsbc.Inst { return qjsbc.Inst{Op: qjsbc.OpGetArg, A: n} }
+	op := func(o qjsbc.Op) qjsbc.Inst { return qjsbc.Inst{Op: o} }
+	i32 := func(n int32) qjsbc.Inst { return qjsbc.Inst{Op: qjsbc.OpPushI32, A: n} }
+	field := qjsbc.Inst{Op: qjsbc.OpGetField, Atom: 10}
+
+	cases := []struct {
+		name string
+		ops  []qjsbc.Inst // net stack effect 0
+		pure bool
+	}{
+		{"none", nil, true},
+		{"int-arith", []qjsbc.Inst{i32(1), i32(2), op(qjsbc.OpAdd), i32(3), op(qjsbc.OpLt), op(qjsbc.OpDrop)}, true},
+		{"unboxed-field-arith", []qjsbc.Inst{arg(0), field, i32(1), op(qjsbc.OpMul), op(qjsbc.OpDrop)}, true},
+		{"string-concat", []qjsbc.Inst{{Op: qjsbc.OpPushAtomValue, Atom: 1}, i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, true},
+		{"arg-strict-eq-typeof", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpStrictEq), arg(1), op(qjsbc.OpTypeof), op(qjsbc.OpDrop), op(qjsbc.OpDrop)}, true},
+		{"put-arg-prim", []qjsbc.Inst{i32(1), {Op: qjsbc.OpPutArg, A: 1}, arg(1), i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, true},
+		{"arg-add", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, false},
+		{"arg-loose-eq", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpEq), op(qjsbc.OpDrop)}, false},
+		{"arg-neg", []qjsbc.Inst{arg(1), op(qjsbc.OpNeg), op(qjsbc.OpDrop)}, false},
+		{"arg-inc", []qjsbc.Inst{arg(1), op(qjsbc.OpInc), op(qjsbc.OpDrop)}, false},
+		{"this-lt", []qjsbc.Inst{op(qjsbc.OpPushThis), i32(1), op(qjsbc.OpLt), op(qjsbc.OpDrop)}, false},
+		{"boxed-field", []qjsbc.Inst{arg(1), {Op: qjsbc.OpGetField, Atom: 11}, op(qjsbc.OpDrop)}, false},
+		{"get-length", []qjsbc.Inst{arg(1), op(qjsbc.OpGetLength), op(qjsbc.OpDrop)}, false},
+		{"get-array-el", []qjsbc.Inst{arg(1), i32(0), op(qjsbc.OpGetArrayEl), op(qjsbc.OpDrop)}, false},
+		{"get-var", []qjsbc.Inst{{Op: qjsbc.OpGetVar, Atom: 12}, op(qjsbc.OpDrop)}, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			insts := append(append([]qjsbc.Inst{}, c.ops...), arg(0), field, op(qjsbc.OpReturn))
+			for k := range insts {
+				insts[k].PC = 8 * k
+			}
+
+			fn := &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 2, Insts: insts}
+
+			cfg, err := buildCFG(fn)
+			require.NoError(t, err)
+
+			fb := &SpecFeedback{Fields: map[int]SpecFieldFeedback{}}
+			last := len(insts) - 2
+
+			for k := range cfg.insts {
+				// Every field load but o.b's has monomorphic numeric feedback.
+				if ic := cfg.insts[k].icIndex; ic >= 0 && cfg.insts[k].inst.Atom != 11 {
+					fb.Fields[ic] = SpecFieldFeedback{ShapeID: 100, ValHint: rtabi.ValHintInt}
+				}
+			}
+
+			pure := analyzePurePrefix(cfg, fb)
+			assert.Equal(t, c.pure, pure[last])
+
+			types, _ := computeSpecFieldTypes(cfg, pure, fb)
+			if c.pure {
+				assert.Equal(t, vtInt32, types[last])
+			} else if types != nil {
+				assert.Equal(t, vtBot, types[last])
+			}
+		})
+	}
 }

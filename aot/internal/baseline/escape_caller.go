@@ -650,8 +650,9 @@ func tryEliminateProducer(
 		)
 		if ok {
 			// Ensure no unboxed specFieldType conflicts on gfCI (which compile.go would expect in stackF64/I32).
-			// If pure-prefix specFieldType didn't unbox it (or it's after a call, which has side effects in instHasSideEffect),
-			// stackSlot[prodSlot] is vtAny — always true because OpCallMethod is a side-effecting op!
+			// If pure-prefix specFieldType didn't unbox it (or it is after a call, which
+			// analyzePurePrefix never counts as restartable), stackSlot[prodSlot] is vtAny —
+			// always true because OpCallMethod is a side-effecting op!
 			skipLookup[prodCallIdx+1] = true
 
 			return &virtualObjSpec{
