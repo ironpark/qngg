@@ -2,6 +2,7 @@ package aot
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
+	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -45,7 +47,7 @@ var (
 func mirO0Enabled() bool {
 	switch mirOverride.Load() {
 	case 1:
-		return mirRCPass != nil
+		return true
 	case -1:
 		return false
 	}
@@ -54,12 +56,12 @@ func mirO0Enabled() bool {
 		mirEnvOn = strings.EqualFold(strings.TrimSpace(os.Getenv(mirEnv)), "o0")
 	})
 
-	return mirEnvOn && mirRCPass != nil
+	return mirEnvOn
 }
 
-// mirRCPass inserts the Dup and Free ops of the ownership contract (the RC
-// pass of mir/rc). MIR O0 is off while it is nil.
-var mirRCPass func(f *mir.Func) error
+// mirVerifyOwnership runs rc.VerifyOwnership on each function (tests, and
+// QNGG_MIR_VERIFY=all).
+var mirVerifyOwnership = mir.VerifyAllFromEnv()
 
 // mirTrace, if set (tests), sees each function MIR compiles after its
 // passes.
@@ -105,7 +107,6 @@ func mirAlt(
 		EnableICFastPath:  opt.EnableICFastPath,
 		EnableSpeculate:   opt.EnableSpeculate,
 	}
-	rc := mirRCPass
 
 	return func(
 		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
@@ -121,10 +122,11 @@ func mirAlt(
 
 		t1 := time.Now()
 
-		if err := mir.NewPipeline(mir.DCEPass, mir.Pass{Name: "rc", Run: rc}).Run(f); err != nil {
+		res, err := mirPasses(f)
+		if err != nil {
 			mirCounters.reject(fn, "passes")
 			mirCounters.mu.Lock()
-			mirCounters.Errors = append(mirCounters.Errors, err.Error())
+			mirCounters.Errors = append(mirCounters.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
 			mirCounters.mu.Unlock()
 
 			return wasmmod.Func{}, 0, false
@@ -137,7 +139,7 @@ func mirAlt(
 		}
 
 		wf, err := codegen.Compile(codegen.Input{
-			Module: m, ABI: abi, Fn: fn, F: f, Options: cgOpt, Name: exportName,
+			Module: m, ABI: abi, Fn: fn, F: f, Unwind: res, Options: cgOpt, Name: exportName,
 		})
 
 		t3 := time.Now()
@@ -160,7 +162,7 @@ func mirAlt(
 				s.Rejects["codegen: unsupported"]++
 			default:
 				s.Rejects["codegen: error"]++
-				s.Errors = append(s.Errors, err.Error())
+				s.Errors = append(s.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
 			}
 
 			return wasmmod.Func{}, 0, false
@@ -175,4 +177,25 @@ func mirAlt(
 
 		return wf, uint32(f.ICCount), true
 	}
+}
+
+// mirPasses runs the O0 pipeline on a built function: DCE, then the RC
+// pass (rc.Insert), whose exit annotations the code generator takes.
+func mirPasses(f *mir.Func) (*rc.Result, error) {
+	if err := mir.NewPipeline(mir.DCEPass).Run(f); err != nil {
+		return nil, err //nolint:wrapcheck // names the pass
+	}
+
+	res, err := rc.Insert(f)
+	if err != nil {
+		return nil, fmt.Errorf("rc: %w", err)
+	}
+
+	if mirVerifyOwnership {
+		if err := rc.VerifyOwnership(f, res); err != nil {
+			return nil, fmt.Errorf("rc verify: %w", err)
+		}
+	}
+
+	return res, nil
 }

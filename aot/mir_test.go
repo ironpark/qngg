@@ -23,9 +23,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestMain reports what MIR O0 compiled when QNGG_AOT_MIR is set, and
-// fails the run on unexpected MIR codegen errors.
+// TestMain checks each MIR function with rc.VerifyOwnership (unless
+// QNGG_MIR_NO_VERIFY is set, for measurements), reports what MIR O0
+// compiled when QNGG_AOT_MIR is set, and fails the run on unexpected MIR
+// errors.
 func TestMain(m *testing.M) {
+	mirVerifyOwnership = os.Getenv("QNGG_MIR_NO_VERIFY") == ""
+
 	code := m.Run()
 
 	if os.Getenv(mirEnv) != "" || os.Getenv("QNGG_MIR_REPORT") != "" {
@@ -237,10 +241,80 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 
 	const (
 		wantVersion = "mir-v1"
-		wantDigest  = "2db2a27202fcec7735fcb880ee029c0976050aa4a7e38ddea5eee83cf1575765"
+		wantDigest  = "17a096c7a3b12a3aaa19402a3e621b199b25aab2b2ef8d9e6a159f36c04e49f2"
 	)
 
 	assert.Equal(t, wantVersion, codegen.Version, "codegen.Version changed; update wantVersion and wantDigest together")
 	assert.Equal(t, wantDigest, hex.EncodeToString(sum[:]),
 		"MIR O0 code changed: bump codegen.Version and update wantVersion and wantDigest")
+}
+
+// TestMIRCacheKey checks that MIR O0 modules have their own cache keys and
+// that the default key does not change.
+func TestMIRCacheKey(t *testing.T) {
+	p := baselineKeyParams{
+		abiVersion: 1, compilerVer: baseline.CompilerVersion, manifestHash: baseline.RuntimeManifestHash(),
+		opt: baseline.Options{EnableICFastPath: true}, bcBytes: []byte{1, 2, 3},
+	}
+	base := baselineCacheKey(&p)
+
+	p.mirVersion = ""
+	assert.Equal(t, base, baselineCacheKey(&p))
+
+	p.mirVersion = codegen.Version
+	assert.NotEqual(t, base, baselineCacheKey(&p))
+}
+
+// TestMIRFeedbackParity checks that MIR O0 code gives Tier 1.5 what
+// baseline's does: the same IC slot counts per function on Octane, and
+// the same speculation outcome (synchronous, so deterministic).
+func TestMIRFeedbackParity(t *testing.T) {
+	defer mirOverride.Store(0)
+
+	dir := filepath.Join("..", "benchmarks", "octane")
+	base, err := os.ReadFile(filepath.Join(dir, "base.js"))
+	require.NoError(t, err)
+
+	const driver = `
+const __suite = BenchmarkSuite.suites[BenchmarkSuite.suites.length - 1];
+BenchmarkSuite.ResetRNG();
+for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].Setup();
+for (let k = 0; k < 3; k++) for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].run();
+`
+
+	for _, suite := range []string{"richards", "deltablue", "raytrace", "navier-stokes"} {
+		t.Run(suite, func(t *testing.T) {
+			src, err := os.ReadFile(filepath.Join(dir, suite+".js"))
+			require.NoError(t, err)
+
+			stats := func(on int32) BaselineStats {
+				mirOverride.Store(on)
+
+				rt, err := qngg.New()
+				require.NoError(t, err)
+
+				defer func() { _ = rt.Close() }()
+
+				v, b, err := EvalBaseline(context.Background(), rt, string(base)+"\n"+string(src)+driver, BaselineConfig{
+					Filename: suite + ".js", NonStrict: true, SyncSpeculate: true, SpeculateThreshold: 8,
+				})
+				require.NoError(t, err)
+				v.Free()
+
+				st := b.Stats()
+				require.NoError(t, b.Close())
+
+				return st
+			}
+
+			off, on := stats(-1), stats(1)
+			t.Logf("baseline %+v", off)
+			t.Logf("MIR      %+v", on)
+			assert.Equal(t, off.CompiledFunctions, on.CompiledFunctions)
+			assert.Equal(t, off.ICSites, on.ICSites)
+			assert.Equal(t, off.SpeculatedFunctions, on.SpeculatedFunctions)
+			assert.Equal(t, off.InlinedCallSites, on.InlinedCallSites)
+			assert.Equal(t, off.SpecUnboxedFields, on.SpecUnboxedFields)
+		})
+	}
 }

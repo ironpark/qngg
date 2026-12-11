@@ -3,18 +3,23 @@
 //
 // # Input and ABI
 //
-// Compile takes a Finalize'd function after the RC pass, that is with the
-// explicit Dup and Free ops of the ownership contract (op table: a
-// consumed operand belongs to the op after it runs, a ResOwned result to
-// the code using it), and emits one function of the JSAOTFunc ABI
+// Compile takes a Finalize'd function after the RC pass (mir/rc.Insert),
+// with the explicit Dup and Free ops of the ownership contract (op table:
+// a Consume operand belongs to the op, which its helper frees on every
+// exit; a ResOwned result to the code using it; constants, parameters,
+// this, new_target and the function object are borrowed and never freed),
+// and the RC pass's exit annotations (Input.Unwind, implemented by
+// *rc.Result). It emits one function of the JSAOTFunc ABI
 //
 //	(ctx i32, funcObj i64, this i64, argc i32, argv i32, icData i32) -> i64
 //
 // into the module baseline is filling, using baseline's runtime helpers
-// (rtabi) with their argument and ownership conventions. Where a helper's
-// ownership differs from the op table's (a helper that borrows an operand
-// the table says is consumed, or the reverse), lower.go reconciles the two
-// around the call (prep/post), so the RC pass only ever sees the table.
+// (rtabi) with their argument and ownership conventions. Where a helper
+// still differs from the op table (the Pure ops that cannot throw borrow
+// their operand but reach consuming helpers), lower.go reconciles the two
+// around the call (prep/post), mechanically from a consume mask per
+// helper. Constants are borrowed: a constant pool entry is loaded as is,
+// the empty string's reference is dropped at once (its atom holds it).
 // The frame (sf.arg_buf, var_refs, cur_pc) and var refs are those
 // baseline uses: the dispatcher sets up the frame, cur_pc is stored before
 // each op that observes frames (FObservesFrames), closure var refs live in
@@ -23,31 +28,33 @@
 // # Exceptions
 //
 // A throwing op not covered by a try branches to an exit: a block that
-// frees the owned values the Unwind interface names for the op and
-// returns JS_EXCEPTION. The exits of a function form a trie of nested
-// Wasm blocks keyed by the values to free, most frequently freed values
-// nearest the root, so exits sharing a suffix share their frees (the
-// implicit-throw cleanup chain). Unwind is an interface so that the RC
-// pass (mir/rc) can supply the sets it computes; OwnershipUnwind derives
-// them from the Dup/Free ops by forward dataflow, which is what is used
-// while no other implementation is given.
+// frees the values of the op's UnwindSet and returns JS_EXCEPTION. The
+// exits of a function form a trie of nested Wasm blocks keyed by the
+// locals to free, most frequently freed nearest the root, so exits
+// sharing a suffix share their frees (the implicit-throw cleanup chain,
+// baseline's waterfall). A TermThrow without a landing pad frees its
+// TermUnwindSet on its exit; a TermTailCall frees it before the call, and
+// the call's exit frees nothing.
 //
-// An op ending in TermTry branches on an exception to its landing pad. A
-// pad is lowered as a unit: first its IteratorCloseThrow ops and their
-// constants (iterator_close with the exception still pending), then, for
-// a pad that catches, catch_exception, which returns JS_EXCEPTION for an
-// uncatchable exception (interrupts, out of memory); that goes to the
-// exit with the pad's unwind set. A pad ending in a throw rethrows: it
-// skips its Free ops and leaves by the exit, whose set covers them.
-// TermThrow calls JS_Throw (or throw_error) and leaves by its exit.
+// An op ending in TermTry branches on an exception to its landing pad.
+// The RC pass puts Dups and Frees right after the pad's Catch; the code
+// generator runs the pad's ops in order with the exception still pending
+// (iterator_close(ctx, it, 1) for each IteratorCloseThrow needs that),
+// except the ops reading the Catch value. Then a pad that rethrows
+// branches to its exit (TermUnwindSet) or to the enclosing pad, the
+// exception still pending; a pad entering a handler calls
+// catch_exception, which returns JS_EXCEPTION for an uncatchable
+// exception (interrupts, out of memory): that exit frees the Catch's
+// UnwindSet as updated by the ops already run (padExit). Otherwise the
+// Catch value is set and the remaining ops run.
 //
 // # Back end
 //
 // Out of SSA: phi operands are copied on the edges with parallel moves
 // (moves.go, adapted from ir), sequentialized per value class through a
-// scratch local; edges with moves into a block with several predecessors
-// get their moves in the predecessor's arm (critical edges are split by
-// the structurizer, not in the MIR). Values get Wasm locals by greedy
+// scratch local. A conditional branch's moves go in the arm of its if, so
+// a critical edge is split in the emitted code only (the RC pass splits
+// in the MIR the edges it puts Dups and Frees on). Values get Wasm locals by greedy
 // coloring of the SSA interference graph in dominator-tree preorder
 // (linear-scan-like, using block liveness), with phi coalescing; this
 // interference is chordal, so it is optimal per class. Constants that
@@ -82,7 +89,15 @@
 //
 // No inline fast paths are emitted at O0 (property and arithmetic fast
 // paths are M5's): every op that is not a constant, a move, a Dup or a
-// Free, a branch or a tag test is a helper call.
+// Free, a branch or a tag test is a helper call. The one exception is the
+// call: Call, CallMethod and TailCall first try baseline's direct AOT ->
+// AOT call (wasmmod's $call0..$call3 and $callN helpers, which borrow
+// their operands and decline with JS_UNINITIALIZED), then qjs_rt_call*.
+// This is needed for behavior, not only speed: JS_CallInternal polls
+// interrupts and resets ctx->interrupt_counter on every call, so with all
+// calls through qjs_rt_call* a loop that calls never reaches its own poll
+// and its Tier 1.5 acceleration (baseline's
+// tier15_loop_spec_acceleration test).
 //
 // # Not supported
 //

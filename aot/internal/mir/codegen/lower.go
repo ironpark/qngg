@@ -513,15 +513,18 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 			break
 		}
 
+		// Borrowed from the function's constant pool (ResBorrowFrame).
 		c.LocalGet(g.fnCPool)
 		g.mem(wasmenc.OpI64Load, 3, uint32(v.Aux)*8)
 		g.set(v)
-		g.dupVal(v)
 	case mir.OpConstEmptyString:
+		// A constant is borrowed (ResBorrowFrame): the atom keeps the
+		// string alive, so drop the reference the helper returns.
 		c.LocalGet(paramCtx)
 		c.I32Const(int32(rtabi.AtomEmptyString))
 		g.call(rtabi.AtomToValue)
 		g.set(v)
+		g.freeVal(v)
 	case mir.OpConstAtom:
 		g.valueCall(v, rtabi.AtomToValue, consNone, atom)
 	case mir.OpPrivateSymbol:
@@ -1437,6 +1440,12 @@ func (g *gen) tailCall(b *mir.Block) {
 
 	if !method && g.recordsCallIC(t.Site) {
 		g.recordCallIC(t.Site, t.Args[0])
+	}
+
+	// What the frame still holds is released before the call (the RC
+	// pass's TermUnwindSet); the call's exception exit frees nothing.
+	for _, x := range g.unwind.TermUnwindSet(b) {
+		g.freeVal(x)
 	}
 
 	g.curPC(t.PC)

@@ -170,7 +170,7 @@ func newGen(in Input) (*gen, error) {
 	}
 
 	if g.unwind == nil {
-		g.unwind = OwnershipUnwind(f)
+		return nil, errors.New("codegen: no Unwind (run the RC pass)")
 	}
 
 	g.byID = make([]*mir.Value, f.NumValues)
@@ -252,15 +252,15 @@ func (g *gen) exitUses() map[usePos][]*mir.Value {
 	for _, b := range g.f.Blocks {
 		for i, v := range b.Insts {
 			if g.throwsToExit(b, i) {
-				m[usePos{b, i}] = g.unwind.Op(v)
+				m[usePos{b, i}] = g.unwind.UnwindSet(v)
 			}
 		}
 
 		switch {
 		case isPad(b):
-			m[usePos{b, len(b.Insts)}] = g.unwind.Pad(b)
+			m[usePos{b, len(b.Insts)}] = padExit(g.unwind, b)
 		case b.Term.Kind == mir.TermTailCall, b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
-			m[usePos{b, len(b.Insts)}] = g.unwind.Term(b)
+			m[usePos{b, len(b.Insts)}] = g.unwind.TermUnwindSet(b)
 		}
 	}
 
@@ -571,15 +571,18 @@ func (g *gen) buildExits() {
 	for _, b := range g.f.Blocks {
 		for i, v := range b.Insts {
 			if g.throwsToExit(b, i) {
-				exits = append(exits, exit{exitKey{v: v}, g.unwind.Op(v)})
+				exits = append(exits, exit{exitKey{v: v}, g.unwind.UnwindSet(v)})
 			}
 		}
 
 		switch {
-		case isPad(b):
-			exits = append(exits, exit{exitKey{b: b}, g.unwind.Pad(b)})
-		case b.Term.Kind == mir.TermTailCall, b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
-			exits = append(exits, exit{exitKey{b: b}, g.unwind.Term(b)})
+		case isPad(b) && (b.Term.Kind == mir.TermJump || len(b.Succs) == 0):
+			exits = append(exits, exit{exitKey{b: b}, padExit(g.unwind, b)})
+		case b.Term.Kind == mir.TermTailCall:
+			// Its TermUnwindSet is freed before the call (tailCall).
+			exits = append(exits, exit{exitKey{b: b}, nil})
+		case b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
+			exits = append(exits, exit{exitKey{b: b}, g.unwind.TermUnwindSet(b)})
 		}
 	}
 

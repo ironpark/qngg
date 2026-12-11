@@ -409,29 +409,27 @@ func (g *gen) copies(mv moves) {
 // exception pending.
 func (g *gen) pad(b *mir.Block) error {
 	catch := b.Insts[0]
+	dep := catchDependent(b)
 
+	// The pad's ops run in order with the exception still pending (the
+	// closes need that), except those reading the Catch value, which run
+	// once catch_exception has produced it.
 	for i, v := range b.Insts[1:] {
-		switch {
-		case v.Op == mir.OpIteratorCloseThrow:
-			g.c.LocalGet(paramCtx)
-			g.get(v.Args[0])
-			g.c.I32Const(1)
-			g.call(rtabi.IteratorClose)
-			g.op(wasmenc.OpDrop)
-		case v.Op.IsConst():
-			if err := g.inst(b, i+1, v); err != nil {
-				return err
-			}
-		case v.Op == mir.OpDup || v.Op == mir.OpFree:
-		default:
-			return fmt.Errorf("%w: %v in a landing pad", ErrUnsupported, v.Op)
+		if dep[v] {
+			continue
+		}
+
+		if err := g.padOp(b, i+1, v); err != nil {
+			return err
 		}
 	}
 
-	exit := g.mustDepth(frameExit, g.exitOf[exitKey{b: b}])
-
-	if b.Term.Kind != mir.TermJump {
-		g.c.Br(exit)
+	switch {
+	case b.Term.Kind == mir.TermThrow && len(b.Succs) == 1:
+		// Rethrow into an enclosing pad: the exception stays pending.
+		return g.doBranch(b, 0)
+	case b.Term.Kind != mir.TermJump:
+		g.c.Br(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
 
 		return nil
 	}
@@ -441,7 +439,7 @@ func (g *gen) pad(b *mir.Block) error {
 	g.c.LocalTee(g.tmpL0)
 	g.c.U64Const(rtabi.JSException)
 	g.op(wasmenc.OpI64Eq)
-	g.c.BrIf(exit)
+	g.c.BrIf(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
 
 	if l := g.loc[catch.ID]; l != noLocal {
 		g.c.LocalGet(g.tmpL0)
@@ -451,12 +449,48 @@ func (g *gen) pad(b *mir.Block) error {
 	}
 
 	for i, v := range b.Insts[1:] {
-		if v.Op == mir.OpDup || v.Op == mir.OpFree {
-			if err := g.inst(b, i+1, v); err != nil {
+		if dep[v] {
+			if err := g.padOp(b, i+1, v); err != nil {
 				return err
 			}
 		}
 	}
 
 	return g.doBranch(b, 0)
+}
+
+// padOp lowers op v = b.Insts[i] of landing pad b.
+func (g *gen) padOp(b *mir.Block, i int, v *mir.Value) error {
+	switch {
+	case v.Op == mir.OpIteratorCloseThrow:
+		// iterator_close(ctx, it, 1) consumes the iterator and keeps the
+		// pending exception.
+		g.c.LocalGet(paramCtx)
+		g.get(v.Args[0])
+		g.c.I32Const(1)
+		g.call(rtabi.IteratorClose)
+		g.op(wasmenc.OpDrop)
+
+		return nil
+	case v.Op.IsConst(), v.Op == mir.OpDup, v.Op == mir.OpFree:
+		return g.inst(b, i, v)
+	default:
+		return fmt.Errorf("%w: %v in a landing pad", ErrUnsupported, v.Op)
+	}
+}
+
+// catchDependent returns the ops of landing pad b that read its Catch
+// value, directly or through a Dup.
+func catchDependent(b *mir.Block) map[*mir.Value]bool {
+	dep := map[*mir.Value]bool{b.Insts[0]: true}
+
+	for _, v := range b.Insts[1:] {
+		for _, a := range v.Args {
+			if dep[a] {
+				dep[v] = true
+			}
+		}
+	}
+
+	return dep
 }
