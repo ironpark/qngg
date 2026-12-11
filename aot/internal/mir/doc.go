@@ -111,6 +111,12 @@
 // lowering dups on a path that reaches a consuming helper. Package
 // mir/rc inserts Dup and Free from this table and checks the result.
 //
+// M2c made the ops with inline fast paths borrow what the fast path only
+// reads: compare and stricteq (all operands), getelem (both), putelem's
+// receiver and key and putfield's receiver; their slow paths dup the
+// operands the helper consumes (codegen's prep), so the cost of the
+// helper's convention moved from every execution to the slow one.
+//
 // Rejections. As baseline: generators, async functions, with, eval and
 // the other opcodes baseline does not lower, its size limits, and the
 // stack uses its CFG analysis rejects (reason "cfg", for example an

@@ -353,7 +353,9 @@ func (b *builder) propertyOp(in qjsbc.Inst) bool {
 	case qjsbc.OpDefineField: // obj v -> obj
 		v := b.pop()
 		o := b.pop()
-		b.emit(mir.OpDefineField, atom, o, v)
+		// A field of a fused object literal (see analyzeObjLiterals).
+		slot := int64(b.c.insts[b.idx].litSlotIdx + 1)
+		b.emit(mir.OpDefineField, atom|slot<<32, o, v)
 		b.push(o)
 	case qjsbc.OpSetName: // f -> f
 		v := b.pop()

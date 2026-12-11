@@ -17,33 +17,31 @@ b2: <- b1 pc=5
 b3: <- b2
   jump -> b4
 b4: <- b3 pc=24
-  v9 = dup v4 : js tagged
-  putfield["y"] v9 v7 ic1 @26 s4
+  putfield["y"] v4 v7 ic1 @26 s4
   jump -> b5
 b5: <- b4 pc=17
   return v8 @17
 b6: <- b2
-  v11 = catch @6 : js tagged
+  v10 = catch @6 : js tagged
   jump -> b7
 b7: <- b6 pc=18
   jump -> b8
 b8: <- b7 pc=24
-  v12 = dup v4 : js tagged
-  putfield["y"] v12 v7 ic2 @26 s2
+  putfield["y"] v4 v7 ic2 @26 s2
   jump -> b9
 b9: <- b8 pc=23
-  throw v11 @23 s3
+  throw v10 @23 s3
 s0 pc=0 at entry args=[v4] vars=[] stack=[] this=v0 nt=v1
 s1 pc=6 at args=[v4] vars=[] stack=[catch:18 v4] this=v0 nt=v1
-s2 pc=26 at copy=1 args=[dead] vars=[] stack=[v11 ret:23 v4 =v7] this=v0 nt=v1
-s3 pc=23 at args=[dead] vars=[] stack=[v11] this=v0 nt=v1
+s2 pc=26 at copy=1 args=[dead] vars=[] stack=[v10 ret:23 v4 =v7] this=v0 nt=v1
+s3 pc=23 at args=[dead] vars=[] stack=[v10] this=v0 nt=v1
 s4 pc=26 at copy=2 args=[dead] vars=[] stack=[v8 ret:17 v4 =v7] this=v0 nt=v1
 site 0 getfield pc=6 copy=0 inst=2
 site 1 putfield pc=26 copy=2 inst=10
 site 2 putfield pc=26 copy=1 inst=15
 unwind v6 stackcheck: []
 unwind v8 getfield: []
-unwind v10 putfield: [v8]
-unwind v11 catch: []
-unwind v13 putfield: [v11]
+unwind v9 putfield: [v8]
+unwind v10 catch: []
+unwind v11 putfield: [v10]
 unwind b9 throw: []

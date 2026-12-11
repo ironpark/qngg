@@ -85,20 +85,46 @@
 // down the speculation budget (spec budget check in the prologue, poll
 // acceleration in loops) as baseline does, so a function compiled by MIR
 // stays eligible for Tier 1.5, which recompiles it from bytecode with
-// baseline. One divergence: NewObject ignores the object-literal IC (no
-// helper takes it at O0), so literal sites gather no shape feedback.
+// baseline. A fused object literal (the builder marks its NewObject with
+// the literal's site and each DefineField with its slot) is created by
+// qjs_rt_new_lit_obj with its final shape, cached through the site, and
+// its fields are stored into their slots, as baseline does.
 //
-// No inline fast paths are emitted at O0 (property and arithmetic fast
-// paths are M5's): every op that is not a constant, a move, a Dup or a
-// Free, a branch or a tag test is a helper call. The one exception is the
-// call: Call, CallMethod and TailCall first try baseline's direct AOT ->
-// AOT call (wasmmod's $call0..$call3 and $callN helpers, which borrow
-// their operands and decline with JS_UNINITIALIZED), then qjs_rt_call*.
-// This is needed for behavior, not only speed: JS_CallInternal polls
-// interrupts and resets ctx->interrupt_counter on every call, so with all
-// calls through qjs_rt_call* a loop that calls never reaches its own poll
-// and its Tier 1.5 acceleration (baseline's
-// tier15_loop_spec_acceleration test).
+// # Inline fast paths (M2c)
+//
+// The fast paths are baseline's, read from the same runtime state and
+// falling back to the same helpers (fast.go, fast_arith.go, fast_ic.go,
+// fast_array.go):
+//
+//   - Arithmetic, bitwise, comparisons, increments and ToBool on int32
+//     and float64 operands, with baseline's results (int32 overflow to
+//     float64, -0, NaN, js_number normalization of quotients, the < 2^52
+//     float to int32 conversion of bitwise operands). A comparison whose
+//     only use is the ToBool after it leaves the truth value in a local.
+//     Types from opt.InferTypes drop the tag checks they make redundant.
+//   - Property caches: GetField, GetLength, PutField and the global
+//     variable ops read the 4-way aot_ic entries (own and prototype data
+//     properties, String.prototype for primitive strings, the global
+//     objects with their TDZ check); the helpers fill them on a miss, so
+//     feedback stays baseline's.
+//   - Elements (EnableArrayFastPath): dense JS_CLASS_ARRAY reads and in
+//     bounds writes inline, appends and typed arrays through the module's
+//     $arr_append, $ta_get and $ta_put, array and string lengths inline. A
+//     store that may not be a number clears aot_num_elems first.
+//
+// Calls first try baseline's direct AOT -> AOT call (wasmmod's
+// $call0..$call3 and $callN helpers, which borrow their operands and
+// decline with JS_UNINITIALIZED), then qjs_rt_call*. This is needed for
+// behavior, not only speed: JS_CallInternal polls interrupts and resets
+// ctx->interrupt_counter on every call, so with all calls through
+// qjs_rt_call* a loop that calls never reaches its own poll and its Tier
+// 1.5 acceleration (baseline's tier15_loop_spec_acceleration test).
+//
+// Not in O0: baseline's loop versioning (hoisted array guards, unboxed
+// loop variables, bounds check elimination) and its speculative unboxing.
+// Values stay NaN-boxed between ops, so array loops (Crypto's am3, for
+// one) run several times slower than baseline Tier 1; that is O2's work
+// (LICM, guard hoisting, representation selection, M4).
 //
 // # Not supported
 //

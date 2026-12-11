@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v1"
+const Version = "mir-v2"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -49,6 +49,10 @@ type Options struct {
 	// EnableSpeculate emits the Tier 1.5 budget countdown and call IC
 	// recording, as baseline does.
 	EnableSpeculate bool
+	// EnableArrayFastPath inlines the dense array and typed array element
+	// accesses and the array and string lengths, as baseline does with
+	// the same option.
+	EnableArrayFastPath bool
 }
 
 // Input is one function to compile.
@@ -91,6 +95,8 @@ func Compile(in Input) (wasmmod.Func, error) {
 	m.NeedMemory = m.NeedMemory || g.needMemory
 	m.NeedSP = m.NeedSP || g.needSP
 
+	g.addHelpers()
+
 	for _, argc := range slices.Sorted(maps.Keys(g.directArgc)) {
 		if argc <= 3 {
 			m.UseHelper(wasmmod.DirectCallHelperID(argc), func() wasmmod.Func {
@@ -132,6 +138,7 @@ type gen struct {
 	capVR                                                          []uint32 // by var_ref index, without spilling
 	vrSpill                                                        bool
 	vrBase                                                         uint32
+	fx                                                             fastLocals
 
 	needs prologueNeeds
 
@@ -328,6 +335,8 @@ func (g *gen) layout(a *allocation) {
 		g.scratch[c] = g.allocLocal(classType[c])
 	}
 
+	g.layoutFast()
+
 	g.vrSpill = g.fn.VarRefCount > maxVarRefLocals
 	if g.vrSpill {
 		g.vrBase = g.allocLocal(i32)
@@ -381,6 +390,8 @@ func (g *gen) scanNeeds() {
 			}
 		}
 	}
+
+	g.scanFastNeeds()
 
 	if n.bcBuf || n.cpool || n.specBudget {
 		n.bytecode = true

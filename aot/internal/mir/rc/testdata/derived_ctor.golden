@@ -34,10 +34,9 @@ b3: <- b1 b2 pc=34
   v25 = checkinit[var2] v14 @36 s8 : js tagged
   v26 = dup v4 : js tagged
   v27 = binary[add] v26 v8 @41 s9 : int32|double|string|bigint tagged
-  v28 = dup v25 @36 : js tagged
-  putfield["y"] v28 v27 ic0 @42 s10
-  v30 = checkinit[var2] v14 @47 s11 : js tagged
-  return v30 @50
+  putfield["y"] v25 v27 ic0 @42 s10
+  v29 = checkinit[var2] v14 @47 s11 : js tagged
+  return v29 @50
 s0 pc=0 at entry args=[v4] vars=[dead dead dead] stack=[] this=v0 nt=v1
 s1 pc=9 at args=[v4] vars=[v2 v1 =v7] stack=[] this=v0 nt=v1
 s2 pc=11 at args=[v4] vars=[v2 v1 =v7] stack=[v2] this=v0 nt=v1
@@ -61,5 +60,5 @@ unwind v20 checkinit: [v19 v14]
 unwind v22 callmethod: [v14]
 unwind v25 checkinit: [v14]
 unwind v27 binary: [v14]
-unwind v29 putfield: [v14]
-unwind v30 checkinit: [v14]
+unwind v28 putfield: [v14]
+unwind v29 checkinit: [v14]

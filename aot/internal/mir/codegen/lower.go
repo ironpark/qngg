@@ -470,6 +470,10 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	atom := func() { g.atom(uint32(v.Aux), v.PC) }
 	get := func(k int) func() { return func() { g.get(a[k]) } }
 
+	if g.fast(b, i, v) {
+		return nil
+	}
+
 	switch v.Op {
 	case mir.OpProj, mir.OpCatch:
 		// Written by their op (see setProj, pad).

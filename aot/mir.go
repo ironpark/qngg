@@ -13,6 +13,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
+	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -106,6 +107,8 @@ func mirAlt(
 		DisableStackCheck: opt.DisableStackCheck,
 		EnableICFastPath:  opt.EnableICFastPath,
 		EnableSpeculate:   opt.EnableSpeculate,
+
+		EnableArrayFastPath: opt.EnableArrayFastPath,
 	}
 
 	return func(
@@ -122,7 +125,7 @@ func mirAlt(
 
 		t1 := time.Now()
 
-		res, err := mirPasses(f)
+		res, err := mirPasses(f, fn)
 		if err != nil {
 			mirCounters.reject(fn, "passes")
 			mirCounters.mu.Lock()
@@ -179,10 +182,17 @@ func mirAlt(
 	}
 }
 
-// mirPasses runs the O0 pipeline on a built function: DCE, then the RC
-// pass (rc.Insert), whose exit annotations the code generator takes.
-func mirPasses(f *mir.Func) (*rc.Result, error) {
-	if err := mir.NewPipeline(mir.DCEPass).Run(f); err != nil {
+// mirPasses runs the O0 pipeline on a built function: the frame states'
+// values are dropped (O0 never resumes at a state), DCE, type propagation
+// (opt.InferTypes), then the RC pass (rc.Insert), whose exit annotations
+// the code generator takes.
+func mirPasses(f *mir.Func, fn *qjsbc.Func) (*rc.Result, error) {
+	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {
+		opt.InferTypes(f, fn)
+
+		return nil
+	}}
+	if err := mir.NewPipeline(opt.DropStateValuesPass, mir.DCEPass, types).Run(f); err != nil {
 		return nil, err //nolint:wrapcheck // names the pass
 	}
 
