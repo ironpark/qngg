@@ -1,0 +1,189 @@
+package codegen
+
+import (
+	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
+)
+
+// Lowering of the speculation ops of MIR O2 (package mir/opt): the
+// conditions guards branch on and the property accesses they protect. A
+// guard is a TermBranch on one of the conditions, so these ops only
+// compute values; the deopt exits are TermDeopt blocks.
+
+// isSpecOp reports whether specInst lowers op.
+func isSpecOp(op mir.Op) bool {
+	switch op {
+	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
+		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid:
+		return true
+	default:
+		return false
+	}
+}
+
+// scanSpecNeeds adds what the prologue must load for the speculation ops.
+func (g *gen) scanSpecNeeds(v *mir.Value) {
+	if v.Op == mir.OpEpochOK {
+		g.needs.rt, g.needs.bytecode = true, true
+	}
+}
+
+// specInst lowers one speculation op.
+func (g *gen) specInst(v *mir.Value) {
+	c := g.c
+	abi := g.abi
+	a := v.Args
+
+	switch v.Op {
+	case mir.OpShapeOf:
+		x := a[0]
+		if x.Type&^mir.TObject == 0 {
+			g.get(x)
+			g.op(wasmenc.OpI32WrapI64)
+			g.mem(wasmenc.OpI32Load, 2, abi.OffObjShape)
+			g.mem(wasmenc.OpI32Load, 2, abi.OffShapeID)
+		} else {
+			g.get(x)
+			c.U64Const(rtabi.ObjectTagThreshold)
+			g.op(wasmenc.OpI64GeU)
+			c.If(wasmenc.TypeI32)
+			g.get(x)
+			g.op(wasmenc.OpI32WrapI64)
+			g.mem(wasmenc.OpI32Load, 2, abi.OffObjShape)
+			g.mem(wasmenc.OpI32Load, 2, abi.OffShapeID)
+			c.Else()
+			c.I32Const(0)
+			c.End()
+		}
+
+		g.set(v)
+	case mir.OpWordEq:
+		g.get(a[0])
+		c.I32Const(int32(uint32(v.Aux)))
+		g.op(wasmenc.OpI32Eq)
+		g.set(v)
+	case mir.OpTagIn:
+		g.typeIn(a[0], mir.TypeSet(v.Aux))
+		g.set(v)
+	case mir.OpAssume:
+		g.get(a[0])
+		g.set(v)
+	case mir.OpLoadSlot:
+		g.get(a[0])
+		g.op(wasmenc.OpI32WrapI64)
+		g.mem(wasmenc.OpI32Load, 2, abi.OffObjProp)
+		g.mem(wasmenc.OpI64Load, 3, uint32(v.Aux)+abi.OffPropValue)
+		g.set(v)
+		g.dupVal(v)
+	case mir.OpLoadHolderSlot:
+		c.I32Const(int32(uint32(v.Aux)))
+		g.mem(wasmenc.OpI32Load, 2, abi.OffObjProp)
+		g.mem(wasmenc.OpI64Load, 3, uint32(v.Aux>>32)+abi.OffPropValue)
+		g.set(v)
+		g.dupVal(v)
+	case mir.OpStoreSlot:
+		// The old value is released after the store (a finalizer it
+		// runs then sees the new value).
+		g.get(a[0])
+		g.op(wasmenc.OpI32WrapI64)
+		g.mem(wasmenc.OpI32Load, 2, abi.OffObjProp)
+		c.LocalTee(g.tmpPtr)
+		g.mem(wasmenc.OpI64Load, 3, uint32(v.Aux)+abi.OffPropValue)
+		c.LocalSet(g.tmpL0)
+		c.LocalGet(g.tmpPtr)
+		g.get(a[1])
+		g.mem(wasmenc.OpI64Store, 3, uint32(v.Aux)+abi.OffPropValue)
+		g.freeIfRC(g.tmpL0)
+	case mir.OpEpochOK:
+		g.epochOK(v)
+	case mir.OpCellValid:
+		c.I32Const(int32(uint32(v.Aux)))
+		g.mem(wasmenc.OpI32Load, 2, 0)
+		g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Eqz)
+		g.set(v)
+	default:
+	}
+}
+
+// epochOK lowers OpEpochOK as baseline's emitEpochGuardCode does with a
+// cell: the site holds while the cell has the live rt->proto_epoch; else,
+// unless revalidation already failed at this epoch (the cell's fail
+// word), qjs_rt_spec_revalidate checks the lookup again from the receiver
+// and refreshes the cell.
+func (g *gen) epochOK(v *mir.Value) {
+	c := g.c
+	abi := g.abi
+	eg := g.f.EpochGuards[v.Aux]
+
+	g.useRT(rtabi.SpecRevalidate)
+
+	c.LocalGet(g.fnRT)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffRTProtoEpoch)
+	c.LocalTee(g.tmpI0)
+	c.I32Const(int32(eg.Cell))
+	g.mem(wasmenc.OpI32Load, 2, 0)
+	g.op(wasmenc.OpI32Eq)
+	c.If(wasmenc.TypeI32)
+	c.I32Const(1)
+	c.Else()
+	c.LocalGet(g.tmpI0)
+	c.I32Const(int32(eg.Cell))
+	g.mem(wasmenc.OpI32Load, 2, 4)
+	g.op(wasmenc.OpI32Eq)
+	c.If(wasmenc.TypeI32)
+	c.I32Const(0)
+	c.Else()
+	c.LocalGet(paramCtx)
+	c.I32Const(int32(eg.Cell))
+	g.get(v.Args[0])
+	c.LocalGet(g.fnBytecode)
+	c.I32Const(eg.PC)
+	c.I32Const(int32(eg.Holder))
+	c.I32Const(int32(eg.SlotOff))
+	c.U64Const(0)
+	c.I32Const(0)
+	g.call(rtabi.SpecRevalidate)
+	g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Eqz)
+	c.End()
+	c.End()
+	g.set(v)
+}
+
+// typeIn pushes whether x's tag is one of the types in ts (i32 0 or 1).
+func (g *gen) typeIn(x *mir.Value, ts mir.TypeSet) {
+	c := g.c
+
+	// The tag's index from JS_TAG_FIRST, every float64 (NaN-boxed: a tag
+	// past JS_TAG_FLOAT64) clamped to that of JS_TAG_FLOAT64.
+	last := rtabi.TagFloat64 - rtabi.TagFirst
+	tagType := map[int32]mir.TypeSet{
+		rtabi.TagBigInt: mir.TBigInt, rtabi.TagShortBigInt: mir.TBigInt, rtabi.TagSymbol: mir.TSymbol,
+		rtabi.TagString: mir.TString, rtabi.TagStringRope: mir.TString, rtabi.TagObject: mir.TObject,
+		rtabi.TagInt: mir.TInt32, rtabi.TagBool: mir.TBool, rtabi.TagNull: mir.TNull,
+		rtabi.TagUndefined: mir.TUndefined, rtabi.TagUninitialized: mir.TUninit, rtabi.TagFloat64: mir.TDouble,
+	}
+
+	var mask uint32
+
+	for tag, t := range tagType {
+		if ts&t != 0 {
+			mask |= 1 << uint32(tag-rtabi.TagFirst)
+		}
+	}
+
+	c.I32Const(int32(mask))
+	g.get(x)
+	c.I64Const(32)
+	g.op(wasmenc.OpI64ShrU, wasmenc.OpI32WrapI64)
+	c.I32Const(rtabi.TagFirst)
+	g.op(wasmenc.OpI32Sub)
+	c.LocalTee(g.tmpI0)
+	c.I32Const(last)
+	c.LocalGet(g.tmpI0)
+	c.I32Const(last)
+	g.op(wasmenc.OpI32LtU, wasmenc.OpSelect)
+	g.op(wasmenc.OpI32ShrU)
+	c.I32Const(1)
+	g.op(wasmenc.OpI32And)
+}

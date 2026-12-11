@@ -404,6 +404,8 @@ func (g *gen) scanNeeds() {
 			if auxIsAtom(v.Op) && atomNeedsLoad(uint32(v.Aux)) {
 				n.bcBuf = true
 			}
+
+			g.scanSpecNeeds(v)
 		}
 
 		if b.Term.Kind == mir.TermThrow || b.Term.Kind == mir.TermTailCall {

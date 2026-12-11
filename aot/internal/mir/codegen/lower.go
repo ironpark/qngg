@@ -946,6 +946,12 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	case mir.OpStressCheck, mir.OpDeoptIf, mir.OpCheckTag:
 		g.deoptInst(b, v)
 	default:
+		if isSpecOp(v.Op) {
+			g.specInst(v)
+
+			break
+		}
+
 		return fmt.Errorf("%w: op %v", ErrUnsupported, v.Op)
 	}
 
