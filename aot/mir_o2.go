@@ -246,6 +246,15 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		return p.spec.Sites() > 0
 	}
 
+	// Where Tier 1.5 compiles constructor calls, only when O2 allocates
+	// them all and scalar-replaces some (M4d): its allocations call the
+	// runtime, where Tier 1.5 fills the object inline.
+	if p.bfb != nil && len(p.bfb.Ctors) > 0 && (p.esc.Virtual == 0 || !p.coversCtors(p.bfb)) {
+		o2Counters.reject("tier 1.5 constructors")
+
+		return false
+	}
+
 	st := &p.spec
 
 	// Not for its versioned loops: Tier 1.5 versions them as well, and as

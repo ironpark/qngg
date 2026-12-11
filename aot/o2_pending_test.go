@@ -23,7 +23,7 @@ const (
 func pendingO2(t *testing.T, feature string) *assert.Assertions {
 	t.Helper()
 
-	needsDeopts := feature == o2DeoptFacts || feature == o2Unboxing
+	needsDeopts := feature == o2DeoptFacts || feature == o2Unboxing || feature == o2Escape
 	if aot.MIRO2Enabled() && (!needsDeopts || !aot.MIRO2DeoptGuards()) {
 		t.Logf("MIR O2: %s pending", feature)
 

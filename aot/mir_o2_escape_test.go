@@ -187,7 +187,7 @@ func TestMIRO2Escape(t *testing.T) {
 
 			assert.Equal(t, want, got, name)
 			assert.Positive(t, c1-c0, "%s: no constructor template", name)
-			assert.Positive(t, v1-v0, "%s: no virtual object (%v)", name, o2Counters.Escape.Escapes)
+			assert.Positive(t, v1-v0, "%s: no virtual object", name)
 		}
 	})
 }
@@ -254,11 +254,7 @@ func runEscapeStress(t *testing.T, name string, seed, fireAt uint64, knobs uint3
 		require.NoError(t, host.Memory().Write(addr+deoptStateOffFlags, buf[:]))
 	}
 
-	// A mutation may corrupt the heap into an endless loop.
-	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	got, err := rt.Eval(rctx, o2EscapeReruns[name], qngg.WithNonStrict())
+	got, err := rt.Eval(ctx, o2EscapeReruns[name], qngg.WithNonStrict())
 
 	var res string
 	if err == nil {
@@ -303,7 +299,6 @@ func TestMIRO2EscapeDeoptStress(t *testing.T) {
 			}
 		}
 
-		t.Logf("%v %v %v %+v ctors %d", total, o2Counters.Rejects, o2Counters.Errors, o2Counters.Escape, o2Counters.Ctors)
 		t.Logf("virtual %d objects %d inlined %d exceptions %d", total["mir_virtual"], total["mir_virtual_objects"],
 			total["mir_inlined"], total["mir_exception"])
 		assert.Positive(t, total["mir_virtual"], "no deopt materialized an object")

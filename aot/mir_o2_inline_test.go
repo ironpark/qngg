@@ -142,7 +142,9 @@ function t(o) { return o.get(); }
 function u(o) { let c = 0; const inc = () => c++; inc(); return o.get(); }
 const r = [], v = new V({ k: 2 });
 for (let k = 0; k < 30; k++) for (let i = 0; i < 20; i++) r[0] = t(v) + u(v);
-r.push(t(new V({ j: 0, k: "s" })), u(new V({ j: 0, k: "w" })));
+// Deopts enough for a recompile, which leaves t's tail call a call.
+for (let i = 0; i < 40; i++) r.push(t(new V({ j: i, k: "s" })), u(new V({ j: 0, k: "w" })));
+for (let k = 0; k < 30; k++) r[1] = t(v) + u(v);
 r.join()`,
 
 	"global-object": `

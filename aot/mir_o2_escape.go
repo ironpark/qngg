@@ -16,6 +16,10 @@ import (
 // function and in the callees it inlines) and scalar-replaces when they do
 // not escape (opt.EscapeAnalysis, last).
 
+// ctorCellStale is the epoch of a constructor template's cell before its
+// first revalidation.
+const ctorCellStale = 0xFFFFFFFF
+
 // o2EscapeOff turns O2's escape analysis off (tests, measurements).
 var o2EscapeOff bool
 
@@ -57,12 +61,14 @@ func (rc *specReadCtx) o2Ctor(ct *baseline.SpecCtorTarget) *opt.CtorTemplate {
 	}
 
 	// A cell of its own, stale until the code's first run revalidates it
-	// (qjs_rt_ctor_revalidate, which marks what the template relies on).
+	// (qjs_rt_ctor_revalidate, which marks what the template relies on):
+	// its epoch is one rt->proto_epoch never is (qjs_bump_proto_epoch
+	// wraps at 0xFFFFFFFE).
 	cell := rc.epochCell(epochCellKey{
 		shapeID: ct.CtorShapeID, holder: uint32(ct.ExpectedProto), slotOff: ct.ProtoSlotOffset,
 		expected: ct.ExpectedCtor, calleeBC: ct.CtorBC, atom: 1<<31 | ct.InitBC,
 	})
-	if cell == 0 || !rc.m.writeU32(cell, 0) {
+	if cell == 0 || !rc.m.writeU32(cell, ctorCellStale) {
 		return nil
 	}
 
