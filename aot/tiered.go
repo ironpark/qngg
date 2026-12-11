@@ -140,6 +140,7 @@ type TieredController struct {
 	enableIC      bool
 	enableSpec    bool
 	disableInts   bool
+	deoptStress   bool
 	specMgr       *specManager
 	regexpMgr     *regexpManager
 	gen           uint64
@@ -207,6 +208,11 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 		enableIC:      canEnableBaselineIC(abiOffsets),
 		enableSpec:    !c.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets),
 		disableInts:   c.DisableInterrupts || host.Loader().DisableInterruption(),
+		deoptStress:   enableDeoptStress(host),
+	}
+
+	if ctrl.deoptStress {
+		ctrl.enableSpec = false
 	}
 
 	if ctrl.enableSpec {
@@ -357,6 +363,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		EnableICFastPath:    c.enableIC,
 		EnableSpeculate:     c.enableSpec,
 		SkipPreorder:        skipPreorder,
+		DeoptStress:         c.deoptStress,
 	}
 
 	return c.compileBaselineTierUp(bcBytes, existingSlots, opt, avail, outSlots, outIC, t2Bound, t2Hit)
@@ -490,6 +497,10 @@ func (c *TieredController) tryTierUpTier2(
 	skipPreorder *map[int]bool,
 	avail int,
 ) (outSlots, outIC []uint32, bound, hit bool) {
+	if c.deoptStress { // the deopt stress mode covers Tier 1 only
+		return nil, nil, false, false
+	}
+
 	t2, t2Hit := tryCompileTier2Shared(c.host, c.cache, c.abiOffsets, c.engineProfile, bcBytes, tier2AutoOptions{
 		detached:          true,
 		disableInterrupts: c.disableInts,

@@ -436,8 +436,17 @@ const (
 	// Escape analysis.
 	rtNewObjectProto
 
+	// Deopt stress mode only (deopt_stress.go). They come last and stay out
+	// of RuntimeManifestHash, so code compiled without the mode, and its
+	// cache keys, do not change with them.
+	rtDeoptStressCheck
+	rtDeoptResume
+
 	rtImportCount
 )
+
+// rtFirstStressImport is the first import only the deopt stress mode uses.
+const rtFirstStressImport = rtDeoptStressCheck
 
 // rtFuncSpec defines the export name and Wasm signature of one qjs_rt_* helper.
 type rtFuncSpec struct {
@@ -576,6 +585,11 @@ var rtSpecs = [rtImportCount]rtFuncSpec{
 	rtIteratorCall:         {name: "qjs_rt_iterator_call", sig: sigValILLII},
 	rtSpeculate:            {name: "qjs_rt_speculate", sig: sigVoidII},
 	rtDeopt:                {name: "qjs_rt_deopt", sig: sigVoidIL},
+	rtDeoptStressCheck:     {name: "qjs_rt_deopt_stress_check", sig: sigIntII},
+	rtDeoptResume: {name: "qjs_rt_deopt_resume", sig: FuncSig{
+		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},
+		Results: []ValType{I64},
+	}},
 }
 
 var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {
@@ -612,10 +626,10 @@ var runtimeManifestHashOnce = sync.OnceValue(func() [sha256.Size]byte {
 	writeSig(AOTFuncSig())
 
 	var countBuf [8]byte
-	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(rtSpecs)))
+	binary.LittleEndian.PutUint64(countBuf[:], uint64(rtFirstStressImport))
 	h.Write(countBuf[:])
 
-	for _, spec := range rtSpecs {
+	for _, spec := range rtSpecs[:rtFirstStressImport] {
 		writeBytes([]byte(spec.name))
 		writeSig(spec.sig)
 	}

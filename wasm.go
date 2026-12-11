@@ -1104,6 +1104,7 @@ const (
 	xUnbindAllAOT
 	xUnbindAOTSlots
 	xCountActiveAOT
+	xDeoptStressState
 	xGetFunctionBytecode
 	xBindAOTByPtr
 	xGetBytecodeCpoolCount
@@ -1214,6 +1215,7 @@ var exportNames = [numExports]string{
 	xUnbindAllAOT:          "QJS_UnbindAllAOT",
 	xUnbindAOTSlots:        "QJS_UnbindSlots",
 	xCountActiveAOT:        "QJS_CountActiveAOT",
+	xDeoptStressState:      "QJS_DeoptStressState",
 	xGetFunctionBytecode:   "QJS_GetFunctionBytecode",
 	xBindAOTByPtr:          "QJS_BindAOTByPtr",
 	xGetBytecodeCpoolCount: "QJS_GetBytecodeCpoolCount",

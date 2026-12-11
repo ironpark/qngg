@@ -349,6 +349,7 @@ const (
 
 // wasmModule assembles a complete shared-memory baseline Wasm binary.
 type wasmModule struct {
+	stressReport   *DeoptStressReport // deopt stress mode (Options.DeoptStress)
 	needMemory     bool
 	needSP         bool
 	needTable      bool

@@ -110,6 +110,20 @@ type funcCFG struct {
 	hasIterClose bool
 	reducible    bool
 	needSP       bool
+
+	// gosubRets[i], when gosubRets is non-nil, lists the finally return
+	// addresses on the operand stack before insts[i] (see gosubRet). Only
+	// the deopt stress mode reads it.
+	gosubRets [][]gosubRet
+}
+
+// gosubRet is one finally block return address that the interpreter's
+// OpGosub would have pushed: the cloned stream pushes a placeholder 0 in its
+// place (see eliminateGosub).
+type gosubRet struct {
+	push  int // index of the placeholder's push instruction
+	slot  int // operand stack slot (the push's depth; -1 if unknown)
+	retPC int // bytecode offset the interpreter's OpRet returns to
 }
 
 // unsupportedReason reports why fn cannot be compiled by baseline, or "" if
@@ -173,7 +187,14 @@ func isSupportedOp(op qjsbc.Op) bool {
 // computes static stack depths and active catch stacks, and runs dominator and
 // loop analysis for structured Wasm emission.
 func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
-	rawInsts, err := eliminateGosub(fn.Insts)
+	return buildCFGOpts(fn, false)
+}
+
+// buildCFGOpts is buildCFG; deoptStress leaves out the object literal
+// fusion, whose intermediate states differ from the interpreter's, and
+// records the finally return addresses (funcCFG.gosubRets).
+func buildCFGOpts(fn *qjsbc.Func, deoptStress bool) (*funcCFG, error) {
+	rawInsts, rets, err := eliminateGosub(fn.Insts)
 	if err != nil {
 		return nil, err
 	}
@@ -203,8 +224,27 @@ func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
 		return nil, err
 	}
 
+	if deoptStress && rets != nil {
+		// The cloner's stack positions are not exact (after OpNipCatch):
+		// take each return address's slot from its push's depth.
+		for _, rs := range rets {
+			for k := range rs {
+				rs[k].slot = -1
+				if p := rs[k].push; p >= 0 && p < len(cfg.insts) && cfg.insts[p].inst.Op == qjsbc.OpPushI32 {
+					rs[k].slot = cfg.insts[p].depth
+				}
+			}
+		}
+
+		cfg.gosubRets = rets
+	}
+
 	cfg.splitAndOrderBlocks()
-	cfg.analyzeObjLiterals()
+
+	if !deoptStress {
+		cfg.analyzeObjLiterals()
+	}
+
 	cfg.analyzeStandaloneCallSites()
 	cfg.analyzeStructure()
 
@@ -219,6 +259,9 @@ type gosubKey struct {
 	stackPos int
 	ret      [maxGosubDepth]int
 	retSlot  [maxGosubDepth]int
+	// push is the output index of each return address's push (for
+	// funcCFG.gosubRets). The other fields determine it.
+	push [maxGosubDepth]int
 }
 
 type gosubFixup struct {
@@ -231,14 +274,17 @@ type gosubCloner struct {
 	limit   int
 	indexOf map[gosubKey]int
 	out     []qjsbc.Inst
+	outRets [][]gosubRet // per out instruction: the return stack it was cloned for
 	queue   []gosubKey
 	fixups  []gosubFixup
 }
 
 // eliminateGosub clones OpGosub/OpRet finally subroutines per return stack so
 // every resulting instruction has a unique static operand-stack depth. If the
-// function uses no OpGosub/OpRet, it returns insts unchanged.
-func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, error) {
+// function uses no OpGosub/OpRet, it returns insts unchanged. It also returns
+// for each resulting instruction the finally return addresses on the operand
+// stack before it (nil if the function uses no OpGosub/OpRet).
+func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, [][]gosubRet, error) {
 	hasGosub := false
 
 	for _, in := range insts {
@@ -250,7 +296,7 @@ func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, error) {
 	}
 
 	if !hasGosub {
-		return insts, nil
+		return insts, nil, nil
 	}
 
 	cl := &gosubCloner{
@@ -260,7 +306,39 @@ func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, error) {
 		queue:   []gosubKey{{idx: 0}},
 	}
 
-	return cl.run()
+	out, err := cl.run()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for len(cl.outRets) < len(out) {
+		cl.outRets = append(cl.outRets, nil)
+	}
+
+	return out, cl.outRets, nil
+}
+
+// noteRets records the return stack of key k for every instruction appended
+// to cl.out since index from.
+func (cl *gosubCloner) noteRets(from int, k gosubKey) {
+	var rets []gosubRet
+
+	for d := range k.gDepth {
+		ret := k.ret[d]
+		if ret < 0 || ret >= len(cl.insts) {
+			continue
+		}
+
+		rets = append(rets, gosubRet{push: k.push[d], retPC: cl.insts[ret].PC})
+	}
+
+	for len(cl.outRets) < len(cl.out) {
+		if len(cl.outRets) >= from {
+			cl.outRets = append(cl.outRets, rets)
+		} else {
+			cl.outRets = append(cl.outRets, nil)
+		}
+	}
 }
 
 func (cl *gosubCloner) enqueue(k gosubKey) error {
@@ -322,11 +400,14 @@ func (cl *gosubCloner) traceChunk(cur gosubKey) error {
 
 		cl.indexOf[cur] = len(cl.out)
 		in := cl.insts[cur.idx]
+		from := len(cl.out)
 
 		done, next, err := cl.stepInst(cur, in)
 		if err != nil {
 			return err
 		}
+
+		cl.noteRets(from, cur)
 
 		if done {
 			return nil
@@ -348,6 +429,7 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		next := cur
 		next.ret[next.gDepth] = cur.idx + 1
 		next.retSlot[next.gDepth] = cur.stackPos
+		next.push[next.gDepth] = len(cl.out)
 		next.gDepth++
 		next.stackPos++
 		next.idx = in.Target
@@ -366,6 +448,7 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		retKey.stackPos = retKey.retSlot[retKey.gDepth]
 		retKey.ret[retKey.gDepth] = 0
 		retKey.retSlot[retKey.gDepth] = 0
+		retKey.push[retKey.gDepth] = 0
 
 		cl.out = append(cl.out, qjsbc.Inst{Op: qjsbc.OpDrop, PC: in.PC, Target: -1})
 
@@ -427,6 +510,7 @@ func advanceGosubStackPos(cur gosubKey, in qjsbc.Inst) gosubKey {
 		cur.gDepth--
 		cur.ret[cur.gDepth] = 0
 		cur.retSlot[cur.gDepth] = 0
+		cur.push[cur.gDepth] = 0
 	}
 
 	cur.stackPos = cur.stackPos - pop + push

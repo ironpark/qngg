@@ -36,6 +36,9 @@ type Options struct {
 	// SkipPreorder, if non-nil, omits the listed preorder function indices from
 	// compilation (used by automatic tier-up to skip already-bound children).
 	SkipPreorder map[int]bool
+	// DeoptStress compiles a deopt stress site at each instruction boundary
+	// (deopt_stress.go). Test only; it turns EnableSpeculate off.
+	DeoptStress bool
 }
 
 // CompiledFunc describes one function compiled into the output Wasm module.
@@ -69,6 +72,9 @@ type Output struct {
 	NeedMemory       bool
 	NeedStackPointer bool
 	NeedTable        bool
+	// DeoptStress describes the deopt stress sites (nil without
+	// Options.DeoptStress).
+	DeoptStress *DeoptStressReport
 }
 
 // Compile translates all supported functions of file into a single Core
@@ -96,6 +102,13 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 
 	mod := &wasmModule{}
 	out := &Output{}
+
+	if opt.DeoptStress {
+		opt.EnableSpeculate = false
+		out.DeoptStress = &DeoptStressReport{}
+		mod.stressReport = out.DeoptStress
+	}
+
 	lazyCache := &lazyFrameHelperCache{}
 
 	for preIdx, fn := range file.Funcs() {
@@ -116,7 +129,7 @@ func Compile(file *qjsbc.File, abi ABI, opts ...Options) (*Output, error) {
 			continue
 		}
 
-		cfg, err := buildCFG(fn)
+		cfg, err := buildCFGOpts(fn, opt.DeoptStress)
 		if err != nil {
 			out.Skipped = append(out.Skipped, SkippedFunc{
 				PreorderIndex: preIdx,
@@ -201,6 +214,7 @@ const (
 	ctrlLoop
 	ctrlLoopBail
 	ctrlIf
+	ctrlDeoptStress
 )
 
 // storageState maps QuickJS formal args, locals, operand stack slots, and
@@ -337,6 +351,8 @@ type funcCompiler struct {
 	controlState
 	scratchLocals
 
+	stress deoptStressState
+
 	mod *wasmModule
 	cfg *funcCFG
 	fn  *qjsbc.Func
@@ -367,6 +383,8 @@ func compileFuncTier1(
 ) (wasmFunc, error) {
 	var tier1Self *fastABISpec
 
+	stressSnap := mod.stressReport.snapshot()
+
 	if (!opt.EnableSpeculate || cfg.icCount == 0) && cfgHasDirectCallOp(cfg) {
 		spec := analyzeFastABI(cfg, abi, 0)
 		if spec.eligible {
@@ -385,6 +403,11 @@ func compileFuncTier1(
 	}
 
 	wf, _, err := compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, nil, nil, 0, tier1Self)
+	if err != nil {
+		// Neither body is used.
+		mod.stressReport.restore(stressSnap)
+	}
+
 	if err != nil && tier1Self != nil {
 		// Nothing calls the fast variant now. Stub it out rather than
 		// remove it: later helpers may already have been added after it.
@@ -455,6 +478,8 @@ func compileFuncSpecWithBatch(
 
 	var metrics specCompileMetrics
 
+	stressSnap := mod.stressReport.snapshot()
+
 	if spec != nil {
 		pureBefore := analyzePurePrefix(cfg)
 		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
@@ -474,6 +499,8 @@ func compileFuncSpecWithBatch(
 	fc.assignLocals()
 
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
+		mod.stressReport.restore(stressSnap)
+
 		return wasmFunc{}, specCompileMetrics{}, fmt.Errorf(
 			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
@@ -483,6 +510,8 @@ func compileFuncSpecWithBatch(
 	fc.emitBodyAndEpilogue()
 
 	if err := fc.checkSSACost(); err != nil {
+		mod.stressReport.restore(stressSnap)
+
 		return wasmFunc{}, specCompileMetrics{}, err
 	}
 
@@ -573,8 +602,14 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.needIntCountdown = true
 	}
 
-	fc.analyzeVersionedLoops()
-	fc.detectBorrowedThisLoc()
+	if !fc.deoptStressOn() {
+		// Both keep values in places the interpreter does not have across
+		// instruction boundaries.
+		fc.analyzeVersionedLoops()
+		fc.detectBorrowedThisLoc()
+	}
+
+	fc.analyzeDeoptStressNeeds()
 	fc.analyzeDirectABIPrologueNeeds()
 }
 
@@ -725,6 +760,8 @@ func (fc *funcCompiler) assignLocals() {
 			fc.varLocal[i] = fc.allocLocal(tI64)
 		}
 	}
+
+	fc.assignDeoptStressLocals()
 
 	fc.stackSlot = make([]uint32, fc.cfg.maxStack)
 	fc.stackI32 = make([]uint32, fc.cfg.maxStack)
@@ -1017,6 +1054,12 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 		fc.pushFrame(ctrlDeopt, -1)
 	}
 
+	stress := fc.deoptStressSupported()
+	if stress {
+		fc.c.block(tVoid)
+		fc.pushFrame(ctrlDeoptStress, -1)
+	}
+
 	fc.c.block(tVoid)
 	fc.pushFrame(ctrlUnwind, -1)
 
@@ -1043,6 +1086,13 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.emitReleaseVarRefSpill()
 	fc.c.u64Const(JSException)
 	fc.c.op(opReturn)
+
+	if stress {
+		fc.popFrame()
+		fc.c.end() // $deopt_stress
+
+		fc.emitDeoptStressExit()
+	}
 
 	if fc.hasSpecDeopt {
 		fc.popFrame()
@@ -1243,11 +1293,15 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		// `try {} finally { try {} finally {} }`), so it has no stack types
 		// and can never run.
 		fc.c.op(opUnreachable)
+		fc.excludeDeoptStress(b.end-b.start, DeoptStressExclDeadHandler)
 
 		return
 	}
 
-	plan := fc.analyzeBorrowedObjs(b)
+	var plan blockBorrowPlan
+	if !fc.deoptStressOn() {
+		plan = fc.analyzeBorrowedObjs(b)
+	}
 
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]
@@ -1257,11 +1311,14 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		fc.curOutTypes = types.instOut[i]
 		fc.curUnwindTypes = fc.curInTypes
 
+		fc.emitDeoptStressSite(b, i)
+
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
 		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) && !fc.loopL1OpMayCallJS(ci) {
 			nextCI := &fc.cfg.insts[i+1]
 			if nextCI.inst.Op == qjsbc.OpIfFalse || nextCI.inst.Op == qjsbc.OpIfTrue {
+				fc.excludeDeoptStress(1, DeoptStressExclFusedBranch)
 				fc.activeBinBorrow = plan.borrowedBin[i]
 				fc.emitFusedCmpBranch(b, i, ci, nextCI, structured)
 				fc.activeBinBorrow = borrowedBinaryInfo{}
