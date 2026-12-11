@@ -159,3 +159,65 @@ func TestSpeculateShapeCheckReuseParity(t *testing.T) {
 		})
 	}
 }
+
+func TestSpeculateConstShapeProtoEpochParity(t *testing.T) {
+	// The receiver's shape and the holder's layout stay the same; only an
+	// intermediate prototype gains a shadowing property, which only
+	// rt->proto_epoch reports.
+	const script = `
+		function Base() {}
+		Base.prototype.kind = "base";
+		Base.prototype.self = function () { return this; };
+		function Mid() {}
+		Mid.prototype = Object.create(Base.prototype);
+		function Leaf(i) { this.i = "leaf" + i; }
+		Leaf.prototype = Object.create(Mid.prototype);
+		function describe(x) {
+			var k = x.kind;
+			return k + ":" + x.self().i;
+		}
+		var out = [];
+		var ls = [new Leaf(0), new Leaf(1)];
+		for (var i = 0; i < 2000; i++) out[i & 7] = describe(ls[i & 1]);
+		Mid.prototype.kind = "mid";
+		out.push(describe(ls[0]));
+		delete Mid.prototype.kind;
+		Object.defineProperty(Mid.prototype, "kind", { get: function () { return "getter"; }, configurable: true });
+		out.push(describe(ls[1]));
+		out.join(",");
+	`
+	_, st := evalDiffParity(t, script, "const_shape_epoch.js")
+	assert.Positive(t, st.SpeculatedFunctions)
+	assert.Positive(t, st.ConstShapeSites)
+}
+
+func TestSpeculateConstShapePutFrozenParity(t *testing.T) {
+	// A put compiled against a writable data property must not write once
+	// the receiver is frozen or the property becomes read-only or an
+	// accessor (all of which change the shape). Strict, so that the failed
+	// writes throw (evalDiffParity's interpreter side always runs strict).
+	const script = `
+		"use strict";
+		function P(i) { this.v = "v" + i; this.w = i; }
+		P.prototype.get = function () { return this.w; };
+		function set(p, x) {
+			p.v = x;
+			return p.get() + ":" + p.v;
+		}
+		var ps = [new P(0), new P(1), new P(2), new P(3)];
+		var out = [];
+		for (var i = 0; i < 2000; i++) out[i & 3] = set(ps[i & 3], "x" + i);
+		Object.freeze(ps[0]);
+		Object.defineProperty(ps[1], "v", { writable: false });
+		var log = [];
+		Object.defineProperty(ps[2], "v", { set: function (x) { log.push("set " + x); }, get: function () { return "acc"; } });
+		Object.preventExtensions(ps[3]);
+		for (var i = 0; i < 4; i++) {
+			try { out.push(set(ps[i], "after" + i)); } catch (e) { out.push(e.name + ":" + ps[i].v); }
+		}
+		out.join(",") + "|" + log.join(";");
+	`
+	_, st := evalDiffParity(t, script, "const_shape_frozen.js")
+	assert.Positive(t, st.SpeculatedFunctions)
+	assert.Positive(t, st.ConstShapeSites)
+}
