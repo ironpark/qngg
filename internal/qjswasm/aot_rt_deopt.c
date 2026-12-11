@@ -56,6 +56,8 @@ enum {
     QJS_DEOPT_STAT_ENTRY_STATE,      /* at function entry: captured values in the buffer */
     QJS_DEOPT_STAT_INLINED,          /* in an inlined body (MIR O2): inlined frames resumed */
     QJS_DEOPT_STAT_INLINED_NESTED,   /* ... two or more of them */
+    QJS_DEOPT_STAT_VIRTUAL,          /* virtual objects materialized (MIR O2, aot_rt_escape.c) */
+    QJS_DEOPT_STAT_VIRTUAL_OBJECTS,  /* ... the objects */
     QJS_DEOPT_STAT_COUNT,
 };
 
@@ -80,12 +82,18 @@ enum {
    (MIR O2, see qjs_deopt_resume_inlined); bits 16..23 of the flags count
    them. */
 #define QJS_DEOPT_F_INLINED       (1u << 9)
+/* The buffer has a virtual section after its free list: objects to
+   materialize (MIR O2, see qjs_deopt_materialize in aot_rt_escape.c). */
+#define QJS_DEOPT_F_VIRTUAL       (1u << 10)
 #define QJS_DEOPT_DEPTH_SHIFT     16
 #define QJS_DEOPT_MAX_INLINED     8
 
 /* QJSDeoptStress.flags: test knobs. */
 #define QJS_DEOPT_KNOB_ENTRY_INTERRUPT (1u << 0) /* next resume polls an interrupt at entry (nested) */
 #define QJS_DEOPT_KNOB_NESTED          (1u << 1) /* always resume nested */
+/* Mutations of virtual object materialization (tests that must fail). */
+#define QJS_DEOPT_KNOB_VIRT_NODUP      (1u << 2) /* take the fields' references without dups */
+#define QJS_DEOPT_KNOB_VIRT_REORDER    (1u << 3) /* pair the fields' atoms and values in reverse */
 
 /* What compiled code returns, through qjs_aot_dispatch, to the
    JS_CallInternal that called it when it deopted with its state in
@@ -663,11 +671,21 @@ static bool qjs_deopt_stash(JSFunctionBytecode *b, JSValue *buf, uint32_t pc,
  *     are dup'd here.
  *   - buf[n + 1 + nd .. n + nd + nf] are references the activation held
  *     that no slot takes, freed here after the dups.
+ *   - with QJS_DEOPT_F_VIRTUAL, a virtual section follows: objects
+ *     scalar-replaced by MIR O2, materialized after the dups and before the
+ *     frees into the slots that hold them (qjs_deopt_materialize).
+ *
+ * Returns false, every slot released and an exception pending, when
+ * materializing ran out of memory.
  */
-static void qjs_deopt_unpack(JSContext *ctx, JSValue *buf, uint32_t n)
+static bool qjs_deopt_materialize(JSContext *ctx, JSValue *slots, uint32_t n,
+                                  const uint64_t *vs, uint32_t knobs);
+
+static bool qjs_deopt_unpack(JSContext *ctx, JSValue *buf, uint32_t n, uint32_t flags)
 {
     uint64_t hdr, all_ones = ~(uint64_t)0;
     uint32_t i, nd, nf;
+    bool ok = true;
 
     for (i = 0; i < n; i++) {
         if (memcmp(&buf[i], &all_ones, sizeof(all_ones)) == 0)
@@ -682,8 +700,17 @@ static void qjs_deopt_unpack(JSContext *ctx, JSValue *buf, uint32_t n)
         assert(k < n);
         buf[k] = js_dup(buf[k]);
     }
+    if (flags & QJS_DEOPT_F_VIRTUAL)
+        ok = qjs_deopt_materialize(ctx, buf, n, (const uint64_t *)&buf[n + 1 + nd + nf],
+                                   qjs_deopt_stress.flags);
     for (i = 0; i < nf; i++)
         JS_FreeValue(ctx, buf[n + 1 + nd + i]);
+    if (!ok) {
+        /* Out of memory materializing: the call throws. */
+        for (i = 0; i < n; i++)
+            JS_FreeValue(ctx, buf[i]);
+    }
+    return ok;
 }
 
 static JSValue qjs_deopt_resume_frame(JSContext *ctx, JSValueConst func_obj,
@@ -715,8 +742,9 @@ QJS_AOT_EXPORT JSValue qjs_rt_deopt_resume(JSContext *ctx, JSValueConst func_obj
     if (flags & QJS_DEOPT_F_INLINED)
         return qjs_deopt_resume_inlined(ctx, func_obj, this_val, new_target, argc, argv,
                                         buf, pc, nstack, aot_sf, flags);
-    if (flags & QJS_DEOPT_F_PACKED)
-        qjs_deopt_unpack(ctx, buf, b->arg_count + b->var_count + nstack);
+    if ((flags & QJS_DEOPT_F_PACKED) &&
+        !qjs_deopt_unpack(ctx, buf, b->arg_count + b->var_count + nstack, flags))
+        return JS_EXCEPTION;
     qjs_deopt_count_site(st, b, pc);
     return qjs_deopt_resume_frame(ctx, func_obj, this_val, new_target, argc, argv,
                                   buf, pc, nstack, aot_sf, flags);
@@ -937,12 +965,21 @@ static JSValue qjs_deopt_resume_inlined(JSContext *ctx, JSValueConst func_obj,
         g->nstack = (uint32_t)(meta >> 32);
     }
 
-    qjs_deopt_unpack(ctx, slots, n);
+    if (!qjs_deopt_unpack(ctx, slots, n, flags))
+        return JS_EXCEPTION;
+    /* A this materialized from a virtual object is in the slot only now. */
+    for (i = 0; i < depth; i++) {
+        QJSDeoptFrame *f = &fr[i];
+        JSValue *stk = f->buf + f->b->arg_count + f->b->var_count;
+
+        if (f->method)
+            fr[i + 1].this_val = stk[f->nstack - f->call_argc - 2];
+    }
     qjs_deopt_count_site(st, fr[0].b, fr[0].pc);
     qjs_deopt_count(st, flags, QJS_DEOPT_STAT_INLINED);
     if (depth >= 2)
         qjs_deopt_count(st, flags, QJS_DEOPT_STAT_INLINED_NESTED);
-    flags &= ~QJS_DEOPT_F_PACKED;
+    flags &= ~(QJS_DEOPT_F_PACKED | QJS_DEOPT_F_VIRTUAL);
 
     /* The callers' frames, for backtraces while the inner ones run: the
        compiled function's frame is linked (at its call), the inlined
