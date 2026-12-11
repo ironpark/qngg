@@ -1,0 +1,216 @@
+package aot_test
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// deoptStressCorpusTests are the tests TestDeoptStressCorpus runs in deopt
+// stress mode: the parity, fuzz seed, leak, tier-up, snapshot and
+// interruption tests that do not assert speculation or Tier 2, plus the mixes
+// below.
+var deoptStressCorpusTests = []string{
+	"TestBaselineQuickJSSuites",
+	"TestBaselineTestdataParity",
+	"TestBaselineOctaneParityAndGCLeak",
+	"FuzzBaselineDifferential",
+	"TestTieredOctaneRichardsParity",
+	"TestTieredSnapshotRestoreSafety",
+	"TestTieredInterruption",
+	"TestTieredCacheHitAcrossRuntimes",
+	"TestDirectABIInterruptionInRecursion",
+	"TestBaselineLoopVerInterruptParity",
+	"TestBindInterrupt",
+	"TestDeoptStressCorpusMix",
+	"TestDeoptStressCorpusEntryInterrupt",
+}
+
+// deoptStressCorpusSeeds are the fixed QNGG_AOT_DEOPT_STRESS settings.
+var deoptStressCorpusSeeds = []string{"1:0.01", "2:0.002", "3:0.02", "4:0.0005"}
+
+// deoptStressCategories are the counters each seed's run must make non-zero.
+var deoptStressCategories = []string{
+	"varrefs", "varref_shared", "gosub", "ctor_before_super", "ctor_after_super",
+	"for_of", "for_in", "try", "catch_handler", "entry_interrupt", "exception", "nested",
+	"fast_abi", "mapped_args",
+}
+
+// TestDeoptStressCorpus runs deoptStressCorpusTests in deopt stress mode, in
+// a child process per seed, and checks every deopt category occurred.
+func TestDeoptStressCorpus(t *testing.T) {
+	if _, _, ok := aot.ActiveDeoptStress(); ok {
+		t.Skip("already in deopt stress mode")
+	}
+
+	if testing.Short() {
+		t.Skip("slow")
+	}
+
+	if raceEnabled {
+		t.Skip("slow under the race detector")
+	}
+
+	t.Parallel()
+
+	runPattern := "^(" + strings.Join(deoptStressCorpusTests, "|") + ")$"
+	total := map[string]uint64{}
+
+	for _, seed := range deoptStressCorpusSeeds {
+		statsFile := filepath.Join(t.TempDir(), "stats.txt")
+
+		cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=30m")
+		cmd.Env = append(os.Environ(),
+			"QNGG_AOT_DEOPT_STRESS="+seed,
+			aot.DeoptStressStatsFileEnv+"="+statsFile,
+		)
+
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			tail := string(out)
+			if len(tail) > 8192 {
+				tail = tail[len(tail)-8192:]
+			}
+
+			t.Errorf("seed %s: %v\n%s", seed, err, tail)
+
+			continue
+		}
+
+		stats := readDeoptStressStats(t, statsFile)
+		t.Logf("seed %s: %s", seed, formatDeoptStats(stats))
+		addDeoptStats(total, stats)
+
+		for _, c := range deoptStressCategories {
+			assert.NotZero(t, stats[c], "seed %s: no deopt of category %s", seed, c)
+		}
+	}
+
+	t.Logf("total: %s", formatDeoptStats(total))
+}
+
+func readDeoptStressStats(t *testing.T, path string) map[string]uint64 {
+	t.Helper()
+
+	f, err := os.Open(path)
+	require.NoError(t, err)
+
+	defer f.Close()
+
+	names := aot.DeoptStressStatNames()
+	stats := map[string]uint64{"runtimes": 0}
+	sc := bufio.NewScanner(f)
+
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		require.Len(t, fields, len(names))
+
+		for i, s := range fields {
+			v, err := strconv.ParseUint(s, 10, 64)
+			require.NoError(t, err)
+
+			stats[names[i]] += v
+		}
+
+		stats["runtimes"]++
+	}
+
+	require.NoError(t, sc.Err())
+
+	return stats
+}
+
+func formatDeoptStats(stats map[string]uint64) string {
+	var b strings.Builder
+
+	for _, name := range append([]string{"runtimes"}, aot.DeoptStressStatNames()...) {
+		fmt.Fprintf(&b, " %s=%d", name, stats[name])
+	}
+
+	return strings.TrimSpace(b.String())
+}
+
+// deoptStressMixScript exercises every deopt category in a loop.
+const deoptStressMixScript = `
+class Base { constructor(v) { this.v = v; } get twice() { return this.v * 2; } }
+class Derived extends Base {
+	constructor(v) { const w = v + 1; super(w); this.w = w + this.v; }
+	get twice() { return super.twice + 1; }
+}
+function mapped(a, b) { arguments[0] = b; return a + arguments.length; }
+function* gen(n) { for (let i = 0; i < n; i++) yield i; }
+function work(i) {
+	let acc = 0;
+	const bump = (k) => { acc += k; return acc; };
+	for (const v of gen(3)) bump(v);
+	for (const k in { a: 1, b: 2 }) acc += k.length;
+	try {
+		if (i % 3 === 0) throw new Error("e" + i);
+		acc += new Derived(i).twice;
+	} catch (e) {
+		acc += e.message.length;
+	} finally {
+		acc += mapped(i, 2);
+	}
+	return bump(1);
+}
+function rec(n) { return n === 0 ? 0 : work(n) + rec(n - 1); }
+let out = 0;
+for (let i = 0; i < 300; i++) out = (out + rec(i % 7)) % 1000003;
+out
+`
+
+// TestDeoptStressCorpusMix runs deoptStressMixScript in deopt stress mode
+// (QNGG_AOT_DEOPT_STRESS, under TestDeoptStressCorpus) with several seeds
+// derived from the mode's, against the interpreter.
+func TestDeoptStressCorpusMix(t *testing.T) {
+	seed, rate, ok := aot.ActiveDeoptStress()
+	if !ok {
+		t.Skip("deopt stress mode off")
+	}
+
+	want := deoptInterpRun(t, deoptStressMixScript, sloppy)
+
+	for i := range uint64(8) {
+		got, _ := deoptStressRun(t, deoptStressMixScript, sloppy, seed*1000+i, max(rate, 0.001), 0, 0)
+		require.Equal(t, want, got, "seed %d", seed*1000+i)
+	}
+}
+
+// TestDeoptStressCorpusEntryInterrupt runs deoptStressMixScript in deopt
+// stress mode with the first resume polling an interrupt before it enters
+// its frame: the script fails with the interrupt, and leaks nothing.
+func TestDeoptStressCorpusEntryInterrupt(t *testing.T) {
+	seed, rate, ok := aot.ActiveDeoptStress()
+	if !ok {
+		t.Skip("deopt stress mode off")
+	}
+
+	for i := range uint64(4) {
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+
+		require.NoError(t, aot.ConfigureDeoptStress(rt, seed*1000+i, max(rate, 0.001), 0, aot.DeoptStressKnobEntryInterrupt))
+
+		_, binding, err := aot.EvalBaseline(context.Background(), rt, deoptStressMixScript, sloppy)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "interrupted")
+
+		if binding != nil {
+			require.NoError(t, binding.Close())
+		}
+
+		require.NoError(t, rt.Close())
+	}
+}

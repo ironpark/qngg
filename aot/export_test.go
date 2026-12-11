@@ -1,5 +1,17 @@
 package aot
 
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/internal/aotbridge"
+)
+
 // EscapeStats exposes Tier 1.5 escape-analysis diagnostic counters to
 // external package aot_test tests without exporting process-global state in
 // the public package API.
@@ -14,4 +26,133 @@ func SpecEscapeStats() EscapeStats {
 // compiled as constants into Tier 1.5 code.
 func SpecGlobalConstSites() int64 {
 	return specGlobalConstSites.Load()
+}
+
+// DeoptStressStatNames lists the deopt stress counters.
+func DeoptStressStatNames() []string { return deoptStressStatNames }
+
+// DeoptStressStats reads rt's deopt stress counters, by name.
+func DeoptStressStats(rt *qngg.Runtime) (map[string]uint64, error) {
+	host, addr, err := deoptStressHost(rt)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := host.Memory().Read(addr+deoptStateOffStats, uint32(8*len(deoptStressStatNames)))
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]uint64, len(deoptStressStatNames))
+	for i, name := range deoptStressStatNames {
+		out[name] = binary.LittleEndian.Uint64(raw[8*i:])
+	}
+
+	return out, nil
+}
+
+// ConfigureDeoptStress enables the deopt stress mode for baseline code rt
+// compiles from now on, and sets its stress state: the PRNG seed and firing
+// rate (random firing off if rate is 0), the check that fires regardless
+// (none if 0), and the knobs (DeoptStressKnobEntryInterrupt). It leaves the
+// counters alone.
+func ConfigureDeoptStress(rt *qngg.Runtime, seed uint64, rate float64, fireAt uint64, knobs uint32) error {
+	host, addr, err := deoptStressHost(rt)
+	if err != nil {
+		return err
+	}
+
+	var prng uint64
+	if rate > 0 {
+		prng = deoptStressPRNGSeed(seed)
+	}
+
+	var buf [deoptStateOffDepth]byte
+
+	binary.LittleEndian.PutUint64(buf[deoptStateOffPRNG:], prng)
+	binary.LittleEndian.PutUint64(buf[deoptStateOffThreshold:], uint64(rate*(1<<32)))
+	binary.LittleEndian.PutUint64(buf[deoptStateOffFireAt:], fireAt)
+	binary.LittleEndian.PutUint32(buf[deoptStateOffFlags:], knobs|deoptStressKnobEnabled)
+
+	deoptStressPerRuntime.Store(true)
+
+	return host.Memory().Write(addr, buf[:])
+}
+
+// DeoptStressKnobEntryInterrupt is the ConfigureDeoptStress knob that makes
+// the next resume poll an interrupt at entry.
+const DeoptStressKnobEntryInterrupt = deoptStressKnobEntryInterrupt
+
+// deoptStressAddrs caches the stress state address of each runtime, which
+// stays readable after an interrupt (when calls into qjs.wasm fail).
+var deoptStressAddrs sync.Map // *qngg.Runtime -> uint32
+
+func deoptStressHost(rt *qngg.Runtime) (aotbridge.Host, uint32, error) {
+	host, err := aotbridge.HostFor(rt)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if addr, ok := deoptStressAddrs.Load(rt); ok {
+		return host, addr.(uint32), nil
+	}
+
+	addr := deoptStressStateAddr(host)
+	if addr == 0 {
+		return nil, 0, errors.New("aot: qjs.wasm has no deopt stress state")
+	}
+
+	deoptStressAddrs.Store(rt, addr)
+
+	return host, addr, nil
+}
+
+// DeoptStressStatsFileEnv names the file a test binary run in deopt stress
+// mode appends the counters of each closed runtime to, one line each.
+const DeoptStressStatsFileEnv = "QNGG_AOT_DEOPT_STRESS_STATS"
+
+var deoptStressStatsFileMu sync.Mutex
+
+var _ = func() struct{} {
+	path := os.Getenv(DeoptStressStatsFileEnv)
+	if path == "" {
+		return struct{}{}
+	}
+
+	deoptStressStatsSink = func(raw []byte) {
+		var line strings.Builder
+
+		for i := 0; i+8 <= len(raw); i += 8 {
+			if i > 0 {
+				line.WriteByte(' ')
+			}
+
+			line.WriteString(strconv.FormatUint(binary.LittleEndian.Uint64(raw[i:]), 10))
+		}
+
+		line.WriteByte('\n')
+
+		deoptStressStatsFileMu.Lock()
+		defer deoptStressStatsFileMu.Unlock()
+
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+
+		_, _ = f.WriteString(line.String())
+		_ = f.Close()
+	}
+
+	return struct{}{}
+}()
+
+// ActiveDeoptStress returns the QNGG_AOT_DEOPT_STRESS configuration.
+func ActiveDeoptStress() (seed uint64, rate float64, ok bool) {
+	cfg := activeDeoptStress()
+	if cfg == nil {
+		return 0, 0, false
+	}
+
+	return cfg.seed, cfg.rate, true
 }

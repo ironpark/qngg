@@ -156,35 +156,54 @@ func enableDeoptStress(host aotbridge.Host) bool {
 		return false
 	}
 
-	if binary.LittleEndian.Uint32(hdr[deoptStateOffFlags:])&deoptStressKnobEnabled != 0 {
-		return true
-	}
+	if binary.LittleEndian.Uint32(hdr[deoptStateOffFlags:])&deoptStressKnobEnabled == 0 {
+		if cfg == nil {
+			return false
+		}
 
-	if cfg == nil {
-		return false
-	}
+		var buf [deoptStateOffDepth]byte
 
-	var buf [deoptStateOffDepth]byte
+		binary.LittleEndian.PutUint64(buf[deoptStateOffPRNG:], deoptStressPRNGSeed(cfg.seed))
+		binary.LittleEndian.PutUint64(buf[deoptStateOffThreshold:], uint64(cfg.rate*(1<<32)))
+		binary.LittleEndian.PutUint32(buf[deoptStateOffFlags:], deoptStressKnobEnabled)
 
-	binary.LittleEndian.PutUint64(buf[deoptStateOffPRNG:], deoptStressPRNGSeed(cfg.seed))
-	binary.LittleEndian.PutUint64(buf[deoptStateOffThreshold:], uint64(cfg.rate*(1<<32)))
-	binary.LittleEndian.PutUint32(buf[deoptStateOffFlags:], deoptStressKnobEnabled)
-
-	if err := mem.Write(addr, buf[:]); err != nil {
-		return false
-	}
-
-	if sink := deoptStressStatsSink; sink != nil {
-		if cn, ok := host.(aotbridge.CloseNotifier); ok {
-			cn.OnClose(func() {
-				if raw, err := mem.Read(addr+deoptStateOffStats, uint32(8*len(deoptStressStatNames))); err == nil {
-					sink(raw)
-				}
-			})
+		if err := mem.Write(addr, buf[:]); err != nil {
+			return false
 		}
 	}
 
+	registerDeoptStressSink(host, mem, addr)
+
 	return true
+}
+
+// deoptStressSinkHosts holds the hosts whose counters go to
+// deoptStressStatsSink when they close.
+var deoptStressSinkHosts sync.Map // aotbridge.Host -> struct{}
+
+func registerDeoptStressSink(host aotbridge.Host, mem aotbridge.Memory, addr uint32) {
+	sink := deoptStressStatsSink
+	if sink == nil {
+		return
+	}
+
+	cn, ok := host.(aotbridge.CloseNotifier)
+	if !ok {
+		return
+	}
+
+	if _, loaded := deoptStressSinkHosts.LoadOrStore(host, struct{}{}); loaded {
+		return
+	}
+
+	cn.OnClose(func() {
+		deoptStressSinkHosts.Delete(host)
+
+		// Fails after an interrupt: those runtimes go uncounted.
+		if raw, err := mem.Read(addr+deoptStateOffStats, uint32(8*len(deoptStressStatNames))); err == nil {
+			sink(raw)
+		}
+	})
 }
 
 // deoptStressPerRuntime is set once a test has enabled the mode for a runtime
