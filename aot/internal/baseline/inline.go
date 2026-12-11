@@ -925,16 +925,7 @@ func checkInlineInst(
 		return !mutated && target.ExpectedFunc >= ObjectTagThreshold && idx >= 0 && idx < len(prep.cfg.fn.ClosureVars), false
 
 	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef, qjsbc.OpInstanceof:
-		if mutated || fb == nil || ci.icIndex < 0 {
-			return false, false
-		}
-
-		f, found := fb.Fields[ci.icIndex]
-		if found && f.ShapeID == 0xFFFFFFFF {
-			return false, false
-		}
-
-		return true, false
+		return checkInlineGlobalOrInstanceof(ci, fb, mutated), false
 
 	case qjsbc.OpCallConstructor:
 		ok := checkInlineCallCtor(prep, instIdx, ci, fb, depth, mutated)
@@ -949,6 +940,27 @@ func checkInlineInst(
 	default:
 		return false, false
 	}
+}
+
+func checkInlineGlobalOrInstanceof(ci *cfgInst, fb *SpecFeedback, mutated bool) bool {
+	if fb == nil || ci.icIndex < 0 {
+		return false
+	}
+
+	// An unguarded constant (an initialized global lexical const) never
+	// aborts, so it may follow a mutation.
+	if gc, ok := fb.GlobalConsts[ci.icIndex]; ok && ci.inst.Op != qjsbc.OpInstanceof &&
+		gc.CellAddr == 0 && gc.Value < RefCountThreshold {
+		return true
+	}
+
+	if mutated {
+		return false
+	}
+
+	f, found := fb.Fields[ci.icIndex]
+
+	return !found || f.ShapeID != 0xFFFFFFFF
 }
 
 func checkInlineConstOrTypeof(prep *preparedInline, in qjsbc.Inst, mutated bool, abi *ABI) bool {

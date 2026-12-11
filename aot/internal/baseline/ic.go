@@ -1,5 +1,7 @@
 package baseline
 
+import "github.com/ironpark/qngg/aot/internal/qjsbc"
+
 // Phase 3 / v2.2 inline property and global caches (QJSAOTPropIC, 4-way
 // polymorphic, 64 bytes per site = four 16-byte QJSAOTPropICEntry records at
 // +0, +16, +32, +48):
@@ -552,6 +554,87 @@ func (fc *funcCompiler) emitPutFieldSlow(ci *cfgInst) {
 // emitGetVar lowers OpGetVar and OpGetVarUndef using an inline Global Variable
 // IC over (ctx->global_var_obj, ctx->global_obj) when supported.
 func (fc *funcCompiler) emitGetVar(ci *cfgInst, undefOK bool) {
+	gc, ok := fc.specGlobalConst(ci)
+	if !ok {
+		fc.emitGetVarIC(ci, undefOK)
+
+		return
+	}
+
+	dst := fc.stackSlot[ci.depth]
+
+	if gc.CellAddr == 0 {
+		fc.c.u64Const(gc.Value)
+		fc.c.localSet(dst)
+
+		return
+	}
+
+	// The variable still holds gc.Value while its guard cell is valid.
+	fc.mod.needMemory = true
+	fc.c.block(tVoid) // $done
+	fc.pushFrame(ctrlBlock, -1)
+	fc.c.block(tVoid) // $changed
+	fc.pushFrame(ctrlBlock, -1)
+
+	fc.c.i32Const(int32(gc.CellAddr))
+	fc.c.mem(opI32Load, 2, 0)
+	fc.c.op(opI32Eqz)
+	fc.c.brIf(0) // -> $changed
+	fc.c.u64Const(gc.Value)
+	fc.c.localSet(dst)
+	fc.c.br(1) // -> $done
+
+	fc.popFrame()
+	fc.c.end() // $changed
+
+	fc.emitGetVarIC(ci, undefOK)
+
+	fc.popFrame()
+	fc.c.end() // $done
+}
+
+// specGlobalConst returns the Tier 1.5 constant feedback of a global variable
+// read site.
+func (fc *funcCompiler) specGlobalConst(ci *cfgInst) (SpecGlobalConst, bool) {
+	if fc.spec == nil || ci.icIndex < 0 || len(fc.spec.GlobalConsts) == 0 {
+		return SpecGlobalConst{}, false
+	}
+
+	gc, ok := fc.spec.GlobalConsts[ci.icIndex]
+	if !ok || gc.Value >= RefCountThreshold {
+		return SpecGlobalConst{}, false
+	}
+
+	return gc, true
+}
+
+// countGlobalConstSites counts the global variable reads of cfg that spec
+// compiles as constants.
+func countGlobalConstSites(cfg *funcCFG, spec *SpecFeedback) int {
+	if spec == nil || len(spec.GlobalConsts) == 0 {
+		return 0
+	}
+
+	n := 0
+
+	for i := range cfg.insts {
+		ci := &cfg.insts[i]
+		if ci.icIndex < 0 || (ci.inst.Op != qjsbc.OpGetVar && ci.inst.Op != qjsbc.OpGetVarUndef) {
+			continue
+		}
+
+		if gc, ok := spec.GlobalConsts[ci.icIndex]; ok && gc.Value < RefCountThreshold {
+			n++
+		}
+	}
+
+	return n
+}
+
+// emitGetVarIC lowers a global variable read through the global variable IC
+// (or the C helper when the IC is disabled).
+func (fc *funcCompiler) emitGetVarIC(ci *cfgInst, undefOK bool) {
 	dst := fc.stackSlot[ci.depth]
 
 	if !fc.globalICEnabled(ci) {

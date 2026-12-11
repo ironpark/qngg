@@ -924,6 +924,23 @@ func (em *inlineEmitter) emitInlineGetVar(ci *cfgInst) {
 	var fb SpecFieldFeedback
 	if em.prep.target.CalleeFeedback != nil && ci.icIndex >= 0 {
 		fb = em.prep.target.CalleeFeedback.Fields[ci.icIndex]
+
+		gc, ok := em.prep.target.CalleeFeedback.GlobalConsts[ci.icIndex]
+		if ok && gc.Value < RefCountThreshold {
+			// The variable still holds gc.Value while its guard cell is valid.
+			if gc.CellAddr != 0 {
+				fc.mod.needMemory = true
+				fc.c.i32Const(int32(gc.CellAddr))
+				fc.c.mem(opI32Load, 2, 0)
+				fc.c.op(opI32Eqz)
+				fc.c.brIf(abort)
+			}
+
+			fc.c.u64Const(gc.Value)
+			fc.c.localSet(em.stack[ci.depth])
+
+			return
+		}
 	}
 
 	if fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {

@@ -734,9 +734,11 @@ func (m *specManager) compileSync(
 	}
 
 	item := batchOut.Items[0]
-	if item.InlinedSites == 0 && item.IntrinsicSites == 0 && item.SpecUnboxedFields < 2 && item.DirectBatchCalls == 0 {
+	if !isBatchItemProfitable(item) {
 		return 0, nil
 	}
+
+	specGlobalConstSites.Add(int64(item.GlobalConstSites))
 
 	recordBatchCtorElimination(syncItems, batchOut.Wasm)
 
@@ -812,6 +814,7 @@ func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, b
 	return specReadCtx{
 		m:               m,
 		ctxPtr:          ctxPtr,
+		rtPtr:           rtPtr,
 		callerOwner:     owner,
 		curEpoch:        curEpoch,
 		globalObjPtr:    uint32(globalObjVal),

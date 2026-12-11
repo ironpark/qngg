@@ -957,6 +957,7 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_STR_KIND_OFF]           = str_kind_off;
     f[QJS_ABI_STR_KIND_MASK]          = str_kind_mask;
     f[QJS_ABI_STR_OFF_BUF8]           = (uint32_t)sizeof(JSString);
+    f[QJS_ABI_RT_OFF_AOT_GCONST]      = (uint32_t)offsetof(JSRuntime, aot_gconst);
 
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;
@@ -1540,6 +1541,7 @@ QJS_AOT_EXPORT void qjs_rt_speculate(JSContext *ctx, uint32_t bc_ptr)
         return;
 
     aot_in_tierup = true;
+    qjs_gconst_ensure(ctx->rt);
     uint32_t inlined_buf[33];
     inlined_buf[0] = 0;
 

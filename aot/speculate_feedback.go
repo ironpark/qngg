@@ -11,6 +11,7 @@ import (
 type specReadCtx struct {
 	m                 *specManager
 	ctxPtr            uint32
+	rtPtr             uint32
 	callerOwner       specOwner
 	rootScript        *specScript
 	rootBC            uint32
@@ -196,8 +197,12 @@ func (rc *specReadCtx) recordSiteFeedback(
 			HolderPtr:  e0.holderPtr,
 		}
 
-		if site.CallInstIdx >= 0 && depth <= 2 {
-			return rc.recordGlobalCallSite(fb, site, e0, depth, visiting)
+		if site.CallInstIdx >= 0 {
+			if depth <= 2 {
+				return rc.recordGlobalCallSite(fb, site, e0, depth, visiting)
+			}
+		} else {
+			rc.recordGlobalConst(fb, site.ICIndex, e0)
 		}
 
 	case baseline.SiteInstanceof:
@@ -1163,7 +1168,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	ctorChecks := rc.recordCtorFeedback(fb, icBytes, entry)
 	checks = append(checks, ctorChecks...)
 
-	if len(fb.Fields) == 0 && len(fb.Inlines) == 0 && len(fb.Intrinsics) == 0 &&
+	if len(fb.Fields) == 0 && len(fb.GlobalConsts) == 0 && len(fb.Inlines) == 0 && len(fb.Intrinsics) == 0 &&
 		len(fb.Ctors) == 0 && len(fb.DirectCalls) == 0 && len(fb.PolyDirectCalls) == 0 {
 		return nil, nil
 	}

@@ -54,6 +54,7 @@ type SpecBatchFuncOutput struct {
 	IntrinsicSites    int      // verified C builtin intrinsic sites
 	SpecUnboxedFields int      // pure-prefix speculatively unboxed numeric loads
 	SpecMonoSites     int      // monomorphic IC sites observed
+	GlobalConstSites  int      // global variable reads compiled as constants
 	DirectBatchCalls  int      // call sites lowered to intra-batch direct Wasm `call`
 	InlinedCalleeBCs  []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
 }
@@ -378,6 +379,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *ABI) (*SpecBatc
 			IntrinsicSites:    metrics.intrinsicSites,
 			SpecUnboxedFields: metrics.specUnboxedFields,
 			SpecMonoSites:     metrics.specMonoSites,
+			GlobalConstSites:  metrics.globalConstSites,
 			DirectBatchCalls:  metrics.directBatchCalls,
 			InlinedCalleeBCs:  metrics.inlinedBCs,
 		})

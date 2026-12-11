@@ -199,6 +199,12 @@ var abiFields = []abiField{
 	{c: "QJS_ABI_STR_KIND_OFF", br: "StrKindOff", bl: "OffStrKindByte", grp: 7},
 	{c: "QJS_ABI_STR_KIND_MASK", br: "StrKindMask", bl: "MaskStrKind", grp: 7},
 	{c: "QJS_ABI_STR_OFF_BUF8", br: "StrBuf8", bl: "OffStrBuf8", grp: 7},
+
+	// Group 8: Tier 1.5 global constant guard cells (index 120).
+	{
+		c: "QJS_ABI_RT_OFF_AOT_GCONST", br: "RuntimeAOTGConst", bl: "OffRTAOTGConst", grp: 8,
+		sec: "Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst)",
+	},
 }
 
 func main() {
