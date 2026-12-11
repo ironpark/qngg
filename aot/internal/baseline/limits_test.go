@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg"
-	wasmtime "github.com/ironpark/wasmtime-pure-go"
+	"github.com/ironpark/qngg/internal/wasmengine"
 )
 
 // genBigFunc returns the source of function big(h): k variables initialized
@@ -63,7 +63,7 @@ func TestCompileSkipsFunctionsTooLargeForCranelift(t *testing.T) {
 	}
 	defer rt.Close()
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	const small = "\nfunction small(a, b) { return a * b + 1; }\n"
@@ -126,7 +126,7 @@ func TestSSACostBelowLimitCompiles(t *testing.T) {
 	}
 	defer rt.Close()
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	for _, tc := range []struct {

@@ -6,6 +6,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -61,7 +62,7 @@ func TestPropICABIGating(t *testing.T) {
 		t.Fatalf("Decode: %v", err)
 	}
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	// Phase 3 ABI + EnableICFastPath emits inline IC guards (larger Wasm).

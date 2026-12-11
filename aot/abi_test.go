@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/wasmgen"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/require"
 )
@@ -22,7 +23,7 @@ func cacheTestEngine(t testing.TB) *wasmtime.Engine {
 	require.NoError(t, wasmtime.LoadError())
 
 	cacheTestEngineOnce.Do(func() {
-		cfg := wasmtime.NewConfig()
+		cfg := wasmengine.NewConfig()
 		cfg.SetEpochInterruption(true)
 		cfg.SetWasmBulkMemory(true)
 		cfg.SetWasmTailCall(true)

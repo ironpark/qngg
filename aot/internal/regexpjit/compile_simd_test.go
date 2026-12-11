@@ -8,6 +8,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/regexpjit"
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
@@ -27,7 +28,7 @@ func newRegExpHarness(t *testing.T, wasm []byte) *regexpWasmHarness {
 		t.Fatalf("wasmtime load: %v", err)
 	}
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	store := wasmtime.NewStore(eng)
 
 	mod, err := wasmtime.NewModule(eng, wasm)

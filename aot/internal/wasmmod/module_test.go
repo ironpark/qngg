@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -84,7 +85,7 @@ func TestModuleUsesEveryHelper(t *testing.T) {
 		t.Fatalf("wasmtime load: %v", err)
 	}
 
-	engine := wasmtime.NewEngine()
+	engine := wasmengine.NewEngine()
 	defer engine.Close()
 
 	mod, err := wasmtime.NewModule(engine, wasm)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,7 @@ func validateBaselineWasm(t *testing.T, wasm []byte) {
 
 	require.NoError(t, wasmtime.LoadError())
 
-	eng := wasmtime.NewEngine()
+	eng := wasmengine.NewEngine()
 	defer eng.Close()
 
 	mod, err := wasmtime.NewModule(eng, wasm)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
 	"github.com/ironpark/qngg"
@@ -183,7 +184,7 @@ func TestSeam(t *testing.T) {
 func newEngine(t *testing.T) (*wasmtime.Engine, *wasmtime.Linker) {
 	t.Helper()
 
-	cfg := wasmtime.NewConfig()
+	cfg := wasmengine.NewConfig()
 	cfg.SetEpochInterruption(true)
 	cfg.SetWasmBulkMemory(true)
 	cfg.SetWasmTailCall(true)
