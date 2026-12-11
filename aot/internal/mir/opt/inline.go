@@ -259,6 +259,39 @@ type inlineReturn struct {
 	val *mir.Value
 }
 
+// tableBases are where the callee's tables start in the caller's.
+type tableBases struct{ guard, layout, ctor int64 }
+
+// appendTables appends the callee's epoch guards, layouts and constructor
+// guards (M4d) to the caller's.
+func (sp *splicer) appendTables() tableBases {
+	f, cf := sp.f, sp.cf
+	tb := tableBases{int64(len(f.EpochGuards)), int64(len(f.Layouts)), int64(len(f.Ctors))}
+
+	f.EpochGuards = append(f.EpochGuards, cf.EpochGuards...)
+	f.Layouts = append(f.Layouts, cf.Layouts...)
+
+	for _, c := range cf.Ctors {
+		c.Layout += int(tb.layout)
+		f.Ctors = append(f.Ctors, c)
+	}
+
+	return tb
+}
+
+// rebase makes the table index of a cloned op the caller's.
+func (tb tableBases) rebase(x *mir.Value) {
+	switch x.Op {
+	case mir.OpEpochOK:
+		x.Aux += tb.guard
+	case mir.OpAllocObj:
+		x.Aux += tb.layout
+	case mir.OpCtorOK:
+		x.Aux += tb.ctor
+	default:
+	}
+}
+
 // clone copies the callee's blocks, values and states and returns the
 // copy of its entry block and its returns (each block ends without a
 // terminator, for the caller to jump to the join).
@@ -268,17 +301,7 @@ func (sp *splicer) clone() (*mir.Block, []inlineReturn, error) {
 	f, cf := sp.f, sp.cf
 	sp.sm = map[*mir.FrameState]*mir.FrameState{}
 
-	// The callee's epoch guards follow the caller's, as do its layouts and
-	// constructor guards (M4d).
-	guardBase := len(f.EpochGuards)
-	f.EpochGuards = append(f.EpochGuards, cf.EpochGuards...)
-	layoutBase, ctorBase := len(f.Layouts), len(f.Ctors)
-	f.Layouts = append(f.Layouts, cf.Layouts...)
-
-	for _, c := range cf.Ctors {
-		c.Layout += layoutBase
-		f.Ctors = append(f.Ctors, c)
-	}
+	tb := sp.appendTables()
 
 	for _, cb := range cf.Blocks {
 		nb := f.NewBlock()
@@ -308,15 +331,7 @@ func (sp *splicer) clone() (*mir.Block, []inlineReturn, error) {
 			nx := nb.NewValue(x.Op, x.Aux)
 			nx.Type, nx.Rep, nx.PC, nx.Site = x.Type, x.Rep, x.PC, x.Site
 
-			switch x.Op {
-			case mir.OpEpochOK:
-				nx.Aux += int64(guardBase)
-			case mir.OpAllocObj:
-				nx.Aux += int64(layoutBase)
-			case mir.OpCtorOK:
-				nx.Aux += int64(ctorBase)
-			default:
-			}
+			tb.rebase(nx)
 
 			sp.vm[x] = nx
 			sp.values++

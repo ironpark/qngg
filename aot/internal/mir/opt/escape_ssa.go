@@ -73,10 +73,9 @@ func (s *fieldSSA) resolve(v *mir.Value) *mir.Value {
 
 // read returns the value of fv before position idx of b.
 func (s *fieldSSA) read(fv fieldVar, b *mir.Block, idx int) *mir.Value {
-	ds := s.defs[fv][b]
-	for k := len(ds) - 1; k >= 0; k-- {
-		if ds[k].idx < idx {
-			return s.resolve(ds[k].x.Args[ds[k].k])
+	for _, d := range slices.Backward(s.defs[fv][b]) {
+		if d.idx < idx {
+			return s.resolve(d.x.Args[d.k])
 		}
 	}
 

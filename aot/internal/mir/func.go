@@ -648,6 +648,37 @@ func (s *FrameState) KillSlot(i int) {
 	*sl = Slot{Kind: SlotDead}
 }
 
+// MakeVirtual makes slot i (in the order of NumAllSlots) name virtual
+// object id, dropping its value's use.
+func (s *FrameState) MakeVirtual(i, id int) {
+	sl := s.slotAt(i)
+	if sl.V != nil {
+		sl.V.removeUse(Use{State: s, Index: i})
+	}
+
+	*sl = Slot{Kind: SlotVirtual, Aux: int64(id)}
+}
+
+// SetObjects replaces the virtual objects of s, a registered state, keeping
+// the use lists exact.
+func (s *FrameState) SetObjects(objs []VirtualObject) {
+	n := s.NumSlots()
+
+	for i := n; i < s.NumAllSlots(); i++ {
+		if sl := s.slotAt(i); sl.V != nil {
+			sl.V.removeUse(Use{State: s, Index: i})
+		}
+	}
+
+	s.Objects = objs
+
+	for i := n; i < s.NumAllSlots(); i++ {
+		if sl := s.slotAt(i); sl.V != nil {
+			sl.V.addUse(Use{State: s, Index: i})
+		}
+	}
+}
+
 func (s *FrameState) slotAt(i int) *Slot {
 	switch {
 	case i < len(s.Args):
@@ -677,37 +708,6 @@ func (s *FrameState) slotAt(i int) *Slot {
 		}
 
 		panic(fmt.Sprintf("mir: s%d has no slot %d", s.ID, i))
-	}
-}
-
-// MakeVirtual makes slot i (in the order of NumAllSlots) name virtual
-// object id, dropping its value's use.
-func (s *FrameState) MakeVirtual(i, id int) {
-	sl := s.slotAt(i)
-	if sl.V != nil {
-		sl.V.removeUse(Use{State: s, Index: i})
-	}
-
-	*sl = Slot{Kind: SlotVirtual, Aux: int64(id)}
-}
-
-// SetObjects replaces the virtual objects of s, a registered state, keeping
-// the use lists exact.
-func (s *FrameState) SetObjects(objs []VirtualObject) {
-	n := s.NumSlots()
-
-	for i := n; i < s.NumAllSlots(); i++ {
-		if sl := s.slotAt(i); sl.V != nil {
-			sl.V.removeUse(Use{State: s, Index: i})
-		}
-	}
-
-	s.Objects = objs
-
-	for i := n; i < s.NumAllSlots(); i++ {
-		if sl := s.slotAt(i); sl.V != nil {
-			sl.V.addUse(Use{State: s, Index: i})
-		}
 	}
 }
 

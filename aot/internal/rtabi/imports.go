@@ -328,8 +328,12 @@ var specs = [ImportCount]funcSpec{
 		Params:  []ValType{I32, I64, I64, I64, I32, I32, I32, I32, I32, I32, I32},
 		Results: []ValType{I64},
 	}},
-	AllocObj:       {name: "qjs_rt_alloc_obj", sig: FuncSig{Params: []ValType{I32, I32, I32, I32}, Results: []ValType{I64}}},
-	CtorRevalidate: {name: "qjs_rt_ctor_revalidate", sig: FuncSig{Params: []ValType{I32, I32, I64, I32, I32, I32, I32, I32}, Results: []ValType{I32}}},
+	AllocObj: {name: "qjs_rt_alloc_obj", sig: FuncSig{
+		Params: []ValType{I32, I32, I32, I32}, Results: []ValType{I64},
+	}},
+	CtorRevalidate: {name: "qjs_rt_ctor_revalidate", sig: FuncSig{
+		Params: []ValType{I32, I32, I64, I32, I32, I32, I32, I32}, Results: []ValType{I32},
+	}},
 	SpecRevalidateVirtual: {name: "qjs_rt_spec_revalidate_virtual", sig: FuncSig{
 		Params: []ValType{I32, I64, I32, I32, I32}, Results: []ValType{I32},
 	}},

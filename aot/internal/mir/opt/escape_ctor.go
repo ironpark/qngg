@@ -250,6 +250,7 @@ func ctorAt(f *mir.Func, v *mir.Value, t *CtorTemplate, o *CtorOptions) error {
 
 	obj := val(cur, mir.OpAllocObj, int64(layout), ops...)
 	obj.State = f.CopyState(st)
+
 	setJump(cur, post)
 
 	v.ReplaceAllUsesWith(obj)

@@ -232,32 +232,7 @@ func (e *escaper) collectAliases(o *vobj) {
 					continue
 				}
 			case mir.OpStoreSlot, mir.OpAllocObj:
-				// o stored into a field of another candidate: that
-				// field's loads are o when it only ever holds o.
-				if x.Op == mir.OpStoreSlot && u.Index != 1 || x.Op == mir.OpAllocObj && u.Index == 0 {
-					continue
-				}
-
-				y := e.of[x.Args[0]]
-				if x.Op == mir.OpAllocObj {
-					y = e.of[x]
-				}
-
-				if y == nil || y.escaped != "" {
-					continue
-				}
-
-				i := e.storedField(y, x, u.Index)
-				if i < 0 || !e.fieldOnlyHolds(y, i, o) {
-					continue
-				}
-
-				for _, ld := range e.fieldLoads(y, i) {
-					if e.of[ld] == nil {
-						e.of[ld] = o
-						o.aliases = append(o.aliases, ld)
-					}
-				}
+				e.fieldAliases(o, x, u.Index)
 
 				continue
 			default:
@@ -266,6 +241,36 @@ func (e *escaper) collectAliases(o *vobj) {
 
 			e.of[x] = o
 			o.aliases = append(o.aliases, x)
+		}
+	}
+}
+
+// fieldAliases adds to o's aliases the loads of a field of another
+// candidate that o is stored into (use k of x, a store or an allocation)
+// when the field only ever holds o.
+func (e *escaper) fieldAliases(o *vobj, x *mir.Value, k int) {
+	if x.Op == mir.OpStoreSlot && k != 1 || x.Op == mir.OpAllocObj && k == 0 {
+		return
+	}
+
+	y := e.of[x.Args[0]]
+	if x.Op == mir.OpAllocObj {
+		y = e.of[x]
+	}
+
+	if y == nil || y.escaped != "" {
+		return
+	}
+
+	i := e.storedField(y, x, k)
+	if i < 0 || !e.fieldOnlyHolds(y, i, o) {
+		return
+	}
+
+	for _, ld := range e.fieldLoads(y, i) {
+		if e.of[ld] == nil {
+			e.of[ld] = o
+			o.aliases = append(o.aliases, ld)
 		}
 	}
 }
@@ -426,13 +431,13 @@ func (e *escaper) escapes(o *vobj) string {
 
 	// A shape comparing false everywhere would always deopt.
 	for _, sh := range dispatches {
-		any := false
+		hit := false
 
 		for _, w := range sh.Uses() {
-			any = any || ok[w.User]
+			hit = hit || ok[w.User]
 		}
 
-		if !any {
+		if !hit {
 			return "no way"
 		}
 	}
@@ -492,7 +497,7 @@ func trueSucc(w *mir.Value) *mir.Block {
 
 // replace scalar-replaces the candidates virt.
 //
-//nolint:gocognit,gocyclo,funlen // the steps of the replacement
+//nolint:gocognit,gocyclo,funlen,maintidx // the steps of the replacement
 func (e *escaper) replace(virt []*vobj) error {
 	f := e.f
 
@@ -646,6 +651,10 @@ func (e *escaper) replace(virt []*vobj) error {
 			return fmt.Errorf("escape: %w", err)
 		}
 	}
+
+	// States only the removed values had (an inlined body's) may still
+	// name an allocation.
+	mir.PruneStates(f)
 
 	// Containers first: an allocation's operands are defined before it.
 	for _, o := range slices.Backward(virt) {
@@ -851,7 +860,7 @@ func (e *escaper) fillState(s *mir.FrameState, b *mir.Block, idx int) error {
 
 	objs := make([]mir.VirtualObject, 0, len(order))
 
-	for k := 0; k < len(order); k++ {
+	for k := 0; k < len(order); k++ { //nolint:intrange // order grows (nested objects)
 		o := order[k]
 		o.named = true
 		vo := mir.VirtualObject{
