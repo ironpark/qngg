@@ -422,6 +422,9 @@ type Binder interface {
 	BytecodeCpoolCount(bcPtr uint32) (int, error)
 	// BytecodeCpool returns the borrowed raw JSValue at b->cpool[idx].
 	BytecodeCpool(bcPtr uint32, idx int) (uint64, error)
+	// ValueBits returns the raw NaN-boxed JSValue a *qngg.Value holds,
+	// borrowed: it stays valid only while the Value is alive.
+	ValueBits(val any) (uint64, error)
 }
 
 // Memory provides host access to qjs.wasm's shared linear memory.

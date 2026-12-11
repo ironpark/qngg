@@ -362,7 +362,7 @@
 357:JS_HasException
 358:JS_NewError
 359:build_backtrace
-360:__dbuf_putc_512
+360:__dbuf_putc_513
 361:find_line_num
 362:JS_DefinePropertyValueValue
 363:JS_ThrowError
@@ -793,8 +793,8 @@
 788:qjs_lookup_cached_shape_id
 789:qjs_live_twin_shape_id
 790:qjs_shape_id_cache_insert
-791:dbuf_putc_1000
-792:dbuf_put_1001
+791:dbuf_putc_1001
+792:dbuf_put_1002
 793:exchange_int128s
 794:exchange_one_int128
 795:exchange_int64s
@@ -1337,7 +1337,7 @@
 1332:to_nfd_rec
 1333:unicode_get_cc
 1334:unicode_decomp_entry
-1335:__dbuf_put_u32_1586
+1335:__dbuf_put_u32_1587
 1336:cr_regexp_canonicalize
 1337:unicode_case1
 1338:unicode_general_category
@@ -1347,7 +1347,7 @@
 1342:unicode_prop_ops
 1343:lre_parse_escape
 1344:lre_bytecode_realloc
-1345:__dbuf_put_u32_1608
+1345:__dbuf_put_u32_1609
 1346:re_parse_disjunction
 1347:re_parse_error
 1348:re_emit_op_u8

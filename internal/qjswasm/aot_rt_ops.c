@@ -744,6 +744,7 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_array_el(JSContext *ctx, JSValue obj,
         uint32_t idx = (uint32_t)JS_VALUE_GET_INT(key);
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         if (likely(p->class_id == JS_CLASS_ARRAY && idx < p->u.array.count)) {
+            qjs_array_note_store(p, val);
             set_value(ctx, &p->u.array.u.values[idx], val);
             JS_FreeValue(ctx, obj);
             return 0;

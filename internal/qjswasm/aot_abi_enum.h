@@ -147,5 +147,10 @@ enum {
     /* Tier 1.5 global constant guard cell table (JSRuntime.aot_gconst) */
     QJS_ABI_RT_OFF_AOT_GCONST      = 120,
 
-    QJS_ABI_NUM_FIELDS             = 121
+    /* Fast array element kind (JSObject.aot_num_elems) and JSFunctionBytecode.aot_fallback_slot */
+    QJS_ABI_OBJ_NUM_ELEMS_OFF      = 121,
+    QJS_ABI_OBJ_NUM_ELEMS_MASK     = 122,
+    QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT = 123,
+
+    QJS_ABI_NUM_FIELDS             = 124
 };
