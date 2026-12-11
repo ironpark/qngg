@@ -131,6 +131,12 @@ type o2Stats struct {
 	// Intrinsics counts the intrinsic calls of O2 code (inlined bodies'
 	// included).
 	Intrinsics int
+	// Ctors counts the new expressions O2 code allocates the objects of
+	// (inlined bodies' included); Escape what escape analysis did.
+	Ctors  int
+	Escape opt.EscapeStats
+	// ThrowDeopts counts the throws of inlined bodies made deopts.
+	ThrowDeopts int
 	// M4aCallDefers counts the functions M4a's policy would have left to
 	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
 	M4aCallDefers int
@@ -172,15 +178,22 @@ type o2Prepared struct {
 	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
 	// the inlined bodies too.
 	topInlined, topIntrinsics, intrinsicSites int
-	in                                        *o2Input
-	bfb                                       *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	f                                         *mir.Func
-	res                                       *rc.Result
-	spec                                      opt.SpecStats
-	gvn                                       opt.GVNStats
-	loops                                     opt.LoopStats
-	build                                     time.Duration
-	pass                                      time.Duration
+	// ctorSites counts the new expressions allocated (inlined bodies'
+	// included), topCtors the function's own; esc what escape analysis
+	// did.
+	ctorSites, topCtors int
+	esc                 opt.EscapeStats
+	// throwDeopts counts the throws of inlined bodies made deopts.
+	throwDeopts int
+	in          *o2Input
+	bfb         *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	f           *mir.Func
+	res         *rc.Result
+	spec        opt.SpecStats
+	gvn         opt.GVNStats
+	loops       opt.LoopStats
+	build       time.Duration
+	pass        time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -237,11 +250,21 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		return p.spec.Sites() > 0
 	}
 
+	// Where Tier 1.5 compiles constructor calls, only when O2 allocates
+	// them all and scalar-replaces some (M4d): its allocations call the
+	// runtime, where Tier 1.5 fills the object inline.
+	if p.bfb != nil && len(p.bfb.Ctors) > 0 && (p.esc.Virtual == 0 || !p.coversCtors(p.bfb)) {
+		o2Counters.reject("tier 1.5 constructors")
+
+		return false
+	}
+
 	st := &p.spec
 
 	// Not for its versioned loops: Tier 1.5 versions them as well, and as
 	// fast (Crypto's am3 taken for its loop ran 1.06-1.15x Tier 1.5).
 	return max(p.shapeReuse, p.gvn.Values) >= o2MinRemoved || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 ||
+		p.esc.Virtual > 0 ||
 		o2PrunedAlone && st.Pruned > 0
 }
 
@@ -333,12 +356,15 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		return nil
 	}}
 
-	// Tail calls O2 makes intrinsic become calls. Not ones it would
-	// inline: a deopt in the body would resume this frame after its tail
-	// call, which the interpreter cannot (an inlined caller's can, see
-	// qjs_deopt_resume_inlined).
+	// Tail calls O2 makes intrinsic become calls, and ones it inlines
+	// when no closure captures the function's variables: a deopt in the
+	// body then returns the body's result as the function's (see
+	// qjs_deopt_resume_inlined), with no variable references to close.
+	captured := hasVarRefs(fn)
 	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
-		opt.Untail(f, func(idx int) bool { return in.intr[idx] != nil && in.callees[idx] == nil })
+		opt.Untail(f, func(idx int) bool {
+			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured
+		})
 
 		return nil
 	}}}
@@ -357,6 +383,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
+		mir.Pass{Name: "ctors", Run: func(f *mir.Func) error { return p.ctorTemplates(f, in.fb, in, 0) }},
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error { return p.inline(f, in) }},
 		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error { return p.intrinsics(f, in) }},
 		mir.Pass{Name: "gvn", Run: func(f *mir.Func) error {
@@ -389,6 +416,12 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 			types,
 		)
 	}
+
+	passes = append(passes,
+		mir.Pass{Name: "escape", Run: func(f *mir.Func) error { return p.escape(f, in) }},
+		mir.Pass{Name: passDCE, Run: opt.DCE},
+		types,
+	)
 
 	if o2StressGuards {
 		// Deopt stress (tests): a stress guard at every state O2 code
@@ -470,6 +503,11 @@ func (p *o2Prepared) alt(
 		s.Inlined += p.inl.Sites
 		s.InlinedValues += p.inl.Values
 		s.Intrinsics += p.intrinsicSites
+		s.Ctors += p.ctorSites
+		s.ThrowDeopts += p.throwDeopts
+		s.Escape.Add(p.esc)
+		o2VirtualObjects.Add(int64(p.esc.Virtual))
+		o2DeadAllocs.Add(int64(p.esc.Dead))
 		s.Build += p.build
 		s.Passes += p.pass
 		s.Spec.Add(p.spec)
@@ -515,6 +553,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 	if o2Poison != nil {
 		o2Poison(fb)
 	}
+
+	fb.Ctors = rc.o2Ctors(tfb)
 
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
@@ -752,6 +792,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 		fmt.Fprintf(w, "  loop reject %-35s %d\n", k, s.Loops.Rejects[k])
 	}
 
+	fmt.Fprintf(w, "  allocations %d, escape %+v, throw deopts %d\n", s.Ctors, s.Escape, s.ThrowDeopts)
 	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
 
@@ -882,4 +923,21 @@ func (s *specCompileStats) snapshot() specCompileStats {
 		Modules: s.Modules, Funcs: s.Funcs, AltFuncs: s.AltFuncs, WasmBytes: s.WasmBytes, Cranelift: s.Cranelift,
 		Rejected: s.Rejected,
 	}
+}
+
+// hasVarRefs reports whether frames of fn may have variable references:
+// closures capture its variables, or it builds a mapped arguments object
+// (whose elements are references to its arguments).
+func hasVarRefs(fn *qjsbc.Func) bool {
+	if fn.VarRefCount > 0 {
+		return true
+	}
+
+	for i := range fn.Insts {
+		if in := &fn.Insts[i]; in.Op == qjsbc.OpSpecialObject && in.A == rtabi.SpecialObjectMappedArguments {
+			return true
+		}
+	}
+
+	return false
 }

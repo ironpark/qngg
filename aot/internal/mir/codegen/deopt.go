@@ -100,7 +100,7 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 			}
 
 			switch v.Op {
-			case mir.OpCheckTag, mir.OpDeoptIf:
+			case mir.OpCheckTag, mir.OpDeoptIf, mir.OpAllocObj:
 			default:
 				return fmt.Errorf("%w: guard %v", ErrUnsupported, v.Op)
 			}
@@ -152,12 +152,6 @@ func checkDeoptState(s *mir.FrameState, what string) error {
 
 	if s.Outer != nil {
 		return checkInlinedDeoptState(s, what)
-	}
-
-	for i := range s.NumSlots() {
-		if s.Slot(i).Kind == mir.SlotVirtual {
-			return fmt.Errorf("%w: %s with a virtual object", ErrUnsupported, what)
-		}
 	}
 
 	return nil
@@ -226,6 +220,7 @@ func (g *gen) deoptUses(m map[usePos][]*mir.Value) {
 			}
 		}
 
+		m[p] = objectValues(d.State, m[p])
 		m[p] = append(m[p], d.Free...)
 	}
 
@@ -341,8 +336,9 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	s := d.State
 	n := len(s.Args) + len(s.Vars) + len(s.Stack)
 	dupSlots, frees, unwritten := g.packDeopt(d, n)
+	vs := g.newVirtualSpill(s, []*mir.FrameState{s})
 
-	g.tempSP(n + 1 + len(dupSlots) + len(frees))
+	g.tempSP(n + 1 + len(dupSlots) + len(frees) + vs.size())
 
 	if unwritten {
 		c.LocalGet(g.tmpPtr)
@@ -378,7 +374,9 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 		g.mem(wasmenc.OpI64Store, 3, word(1+len(dupSlots)+i))
 	}
 
-	flags := int32(deoptFlagMIR | deoptFlagCaptured | deoptFlagPacked)
+	g.emitVirtualSpill(vs, word(1+len(dupSlots)+len(frees)))
+
+	flags := int32(deoptFlagMIR|deoptFlagCaptured|deoptFlagPacked) | vs.flag()
 	if s.CopyID != 0 {
 		flags |= deoptFlagGosub
 	}

@@ -16,3 +16,4 @@
 #include "aot_rt_ctor.c"
 #include "aot_rt_regexp.c"
 #include "aot_rt_deopt.c"
+#include "aot_rt_escape.c"

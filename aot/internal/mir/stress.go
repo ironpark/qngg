@@ -226,7 +226,7 @@ func (p *stressPlacer) splitDeopt(b *Block, i int, c *Value, s *FrameState) {
 
 	t := b.Term
 	t.Args = slices.Clone(t.Args)
-	b.SetTerm(Term{Kind: TermBranch, Args: []*Value{c}, PC: s.PC})
+	b.SetTerm(Term{Kind: TermBranch, Args: []*Value{c}, PC: s.PC, Site: -1})
 	r.SetTerm(t)
 
 	r.Succs, b.Succs = b.Succs, nil
@@ -239,7 +239,7 @@ func (p *stressPlacer) splitDeopt(b *Block, i int, c *Value, s *FrameState) {
 	}
 
 	d := f.NewBlock()
-	d.SetTerm(Term{Kind: TermDeopt, PC: s.PC, State: s})
+	d.SetTerm(Term{Kind: TermDeopt, PC: s.PC, State: s, Site: -1})
 	AddEdge(b, d)
 	AddEdge(b, r)
 }
@@ -251,8 +251,23 @@ func cloneState(s *FrameState) *FrameState {
 	c.Args = slices.Clone(s.Args)
 	c.Vars = slices.Clone(s.Vars)
 	c.Stack = slices.Clone(s.Stack)
+	c.Objects = cloneObjects(s.Objects)
 
 	return &c
+}
+
+// cloneObjects returns a deep copy of objs.
+func cloneObjects(objs []VirtualObject) []VirtualObject {
+	if objs == nil {
+		return nil
+	}
+
+	c := slices.Clone(objs)
+	for i := range c {
+		c[i].Fields = slices.Clone(c[i].Fields)
+	}
+
+	return c
 }
 
 // count totals the states by outcome.
@@ -293,17 +308,7 @@ func (f *Func) CopyState(s *FrameState) *FrameState { return f.NewState(cloneSta
 
 // guardable reports whether a guard can resume at s.
 func guardable(s *FrameState) bool {
-	if s.Mode != ResumeAt || s.Outer != nil || s.Callee != nil {
-		return false
-	}
-
-	for i := range s.NumSlots() {
-		if s.Slot(i).Kind == SlotVirtual {
-			return false
-		}
-	}
-
-	return true
+	return s.Mode == ResumeAt && s.Outer == nil && s.Callee == nil
 }
 
 // CheckpointClear reports whether a guard with state s may be placed at
@@ -325,15 +330,9 @@ func guardableInlined(s *FrameState) bool {
 		return false
 	}
 
-	for o := s; o != nil; o = o.Outer {
-		if o != s && o.Mode != ResumeAfter {
+	for o := s.Outer; o != nil; o = o.Outer {
+		if o.Mode != ResumeAfter {
 			return false
-		}
-
-		for i := range o.NumSlots() {
-			if o.Slot(i).Kind == SlotVirtual {
-				return false
-			}
 		}
 	}
 

@@ -94,12 +94,18 @@ var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "hea
 // new Error it does not use and then runs a for-of loop, MIR code leaves
 // 236 bytes less than the interpreter and baseline, with the same counts,
 // and keeping the error in a variable until the end removes the
-// difference. The likely cause (not pinned to a table): MIR frees a value
-// when it dies (the RC pass), the interpreter when its slot is
-// overwritten or the call returns, so the peak of live values, and the
-// size some runtime table grows to, differ. A run resumed in the
-// interpreter then differs from the MIR run without deopts in bytes only
-// (TestDeoptStressFinally).
+// difference. The table is rt->shape_hash (M4d, pinned): MIR frees the
+// caught object at its last use (the RC pass), the interpreter keeps it in
+// its catch variable until the call returns, so while the for-of makes
+// its array and iterator the interpreter has one hashed shape more alive,
+// which crosses js_new_shape's doubling threshold (2 * (count + 1) >
+// size) where MIR's run does not: the table never shrinks, 64 -> 128
+// pointers here (JS_ComputeMemoryUsage's memory_used_size differs by
+// exactly 256 = 64 * 4). With one more shape kept alive before the call
+// both runs cross it (no difference); with 32 more both are below the
+// next doubling but only the interpreter crosses it (512 bytes). A run
+// resumed in the interpreter then differs from the MIR run without deopts
+// in bytes only (TestDeoptStressFinally).
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 

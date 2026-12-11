@@ -158,6 +158,7 @@ type FuncSite struct {
 	CallInstIdx int   // paired OpCallMethod/OpCall inst index, or -1
 	CallArgc    int   // argc of paired call
 	ChainICs    []int // for static method chains (OpGetVar -> OpGetField* -> OpGetField2)
+	PC          int   // bytecode offset of the instruction
 }
 
 // specFuncName names the functions of speculative batches in
@@ -212,6 +213,7 @@ func buildFuncSite(cfg *funcCFG, b *cfgBlock, i int) (FuncSite, bool) {
 		InstIdx:     i,
 		Kind:        kind,
 		CallInstIdx: -1,
+		PC:          ci.inst.PC,
 	}
 
 	switch kind {

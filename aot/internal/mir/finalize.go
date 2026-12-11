@@ -181,6 +181,10 @@ func usedOutsideStates(b *Block) *Value {
 	return nil
 }
 
+// PruneStates drops the frame states no value or terminator uses (their
+// uses of values with them) and renumbers the rest.
+func PruneStates(f *Func) { pruneStates(f) }
+
 // pruneStates drops the frame states no reachable value or terminator
 // uses and renumbers the rest.
 func pruneStates(f *Func) {
@@ -210,7 +214,7 @@ func pruneStates(f *Func) {
 			continue
 		}
 
-		for i := range s.NumSlots() {
+		for i := range s.NumAllSlots() {
 			if sl := s.slotAt(i); sl.V != nil {
 				sl.V.removeUse(Use{State: s, Index: i})
 			}

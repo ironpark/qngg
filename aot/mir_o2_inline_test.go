@@ -132,6 +132,31 @@ for (let k = 0; k < 30; k++) r[0] = t(v, 20);
 r.push(t(new V({ j: 0, k: "s" }), 5));
 r.join()`,
 
+	// f's throw is a deopt (opt.DeoptThrows): the interpreter throws
+	// from f's frame, which the backtrace shows.
+	"throws": `
+const h = { f(a) { if (a > 1e9) throw new Error("big " + a); return a + 1; } };
+function t(n, m) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i * m); return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20, 1);
+try { t(5, 1e10); } catch (e) { r.push(e.message, e.stack.includes("at f ")); }
+r.join()`,
+
+	// get is inlined at t's own tail call (M4d): after a deopt in get,
+	// t returns get's value. A closure capturing u's variable keeps u's
+	// tail call a call.
+	"tail-top": `
+function V(x) { this.v = x; }
+V.prototype.get = function () { return this.v.k + 1; };
+function t(o) { return o.get(); }
+function u(o) { let c = 0; const inc = () => c++; inc(); return o.get(); }
+const r = [], v = new V({ k: 2 });
+for (let k = 0; k < 30; k++) for (let i = 0; i < 20; i++) r[0] = t(v) + u(v);
+// Deopts enough for a recompile, which leaves t's tail call a call.
+for (let i = 0; i < 40; i++) r.push(t(new V({ j: i, k: "s" })), u(new V({ j: 0, k: "w" })));
+for (let k = 0; k < 30; k++) r[1] = t(v) + u(v);
+r.join()`,
+
 	"global-object": `
 var cfg = { k: 3 };
 const h = { f(o) { return o.x + cfg.k; } };
@@ -176,6 +201,8 @@ var o2InlineDeopts = map[string][]string{
 	"global-object":       {"mir_inlined"},
 	"throw-nested":        {"mir_inlined", "mir_inlined_nested", "mir_exception"},
 	"tail-nested":         {"mir_inlined", "mir_inlined_nested"},
+	"tail-top":            {"mir_inlined"},
+	"throws":              {"mir_inlined"},
 }
 
 func TestMIRO2Inline(t *testing.T) {
@@ -239,6 +266,8 @@ var o2InlineReruns = map[string]string{
 	"global-object":       "t(p, 20)",
 	"throw-nested":        "t(v, 20)",
 	"tail-nested":         "t(v, 20)",
+	"tail-top":            "t(v) + u(v)",
+	"throws":              "t(20, 1)",
 	"other-function":      "t(20)",
 	"throw-after-deopt":   "t(p, 10)",
 }
@@ -305,7 +334,8 @@ func TestMIRO2InlineDeoptStress(t *testing.T) {
 
 // o2InlineRejects are callers whose callees O2 must not inline, and whose
 // results must still match the interpreter's: callees using arguments
-// (mapped and unmapped), throwing, and constructors.
+// (mapped and unmapped) and constructors. (A throwing callee is inlined,
+// its throw a deopt: the "throws" case of o2InlineCases.)
 var o2InlineRejects = map[string]string{
 	"mapped-arguments": `
 const h = { f(a) { return a + arguments.length; } };
@@ -317,13 +347,6 @@ r.join()`,
 	"strict-arguments": `
 const h = { f(a) { "use strict"; return a + arguments.length; } };
 function t(n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i, 1); return s; }
-const r = [];
-for (let k = 0; k < 30; k++) r[0] = t(20);
-r.join()`,
-
-	"throws": `
-const h = { f(a) { if (a > 1e9) throw new Error("big"); return a + 1; } };
-function t(n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i); return s; }
 const r = [];
 for (let k = 0; k < 30; k++) r[0] = t(20);
 r.join()`,

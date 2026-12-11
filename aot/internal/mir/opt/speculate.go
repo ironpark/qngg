@@ -106,6 +106,7 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 		}
 
 		sf := fb.Site(v.Site)
+		s.atom = sf.Atom
 
 		switch v.Op {
 		case mir.OpGetField:
@@ -130,7 +131,22 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 type speculator struct {
 	f *mir.Func
 	o SpecOptions
+	// atom is the runtime atom of the site speculated (0 if unknown),
+	// which the slot accesses carry in Aux's high word and the epoch
+	// guards in Atom (escape analysis reads them).
+	atom uint32
 }
+
+// slotAux is the Aux of a slot access at byte offset off of the property
+// atom.
+func slotAux(off, atom uint32) int64 { return int64(off) | int64(atom)<<32 }
+
+// SlotAtom returns the atom of a slot access (OpLoadSlot, OpStoreSlot), 0
+// if unknown; SlotOff its byte offset.
+func SlotAtom(v *mir.Value) uint32 { return uint32(uint64(v.Aux) >> 32) }
+
+// SlotOff returns the byte offset of a slot access.
+func SlotOff(v *mir.Value) uint32 { return uint32(v.Aux) }
 
 // deopts reports whether a failed guard of v deopts at v's state: the
 // interpreter can resume there (a ResumeAt state of the function's own
@@ -263,7 +279,7 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 
 	s.dispatch(v, pre, fail, post, ways, func(hit *mir.Block, w Way) *mir.Block {
 		if w.Holder == 0 {
-			vals = append(vals, s.newValue(hit, mir.OpLoadSlot, int64(w.SlotOff), v, x))
+			vals = append(vals, s.newValue(hit, mir.OpLoadSlot, slotAux(w.SlotOff, s.atom), v, x))
 
 			return hit
 		}
@@ -272,7 +288,7 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 
 		g := len(s.f.EpochGuards)
 		s.f.EpochGuards = append(s.f.EpochGuards, mir.EpochGuard{
-			Cell: w.EpochCell, Holder: w.Holder, SlotOff: w.SlotOff, PC: v.PC,
+			Cell: w.EpochCell, Holder: w.Holder, SlotOff: w.SlotOff, PC: v.PC, Atom: s.atom,
 		})
 
 		ok := s.newValue(hit, mir.OpEpochOK, int64(g), v, x)
@@ -350,7 +366,7 @@ func (s *speculator) putField(v *mir.Value, sf *SiteFeedback) {
 	fail := s.failBlock(v, at, len(ways))
 
 	s.dispatch(v, pre, fail, post, ways, func(hit *mir.Block, w Way) *mir.Block {
-		s.newValue(hit, mir.OpStoreSlot, int64(w.SlotOff), v, x, val)
+		s.newValue(hit, mir.OpStoreSlot, slotAux(w.SlotOff, s.atom), v, x, val)
 
 		return hit
 	})

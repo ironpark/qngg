@@ -19,8 +19,17 @@ import (
 // the public package API.
 type EscapeStats = escapeStats
 
-// SpecEscapeStats returns cumulative Tier 1.5 escape-analysis diagnostics.
+// SpecEscapeStats returns cumulative escape-analysis diagnostics (Tier
+// 1.5's and MIR O2's; only O2's with QNGG_TEST_O2_ESCAPE_ONLY=1, to see
+// what O2 does of the escape tests).
 func SpecEscapeStats() EscapeStats {
+	if os.Getenv("QNGG_TEST_O2_ESCAPE_ONLY") == "1" {
+		s := specEscapeStats()
+		s.VirtualizedObjects, s.DeadCtorsElided = o2VirtualObjects.Load(), o2DeadAllocs.Load()
+
+		return s
+	}
+
 	return specEscapeStats()
 }
 
@@ -259,3 +268,7 @@ func MIRO2Enabled() bool { return mirO2Enabled() }
 // fall back to the generic op, which keeps the facts a guard established
 // from reaching past its join).
 func MIRO2DeoptGuards() bool { return o2Mode == opt.GuardDeopt }
+
+// MIRO2All reports whether O2 takes every function it can
+// (QNGG_MIR_O2_ALL=1), not leaving any to Tier 1.5 by policy.
+func MIRO2All() bool { return !o2DeferToTier15 }

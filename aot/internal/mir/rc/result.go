@@ -139,6 +139,10 @@ func deoptExit(s *mir.FrameState, held []*mir.Value) DeoptExit {
 	d := DeoptExit{State: s, Move: make([]bool, n)}
 
 	stateValues(s, func(i int, v *mir.Value) {
+		if i >= n {
+			return // a virtual object's: borrowed
+		}
+
 		if h := Holder(v); h != nil && in[h] {
 			d.Move[i] = true
 

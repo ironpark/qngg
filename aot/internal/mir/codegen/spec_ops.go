@@ -16,7 +16,7 @@ func isSpecOp(op mir.Op) bool {
 	switch op {
 	case mir.OpShapeOf, mir.OpWordEq, mir.OpTagIn, mir.OpAssume, mir.OpLoadSlot, mir.OpLoadHolderSlot,
 		mir.OpStoreSlot, mir.OpEpochOK, mir.OpCellValid, mir.OpDeoptCount, mir.OpBitsNe,
-		mir.OpCFuncNe, mir.OpMathF64, mir.OpConstObj:
+		mir.OpCFuncNe, mir.OpMathF64, mir.OpConstObj, mir.OpCtorOK:
 		return true
 	default:
 		return false
@@ -28,6 +28,8 @@ func (g *gen) scanSpecNeeds(v *mir.Value) {
 	switch v.Op {
 	case mir.OpEpochOK:
 		g.needs.rt, g.needs.bytecode = true, true
+	case mir.OpCtorOK:
+		g.needs.rt = true
 	case mir.OpDeoptCount:
 		g.needs.bytecode = true
 	default:
@@ -102,6 +104,8 @@ func (g *gen) specInst(v *mir.Value) {
 		g.freeIfRC(g.tmpL0)
 	case mir.OpEpochOK:
 		g.epochOK(v)
+	case mir.OpCtorOK:
+		g.ctorOK(v)
 	case mir.OpCellValid:
 		c.I32Const(int32(uint32(v.Aux)))
 		g.mem(wasmenc.OpI32Load, 2, 0)
@@ -157,6 +161,12 @@ func (g *gen) epochOK(v *mir.Value) {
 	c := g.c
 	abi := g.abi
 	eg := g.f.EpochGuards[v.Aux]
+
+	if eg.Virtual {
+		g.epochOKVirtual(v, &eg)
+
+		return
+	}
 
 	g.useRT(rtabi.SpecRevalidate)
 

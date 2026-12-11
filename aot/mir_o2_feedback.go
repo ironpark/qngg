@@ -45,6 +45,11 @@ func (rc *specReadCtx) o2Feedback(bcPtr uint32, entry *specEntry) *opt.Feedback 
 		switch site.Kind {
 		case rtabi.SiteGetField, rtabi.SiteGetField2, rtabi.SitePutField:
 			rc.o2PropSite(sf, icBytes[off:off+int(rtabi.PropICSize)], site.Kind == rtabi.SitePutField)
+
+			// The property's runtime atom, for escape analysis (M4d).
+			if a, ok := rc.readLiveAtomAtPC(bcPtr, site.PC); ok && a&(1<<31) == 0 {
+				sf.Atom = a
+			}
 		case rtabi.SiteGetVar:
 			rc.o2GlobalSite(sf, icBytes, site.ICIndex)
 		case rtabi.SiteCall:
