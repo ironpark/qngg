@@ -340,7 +340,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	if o2StressGuards {
 		// Deopt stress (tests): a stress guard at every state O2 code
 		// can resume at.
-		passes = append(passes, mir.DeoptStressPass(mir.DeoptStressOptions{Terminators: true}))
+		passes = append(passes, mir.DeoptStressPass(mir.DeoptStressOptions{Terminators: true, Inlined: true}))
 	}
 
 	if err := mir.NewPipeline(passes...).Run(f); err != nil {

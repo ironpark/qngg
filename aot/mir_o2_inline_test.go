@@ -2,9 +2,13 @@ package aot
 
 import (
 	"context"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,6 +87,39 @@ const w = new V({ j: 0, k: 7 });
 r.push(t(w, 40), w.c, w.m, v.c, v.m);
 r.join()`,
 
+	"argc": `
+function P(x) { this.x = x; }
+function Q(x) { this.y = 0; this.x = x; }
+const h = {
+  f(o, a) { return o.x + 1 + (a == null ? 0 : 5); },
+  g(o) { return o.x * 2; },
+};
+function t(o, n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(o) + h.g(o, i, 9); return s; }
+const r = [], p = new P(3);
+for (let k = 0; k < 30; k++) r[0] = t(p, 20);
+r.push(t(new Q(5), 30));
+r.join()`,
+
+	"throw-nested": `
+function V(x) { this.v = x; }
+V.prototype.val = function () { return this.v.k.m; };
+V.prototype.twice = function () { return this.val() * 2 + 1; };
+function t(o, n) {
+  let s = 0;
+  try {
+    for (let i = 0; i < n; i++) s += o.twice();
+  } catch (e) {
+    s = -s - 1000 + (e instanceof TypeError ? 1 : 0);
+  } finally {
+    s += 0.5;
+  }
+  return s;
+}
+const r = [], v = new V({ k: { m: 2 } });
+for (let k = 0; k < 30; k++) r[0] = t(v, 20);
+r.push(t(new V({ j: 0, k: null }), 5));
+r.join()`,
+
 	"other-function": `
 const o = { f: function (x) { return x + 1; } };
 function t(n) { let s = 0; for (let i = 0; i < n; i++) s += o.f(i); return s; }
@@ -113,6 +150,8 @@ var o2InlineDeopts = map[string][]string{
 	"nested-effects":      {"mir_inlined", "mir_inlined_nested"},
 	"try-finally":         {"mir_inlined", "mir_try"},
 	"throw-after-deopt":   {"mir_inlined", "mir_exception"},
+	"argc":                {"mir_inlined"},
+	"throw-nested":        {"mir_inlined", "mir_inlined_nested", "mir_exception"},
 }
 
 func TestMIRO2Inline(t *testing.T) {
@@ -129,7 +168,11 @@ func TestMIRO2Inline(t *testing.T) {
 					assert.Positive(t, st[k], "%s", k)
 				}
 
-				t.Logf("inlined %d, rejects %v", after.Inlined-before.Inlined, o2Counters.Rejects)
+				// A deopt in an inlined body marks the call slow: the
+				// recompile does not inline it (no recompile loop).
+				assert.LessOrEqual(t, after.Invalidations-before.Invalidations, 2, "invalidations")
+				t.Logf("inlined %d, invalidations %d, recompiles %d", after.Inlined-before.Inlined,
+					after.Invalidations-before.Invalidations, after.Recompiles-before.Recompiles)
 			})
 		}
 	})
@@ -157,4 +200,125 @@ func runO2CaseDeopts(t *testing.T, src string) (string, map[string]uint64) {
 	require.NoError(t, rt.Close())
 
 	return got, st
+}
+
+// o2InlineReruns are calls each o2InlineCases case's code runs again with
+// the deopt stress mode on (TestMIRO2InlineDeoptStress).
+var o2InlineReruns = map[string]string{
+	"method":              "t(p, 20)",
+	"arith":               "t(30, 7)",
+	"nested":              "t(v, 20)",
+	"try-finally":         "t(a, 10) + ':' + log.length",
+	"effect-before-deopt": "t(p, 20) + ':' + h.n",
+	"nested-effects":      "t(v, 20) + ':' + v.c + ':' + v.m",
+	"argc":                "t(p, 20)",
+	"throw-nested":        "t(v, 20)",
+	"other-function":      "t(20)",
+	"throw-after-deopt":   "t(p, 10)",
+}
+
+// TestMIRO2InlineDeoptStress warms each inline case up, then calls its
+// functions again with the deopt stress mode's guards firing at random,
+// inlined bodies' included: every resume, through rebuilt inlined frames
+// or not, must keep the interpreter's results.
+func TestMIRO2InlineDeoptStress(t *testing.T) {
+	ctx := context.Background()
+
+	withO2(func() {
+		o2StressGuards = true
+		defer func() { o2StressGuards = false }()
+
+		var inlined uint64
+
+		for _, name := range slices.Sorted(maps.Keys(o2InlineCases)) {
+			// The case's warm-up only: what follows breaks the
+			// speculation, and a recompile may not inline.
+			src, rerun := o2InlineCases[name], o2InlineReruns[name]
+			require.NotEmpty(t, rerun, name)
+
+			warm := strings.Index(src, "for (let k = 0; k < 30; k++)")
+			require.Positive(t, warm, name)
+			src = src[:warm+strings.Index(src[warm:], "\n")]
+
+			want := interpCase(t, src+";\n"+rerun)
+
+			for seed := range uint64(3) {
+				rt, err := qngg.New()
+				require.NoError(t, err)
+
+				v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+				})
+				require.NoError(t, err)
+				v.Free()
+
+				host, err := aotbridge.HostFor(rt)
+				require.NoError(t, err)
+
+				enableO2Stress(t, host, seed)
+
+				got, err := rt.Eval(ctx, rerun, qngg.WithNonStrict())
+				require.NoError(t, err, name)
+				assert.Equal(t, want, got.String(), "%s seed %d", name, seed)
+				got.Free()
+
+				st, err := DeoptStressStats(rt)
+				require.NoError(t, err)
+
+				inlined += st["mir_inlined"]
+
+				require.NoError(t, b.Close())
+				require.NoError(t, rt.Close())
+			}
+		}
+
+		t.Logf("inlined %d", inlined)
+		assert.Positive(t, inlined, "no stress deopt in an inlined body")
+	})
+}
+
+// o2InlineRejects are callers whose callees O2 must not inline, and whose
+// results must still match the interpreter's: callees using arguments
+// (mapped and unmapped), throwing, and constructors.
+var o2InlineRejects = map[string]string{
+	"mapped-arguments": `
+const h = { f(a) { return a + arguments.length; } };
+function t(n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i, 1); return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20);
+r.join()`,
+
+	"strict-arguments": `
+const h = { f(a) { "use strict"; return a + arguments.length; } };
+function t(n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i, 1); return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20);
+r.join()`,
+
+	"throws": `
+const h = { f(a) { if (a > 1e9) throw new Error("big"); return a + 1; } };
+function t(n) { let s = 0; for (let i = 0; i < n; i++) s += h.f(i); return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20);
+r.join()`,
+
+	"constructor": `
+function P(x) { this.x = x; }
+function t(n) { let s = 0; for (let i = 0; i < n; i++) s += new P(i).x; return s; }
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(20);
+r.join()`,
+}
+
+func TestMIRO2InlineRejects(t *testing.T) {
+	withO2(func() {
+		for _, name := range slices.Sorted(maps.Keys(o2InlineRejects)) {
+			src := o2InlineRejects[name]
+			t.Run(name, func(t *testing.T) {
+				before := o2Snapshot()
+				assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+				assert.Zero(t, o2Snapshot().Inlined-before.Inlined, "inlined")
+			})
+		}
+	})
 }
