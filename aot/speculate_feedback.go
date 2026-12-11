@@ -27,6 +27,8 @@ type specReadCtx struct {
 }
 
 func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
+	markDirectTarget(res, rc.rootBC)
+
 	if !rc.collectCompanions || res.calleeBC == 0 || res.calleeBC == rc.rootBC {
 		return
 	}

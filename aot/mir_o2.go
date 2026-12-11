@@ -63,6 +63,15 @@ type o2EntryState struct {
 	// the compiled, not yet installed O2 code (baseline.SpecBatchItem.
 	// AltGenCell), 0 if none.
 	genCell, readyGen uint32
+	// fast is the function's fast cell (mir_o2_fastabi.go), 0 if none;
+	// readyFast the table slot of the fast-ABI entry of the compiled, not
+	// yet installed O2 code, 0 if none. fastUsed: a fast-ABI entry of the
+	// function was installed (callers may use the cell).
+	fast, readyFast uint32
+	fastUsed        bool
+	// directTarget: another function's feedback calls this one directly
+	// (it gets a fast cell).
+	directTarget bool
 	// slow holds the pcs of the instructions that deopted, again those
 	// that deopted after a recompile had made them slow (only loop
 	// versions still guard a slow instruction); counts the runtime's
@@ -145,7 +154,11 @@ type o2Stats struct {
 	Installed, Unverified int
 	// Capped counts functions O2 gave up to Tier 1.5 after
 	// o2MaxRecompiles invalidations.
-	Capped  int
+	Capped int
+	// FastEntries counts the fast-ABI entries of O2 code compiled
+	// (mir_o2_fastabi.go).
+	FastEntries int
+
 	Rejects map[string]int
 	Spec    opt.SpecStats
 	GVN     opt.GVNStats
@@ -197,6 +210,8 @@ type o2Prepared struct {
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
+	// direct caches the direct call helpers of the module being compiled.
+	direct o2DirectCalls
 }
 
 // funcStats maps p's statistics onto Tier 1.5's: speculated property
@@ -241,7 +256,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		// Every function O2 speculates in, but not at the price of
 		// calls Tier 1.5 would inline (step 0: inlining is most of the
 		// gap; intrinsics and constructors little).
-		if !p.coversInlines() && !o2AllOverInlines {
+		if !p.coversInlines() && !in.calls.allInlines {
 			o2Counters.reject("all: tier 1.5 inlines more")
 
 			return false
@@ -532,10 +547,13 @@ type o2Input struct {
 	noPrune  bool                       // a recompile: no call pruning
 	rearm    uint32                     // the speculation budget invalidation re-arms
 	genCell  uint32                     // the generation cell of the code compiled from this input, 0 if none
+	fastCell uint32                     // the function's fast cell, 0 if none
+	fastUsed bool                       // modules may call the function through its fast cell
 	callees  map[int]*o2Callee          // the callees to inline, by call instruction (mir_o2_inline.go)
 	intr     map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
 	mode     opt.GuardMode              // the guard mode (o2Mode when the manager was made)
 	all      bool                       // O2 takes every function it can (o2DeferToTier15 was off)
+	calls    o2CallPolicy               // the deferrals for calls (mir_o2_fastabi.go)
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -559,7 +577,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
 		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
-		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr),
+		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
+		fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
 		callees: rc.o2Callees(tfb, 0),
 		intr:    o2Intrinsics(tfb, &rc.m.abi),
 	}
@@ -586,8 +605,8 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 		return why
 	}
 
-	if o2CallsLeft(fb) {
-		return "tier 1.5 inlines and direct calls"
+	if why := in.calls.left(fb); why != "" {
+		return why
 	}
 
 	if !o2LoopVersioning && baseline.HasVersionedLoops(fn, abi, bo) {
@@ -691,15 +710,20 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 	targets := directCallTargets(group)
 
 	for i, job := range group {
-		if o2DeferToTier15 && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil &&
+		if m.knobs.o2Lines != nil && (job.fn == nil || !m.knobs.o2Lines[job.fn.Line]) {
+			continue
+		}
+
+		if !m.knobs.o2All && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil && job.o2.calls.directLoop &&
 			baseline.HasVersionedLoops(job.fn, &m.abi, job.opt) {
 			// A function with a loop baseline versions, which O2 now
 			// takes when it versions the loops too (M4c), stays with
-			// Tier 1.5 when Tier 1.5 calls it directly in the batch:
-			// those calls reach Tier 1.5 code through its fast ABI, O2
-			// code through a generic call (no fast ABI entry yet).
-			// Crypto's am3 in O2 behind its Tier 1.5 callers ran 1.33x
-			// Tier 1.5.
+			// Tier 1.5 when its batch calls it directly. This came
+			// from the missing fast-ABI entry of O2 code (Crypto's am3
+			// in O2 behind its Tier 1.5 callers ran 1.33x Tier 1.5),
+			// but with the entry (M4e) the policy taking such functions
+			// still ran Crypto 1.07-1.13x: the loop bodies are the
+			// rest (am3's ran 1.25x Tier 1.5's in O2 everywhere).
 			o2Counters.reject("deferred: direct call target with a versioned loop")
 
 			continue
@@ -713,6 +737,13 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 			preps[i] = p
 			items[i].Alt = p.alt(&m.abi, job.opt)
 			items[i].AltGenCell = p.in.genCell
+
+			if m.knobs.o2Fast {
+				items[i].AltFast = p.altFast(&m.abi, job.opt)
+				if targets[job.bcPtr] || p.in.fastUsed {
+					items[i].AltFastCell = p.in.fastCell
+				}
+			}
 		}
 	}
 
@@ -795,6 +826,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 	fmt.Fprintf(w, "  allocations %d, escape %+v, throw deopts %d\n", s.Ctors, s.Escape, s.ThrowDeopts)
 	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
 		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
+	fmt.Fprintf(w, "  fast-ABI entries %d\n", s.FastEntries)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
 		fmt.Fprintf(w, "  reject %-40s %d\n", k, s.Rejects[k])

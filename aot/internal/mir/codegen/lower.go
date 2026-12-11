@@ -196,6 +196,12 @@ func (g *gen) freeIfRC(l uint32) {
 // curPC records the bytecode position of pc in the frame, for backtraces
 // (baseline's emitUpdateCurPC).
 func (g *gen) curPC(pc int32) {
+	if g.entry != nil {
+		g.entryCurPC(pc)
+
+		return
+	}
+
 	if pc < 0 || !g.needs.stackFrame {
 		return
 	}
@@ -231,9 +237,9 @@ func (g *gen) icPtr(site int32) {
 		return
 	}
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	c.If(wasmenc.TypeI32)
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 
 	if off := uint32(site) * g.abi.SizeofPropIC; off != 0 {
 		c.I32Const(int32(off))
@@ -480,15 +486,15 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	case mir.OpThis, mir.OpFuncObj, mir.OpArgCount:
 		// Parameters.
 	case mir.OpParam:
-		if v.NumUses() == 0 {
+		if v.NumUses() == 0 || g.entry != nil {
 			break
 		}
 
 		c.I32Const(int32(v.Aux))
-		c.LocalGet(paramArgc)
+		c.LocalGet(g.pArgc)
 		g.op(wasmenc.OpI32LtS)
 		c.If(wasmenc.TypeI64)
-		c.LocalGet(paramArgv)
+		c.LocalGet(g.pArgv)
 		g.mem(wasmenc.OpI64Load, 3, uint32(v.Aux)*8)
 		c.Else()
 		c.U64Const(rtabi.JSUndefined)
@@ -496,6 +502,14 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.set(v)
 	case mir.OpNewTarget:
 		if v.NumUses() == 0 {
+			break
+		}
+
+		if g.entry != nil {
+			// A fast-ABI entry is never a constructor's.
+			c.U64Const(rtabi.JSUndefined)
+			g.set(v)
+
 			break
 		}
 
@@ -606,7 +620,7 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 			g.set(v)
 		}
 	case mir.OpToThis:
-		g.valueCall(v, rtabi.PushThis, consNone, get(0))
+		g.toThis(v)
 
 	case mir.OpBinary:
 		op := mir.BinaryOp(v.Aux)
@@ -851,14 +865,14 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	case mir.OpSpecialObject:
 		g.valueCall(v, rtabi.SpecialObject, consNone, func() {
 			c.I32Const(int32(v.Aux))
-			c.LocalGet(paramArgc)
-			c.LocalGet(paramArgv)
+			c.LocalGet(g.pArgc)
+			c.LocalGet(g.pArgv)
 		})
 	case mir.OpRest:
 		g.valueCall(v, rtabi.Rest, consNone, func() {
 			c.I32Const(int32(v.Aux))
-			c.LocalGet(paramArgc)
-			c.LocalGet(paramArgv)
+			c.LocalGet(g.pArgc)
+			c.LocalGet(g.pArgv)
 		})
 	case mir.OpRegexp:
 		g.valueCall(v, rtabi.Regexp, consAll, func() { g.get(a[0]); g.get(a[1]) })
@@ -867,8 +881,8 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	case mir.OpInitCtor:
 		g.valueCall(v, rtabi.InitCtor, consNone, func() {
 			c.LocalGet(paramFuncObj)
-			c.LocalGet(paramArgc)
-			c.LocalGet(paramArgv)
+			c.LocalGet(g.pArgc)
+			c.LocalGet(g.pArgv)
 		})
 	case mir.OpCheckCtor:
 		g.get(a[0])
@@ -988,13 +1002,13 @@ func (g *gen) recordsCallIC(site int32) bool {
 func (g *gen) recordCallIC(site int32, fn *mir.Value) {
 	c := g.c
 
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 	c.If(wasmenc.TypeVoid)
 	g.get(fn)
 	c.U64Const(rtabi.ObjectTagThreshold)
 	g.op(wasmenc.OpI64GeU)
 	c.If(wasmenc.TypeVoid)
-	c.LocalGet(paramICData)
+	c.LocalGet(g.pIC)
 
 	if off := uint32(site) * g.abi.SizeofPropIC; off != 0 {
 		c.I32Const(int32(off))
@@ -1041,6 +1055,8 @@ func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 
 	g.directArgc[min(n, 4)] = true
 	g.needSP, g.needMemory = true, true
+
+	g.entryFrame()
 
 	pushHead := func() {
 		c.LocalGet(paramCtx)
@@ -1393,7 +1409,8 @@ func (g *gen) interruptPoll(v *mir.Value) {
 // stackCheck compares __stack_pointer with the runtime's limit before
 // calling qjs_rt_check_stack (baseline's prologue check).
 func (g *gen) stackCheck(v *mir.Value) {
-	if g.opt.DisableStackCheck {
+	if g.opt.DisableStackCheck || g.entry != nil {
+		// A fast-ABI entry checks the stack in its prologue.
 		return
 	}
 
@@ -1482,5 +1499,6 @@ func (g *gen) tailCall(b *mir.Block) {
 	c.BrIf(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
 	c.LocalGet(g.tmpL0)
 	g.releaseVarRefSpill()
+	g.entryLeave(false)
 	g.op(wasmenc.OpReturn)
 }

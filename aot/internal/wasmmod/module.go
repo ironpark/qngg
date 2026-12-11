@@ -42,6 +42,38 @@ type Module struct {
 	// Funcs are the exported JSAOTFunc functions, called with
 	// Code.CallModuleFunc(index).
 	Funcs []Func
+	// ExtraExports export extra helpers, after Funcs (fast-ABI entries
+	// that other modules call through the function table).
+	ExtraExports []ExtraExport
+	// IndirectSigs are the signatures of IndirectType, interned after the
+	// C function types.
+	IndirectSigs []rtabi.FuncSig
+}
+
+// ExtraExport exports ExtraHelpers[Extra] as Name.
+type ExtraExport struct {
+	Name  string
+	Extra uint32
+}
+
+// indirectTypeBase is the type index of IndirectSigs[0]: after AOTFuncSig
+// and the C function types, which a module with IndirectSigs interns.
+const indirectTypeBase = CFuncTypeFFF + 1
+
+// IndirectType returns the type index of sig for call_indirect (sig is
+// neither AOTFuncSig nor a C function type).
+func (m *Module) IndirectType(sig rtabi.FuncSig) uint32 {
+	m.NeedTable = true
+
+	for i, t := range m.IndirectSigs {
+		if slices.Equal(t.Params, sig.Params) && slices.Equal(t.Results, sig.Results) {
+			return indirectTypeBase + uint32(i)
+		}
+	}
+
+	m.IndirectSigs = append(m.IndirectSigs, sig)
+
+	return indirectTypeBase + uint32(len(m.IndirectSigs)-1)
 }
 
 // UseRT imports the runtime helper rt.
@@ -94,10 +126,14 @@ func (m *Module) Encode() ([]byte, []string, []string) {
 
 	aotTypeIdx := internType(rtabi.AOTFuncSig())
 
-	if m.NeedCFuncTypes {
+	if m.NeedCFuncTypes || len(m.IndirectSigs) > 0 {
 		// Fixed indices referenced by call_indirect in emitCallCFuncF64.
 		_ = internType(rtabi.FuncSig{Params: []rtabi.ValType{rtabi.F64}, Results: []rtabi.ValType{rtabi.F64}})
 		_ = internType(rtabi.FuncSig{Params: []rtabi.ValType{rtabi.F64, rtabi.F64}, Results: []rtabi.ValType{rtabi.F64}})
+	}
+
+	for _, sig := range m.IndirectSigs {
+		_ = internType(sig) // indirectTypeBase + i
 	}
 
 	var (
@@ -163,7 +199,7 @@ func (m *Module) Encode() ([]byte, []string, []string) {
 	}
 
 	out = wasmenc.AppendSection(out, wasmenc.SecFunction, wasmenc.AppendFuncTypeIndices(nil, funcTypeIdxs))
-	out = wasmenc.AppendSection(out, wasmenc.SecExport, m.encodeExports(funcBase))
+	out = wasmenc.AppendSection(out, wasmenc.SecExport, m.encodeExports(funcBase, extraBase))
 	out = wasmenc.AppendSection(out, wasmenc.SecCode, encodeCodeList(allFuncs, rtIndex, helperIndex, funcBase, extraBase))
 
 	names := make([]string, len(allFuncs))
@@ -220,13 +256,19 @@ func (m *Module) encodeImports(funcImports []rtabi.Import, importTypes []uint32,
 	return sec
 }
 
-func (m *Module) encodeExports(nFuncImports uint32) []byte {
-	sec := wasmenc.AppendULEB(nil, uint64(len(m.Funcs)))
+func (m *Module) encodeExports(nFuncImports, extraBase uint32) []byte {
+	sec := wasmenc.AppendULEB(nil, uint64(len(m.Funcs)+len(m.ExtraExports)))
 
 	for i, f := range m.Funcs {
 		sec = wasmenc.AppendName(sec, f.Name)
 		sec = append(sec, wasmenc.ExternFunc)
 		sec = wasmenc.AppendULEB(sec, uint64(nFuncImports+uint32(i)))
+	}
+
+	for _, e := range m.ExtraExports {
+		sec = wasmenc.AppendName(sec, e.Name)
+		sec = append(sec, wasmenc.ExternFunc)
+		sec = wasmenc.AppendULEB(sec, uint64(extraBase+e.Extra))
 	}
 
 	return sec

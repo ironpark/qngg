@@ -73,15 +73,19 @@ func isRemat(fn *qjsbc.Func, v *mir.Value) bool {
 }
 
 // fixedParam returns the Wasm parameter holding v, or noLocal: this, the
-// function object and the argument count are the function's parameters.
-func fixedParam(v *mir.Value) uint32 {
+// function object and the argument count are the function's parameters
+// (and the arguments, in a fast-ABI entry; the argument count is a local
+// there).
+func (g *gen) fixedParam(v *mir.Value) uint32 {
 	switch v.Op {
 	case mir.OpThis:
 		return paramThisVal
 	case mir.OpFuncObj:
 		return paramFuncObj
 	case mir.OpArgCount:
-		return paramArgc
+		return g.pArgc
+	case mir.OpParam:
+		return g.entryParam(v)
 	default:
 		return noLocal
 	}
@@ -100,9 +104,11 @@ type allocation struct {
 // operands when that operand's color is free at the phi's block. A value
 // takes its color before the operands that die at its definition release
 // theirs, so a result never shares a local with its own operands.
-func allocate(f *mir.Func, fn *qjsbc.Func, dom *mir.DomTree, live *liveness, uses usesFunc) *allocation {
+func allocate(
+	f *mir.Func, fn *qjsbc.Func, dom *mir.DomTree, live *liveness, uses usesFunc, fixed func(*mir.Value) uint32,
+) *allocation {
 	r := &allocator{
-		f: f, fn: fn, dom: dom, live: live, uses: uses,
+		f: f, fn: fn, dom: dom, live: live, uses: uses, fixed: fixed,
 		a:       &allocation{color: make([]int32, f.NumValues)},
 		byID:    make([]*mir.Value, f.NumValues),
 		projs:   map[*mir.Value][]*mir.Value{},
@@ -143,8 +149,10 @@ type allocator struct {
 	dom  *mir.DomTree
 	live *liveness
 	uses usesFunc
-	a    *allocation
-	byID []*mir.Value
+	// fixed returns the parameter holding a value, or noLocal.
+	fixed func(*mir.Value) uint32
+	a     *allocation
+	byID  []*mir.Value
 	// projs lists the projections of each multi-result op: the op's
 	// lowering writes them, so they take their colors with the op.
 	projs    map[*mir.Value][]*mir.Value
@@ -155,7 +163,7 @@ type allocator struct {
 }
 
 func (r *allocator) needs(v *mir.Value) bool {
-	return classOf(v.Rep) != clsNone && !isRemat(r.fn, v) && fixedParam(v) == noLocal
+	return classOf(v.Rep) != clsNone && !isRemat(r.fn, v) && r.fixed(v) == noLocal
 }
 
 func (r *allocator) take(c class, k int32) {

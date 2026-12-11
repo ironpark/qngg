@@ -71,6 +71,9 @@ type Input struct {
 	// generic direct call helper (wasmmod.DirectCallHelperID(n)), with its
 	// signature: a call of known targets in the batch (O2, spec_call.go).
 	DirectCall func(v *mir.Value, n int) (uint32, bool)
+	// Fast, if set, makes Compile emit the function's fast-ABI entry
+	// instead of a JSAOTFunc (spec_call_fast.go).
+	Fast *FastEntry
 }
 
 // Compile lowers in.F to a JSAOTFunc. It changes in.Module (imports and
@@ -85,7 +88,7 @@ func Compile(in Input) (wasmmod.Func, error) {
 		return wasmmod.Func{}, err
 	}
 
-	if n := int(numParams) + len(g.locals); n > maxLocals || n*g.c.CtrlCount() > maxSSACost {
+	if n := int(g.nParams) + len(g.locals); n > maxLocals || n*g.c.CtrlCount() > maxSSACost {
 		return wasmmod.Func{}, fmt.Errorf("%w: %d locals x %d control constructs", ErrTooLarge, n, g.c.CtrlCount())
 	}
 
@@ -112,7 +115,7 @@ func Compile(in Input) (wasmmod.Func, error) {
 		}
 	}
 
-	return wasmmod.Func{Name: in.Name, Locals: g.locals, Body: g.c}, nil
+	return wasmmod.Func{Name: in.Name, Sig: g.sig(), Locals: g.locals, Body: g.c}, nil
 }
 
 // gen is the code generator of one function.
@@ -157,6 +160,11 @@ type gen struct {
 	projs map[*mir.Value][]*mir.Value
 	// dx is the state of the deopt exits (deopt.go).
 	dx deoptGen
+	// The Wasm parameters (locals in a fast-ABI entry) of the argument
+	// count, argv and icData; the parameter count. entry is the state of
+	// a fast-ABI entry, nil for a JSAOTFunc (spec_call_fast.go).
+	pArgc, pArgv, pIC, nParams uint32
+	entry                      *entryGen
 }
 
 type prologueNeeds struct {
@@ -189,6 +197,10 @@ func newGen(in Input) (*gen, error) {
 	}
 
 	g.byID = make([]*mir.Value, f.NumValues)
+
+	if err := g.initEntry(); err != nil {
+		return nil, err
+	}
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Phis {
@@ -227,7 +239,7 @@ func newGen(in Input) (*gen, error) {
 	uses := g.usesWithExits()
 
 	live := computeLiveness(f, uses)
-	alloc := allocate(f, in.Fn, dom, live, uses)
+	alloc := allocate(f, in.Fn, dom, live, uses, g.fixedParam)
 
 	g.layout(alloc)
 	g.scanNeeds()
@@ -316,7 +328,7 @@ func (g *gen) throwsToExit(b *mir.Block, i int) bool {
 }
 
 func (g *gen) allocLocal(t byte) uint32 {
-	idx := numParams + uint32(len(g.locals))
+	idx := g.nParams + uint32(len(g.locals))
 	g.locals = append(g.locals, t)
 
 	return idx
@@ -328,7 +340,7 @@ func (g *gen) layout(a *allocation) {
 	var base [numClasses]uint32
 
 	for c := clsI64; c < numClasses; c++ {
-		base[c] = numParams + uint32(len(g.locals))
+		base[c] = g.nParams + uint32(len(g.locals))
 		for range a.ncolor[c] {
 			g.locals = append(g.locals, classType[c])
 		}
@@ -344,7 +356,7 @@ func (g *gen) layout(a *allocation) {
 			continue
 		}
 
-		if p := fixedParam(v); p != noLocal {
+		if p := g.fixedParam(v); p != noLocal {
 			g.loc[id] = p
 		} else if k := a.color[id]; k >= 0 {
 			g.loc[id] = base[classOf(v.Rep)] + uint32(k)
@@ -444,6 +456,7 @@ func (g *gen) useRT(imp rtabi.Import) { g.rtUsed[imp] = true }
 
 func (g *gen) call(imp rtabi.Import) {
 	g.useRT(imp)
+	g.entryCall(imp)
 	g.c.CallRT(imp)
 }
 
@@ -485,6 +498,7 @@ func (g *gen) emit() error {
 		nd := &g.exits.nodes[i]
 		if i == 0 {
 			g.releaseVarRefSpill()
+			g.entryLeave(true)
 			g.c.U64Const(rtabi.JSException)
 			g.op(wasmenc.OpReturn)
 
@@ -513,6 +527,12 @@ func (g *gen) emit() error {
 func (g *gen) prologue() {
 	n := &g.needs
 	c := g.c
+
+	if g.entry != nil {
+		g.entryPrologue()
+
+		return
+	}
 
 	if n.rt {
 		c.LocalGet(paramCtx)
@@ -640,9 +660,9 @@ func (g *gen) buildExits() {
 		}
 	}
 
-	// The locals are dense (below numParams+len(g.locals)): deduplicate
+	// The locals are dense (below g.nParams+len(g.locals)): deduplicate
 	// each set with a stamp per local.
-	nloc := int(numParams) + len(g.locals)
+	nloc := int(g.nParams) + len(g.locals)
 	sets := make([][]uint32, len(exits))
 	stamp := make([]int, nloc)
 

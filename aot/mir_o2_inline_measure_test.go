@@ -30,9 +30,25 @@ type o2Variant struct {
 func o2CallVariants() []o2Variant {
 	knob := func(k *bool) func() func() {
 		return func() func() {
+			old := *k
 			*k = true
 
-			return func() { *k = false }
+			return func() { *k = old }
+		}
+	}
+	knobOff := func(k *bool) func() func() {
+		return func() func() {
+			old := *k
+			*k = false
+
+			return func() { *k = old }
+		}
+	}
+	both := func(a, b func() func()) func() func() {
+		return func() func() {
+			ua, ub := a(), b()
+
+			return func() { ub(); ua() }
 		}
 	}
 	o2 := func(all bool, mode opt.GuardMode) func() func() {
@@ -54,6 +70,13 @@ func o2CallVariants() []o2Variant {
 		{name: "O2-all", mode: mirO2, spec: true, setup: o2(true, opt.GuardDeopt)},
 		{name: "O2-all-slow", mode: mirO2, spec: true, setup: o2(true, opt.GuardSlow)},
 		{name: "O2-policy", mode: mirO2, spec: true, setup: o2(false, opt.GuardDeopt)},
+		{name: "O2-all-nofast", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knobOff(&o2FastEntries))},
+		{name: "O2-all-nocell", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knobOff(&o2FastCells))},
+		{name: "O2-policy-nofast", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), knobOff(&o2FastEntries))},
+		{name: "O2-policy-old", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), knob(&o2DeferCallsOld))},
+		{name: "O2-policy-none", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), both(knobOff(&o2DeferInlines), knobOff(&o2DeferDirectLoop)))},
+		{name: "O2-policy-noloop", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), knobOff(&o2DeferDirectLoop))},
+		{name: "O2-all-inlines", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knob(&o2AllOverInlines))},
 		{name: "T1", mode: -1},
 		{name: "O0", mode: mirO0},
 	}

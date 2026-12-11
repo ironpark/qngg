@@ -25,6 +25,12 @@
 // each op that observes frames (FObservesFrames), closure var refs live in
 // locals (16 or fewer) or a spill array on the C stack.
 //
+// With Input.Fast, the same function is emitted as baseline's fast-ABI
+// entry instead (O2 code that its batch calls directly, spec_call_fast.go):
+// the arguments are parameters, the function polls interrupts, checks the
+// stack and makes its frame lazily itself, and its deopt exit resumes
+// nested.
+//
 // # Exceptions
 //
 // A throwing op not covered by a try branches to an exit: a block that

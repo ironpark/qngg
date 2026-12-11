@@ -204,7 +204,7 @@ for (let i = 0; i < 40; i++) { g(new V(i)); k(new V(i)); m(new V(i)); }
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 
 		after, sAfter := rejects(), o2Snapshot()
-		for _, why := range []string{"versioned loop", "tier 1.5 inlines and direct calls"} {
+		for _, why := range []string{"versioned loop", "tier 1.5 inlines"} {
 			assert.Positive(t, after["deferred: "+why]-before["deferred: "+why], why)
 		}
 
@@ -311,7 +311,7 @@ func o2Snapshot() o2Stats {
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
 		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
-		Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
+		FastEntries: s.FastEntries, Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 		Loops: loops, Rejects: maps.Clone(s.Rejects),
 		Ctors: s.Ctors, Escape: esc, ThrowDeopts: s.ThrowDeopts,
 	}
@@ -563,10 +563,29 @@ t()`
 // get hot together), drive calling get directly; get then deopts on a new
 // shape, is invalidated and compiled again, and drive, whose module still
 // has get's first code, must not call that code: it would deopt on every
-// call with the new shape and invalidate get once more. get takes 5
-// arguments, more than Tier 1.5 inlines and than the fixed call helpers
-// take.
+// call with the new shape and invalidate get once more. It calls get's
+// new code through get's fast cell. get takes 5 arguments, more than Tier
+// 1.5 inlines and than the fixed call helpers take. drive is O2 code, or
+// Tier 1.5 code (O2 limited to get, whose source starts at line 3).
 func TestMIRO2DirectCallRecompile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lines map[int]bool
+	}{{"O2 caller", nil}, {"Tier 1.5 caller", map[int]bool{3: true}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := o2OnlyLines
+			o2OnlyLines = tc.lines
+
+			defer func() { o2OnlyLines = old }()
+
+			testMIRO2DirectCallRecompile(t, tc.lines == nil)
+		})
+	}
+}
+
+func testMIRO2DirectCallRecompile(t *testing.T, o2Caller bool) {
+	t.Helper()
+
 	const src = `
 function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
 function get(o, n, p, q, r) { return o.x * o.x + o.x * n + p + q + r; }
@@ -574,7 +593,17 @@ function drive(o, j) { return get(o, 3, j, 1, 2) + j; }
 var a = new A(), b = new B(), total = 0, j = 0;
 `
 
+	// O2 installs get (and drive, when O2 compiles it) once, then get again.
+	first, direct := 1, 0
+	if o2Caller {
+		first, direct = 2, 1
+	}
+
 	withO2(func() {
+		// Stress guards, which fire once the test enables the stress mode.
+		o2StressGuards = true
+		defer func() { o2StressGuards = false }()
+
 		ctx := context.Background()
 
 		rt, err := qngg.New(qngg.WithLeakCheck())
@@ -618,10 +647,10 @@ var a = new A(), b = new B(), total = 0, j = 0;
 			t.Fatalf("timed out waiting for %s", what)
 		}
 
-		until("drive and get in O2 with a direct call", 0, func(d *o2Stats) bool {
-			return d.DirectCalls > 0 && d.Installed >= 2
+		until("get (and drive) in O2, drive calling get directly", 0, func(d *o2Stats) bool {
+			return d.DirectCalls >= direct && d.Installed >= first
 		})
-		until("get recompiled", 1, func(d *o2Stats) bool { return d.Recompiles > 0 && d.Installed >= 3 })
+		until("get recompiled", 1, func(d *o2Stats) bool { return d.Recompiles > 0 && d.Installed >= first+1 })
 
 		host, err := aotbridge.HostFor(rt)
 		require.NoError(t, err)
@@ -646,6 +675,22 @@ var a = new A(), b = new B(), total = 0, j = 0;
 		after := o2Snapshot()
 		assert.Equal(t, 1, after.Invalidations-before.Invalidations, "invalidations")
 		assert.Zero(t, deopts()-d0, "deopts after get's recompile (old code called)")
+
+		// drive's module calls get's new code through get's fast cell:
+		// its stress deopts come from a fast-ABI entry.
+		slot, fast, live := o2FastCellAt(t, rt, 3)
+		assert.NotZero(t, fast, "get's fast cell has no fast-ABI entry")
+		assert.Equal(t, live, slot, "get's fast cell is not its live code's")
+
+		enableO2Stress(t, host, 1)
+
+		f0 := mirDeoptStat(t, host, "fast_abi")
+
+		for range 30 {
+			run(1)
+		}
+
+		assert.Positive(t, mirDeoptStat(t, host, "fast_abi")-f0, "drive did not call get's new fast-ABI entry")
 
 		got, err := rt.Eval(ctx, "total", qngg.WithNonStrict())
 		require.NoError(t, err)

@@ -24,6 +24,15 @@ type specKnobs struct {
 	o2All bool
 	// o2Mode is O2's guard mode.
 	o2Mode opt.GuardMode
+	// o2Lines, if set, limits O2 to the functions starting at these
+	// source lines (o2OnlyLines).
+	o2Lines map[int]bool
+	// o2Fast: O2 code gets fast-ABI entries (o2FastEntries).
+	o2Fast bool
+	// o2FastCells: they get fast cells (o2FastCells).
+	o2FastCells bool
+	// o2Calls: the deferrals for calls (o2CallDeferrals).
+	o2Calls o2CallPolicy
 }
 
 // Measurement knobs (tests), captured by captureSpecKnobs.
@@ -32,7 +41,8 @@ var specNoCallSpec, specNoInline, specNoDirect, specNoIntrinsic, specNoFastABI b
 func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
-		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode,
+		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
+		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(),
 	}
 }
 
@@ -126,6 +136,15 @@ func (m *specManager) installedGen(entry *specEntry, cell uint32) {
 
 	entry.o2.genCell = cell
 	entry.o2.readyGen = 0
+
+	if cell != 0 {
+		m.setFastCell(entry, entry.specSlot, entry.o2.readyFast)
+		entry.o2.fastUsed = entry.o2.fastUsed || entry.o2.readyFast != 0
+	} else {
+		m.setFastCell(entry, 0, 0)
+	}
+
+	entry.o2.readyFast = 0
 }
 
 // retireGenCell invalidates entry's live generation (its O2 code was
@@ -133,6 +152,7 @@ func (m *specManager) installedGen(entry *specEntry, cell uint32) {
 func (m *specManager) retireGenCell(entry *specEntry) {
 	m.dropGenCell(entry.o2.genCell)
 	entry.o2.genCell = 0
+	m.setFastCell(entry, 0, 0)
 }
 
 // itemGenCell returns the generation cell of batch output item it of job.
@@ -151,23 +171,32 @@ func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int
 		return nil
 	}
 
+	// The export and the fast-ABI entry of p share the helpers.
+	if p.direct.calls != calls {
+		p.direct = o2DirectCalls{calls: calls, helpers: map[o2DirectKey]o2DirectHelper{}}
+	}
+
 	return func(v *mir.Value, n int) (uint32, bool) {
-		idx, ok := p.f.CallInst[v]
-		if !ok {
-			return 0, false
+		if h, ok := p.direct.helpers[o2DirectKey{v, n}]; ok {
+			return h.idx, h.ok
 		}
 
-		targets := p.bfb.PolyDirectCalls[idx]
-		if len(targets) == 0 {
-			dt, ok := p.bfb.DirectCalls[idx]
-			if !ok {
-				return 0, false
+		var h o2DirectHelper
+
+		if idx, ok := p.f.CallInst[v]; ok {
+			targets := p.bfb.PolyDirectCalls[idx]
+			if dt, ok := p.bfb.DirectCalls[idx]; ok && len(targets) == 0 {
+				targets = []baseline.SpecDirectCallTarget{dt}
 			}
 
-			targets = []baseline.SpecDirectCallTarget{dt}
+			if len(targets) > 0 {
+				h.idx, h.ok = calls.DirectCall(targets, n)
+			}
 		}
 
-		return calls.DirectCall(targets, n)
+		p.direct.helpers[o2DirectKey{v, n}] = h
+
+		return h.idx, h.ok
 	}
 }
 
@@ -572,14 +601,4 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 		o2Counters.M4aCallDefers++
 		o2Counters.mu.Unlock()
 	}
-}
-
-// o2CallsLeft reports whether Tier 1.5 would inline a call of the function
-// or call a function directly. By policy O2 leaves those to Tier 1.5 (and
-// takes those whose intrinsic calls it makes): Tier 1.5's direct calls use
-// the fast ABI, which O2 bodies lack (step 0: Richards is 1.26x slower
-// without it), and taking the functions O2 inlines into made Richards
-// 3-4% slower than on main, DeltaBlue no faster (interleaved runs).
-func o2CallsLeft(fb *baseline.SpecFeedback) bool {
-	return hasDirectTargets(fb) || fb != nil && len(fb.Inlines) > 0
 }
