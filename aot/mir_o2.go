@@ -516,8 +516,8 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 		return why
 	}
 
-	if o2DirectCallsLeft(in, fb) {
-		return "tier 1.5 direct calls"
+	if o2CallsLeft(fb) {
+		return "tier 1.5 inlines and direct calls"
 	}
 
 	if baseline.HasVersionedLoops(fn, abi, bo) {

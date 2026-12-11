@@ -173,10 +173,9 @@ func withO2(f func()) {
 	f()
 }
 
-// TestMIRO2Defer checks that O2 leaves to Tier 1.5 a function whose loop
-// baseline versions, one where Tier 1.5 inlines a call O2 does not (a
-// body O2 cannot inline) and one where Tier 1.5 uses an intrinsic, and
-// takes one where it inlines what Tier 1.5 would.
+// TestMIRO2Defer checks that O2's policy leaves to Tier 1.5 a function
+// whose loop baseline versions and ones where Tier 1.5 inlines a call
+// (o2CallsLeft).
 func TestMIRO2Defer(t *testing.T) {
 	withO2(func() {
 		o2DeferToTier15 = true
@@ -200,11 +199,11 @@ for (let i = 0; i < 40; i++) { g(new V(i)); k(new V(i)); m(new V(i)); }
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 
 		after, sAfter := rejects(), o2Snapshot()
-		for _, why := range []string{"versioned loop", "tier 1.5 does more at calls"} {
+		for _, why := range []string{"versioned loop", "tier 1.5 inlines and direct calls"} {
 			assert.Positive(t, after["deferred: "+why]-before["deferred: "+why], why)
 		}
 
-		assert.Positive(t, sAfter.Inlined-sBefore.Inlined, "O2 inlined nothing")
+		assert.Zero(t, sAfter.Inlined-sBefore.Inlined, "O2 inlined by policy")
 	})
 }
 

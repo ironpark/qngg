@@ -557,24 +557,12 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 	}
 }
 
-// o2DirectCallsLeft reports whether Tier 1.5 would call a function
-// directly at a site O2 does not inline: Tier 1.5 calls it through the
-// fast ABI, O2 through the generic one (step 0: Richards is 1.26x slower
-// without the fast ABI).
-func o2DirectCallsLeft(in *o2Input, fb *baseline.SpecFeedback) bool {
-	if fb == nil {
-		return false
-	}
-
-	if len(fb.PolyDirectCalls) > 0 {
-		return true
-	}
-
-	for idx := range fb.DirectCalls {
-		if in.callees[idx] == nil {
-			return true
-		}
-	}
-
-	return false
+// o2CallsLeft reports whether Tier 1.5 would inline a call of the function
+// or call a function directly. By policy O2 leaves those to Tier 1.5 (and
+// takes those whose intrinsic calls it makes): Tier 1.5's direct calls use
+// the fast ABI, which O2 bodies lack (step 0: Richards is 1.26x slower
+// without it), and taking the functions O2 inlines into made Richards
+// 3-4% slower than on main, DeltaBlue no faster (interleaved runs).
+func o2CallsLeft(fb *baseline.SpecFeedback) bool {
+	return hasDirectTargets(fb) || fb != nil && len(fb.Inlines) > 0
 }

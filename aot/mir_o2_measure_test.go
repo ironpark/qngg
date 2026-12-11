@@ -98,7 +98,7 @@ func TestMIRO2Measure(t *testing.T) {
 		callDefers := 0
 
 		for k, n := range o2.rejects {
-			if strings.HasPrefix(k, "deferred: tier 1.5") {
+			if strings.HasPrefix(k, "deferred: tier 1.5") || strings.HasPrefix(k, "all: tier 1.5") {
 				callDefers += n
 			}
 		}
