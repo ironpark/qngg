@@ -51,7 +51,7 @@ func (s *GVNStats) Add(o GVNStats) {
 	s.Branches += o.Branches
 }
 
-const numCategories = 11
+const numCategories = 12
 
 // gens are the generations of the heap categories.
 type gens [numCategories]uint32

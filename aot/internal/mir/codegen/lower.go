@@ -952,6 +952,10 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 			break
 		}
 
+		if isLoopOp(v.Op) {
+			return g.loopInst(v)
+		}
+
 		return fmt.Errorf("%w: op %v", ErrUnsupported, v.Op)
 	}
 
@@ -1299,6 +1303,17 @@ func (g *gen) typeTest(v *mir.Value) {
 }
 
 func (g *gen) box(v *mir.Value) {
+	if x := v.Args[0]; x.Rep == mir.RepFloat64 {
+		// js_number, as baseline boxes its intrinsics' results: an int32
+		// when exact (code that expects ints keeps its fast paths).
+		g.get(x)
+		g.c.LocalSet(g.fx.f1)
+		g.boxNumberF64(g.fx.f1)
+		g.set(v)
+
+		return
+	}
+
 	g.boxed(v.Args[0])
 	g.set(v)
 }
