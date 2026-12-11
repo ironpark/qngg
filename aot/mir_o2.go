@@ -649,12 +649,16 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 	targets := directCallTargets(group)
 
 	for i, job := range group {
-		if o2DeferToTier15 && targets[job.bcPtr] && job.o2 != nil {
-			// Tier 1.5's direct calls in the batch reach Tier 1.5 code
-			// through its fast ABI, O2 code through a generic call (no
-			// fast ABI entry yet): Crypto's am3 in O2 behind its Tier
-			// 1.5 callers ran 1.33x Tier 1.5 (M4c).
-			o2Counters.reject("deferred: direct call target")
+		if o2DeferToTier15 && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil &&
+			baseline.HasVersionedLoops(job.fn, &m.abi, job.opt) {
+			// A function with a loop baseline versions, which O2 now
+			// takes when it versions the loops too (M4c), stays with
+			// Tier 1.5 when Tier 1.5 calls it directly in the batch:
+			// those calls reach Tier 1.5 code through its fast ABI, O2
+			// code through a generic call (no fast ABI entry yet).
+			// Crypto's am3 in O2 behind its Tier 1.5 callers ran 1.33x
+			// Tier 1.5.
+			o2Counters.reject("deferred: direct call target with a versioned loop")
 
 			continue
 		}
