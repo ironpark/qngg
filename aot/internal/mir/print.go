@@ -151,6 +151,14 @@ func formatAux(f *Func, k AuxKind, aux int64) string {
 		return enumName(testNames[:], aux)
 	case AuxTypes:
 		return TypeSet(aux).String()
+	case AuxEpochGuard:
+		if f != nil && aux >= 0 && aux < int64(len(f.EpochGuards)) {
+			g := f.EpochGuards[aux]
+
+			return fmt.Sprintf("cell=%#x holder=%#x off=%d pc=%d", g.Cell, g.Holder, g.SlotOff, g.PC)
+		}
+
+		return "guard" + strconv.FormatInt(aux, 10)
 	default:
 		return strconv.FormatInt(aux, 10)
 	}

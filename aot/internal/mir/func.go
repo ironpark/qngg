@@ -277,6 +277,20 @@ type ICSite struct {
 	InstIdx int
 }
 
+// EpochGuard is the epoch cell guard of a speculated prototype property
+// load (OpEpochOK, O2): the load reads the prototype Holder found from
+// receivers of one shape, valid while the epoch cell at Cell holds
+// rt->proto_epoch; when the epoch moved, qjs_rt_spec_revalidate redoes
+// the lookup from the receiver (the property is named by the atom of the
+// get_field instruction at PC of the compiled function) and refreshes the
+// cell (aot/internal/baseline/epoch_cell.go, aot_rt_ops.c "Epoch cells").
+type EpochGuard struct {
+	Cell    uint32
+	Holder  uint32
+	SlotOff uint32
+	PC      int32
+}
+
 // Func is one function in MIR form.
 type Func struct {
 	Name string
@@ -302,6 +316,8 @@ type Func struct {
 	PCDepth map[int32]int32
 	// AtomName, if set, names atoms for the printer.
 	AtomName func(atom uint32) string
+	// EpochGuards are the immediates of the OpEpochOK values (O2).
+	EpochGuards []EpochGuard
 
 	nextBlock int
 }

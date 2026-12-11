@@ -404,8 +404,14 @@ func TestOpTableInvariants(t *testing.T) {
 			t.Errorf("%v: allocates without MayRelease", op)
 		}
 
-		if in.Flags&FMayRelease != 0 && in.Writes&EShapesProto == 0 {
-			t.Errorf("%v: releases without writing shapes", op)
+		if in.Flags&FMayRelease != 0 && in.Writes&EProtoEpoch == 0 {
+			t.Errorf("%v: releases without writing proto_epoch", op)
+		}
+
+		// A release never changes a live object's layout: only ops that
+		// run JavaScript or say so write shapes.
+		if in.Flags&FMayRunJS == 0 && in.Writes&EShapesProto != 0 && in.observable&EShapesProto == 0 {
+			t.Errorf("%v: writes shapes only by implication", op)
 		}
 
 		if in.Pure && (in.Flags != 0 || in.Writes != 0) {

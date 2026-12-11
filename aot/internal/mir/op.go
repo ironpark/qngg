@@ -21,8 +21,12 @@ const (
 	EGlobals
 	// EVarRefs: captured variables (JSVarRef cells).
 	EVarRefs
-	// EShapesProto: shapes, shape transitions, prototypes and
-	// rt->proto_epoch.
+	// EShapesProto: the layout of live objects: their shapes (shape
+	// transitions, property additions, deletions and attribute changes)
+	// and prototype links. Releasing objects does not write it: freeing
+	// an object never changes the layout of a live one (shapes ids are not
+	// reused for another layout), so a shape guard on a held object
+	// survives a Free or an allocation (M4a).
 	EShapesProto
 	// EAlloc: the allocator (and the GC it can trigger).
 	EAlloc
@@ -31,20 +35,26 @@ const (
 	// ECurPC: the cur_pc field of the current stack frame, which the
 	// lowering updates before an op that can throw or run JavaScript.
 	ECurPC
+	// EProtoEpoch: rt->proto_epoch (and the epoch cells that cache it),
+	// which every release of an object may bump (freeing a prototype or a
+	// pinned function): FMayRelease writes it. Facts that trust an address
+	// the code does not hold (a prototype holder) read it.
+	EProtoEpoch
 )
 
 // EAll is every category.
 const EAll = EObjSlots | EElements | EArrayLen | ETAData | EGlobals | EVarRefs | EShapesProto |
-	EAlloc | EExcState | ECurPC
+	EAlloc | EExcState | ECurPC | EProtoEpoch
 
 // unobservable are the categories whose writes a resumed interpreter
 // cannot tell apart from no write: re-executing an allocation, a cur_pc
 // store or an exception-state change is harmless (see the checkpoint
-// invariant in Verify).
-const unobservable = EAlloc | ECurPC | EExcState
+// invariant in Verify), and so is an epoch bump (it only makes compiled
+// code revalidate).
+const unobservable = EAlloc | ECurPC | EExcState | EProtoEpoch
 
 var effectNames = [...]string{
-	"slots", "elems", "alen", "tadata", "globals", "varrefs", "shapes", "alloc", "exc", "curpc",
+	"slots", "elems", "alen", "tadata", "globals", "varrefs", "shapes", "alloc", "exc", "curpc", "epoch",
 }
 
 func (e Effects) String() string {
@@ -84,7 +94,7 @@ const (
 	// FMayRunJS: the op can call arbitrary JavaScript, so it reads and
 	// writes every category and can release objects.
 	FMayRunJS
-	// FMayRelease: the op can free objects (implies an EShapesProto write:
+	// FMayRelease: the op can free objects (implies an EProtoEpoch write:
 	// freeing a prototype or pinned function bumps proto_epoch).
 	FMayRelease
 	// FObservesFrames: the op observes the frame chain (backtraces); see
@@ -183,6 +193,7 @@ const (
 	AuxTest              // a TestOp
 	AuxTypes             // a TypeSet
 	AuxProj              // result index (>= 1)
+	AuxEpochGuard        // an index into Func.EpochGuards
 )
 
 // Op is a MIR operation. Its metadata is OpTable[op].
@@ -297,6 +308,20 @@ const (
 	OpForOfNext // Proj 1 is done, Proj 2 the iterator slot's new value
 	OpIteratorClose
 	OpIteratorCloseThrow // close an iterator while an exception unwinds
+
+	// Speculation (O2, package mir/opt). A guard is a branch on one of
+	// these conditions to a TermDeopt block or to a slow path; the loads
+	// and stores below are only valid where such a guard dominates them.
+
+	OpShapeOf        // shape_id of Args[0] if it is an object, else 0 (RepPtr)
+	OpWordEq         // Args[0] (RepPtr) == uint32(Aux)
+	OpTagIn          // whether Args[0]'s type is one of TypeSet Aux
+	OpAssume         // Args[0], which a dominating guard proved to be of TypeSet Aux
+	OpLoadSlot       // value of the data property at byte offset Aux of the prop array of object Args[0]
+	OpLoadHolderSlot // value at offset Aux>>32 of the prop array of prototype uint32(Aux); Args[0] holds it alive
+	OpStoreSlot      // store Args[1] at byte offset Aux of object Args[0]'s prop array, releasing the old value
+	OpEpochOK        // whether Func.EpochGuards[Aux] holds for receiver Args[0] (see EpochGuard)
+	OpCellValid      // whether the global constant cell at address Aux is valid
 
 	// Representations.
 
@@ -561,13 +586,16 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpDefineField:          effect("definefield", 2, []Own{borr, cons}, AuxAtomFlags),
 	OpDefineMethod:         effect("definemethod", 2, []Own{borr, cons}, AuxAtomFlags),
 	OpDefineMethodComputed: effect("definemethodcomputed", 3, []Own{borr, cons, cons}, AuxInt),
+	// Ops that define properties on existing objects change their layout
+	// (EShapesProto): defining an element can also turn a fast array into
+	// a generic one.
 	OpDefineArrayEl: {Name: "definearrayel", Args: 3, ArgRep: RepTagged, Own: []Own{borr, borr, cons},
-		Writes: EElements | EArrayLen | EObjSlots | EAlloc, Flags: thr},
+		Writes: EElements | EArrayLen | EObjSlots | EShapesProto | EAlloc, Flags: thr},
 	OpAppend: withOwn(generic("append", 3, TJS, AuxNone), []Own{borr, borr, cons}),
 	OpSetName: {Name: "setname", Args: 1, ArgRep: RepTagged, Aux: AuxAtom,
-		Writes: EObjSlots | EAlloc, Flags: thr},
+		Writes: EObjSlots | EShapesProto | EAlloc, Flags: thr},
 	OpSetNameComputed: {Name: "setnamecomputed", Args: 2, ArgRep: RepTagged,
-		Writes: EObjSlots | EAlloc, Flags: thr},
+		Writes: EObjSlots | EShapesProto | EAlloc, Flags: thr},
 	OpSetHomeObject: {Name: "sethomeobject", Args: 2, ArgRep: RepTagged, Writes: EObjSlots},
 	OpSetProto: {Name: "setproto", Args: 2, ArgRep: RepTagged, Own: []Own{borr, cons}, Writes: EShapesProto,
 		Flags: thr},
@@ -581,9 +609,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpPutPrivateField: {Name: "putprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{cons},
 		Writes: EObjSlots, Flags: thr},
 	OpDefinePrivateField: {Name: "defineprivatefield", Args: 3, ArgRep: RepTagged, Own: []Own{borr, cons, cons},
-		Writes: EObjSlots | EAlloc, Flags: thr},
-	OpAddBrand: {Name: "addbrand", Args: 2, ArgRep: RepTagged, Own: []Own{cons}, Writes: EObjSlots | EAlloc,
-		Flags: thr},
+		Writes: EObjSlots | EShapesProto | EAlloc, Flags: thr},
+	OpAddBrand: {Name: "addbrand", Args: 2, ArgRep: RepTagged, Own: []Own{cons},
+		Writes: EObjSlots | EShapesProto | EAlloc, Flags: thr},
 	OpCheckBrand: {Name: "checkbrand", Args: 2, ArgRep: RepTagged, Reads: EObjSlots, Flags: thr},
 	OpPrivateSymbol: {Name: "privatesymbol", Result: RepTagged, Type: TSymbol, ResOwn: ResOwned, Aux: AuxAtom,
 		Writes: EAlloc, Flags: thr},
@@ -626,6 +654,28 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpForOfNext:          withExtra(withOwn(generic("forofnext", 2, TJS, AuxNone), []Own{cons, borr}), TBool, TJS),
 	OpIteratorClose:      withOwn(effect("iteratorclose", 1, nil, AuxNone), []Own{cons}),
 	OpIteratorCloseThrow: {Name: "iteratorclosethrow", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRunJS},
+
+	// The shape of a held object only changes through ops that write
+	// EShapesProto (MayRunJS ones included); a release never does.
+	OpShapeOf: {Name: "shapeof", Args: 1, ArgRep: RepTagged, Result: RepPtr, Type: TNone, Reads: EShapesProto},
+	OpWordEq:  {Name: "wordeq", Args: 1, ArgRep: RepPtr, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpTagIn:   {Name: "tagin", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxTypes, Pure: true},
+	// Not Pure: it must stay below the guard that proves it.
+	OpAssume: {Name: "assume", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TAny, ResOwn: ResBorrowArg,
+		Aux: AuxTypes},
+	// The loads dup the value: a borrow of a property would end at a
+	// release of its object, which Clobbers does not see.
+	OpLoadSlot: {Name: "loadslot", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TJS, ResOwn: ResOwned,
+		Aux: AuxInt, Reads: EObjSlots},
+	OpLoadHolderSlot: {Name: "loadholderslot", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TJS,
+		ResOwn: ResOwned, Aux: AuxInt, Reads: EObjSlots},
+	OpStoreSlot: {Name: "storeslot", Args: 2, ArgRep: RepTagged, Own: []Own{borr, cons}, Aux: AuxInt,
+		Writes: EObjSlots, Flags: FMayRelease},
+	// Revalidation (qjs_rt_spec_revalidate) reads live objects and writes
+	// only the cell, which caches the answer: no observable effect.
+	OpEpochOK: {Name: "epochok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxEpochGuard,
+		Reads: EShapesProto | EProtoEpoch},
+	OpCellValid: {Name: "cellvalid", Result: RepBool, Type: TBool, Aux: AuxInt, Reads: EGlobals},
 
 	OpToBool:       {Name: "tobool", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Pure: true},
 	OpBox:          {Name: "box", Args: 1, Result: RepTagged, Type: TNumber | TBool, ResOwn: ResOwned, Pure: true},
@@ -702,7 +752,7 @@ func variadic(in OpInfo, minArgs int) OpInfo {
 // normalizeOps applies the implications of the flags to every op: running
 // JavaScript reads and writes everything and may release objects; throwing
 // writes cur_pc and the exception state and observes frames; allocating
-// may release (GC); releasing writes shapes (proto_epoch).
+// may release (GC); releasing writes proto_epoch.
 func normalizeOps(table [NumOps]OpInfo) [NumOps]OpInfo {
 	for op := range table {
 		in := &table[op]
@@ -725,7 +775,7 @@ func normalizeOps(table [NumOps]OpInfo) [NumOps]OpInfo {
 		}
 
 		if in.Flags&FMayRelease != 0 {
-			in.Writes |= EShapesProto
+			in.Writes |= EProtoEpoch
 		}
 	}
 

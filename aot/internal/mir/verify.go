@@ -402,6 +402,10 @@ func (vf *verifier) checkAux(v *Value, in *OpInfo) {
 		if v.Aux>>32 == 0 && (v.Aux < 0 || v.Aux >= nslots) {
 			vf.errorf("%v: frame slot %d out of range [0,%d)", v, v.Aux, nslots)
 		}
+	case AuxEpochGuard:
+		if v.Aux < 0 || v.Aux >= int64(len(f.EpochGuards)) {
+			vf.errorf("%v: epoch guard %d out of range [0,%d)", v, v.Aux, len(f.EpochGuards))
+		}
 	case AuxCPool, AuxClosure:
 		if v.Aux < 0 {
 			vf.errorf("%v: negative index %d", v, v.Aux)
@@ -992,9 +996,18 @@ func (vf *verifier) checkCheckpoint(b *Block, i int, s *FrameState, what string)
 }
 
 // writeBefore returns the first op with observable writes found walking
-// back from position i of b within the run of ops at pc.
+// back from position i of b within the run of ops at pc. The walk
+// continues from the start of a block without phis into each
+// predecessor that reaches it by a try on the same instruction, a branch
+// or a jump (a speculated instruction's guards branch to a shared deopt
+// block, O2), but not into the entry block, and stops on each path at the
+// first op of another pc.
 func (vf *verifier) writeBefore(b *Block, i int, pc int32) *Value {
-	for range len(vf.f.Blocks) {
+	seen := map[*Block]bool{}
+
+	var walk func(b *Block, i int) *Value
+
+	walk = func(b *Block, i int) *Value {
 		for k := i - 1; k >= 0; k-- {
 			u := b.Insts[k]
 			if u.PC != pc {
@@ -1006,17 +1019,36 @@ func (vf *verifier) writeBefore(b *Block, i int, pc int32) *Value {
 			}
 		}
 
-		if len(b.Preds) != 1 || len(b.Phis) > 0 {
+		if len(b.Phis) > 0 || seen[b] {
 			return nil
 		}
 
-		p := b.Preds[0]
-		if p.Term.Kind != TermTry || p.Succs[0] != b || len(p.Insts) == 0 || p.Insts[len(p.Insts)-1].PC != pc {
-			return nil
+		seen[b] = true
+
+		for _, p := range b.Preds {
+			// The entry block's ops (the var_refs it creates) are the
+			// prologue, not part of the first instruction.
+			if p == vf.f.Blocks[0] {
+				continue
+			}
+
+			switch p.Term.Kind {
+			case TermTry:
+				if p.Succs[0] != b || len(p.Insts) == 0 || p.Insts[len(p.Insts)-1].PC != pc {
+					continue
+				}
+			case TermBranch, TermJump:
+			default:
+				continue
+			}
+
+			if w := walk(p, len(p.Insts)); w != nil {
+				return w
+			}
 		}
 
-		b, i = p, len(p.Insts)
+		return nil
 	}
 
-	return nil
+	return walk(b, i)
 }
