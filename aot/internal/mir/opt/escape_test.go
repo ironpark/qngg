@@ -1,6 +1,7 @@
 package opt
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
@@ -8,7 +9,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
-const escapeSrc = `
+var escapeSrc = `
 function Point(x, y) { this.x = x; this.y = y; }
 function Line(a, b) { this.a = a; this.b = b; }
 Point.prototype.dot = function (o) { return this.x * o.x + this.y * o.y; };
@@ -39,6 +40,10 @@ function method(a, b) {
 }
 function g() {}
 function names(o) { return o.x + o.y + o.a + o.b + o.dot; }
+function many(a) {
+	var s = 0;
+` + strings.Repeat("\ts += new Point(a, a).x + g();\n", MaxVirtualObjects+6) + `	return s;
+}
 `
 
 // escapeFeedback gives the property sites of f one way each: own x, y, a
@@ -203,6 +208,12 @@ func TestEscapeScalarReplace(t *testing.T) {
 		f, st = runEscape(t, "escapes", stress)
 		if st.Virtual != 0 || count(f, mir.OpAllocObj) != 1 {
 			t.Errorf("escapes: %+v\n%s", st, mir.Format(f))
+		}
+
+		// Past the bound, allocations stay.
+		f, st = runEscape(t, "many", stress)
+		if st.Virtual != MaxVirtualObjects || count(f, mir.OpAllocObj) != 6 || st.Escapes["too many"] != 6 {
+			t.Errorf("many: %+v", st)
 		}
 
 		f, st = runEscape(t, "method", stress)

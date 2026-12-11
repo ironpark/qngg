@@ -116,6 +116,11 @@ type escaper struct {
 	guard map[int]int   // epoch guard -> its Virtual copy
 }
 
+// MaxVirtualObjects bounds a function's virtual objects, and so those of a
+// state, which a deopt materializes at once (QJS_DEOPT_MAX_VIRTUAL in
+// aot_rt_escape.c): the allocations after the first ones stay.
+const MaxVirtualObjects = 64
+
 // EscapeAnalysis scalar-replaces the allocations of f that do not escape
 // (see above), then Finalizes f.
 func EscapeAnalysis(f *mir.Func, o EscapeOptions) error {
@@ -140,8 +145,12 @@ func EscapeAnalysis(f *mir.Func, o EscapeOptions) error {
 	e.st.Candidates += len(e.objs)
 	e.dom = mir.ComputeDominators(f)
 
-	for _, o := range e.objs {
+	for i, o := range e.objs {
 		e.of[o.alloc] = o
+
+		if i >= MaxVirtualObjects {
+			o.escaped = "too many"
+		}
 	}
 
 	e.analyze()

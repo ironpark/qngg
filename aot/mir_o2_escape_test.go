@@ -130,28 +130,50 @@ var r = [];
 for (var k = 0; k < 30; k++) r[0] = t(20);
 r.join()`,
 
-	// An exception while a virtual object lives: thrown by a call, and
-	// caught in the function or by its caller.
+	// An exception while a virtual object with refcounted fields lives:
+	// thrown by a call, caught in the function, or thrown by an inlined
+	// callee (a deopt, whose resumed frames throw) to the caller.
 	"throws": `
 function P(x, y) { this.x = x; this.y = y; }
+function chk(j) { if (j < 0) throw new RangeError("neg " + j); return j; }
 function t(n, j) {
 	var s = 0;
 	for (var i = 0; i < n; i++) {
-		var p = new P(i, 2);
-		s += JSON.parse(j) + p.x + p.y;
+		var p = new P([i], "s" + i);
+		s += chk(j) + p.x[0] + p.y.length;
 	}
 	return s;
 }
 function u(n, j) {
 	var s = 0;
 	for (var i = 0; i < n; i++) {
-		var p = new P(i, 3);
-		try { s += JSON.parse(j) + p.x; } catch (e) { s += p.y; }
+		var p = new P([i], { v: 3 });
+		try { s += JSON.parse(j) + p.x[0]; } catch (e) { s += p.y.v; }
 	}
 	return s;
 }
 var r = [];
-for (var k = 0; k < 30; k++) r[0] = t(20, "1") + u(20, "1");
+for (var k = 0; k < 30; k++) r[0] = t(20, 1) + u(20, "1");
+r.join()`,
+
+	// The prototype is dropped (only Pt.prototype held it) and its memory
+	// reused while an object made with it is virtual, in a call neither
+	// tier inlines; every third time the call throws then.
+	"protodrop": `
+function Pt(x, y) { this.x = x; this.y = y; }
+Pt.prototype.probe = function (o) { return o.w + this.x * 10 + this.y * 1000; };
+var hooks = [function () { return 0; }, function () { return 1; }];
+function t(n, o) {
+	var s = 0;
+	for (var i = 0; i < n; i++) {
+		var p = new Pt(i, 2);
+		s += hooks[i & 1]();
+		s += p.probe(o);
+	}
+	return s;
+}
+var r = [];
+for (var k = 0; k < 30; k++) r[0] = t(20, { w: 1 });
 r.join()`,
 
 	// Identity: one object in two slots and in a field of another, and
@@ -217,8 +239,14 @@ var o2EscapeReruns = map[string]string{
 		"{ set: function (v) { r.push('set'); }, get: function () { return 99; }, configurable: true }); return 2; }, " +
 		"function () { Pt.prototype = NEWP; return 3; }]; " +
 		"for (var k = 0; k < 20; k++) r.push(t(k % 5, { w: k })); r.push(new Pt(1, 2).x); r.join()",
-	"throws": "for (var k = 0; k < 40; k++) r[k] = t(k % 7, '1') + u(k % 5, k % 2 ? '?' : '2'); " +
-		"r.join() + (function () { try { return t(5, '?'); } catch (e) { return e.name; } })()",
+	"throws": "for (var k = 0; k < 60; k++) { try { r[k] = u(k % 5, k % 2 ? '?' : '2') + t(k % 7 + 1, k % 3 ? 1 : -k); } " +
+		"catch (e) { r[k] = e.name + e.message; } } r.join()",
+	"protodrop": "var junk = [], drops = 0; hooks[1] = function () { " +
+		"Pt.prototype = { probe: function (o) { return -7 - o.w; } }; " +
+		"for (var j = 0; j < 300; j++) junk.push({ a: j, b: j + 1 }); " +
+		"if (++drops % 3 == 0) throw new Error('d' + drops); return 3; }; " +
+		"for (var k = 0; k < 20; k++) { try { r.push(t(k % 5 + 2, { w: k })); } catch (e) { r.push(e.message); } } " +
+		"r.push(junk.length); r.join()",
 }
 
 // o2EscapeStressNeeds are the deopt counters each case's stress runs
@@ -229,7 +257,8 @@ var o2EscapeStressNeeds = map[string][]string{
 	"nested":    {"mir_virtual"},
 	"refs":      {"mir_virtual"},
 	"live":      {"mir_virtual"},
-	"throws":    {"mir_virtual"},
+	"throws":    {"mir_virtual", "mir_exception"},
+	"protodrop": {"mir_virtual"},
 	"identity":  {"mir_virtual", "mir_inlined"},
 	"proto":     {"mir_virtual"},
 }
@@ -385,6 +414,36 @@ func TestMIRO2EscapeDeoptStress(t *testing.T) {
 			total["mir_inlined"], total["mir_exception"])
 		assert.Positive(t, total["mir_virtual"], "no deopt materialized an object")
 		assert.Greater(t, total["mir_virtual_objects"], total["mir_virtual"], "no deopt materialized two objects")
+	})
+}
+
+// TestMIRO2EscapeDeoptSweep deopts once at each of the first checks of
+// the reruns, so that every state of their first iterations
+// materializes its objects once.
+func TestMIRO2EscapeDeoptSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("one runtime per check")
+	}
+
+	withO2(func() {
+		o2StressGuards = true
+		defer func() { o2StressGuards = false }()
+
+		for _, name := range []string{"live", "nested", "identity", "protodrop", "throws"} {
+			want := interpCase(t, warmOnly(t, o2EscapeCases[name])+";\n"+o2EscapeReruns[name])
+			virtual := uint64(0)
+
+			for at := uint64(1); at <= 60; at++ {
+				got, st, err := runEscapeStress(t, name, 0, at, 0, true)
+				require.NoError(t, err, "%s at %d", name, at)
+				require.Equal(t, want, got, "%s at %d", name, at)
+
+				virtual += st["mir_virtual"]
+			}
+
+			t.Logf("%-9s virtual %d", name, virtual)
+			assert.Positive(t, virtual, name)
+		}
 	})
 }
 
