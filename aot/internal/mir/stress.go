@@ -19,6 +19,10 @@ type DeoptStressOptions struct {
 	// placed only before ops with one (tests of CheckTag, and
 	// measurements of the exits at a realistic guard).
 	CheckTag TypeSet
+	// Terminators makes each stress guard a branch on the stress check to
+	// a new block ending in TermDeopt (splitting the guard's block)
+	// instead of a DeoptIf (tests of TermDeopt's exits).
+	Terminators bool
 	// Stats, if set, accumulates what the pass did.
 	Stats *DeoptStressStats
 }
@@ -71,6 +75,10 @@ func DeoptStressPass(opt DeoptStressOptions) Pass {
 			opt.Stats.Add(p.st)
 		}
 
+		if p.split {
+			return Finalize(f)
+		}
+
 		return nil
 	}}
 }
@@ -82,6 +90,7 @@ type stressPlacer struct {
 	st      DeoptStressStats
 	guarded []bool // by state ID
 	why     []*int // by state ID: the counter of the first reason it got no guard
+	split   bool   // a block was split (Terminators)
 }
 
 // stressPos is a guard to insert before b.Insts[i] (or the terminator).
@@ -184,9 +193,52 @@ func (p *stressPlacer) insert(b *Block, pos stressPos) {
 
 	c := b.InsertValueAt(pos.i, OpStressCheck, 0)
 	c.PC = s.PC
+
+	if p.opt.Terminators {
+		p.splitDeopt(b, pos.i+1, c, s)
+
+		return
+	}
+
 	d := b.InsertValueAt(pos.i+1, OpDeoptIf, 0, c)
 	d.PC = s.PC
 	d.State = s
+}
+
+// splitDeopt moves b's instructions from i on, its terminator and its
+// successors to a new block r, and ends b with a branch on c to a new
+// block ending in TermDeopt at s (true) or to r.
+func (p *stressPlacer) splitDeopt(b *Block, i int, c *Value, s *FrameState) {
+	f := p.f
+	p.split = true
+
+	r := f.NewBlock()
+	r.PC = s.PC
+	r.Insts = slices.Clone(b.Insts[i:])
+	b.Insts = b.Insts[:i]
+
+	for _, v := range r.Insts {
+		v.Block = r
+	}
+
+	t := b.Term
+	t.Args = slices.Clone(t.Args)
+	b.SetTerm(Term{Kind: TermBranch, Args: []*Value{c}, PC: s.PC})
+	r.SetTerm(t)
+
+	r.Succs, b.Succs = b.Succs, nil
+	for _, succ := range r.Succs {
+		for k, pred := range succ.Preds {
+			if pred == b {
+				succ.Preds[k] = r
+			}
+		}
+	}
+
+	d := f.NewBlock()
+	d.SetTerm(Term{Kind: TermDeopt, PC: s.PC, State: s})
+	AddEdge(b, d)
+	AddEdge(b, r)
 }
 
 // cloneState returns an unregistered copy of s (for Func.NewState).

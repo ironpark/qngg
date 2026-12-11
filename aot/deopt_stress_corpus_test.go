@@ -124,10 +124,41 @@ func TestDeoptStressCorpus(t *testing.T) {
 
 // TestMIRTypeGuardCorpus runs deoptStressCorpusTests with MIR O0 code
 // that has a type guard admitting only int32 values before every op with
-// a tagged operand (aot.MIRTypeGuardsEnv), in a child process, so that
-// CheckTag's exits are taken wherever an operand is not an int32: the
-// tests' results and leak checks must hold.
+// a tagged operand (aot.MIRGuardsEnv "int32"), so that CheckTag's exits
+// are taken wherever an operand is not an int32: the tests' results and
+// leak checks must hold.
 func TestMIRTypeGuardCorpus(t *testing.T) {
+	stats := runMIRGuardCorpus(t, "int32", "1:0") // the counters only: no stress deopts
+
+	// A guard fails at the first op with an operand that is not an int32,
+	// mostly near the start of the call, so the deopts at states deep in
+	// loops, finally blocks or handlers that the stress mode reaches are
+	// rare here.
+	for _, c := range []string{
+		"mir_resumes", "mir_direct", "mir_nested", "mir_varrefs", "mir_entry_state", "mir_ctor_before_super", "mir_try",
+	} {
+		assert.NotZero(t, stats[c], "no deopt of category %s", c)
+	}
+}
+
+// TestMIRTermDeoptCorpus runs deoptStressCorpusTests in deopt stress mode
+// with MIR O0 code whose stress guards branch to blocks ending in
+// TermDeopt (aot.MIRGuardsEnv "term"), so that TermDeopt's exits are
+// taken.
+func TestMIRTermDeoptCorpus(t *testing.T) {
+	stats := runMIRGuardCorpus(t, "term", deoptStressCorpusSeeds[0])
+
+	for _, c := range deoptStressMIRCategories {
+		assert.NotZero(t, stats[c], "no deopt of category %s", c)
+	}
+}
+
+// runMIRGuardCorpus runs deoptStressCorpusTests in a child process with
+// MIR O0, the deopt stress setting stress and the MIR guards guards
+// (aot.MIRGuardsEnv), and returns the deopt counters.
+func runMIRGuardCorpus(t *testing.T, guards, stress string) map[string]uint64 {
+	t.Helper()
+
 	if _, _, ok := aot.ActiveDeoptStress(); ok {
 		t.Skip("already in deopt stress mode")
 	}
@@ -148,8 +179,8 @@ func TestMIRTypeGuardCorpus(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=30m")
 	cmd.Env = append(os.Environ(),
 		"QNGG_AOT_MIR=o0",
-		"QNGG_AOT_DEOPT_STRESS=1:0", // the counters only: no stress deopts
-		aot.MIRTypeGuardsEnv+"=1",
+		"QNGG_AOT_DEOPT_STRESS="+stress,
+		aot.MIRGuardsEnv+"="+guards,
 		aot.DeoptStressStatsFileEnv+"="+statsFile,
 	)
 
@@ -166,15 +197,7 @@ func TestMIRTypeGuardCorpus(t *testing.T) {
 	stats := readDeoptStressStats(t, statsFile)
 	t.Logf("%s", formatDeoptStats(stats))
 
-	// A guard fails at the first op with an operand that is not an int32,
-	// mostly near the start of the call, so the deopts at states deep in
-	// loops, finally blocks or handlers that the stress mode reaches are
-	// rare here.
-	for _, c := range []string{
-		"mir_resumes", "mir_direct", "mir_nested", "mir_varrefs", "mir_entry_state", "mir_ctor_before_super", "mir_try",
-	} {
-		assert.NotZero(t, stats[c], "no deopt of category %s", c)
-	}
+	return stats
 }
 
 func readDeoptStressStats(t *testing.T, path string) map[string]uint64 {
