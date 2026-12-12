@@ -114,8 +114,13 @@ func TestBuildCorpus(t *testing.T) {
 	t.Logf("total: %v", total)
 
 	// Floors well below today's coverage (Octane 95.6% of functions,
-	// everything 99.5%), so a regression that rejects much cannot pass.
-	if o := groups["octane"]; pct(o.accepted, o.funcs) < 90 || pct(total.accepted, total.funcs) < 90 {
+	// everything 99.5% with the Web Tooling bundles, 89.9% without them,
+	// as in CI), so a regression that rejects much cannot pass.
+	totalFloor := 85.0
+	if groups["webtooling"] != nil {
+		totalFloor = 90
+	}
+	if o := groups["octane"]; pct(o.accepted, o.funcs) < 90 || pct(total.accepted, total.funcs) < totalFloor {
 		t.Errorf("coverage fell: octane %v; total %v", o, total)
 	}
 }
