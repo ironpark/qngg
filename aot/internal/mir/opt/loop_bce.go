@@ -31,6 +31,12 @@ type iv struct {
 	entry *mir.Value // its value entering the loop
 }
 
+// rangeKey is an array and an induction variable indexing it.
+type rangeKey struct {
+	arr *mir.Value
+	q   *iv
+}
+
 // ranges replaces the in-loop index checks it can prove by entry range
 // checks.
 func (lp *loopPlan) ranges() {
@@ -48,20 +54,15 @@ func (lp *loopPlan) ranges() {
 
 	dom := lp.domInLoop()
 
-	type key struct {
-		arr *mir.Value
-		q   *iv
-	}
-
 	type group struct {
 		dmin, dmax int64
 		guards     []*mir.Block
 	}
 
-	groups := map[key]*group{}
+	groups := map[rangeKey]*group{}
 	ranged := map[*mir.Block]bool{}
 
-	var order []key
+	var order []rangeKey
 
 	for _, b := range lp.liveBlocks() {
 		if b.Term.Kind != mir.TermBranch || deoptSucc(b) != 1 || !dom(t.stay, b) {
@@ -80,7 +81,7 @@ func (lp *loopPlan) ranges() {
 			continue
 		}
 
-		k := key{arr, q}
+		k := rangeKey{arr, q}
 
 		g := groups[k]
 		if g == nil {
@@ -127,9 +128,15 @@ func (lp *loopPlan) ranges() {
 		}
 	}
 
+	lp.stepsOf(order, ivs, t, dom)
+}
+
+// stepsOf drops the step overflow checks of the ranged induction
+// variables (the keys' q; every one under StepsUnranged).
+func (lp *loopPlan) stepsOf(keys []rangeKey, ivs map[*mir.Value]*iv, t *trip, dom func(a, b *mir.Block) bool) {
 	var stepped []*iv
 
-	for _, k := range order {
+	for _, k := range keys {
 		if !slices.Contains(stepped, k.q) {
 			stepped = append(stepped, k.q)
 			lp.rangedSteps(k.q, t, dom)

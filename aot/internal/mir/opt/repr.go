@@ -402,6 +402,7 @@ func (r *rewriter) zeroAtEntry(x, y *mir.Value, aux int64) bool {
 
 	e := lp.entry
 	e.guard(e.val(mir.OpI32Cmp, int64(cmp), c, r.c32(0)))
+
 	lp.o.Stats.Hoisted++
 
 	return true

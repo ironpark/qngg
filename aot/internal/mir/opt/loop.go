@@ -568,7 +568,7 @@ func (lp *loopPlan) wantI32(v *mir.Value) bool {
 		// loaded as a number instead (ToInt32 takes any), and others
 		// accept a float64 holding an int32 (getElem).
 		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.guardable(v) &&
-			!(lp.elemSlow(v) && lp.bitsOnly(v))
+			(!lp.elemSlow(v) || !lp.bitsOnly(v))
 	case mir.OpGetLength:
 		return lp.arrayRecv(a[0]) && lp.speculable(v)
 	default:
