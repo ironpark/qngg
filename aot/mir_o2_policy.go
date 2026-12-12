@@ -587,7 +587,8 @@ func (p o2Policy) avoidCompanions(in *o2Input) bool {
 // gives the function up.
 func (m *specManager) o2KeepUnstable(entry *specEntry) bool {
 	pol := &m.knobs.o2Policy
-	if !m.knobs.o2All || !pol.admit || !pol.genOnce || entry.o2.unstable || pol.genInlined && entry.readyStats.inlined == 0 {
+	if !m.knobs.o2All || !pol.admit || !pol.genOnce || entry.o2.unstable ||
+		pol.genInlined && entry.readyStats.inlined == 0 {
 		return false
 	}
 
