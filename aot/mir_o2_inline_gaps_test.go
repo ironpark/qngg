@@ -197,6 +197,22 @@ func TestMIRO2InlineBisect(t *testing.T) {
 			vs = append(vs, variant{fmt.Sprintf("+L%d", e), o2MeasureLoad(t, w, mirO2, true)})
 		}
 
+		// QNGG_MIR_BISECT_DROP: every function compiled but one of these
+		// lines (which Tier 1.5 compiles).
+		for d := range strings.SplitSeq(os.Getenv("QNGG_MIR_BISECT_DROP"), ",") {
+			n, err := strconv.Atoi(d)
+			if err != nil {
+				continue
+			}
+
+			mu.Lock()
+			lines := maps.Clone(compiled)
+			mu.Unlock()
+			delete(lines, n)
+			o2OnlyLines = lines
+			vs = append(vs, variant{fmt.Sprintf("-L%d", n), o2MeasureLoad(t, w, mirO2, true)})
+		}
+
 		o2OnlyLines = nil
 		vs = append(vs, variant{"all", o2MeasureLoad(t, w, mirO2, true)})
 		o2DeferToTier15, o2AllOverInlines = true, false
