@@ -25,6 +25,7 @@ type specReadCtx struct {
 	companions        []specDirectCompanion
 	directCallees     []directCalleeRef
 	seenCompanionBC   map[uint32]bool
+	external          map[uint32]baseline.FastTarget
 }
 
 func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
@@ -43,6 +44,17 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	}
 
 	rc.seenCompanionBC[res.calleeBC] = true
+	// A caller may be compiled while the target is still queued, or after
+	// its first installation. Never copy the live slot into generated code.
+	if e := res.calleeEntry; rc.o2Only && !rc.syncMode && e.o2.fast != 0 &&
+		(e.o2.fastUsed || e.state == specQueued || e.o2.readyFast != 0) {
+		if rc.external == nil {
+			rc.external = make(map[uint32]baseline.FastTarget)
+		}
+
+		rc.external[res.calleeBC] = baseline.FastTarget{Cell: e.o2.fast, Args: res.calleeFn.ArgCount}
+	}
+
 	rc.directCallees = append(rc.directCallees, directCalleeRef{
 		bcPtr: res.calleeBC,
 		entry: res.calleeEntry,

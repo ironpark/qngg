@@ -67,8 +67,8 @@ type BaselineConfig struct {
 	DisableSpeculate bool
 
 	// SpeculateThreshold is the per-function Tier 1 call budget before
-	// triggering automatic Tier 1.5 speculative recompilation. Zero selects
-	// DefaultSpeculateThreshold unless DisableSpeculate is true.
+	// triggering speculative recompilation. Zero selects
+	// DefaultSpeculateThreshold (four times that for asynchronous strict O2).
 	SpeculateThreshold uint32
 
 	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
@@ -999,7 +999,9 @@ func initBaselineSpeculate(
 		return nil, nil
 	}
 
-	mgr, err := getOrCreateSpecManager(host, abi, cfg.SpeculateThreshold)
+	budget := speculateThreshold(cfg.SpeculateThreshold, cfg.SyncSpeculate, cfg.LegacyBaseline)
+
+	mgr, err := getOrCreateSpecManager(host, abi, budget)
 	if err != nil {
 		opt.EnableSpeculate = false
 

@@ -46,8 +46,8 @@ type TieredConfig struct {
 	DisableSpeculate bool
 
 	// SpeculateThreshold is the per-function Tier 1 call budget before
-	// triggering Tier 1.5 speculative recompilation. Zero selects
-	// DefaultSpeculateThreshold unless DisableSpeculate is true.
+	// triggering speculative recompilation. Zero selects
+	// DefaultSpeculateThreshold (four times that for asynchronous strict O2).
 	SpeculateThreshold uint32
 
 	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
@@ -230,7 +230,8 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 	}
 
 	if ctrl.enableSpec {
-		if mgr, serr := getOrCreateSpecManager(host, abi, c.SpeculateThreshold); serr == nil {
+		budget := speculateThreshold(c.SpeculateThreshold, c.SyncSpeculate, c.LegacyBaseline)
+		if mgr, serr := getOrCreateSpecManager(host, abi, budget); serr == nil {
 			ctrl.specMgr = mgr
 		} else {
 			ctrl.enableSpec = false

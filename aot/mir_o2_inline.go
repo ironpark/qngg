@@ -174,8 +174,12 @@ func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int
 		return nil
 	}
 
-	if p.in != nil && p.in.policy.avoidCompanions(p.in) {
-		calls.AvoidCompanions()
+	if p.in != nil {
+		calls.SetFastTargets(p.in.external)
+
+		if p.in.policy.avoidCompanions(p.in) {
+			calls.AvoidCompanions()
+		}
 	}
 
 	// The export and the fast-ABI entry of p share the helpers.

@@ -31,6 +31,7 @@ type BatchCalls struct {
 	// not companions (CompanionOnly fast-ABI copies of callees compiled
 	// elsewhere), see AvoidCompanions.
 	noCompanions bool
+	external     map[uint32]FastTarget
 	// inlined and intrinsics count the call sites the Alt code inlined
 	// and made intrinsic (its SpecBatchFuncOutput's InlinedSites and
 	// IntrinsicSites).
@@ -101,8 +102,21 @@ func (bc *BatchCalls) Sites() int {
 	return bc.sites
 }
 
+// FastTarget describes an O2 fast entry in another module. O2 requires
+// at least one IC, so formal arity determines the entire Wasm signature.
+type FastTarget struct {
+	Cell uint32
+	Args int
+}
+
+// SetFastTargets supplies the JS thread's snapshot of out-of-batch targets.
+// The cell itself is checked at every call, including after recompilation.
+func (bc *BatchCalls) SetFastTargets(targets map[uint32]FastTarget) {
+	bc.external = targets
+}
+
 // DirectCall returns the extra helper calling targets (1..4 arms) with
-// argc arguments, or ok false when no target is compiled in the batch.
+// argc arguments, or ok false when no target can be called directly.
 func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx uint32, ok bool) {
 	fc := bc.fc
 	if fc.batchCtx == nil || !fc.abi.HasDirectCall() || fc.abi.OffRTProtoEpoch == 0 {
@@ -123,6 +137,14 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 		}
 
 		arm, ok := fc.resolveBatchDirectArm(dt)
+		if !ok {
+			t := bc.external[dt.CalleeBC]
+			if t.Cell != 0 && t.Args >= 0 && t.Args <= maxFastABIArgs && dt.Tier1Slot != 0 {
+				arm = resolvedBatchDirectCall{target: dt, tier1Slot: dt.Tier1Slot, fastCell: t.Cell}
+				ok = true
+			}
+		}
+
 		if !ok || arm.isCompanion && bc.noCompanions {
 			continue
 		}
@@ -216,7 +238,11 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 
 	c.Block(tVoid) // $fallback (label 0)
 
-	if spec, ok := fc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
+	if dc.fastCell != 0 && dc.genCell == 0 {
+		spec := fastABISpec{argCount: bc.external[dc.target.CalleeBC].Args, usesIC: true}
+		spec.initParamLayout()
+		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
+	} else if spec, ok := fc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
 		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
 	} else {
 		sfAligned := (abi.SizeofStackFrame + 7) &^ 7
@@ -294,7 +320,7 @@ func (bc *BatchCalls) fastCall(
 		pCtx, pCallerRT, nil, 0)
 
 	// With a fast cell, the generation cell's guard comes last (below).
-	viaCell := dc.fastCell != 0 && dc.genCell != 0 && !dc.isCompanion
+	viaCell := dc.fastCell != 0 && !dc.isCompanion
 	if !viaCell {
 		emitGenCellGuard(c, dc.genCell, 0)
 	}
@@ -350,13 +376,15 @@ func (bc *BatchCalls) fastCall(
 		return
 	}
 
-	c.I32Const(int32(dc.genCell))
-	c.Mem(opI32Load, 2, 0)
-	c.If(tVoid)
-	push()
-	c.CallExtraHelper(spec.extraIdx)
-	c.Op(opReturn)
-	c.End()
+	if dc.genCell != 0 {
+		c.I32Const(int32(dc.genCell))
+		c.Mem(opI32Load, 2, 0)
+		c.If(tVoid)
+		push()
+		c.CallExtraHelper(spec.extraIdx)
+		c.Op(opReturn)
+		c.End()
+	}
 
 	bc.emitFastCellCall(c, dc, spec, lSlot, push)
 }
