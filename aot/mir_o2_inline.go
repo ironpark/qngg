@@ -413,6 +413,10 @@ func (rc *specReadCtx) o2CalleeOf(t *baseline.SpecInlineTarget, depth int) (*o2C
 	}, ""
 }
 
+// Mutations for tests (opt.InlineOptions.PolyMissLastArm,
+// opt.BodyOptions.NoArrayCheck).
+var o2PolyMissLastArm, o2BodyNoArrayCheck bool
+
 // o2PolyInline inlines polymorphic call sites (tests switch it off), of at
 // most o2MaxPolyArms functions (Tier 1.5's maxPolyInlineArms).
 var o2PolyInline = true
@@ -503,7 +507,7 @@ func (p *o2Prepared) inlineInto(
 
 			return ic
 		},
-		DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.inl,
+		DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.inl, PolyMissLastArm: o2PolyMissLastArm,
 	})
 }
 
@@ -619,6 +623,7 @@ func (p *o2Prepared) buildInlinee(
 
 			return opt.InlineBodyOps(f, opt.BodyOptions{ //nolint:wrapcheck // the pipeline names the pass
 				Feedback: c.fb, DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.body,
+				NoArrayCheck: o2BodyNoArrayCheck,
 			})
 		}},
 		types,

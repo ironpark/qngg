@@ -64,6 +64,9 @@ type InlineOptions struct {
 	DeoptLimit, Rearm uint32
 	// Stats, if set, receives what was inlined.
 	Stats *InlineStats
+	// PolyMissLastArm is a mutation for tests: a polymorphic call of none
+	// of its arms runs the last arm's body instead of deopting.
+	PolyMissLastArm bool
 }
 
 // InlineStats counts what Inline did.
@@ -193,7 +196,13 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 
 		cellBlk := f.NewBlock()
 		cellBlk.PC = v.PC
-		setBranch(cur, ne, next, cellBlk, v.PC)
+
+		if k == len(arms)-1 && k > 0 && o.PolyMissLastArm {
+			setJump(cur, cellBlk)
+			_ = f.RemoveValue(ne)
+		} else {
+			setBranch(cur, ne, next, cellBlk, v.PC)
+		}
 
 		f.EpochGuards = append(f.EpochGuards, mir.EpochGuard{Cell: arm.Cell, Expected: arm.Expected, CalleeBC: arm.CalleeBC})
 		ok := cellBlk.NewValue(mir.OpEpochOK, int64(len(f.EpochGuards)-1), fn)

@@ -23,6 +23,9 @@ type BodyOptions struct {
 	DeoptLimit, Rearm uint32
 	// Stats, if set, counts what was done.
 	Stats *BodyStats
+	// NoArrayCheck is a mutation for tests: lengths and elements are
+	// read without checking that the receiver is a fast array.
+	NoArrayCheck bool
 }
 
 // BodyStats counts what InlineBodyOps did.
@@ -162,10 +165,20 @@ func (r *bodyRewriter) val(b *mir.Block, v *mir.Value, op mir.Op, aux int64, arg
 	return x
 }
 
+// arrayGuard guards that a is a fast array before v and returns the
+// block v is in then.
+func (r *bodyRewriter) arrayGuard(v, a *mir.Value) *mir.Block {
+	if r.o.NoArrayCheck {
+		return v.Block
+	}
+
+	return r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpArrayFastOK, 0, a) })
+}
+
 // length makes x.length (v) the length of fast array x.
 func (r *bodyRewriter) length(v *mir.Value) {
 	x := v.Args[0]
-	rest := r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpArrayFastOK, 0, x) })
+	rest := r.arrayGuard(v, x)
 
 	n := r.at(rest, v, mir.OpArrayLength, 0, x)
 	n.Type = mir.TNumber
@@ -176,7 +189,7 @@ func (r *bodyRewriter) length(v *mir.Value) {
 func (r *bodyRewriter) elem(v *mir.Value) {
 	a, k := v.Args[0], v.Args[1]
 
-	rest := r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpArrayFastOK, 0, a) })
+	rest := r.arrayGuard(v, a)
 
 	if k.Type&^mir.TInt32 != 0 {
 		rest = r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpTagIn, int64(mir.TInt32), k) })
