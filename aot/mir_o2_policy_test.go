@@ -235,7 +235,8 @@ t()`
 
 // TestMIRO2CallDiv checks the size scaling of call benefits: a long
 // function without loops whose only benefit is one inlined call is taken
-// with calldiv 0 and declined with calldiv=20; a short one is taken.
+// with calldiv 0 and declined with calldiv=20; a short one is taken, and
+// so is a long one with a loop.
 func TestMIRO2CallDiv(t *testing.T) {
 	long := `
 function sq(n) { return n * n; }
@@ -253,11 +254,23 @@ function sq(n) { return n * n; }
 function small(i) { return i + sq(i); }
 function t() { let s = 0; for (let i = 0; i < 300; i++) s += small(i); return s; }
 t()`
+	// (A function with a loop runs its calls many times per call.)
+	looped := `
+function sq(n) { return n * n; }
+function big(o, i) {
+  let s = i;
+  s = (s * 3 + i) & 1023; s = (s * 4 + i) & 1023; s = (s * 5 + i) & 1023; s = (s * 6 + i) & 1023;
+  s = (s * 7 + i) & 1023; s = (s * 8 + i) & 1023; s = (s * 9 + i) & 1023; s = (s * 10 + i) & 1023;
+  for (let k = 0; k < 3; k++) s = (s + sq(k + i)) & 1023;
+  return s;
+}
+function t() { let s = 0; for (let i = 0; i < 300; i++) s += big(null, i); return s; }
+t()`
 
 	for _, tc := range []struct {
 		src, pol string
 		taken    bool
-	}{{long, "calldiv=0", true}, {long, "calldiv=20", false}, {short, "calldiv=20", true}} {
+	}{{long, "calldiv=0", true}, {long, "calldiv=20", false}, {short, "calldiv=20", true}, {looped, "calldiv=20", true}} {
 		withO2Policy(parseO2Policy(tc.pol), func() {
 			before, r0 := o2Snapshot(), o2Rejects()
 			assert.Equal(t, interpCase(t, tc.src), runO2Case(t, tc.src))
@@ -315,6 +328,24 @@ t()`
 			}
 		})
 	}
+}
+
+// TestMIRO2PolicyAllOnly checks that the M4h rules apply to O2
+// everywhere only: policy mode keeps companions and three recompiles, and
+// old turns them all off.
+func TestMIRO2PolicyAllOnly(t *testing.T) {
+	p := parseO2Policy("")
+	assert.True(t, p.noCompanions && p.memberDirect && p.genOnce)
+	assert.Equal(t, o2InstsPerCall, p.callDiv)
+	assert.Equal(t, o2RecompileSize, p.recSize)
+
+	assert.False(t, p.avoidCompanions(&o2Input{all: false}), "policy mode avoids companions")
+	assert.True(t, p.avoidCompanions(&o2Input{all: true}))
+	assert.Equal(t, o2MaxRecompiles, p.maxRecompiles(nil, false), "policy mode: recsize")
+
+	old := parseO2Policy("old")
+	assert.False(t, old.noCompanions || old.memberDirect || old.genOnce)
+	assert.Zero(t, old.callDiv+old.recSize)
 }
 
 // TestMIRO2Companions checks O2 everywhere's direct calls to companions
