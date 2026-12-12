@@ -48,7 +48,23 @@ type o2Policy struct {
 	// admitted for that alone: max(remMin, instructions/remDiv); remDiv 0
 	// admits none for it (measurements: remmin=N, remdiv=N, noremoved).
 	remMin, remDiv int
+	// t15Declined: a function admission declines goes to Tier 1.5 rather
+	// than staying in Tier 1 (measurements: t15decl).
+	t15Declined bool
+	// t15GiveUp: a function O2 gives up (o2GiveUp) goes to Tier 1.5
+	// rather than staying in Tier 1 (measurements: t15giveup).
+	t15GiveUp bool
+	// force admits the functions starting at these source lines whatever
+	// their benefit (measurements, set by tests).
+	force map[int]bool
 }
+
+// o2AdmitHook, if set, sees every admission decision: why is "" for a
+// function declined (measurements).
+var o2AdmitHook func(p *o2Prepared, why string)
+
+// o2GiveUpHook, if set, sees every function O2 gives up (measurements).
+var o2GiveUpHook func(entry *specEntry)
 
 // o2PolicyKnob is the policy a specManager captures when it is made (tests
 // switch it).
@@ -89,6 +105,10 @@ func parseO2Policy(s string) o2Policy {
 			p.prune = false
 		case "nogeneric":
 			p.generic = false
+		case "t15decl":
+			p.t15Declined = true
+		case "t15giveup":
+			p.t15GiveUp = true
 		default:
 		}
 	}
@@ -144,7 +164,21 @@ func (p *o2Prepared) o2Benefit(pol o2Policy) string {
 // drop it rather than give it to Tier 1.5.
 func (p *o2Prepared) o2Admit(in *o2Input) bool {
 	why := p.o2Benefit(in.policy)
+	if why == "" && in.policy.force[p.fn.Line] {
+		why = "forced"
+	}
+
+	if o2AdmitHook != nil {
+		o2AdmitHook(p, why)
+	}
+
 	if why == "" {
+		if in.policy.t15Declined {
+			o2Counters.reject("admission: declined to tier 1.5")
+
+			return false
+		}
+
 		in.declined, in.held = true, p
 
 		o2Counters.reject("admission: declined")
@@ -382,7 +416,11 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 	entry.o2.off = true
 	entry.state = specIdle
 
-	if m.knobs.o2All && m.knobs.o2Policy.admit {
+	if o2GiveUpHook != nil {
+		o2GiveUpHook(entry)
+	}
+
+	if m.knobs.o2All && m.knobs.o2Policy.admit && !m.knobs.o2Policy.t15GiveUp {
 		entry.state = specDone
 	}
 }
