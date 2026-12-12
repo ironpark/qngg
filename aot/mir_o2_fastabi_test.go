@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -345,4 +346,18 @@ a.change = true;
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 		require.Positive(t, o2Snapshot().FastEntries-before.FastEntries)
 	})
+}
+
+// TestMIRO2FastTargetLimits checks the extra IC allowance without relying
+// on two functions reaching their compilation budgets in a particular order.
+func TestMIRO2FastTargetLimits(t *testing.T) {
+	fn := &qjsbc.Func{}
+	e := specEntry{icCount: maxSpecCallerICs + 1}
+	assert.False(t, e.withinSpecLimits(fn))
+	e.o2.directTarget = true
+	assert.True(t, e.withinSpecLimits(fn))
+	e.syncMode = true
+	assert.False(t, e.withinSpecLimits(fn))
+	e.syncMode, e.icCount = false, 129
+	assert.False(t, e.withinSpecLimits(fn))
 }

@@ -639,8 +639,6 @@ func (m *specManager) o2PrepareFresh(
 func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*o2Prepared {
 	var preps []*o2Prepared
 
-	targets := directCallTargets(group)
-
 	for i, job := range group {
 		if job.o2 != nil && job.o2.members == nil {
 			job.o2.members = groupBCs(group)
@@ -657,38 +655,13 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 
 			if m.knobs.o2Fast {
 				items[i].AltFast = p.altFast(&m.abi, job.opt)
-				if targets[job.bcPtr] || p.in.fastUsed {
-					items[i].AltFastCell = p.in.fastCell
-				}
+				// Another batch can already hold this cell before installation.
+				items[i].AltFastCell = p.in.fastCell
 			}
 		}
 	}
 
 	return preps
-}
-
-// directCallTargets returns the bytecode of the functions group's jobs
-// call directly.
-func directCallTargets(group []specJob) map[uint32]bool {
-	targets := map[uint32]bool{}
-
-	for _, job := range group {
-		if job.fb == nil {
-			continue
-		}
-
-		for _, dt := range job.fb.DirectCalls {
-			targets[dt.CalleeBC] = true
-		}
-
-		for _, arms := range job.fb.PolyDirectCalls {
-			for _, dt := range arms {
-				targets[dt.CalleeBC] = true
-			}
-		}
-	}
-
-	return targets
 }
 
 // itemStats returns the statistics of batch output item it.

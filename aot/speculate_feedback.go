@@ -43,15 +43,12 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	}
 
 	rc.seenCompanionBC[res.calleeBC] = true
-	// A caller may be compiled while the target is still queued, or after
-	// its first installation. Never copy the live slot into generated code.
-	if e := res.calleeEntry; !rc.syncMode && e.o2.fast != 0 &&
-		(e.o2.fastUsed || e.state == specQueued || e.o2.readyFast != 0) {
+	if cell := rc.externalFastCell(res); cell != 0 {
 		if rc.external == nil {
 			rc.external = make(map[uint32]rtmod.FastTarget)
 		}
 
-		rc.external[res.calleeBC] = rtmod.FastTarget{Cell: e.o2.fast, Args: res.calleeFn.ArgCount}
+		rc.external[res.calleeBC] = rtmod.FastTarget{Cell: cell, Args: res.calleeFn.ArgCount}
 	}
 
 	rc.directCallees = append(rc.directCallees, directCalleeRef{

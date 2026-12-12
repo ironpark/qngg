@@ -121,7 +121,15 @@ const fastCellKey = 1 << 62
 // fastCell returns the fast cell of the function at bcPtr (entry's),
 // allocating it the first time, or 0.
 func (rc *specReadCtx) fastCell(bcPtr uint32, entry *specEntry) uint32 {
-	if !rc.m.knobs.o2Fast || !rc.m.knobs.o2FastCells || !entry.o2.directTarget {
+	if !rc.m.knobs.o2Fast || !rc.m.knobs.o2FastCells {
+		return 0
+	}
+
+	// A small function can reach its budget before any caller names it.
+	// Reserve its export now. Once queued, its job cannot be amended by
+	// a later caller. Bound the extra fast bodies and shared epoch cells.
+	const maxEagerInsts = 64
+	if !entry.o2.directTarget && (rc.syncMode || len(entry.fn().Insts) > maxEagerInsts) {
 		return 0
 	}
 
@@ -136,6 +144,26 @@ func (rc *specReadCtx) fastCell(bcPtr uint32, entry *specEntry) uint32 {
 	}
 
 	return entry.o2.fast
+}
+
+// externalFastCell snapshots only the address. Reserve it before promotion
+// so even the first caller can use a later batch. A queued job already
+// captured its cell (or lack of one) and cannot be amended here.
+func (rc *specReadCtx) externalFastCell(res resolvedCallee) uint32 {
+	e := res.calleeEntry
+	if rc.syncMode || e.syncMode {
+		return 0
+	}
+
+	if e.state == specIdle && e.icCount != 0 && e.withinSpecLimits(res.calleeFn) {
+		return rc.fastCell(res.calleeBC, e)
+	}
+
+	if e.o2.fastUsed || e.state == specQueued || e.o2.readyFast != 0 {
+		return e.o2.fast
+	}
+
+	return 0
 }
 
 // markDirectTarget records that a function other than the one at rootBC

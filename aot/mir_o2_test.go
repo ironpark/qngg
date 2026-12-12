@@ -517,22 +517,25 @@ t()`
 // shape, is invalidated and compiled again, and drive, whose module still
 // has get's first code, must not call that code: it would deopt on every
 // call with the new shape and invalidate get once more. It calls get's
-// new code through get's fast cell. get takes 5 arguments, more than Tier
-// 1.5 inlines and than the fixed call helpers take. drive is O2 code, or
-// Tier 1.5 code (O2 limited to get, whose source starts at line 3).
+// new code through get's fast cell. get takes five arguments, more
+// than the fixed call helpers accept.
 func TestMIRO2DirectCallRecompile(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-
+		name  string
 		split bool
-	}{{"O2 caller", false}, {"later O2 caller", true}} {
+		alone bool
+	}{
+		{name: "O2 caller"},
+		{name: "later O2 caller", split: true},
+		{name: "callee installed alone", split: true, alone: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testMIRO2DirectCallRecompile(t, tc.split)
+			testMIRO2DirectCallRecompile(t, tc.split, tc.alone)
 		})
 	}
 }
 
-func testMIRO2DirectCallRecompile(t *testing.T, split bool) {
+func testMIRO2DirectCallRecompile(t *testing.T, split, alone bool) {
 	t.Helper()
 
 	src := `
@@ -543,9 +546,10 @@ var a = new A(), b = new B(), total = 0, j = 0;
 `
 
 	if split {
-		// Calling another function excludes get from companion copies. Prime
-		// gets hot first and promotes get. Start drive only after installation
-		// to force a different module regardless of worker timing.
+		// Calling sum excludes get from companion copies. Start drive
+		// only after installation to force a different module. With
+		// alone, warm get from the interpreter so its job has no
+		// incoming direct calls. Otherwise prime promotes it.
 		src = strings.Replace(src, " + p + q + r;", " + sum(p,q,r);", 1) + `
 function sum(p,q,r) { return p+q+r; }
 function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
@@ -578,6 +582,9 @@ function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
 			call := fmt.Sprintf("total += drive(%s, j++);\n", map[bool]string{true: "a", false: "j & 1 ? a : b"}[k == 0])
 			if k < 0 {
 				call = "total += prime(a, j++);\n"
+				if alone {
+					call = "total += get(a, 3, j++, 1, 2);\n"
+				}
 			}
 			calls.WriteString(call)
 
@@ -606,7 +613,11 @@ function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
 		}
 
 		if split {
-			until("prime and get", -1, func(d *o2Stats) bool { return d.Installed >= 2 && d.DirectCalls >= 1 })
+			if alone {
+				until("get", -1, func(d *o2Stats) bool { return d.Installed >= 1 })
+			} else {
+				until("prime and get", -1, func(d *o2Stats) bool { return d.Installed >= 2 && d.DirectCalls >= 1 })
+			}
 			_, fast, _ := o2FastCellAt(t, rt, 3)
 			require.NotZero(t, fast)
 			before = o2Snapshot()

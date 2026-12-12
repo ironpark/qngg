@@ -575,6 +575,18 @@ func (m *specManager) bumpRePollBudget(bcPtr uint32, entry *specEntry) {
 	_ = m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, entry.rePollBudget)
 }
 
+// withinSpecLimits applies the same limits at snapshot, promotion and
+// tier-up. Allow a denser IC map for an asynchronous strict direct target:
+// compiling it can also replace generic calls in other modules.
+func (e *specEntry) withinSpecLimits(fn *qjsbc.Func) bool {
+	limit := uint32(maxSpecCallerICs)
+	if !e.syncMode && e.o2.directTarget {
+		limit = 128
+	}
+
+	return fn != nil && len(fn.Insts) <= maxSpecCallerInsts && e.icCount <= limit
+}
+
 func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (uint32, []uint32) {
 	if m.host.Table().Available() == 0 {
 		entry.state = specDone
@@ -583,7 +595,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 	}
 
 	fn := entry.fn()
-	if fn == nil || len(fn.Insts) > maxSpecCallerInsts || entry.icCount > maxSpecCallerICs {
+	if !entry.withinSpecLimits(fn) {
 		entry.state = specDone
 
 		return 0, nil
@@ -718,7 +730,7 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 		}
 
 		fn := e.fn()
-		if fn == nil || len(fn.Insts) > maxSpecCallerInsts || e.icCount > maxSpecCallerICs {
+		if !e.withinSpecLimits(fn) {
 			continue
 		}
 
