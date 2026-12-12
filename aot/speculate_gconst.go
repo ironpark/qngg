@@ -11,7 +11,7 @@ import (
 // Global constant speculation.
 //
 // A global variable read whose IC is monomorphic and whose variable holds a
-// number or a boolean compiles to that value in Tier 1.5 code:
+// number or a boolean compiles to that value in MIR O2 code:
 //
 //   - An initialized global lexical `const` (in ctx->global_var_obj, not
 //     writable) can never change, so the value needs no guard.
@@ -34,7 +34,7 @@ const (
 )
 
 // specGlobalConstSites counts global variable reads compiled as constants by
-// installed Tier 1.5 code (a test diagnostic).
+// installed MIR O2 code (a test diagnostic).
 var specGlobalConstSites atomic.Int64
 
 // recordGlobalConst adds the constant feedback of the global variable read

@@ -13,17 +13,15 @@ import (
 
 // O2 admission and recompile policy (docs/mir-plan.md M4f, M4h).
 //
-// With O2 everywhere (QNGG_MIR_O2_ALL=1) O2 used to take every function
+// O2 used to take every function
 // it could speculate on. Its modules then cost Web Tooling 1.45 times
 // Tier 1.5's Cranelift time (TestMIRO2CostCauses): three quarters of O2's
 // code were functions Tier 1.5 would not have installed (a speculated get
 // or two, which run about as fast as Tier 1's inline caches), a quarter
 // recompiles after invalidation, 4% deopt exits.
 //
-// Admission: in O2 everywhere O2 takes a function only for a gain that
-// scales with its size (o2Benefit), and leaves the others in Tier 1 (after
-// baseline's deletion, MIR O0): it does not hand them to Tier 1.5, which
-// would not exist. The rule is O2's own, not Tier 1.5's. Calls (inlined,
+// O2 admits a function only for a gain that scales with its size
+// (o2Benefit), leaving other functions in MIR O0. Calls (inlined,
 // intrinsic, direct) count once per callDiv instructions in a function
 // without loops, and a direct call only to a function of the batch.
 //
@@ -622,9 +620,7 @@ func megamorphicIC(ic []byte) bool {
 	return ways >= o2SlowWays
 }
 
-// o2GiveUp makes O2 give the function of entry up: by policy it may
-// speculate once more with Tier 1.5; in O2 everywhere with admission it
-// stays in Tier 1 (there is no Tier 1.5 to give it to).
+// o2GiveUp leaves the function in MIR O0 permanently.
 func (m *specManager) o2GiveUp(entry *specEntry) {
 	entry.o2.off = true
 	entry.state = specDone

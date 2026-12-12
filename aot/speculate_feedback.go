@@ -91,13 +91,13 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	// callee that has its own external direct calls (e.g. Richards task.run
 	// calling scheduler.release/queue): either proactive promotion brings it
 	// into the batch as a full first-class member, or it already has its own
-	// Tier 1.5 slot with full intra-batch direct calls.
+	// MIR O2 slot with full intra-batch direct calls.
 	if !rc.syncMode && hasExternalDirect {
 		return
 	}
 
 	// A companion has no O2 deopt entry. Keep its fast calling convention,
-	// but compile a generic body without Tier 1.5 feedback or dependencies.
+	// but compile a generic body without MIR O2 feedback or dependencies.
 	rc.companions = append(rc.companions, specDirectCompanion{
 		bcPtr:     res.calleeBC,
 		tier1Slot: res.calleeEntry.tier1Slot,

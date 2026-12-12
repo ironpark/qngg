@@ -8,7 +8,7 @@ import (
 )
 
 // BatchCalls lets the code SpecBatchItem.Alt compiles (MIR O2) call the
-// functions of its batch directly, as Tier 1.5 code does: DirectCall
+// functions of its batch directly. DirectCall
 // returns an extra helper of the module with the signature of the
 // generic direct call helper (wasmmod.DirectCallHelperID), which a call
 // site calls instead of it. The helper checks that the callee is one of
@@ -17,7 +17,7 @@ import (
 // fast-ABI entry when it has one, its export otherwise; any other callee
 // goes to the next target's helper and, after the last, to the generic
 // helper. The callees' bytecodes are pinned (SpecBatchFuncOutput.
-// InlinedCalleeBCs) like those of Tier 1.5's direct calls.
+// InlinedCalleeBCs).
 type BatchCalls struct {
 	fc *funcCompiler // the module, ABI and batch context the helpers use
 	// self is the bytecode of the function being compiled.
@@ -56,8 +56,7 @@ func newBatchCalls(mod *wasmModule, abi *rtabi.ABI, bctx *batchCompileCtx, self 
 
 // AvoidCompanions makes DirectCall leave out the targets the batch has
 // only as companions: the callee's own (O2) code, called through its slot,
-// may be faster than the companion's Tier 1.5 copy compiled from its
-// feedback when the caller was compiled.
+// may be faster than a generic companion.
 func (bc *BatchCalls) AvoidCompanions() {
 	bc.noCompanions = true
 }

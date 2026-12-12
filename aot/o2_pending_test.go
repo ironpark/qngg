@@ -8,17 +8,15 @@ import (
 	"github.com/ironpark/qngg/aot"
 )
 
-// Tier 1.5 features MIR O2 does not have yet (docs/mir-plan.md M4), which
-// pendingO2 names.
+// Features whose counters require deopting guards.
 const (
 	o2Escape     = "escape analysis (M4d)"
 	o2Unboxing   = "field unboxing"
 	o2DeoptFacts = "deopting guards (M3)"
 )
 
-// pendingO2 returns the assertions on a Tier 1.5 metric of feature: with
-// QNGG_AOT_MIR=o2, MIR O2 compiles the functions instead and, until it has
-// the feature, they check nothing (the test's results are still compared).
+// pendingO2 checks optimization counters when the feature is enabled.
+// Tests always compare the script results.
 func pendingO2(t *testing.T, feature string) *assert.Assertions {
 	t.Helper()
 

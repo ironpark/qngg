@@ -3,9 +3,9 @@ package build
 import (
 	"testing"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // cfgSite is one IC site of the ported CFG analysis.

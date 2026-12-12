@@ -1399,7 +1399,7 @@ func (c *funcCFG) matchFusedObjLiteral(b *cfgBlock, start int) []int {
 // analyzeStandaloneCallSites allocates one QJSAOTPropIC slot on each reachable
 // OpCall / OpTailCall instruction that is not already paired with a global
 // OpGetVar / OpGetVarUndef or global-chain OpGetField lookup in the same basic
-// block, enabling Tier 1 -> Tier 1.5 specialization for dynamic callbacks,
+// block, enabling Tier 1 -> MIR O2 specialization for dynamic callbacks,
 // closures, and local/argument function calls.
 func (c *funcCFG) analyzeStandaloneCallSites() {
 	for _, b := range c.blocks {

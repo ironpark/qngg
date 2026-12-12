@@ -56,7 +56,7 @@ type BaselineConfig struct {
 	// Leave false (the default) for 100% bit-identical 0-ULP QuickJS-NG results.
 	FastMath bool
 
-	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
+	// DisableSpeculate disables automatic Tier 1 -> MIR O2 feedback-guided
 	// speculative recompilation (guarded small-method inlining and speculative
 	// numeric property unboxing).
 	DisableSpeculate bool
@@ -66,7 +66,7 @@ type BaselineConfig struct {
 	// DefaultSpeculateThreshold (four times that for asynchronous strict O2).
 	SpeculateThreshold uint32
 
-	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
+	// SyncSpeculate forces Tier 1 -> MIR O2 speculative recompilation to run
 	// synchronously on the Runtime goroutine instead of compiling coalesced
 	// batches asynchronously in a background goroutine. Small thresholds
 	// (SpeculateThreshold <= 16) also run synchronously for deterministic
@@ -126,7 +126,7 @@ type BaselineStats struct {
 	// CacheHit reports whether the native Wasmtime module was deserialized
 	// from BaselineConfig.Cache.
 	CacheHit bool
-	// SpeculatedFunctions is the number of hot functions upgraded to Tier 1.5
+	// SpeculatedFunctions is the number of hot functions upgraded to MIR O2
 	// speculative code using live IC feedback.
 	SpeculatedFunctions int
 	// InlinedCallSites is the total number of guarded small-method call sites

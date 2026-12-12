@@ -25,7 +25,7 @@ type fastABISpec struct {
 	canThrow    bool                   // body may throw, call JS, poll interrupts, or box sloppy `this`
 	strict      bool                   // fn.Strict
 	extraIdx    uint32                 // index in wasmModule.ExtraHelpers for fn_fast
-	bcPtr       uint32                 // live JSFunctionBytecode* (non-zero in Tier 1.5 batch, 0 in Tier 1)
+	bcPtr       uint32                 // live JSFunctionBytecode* (non-zero in MIR O2 batch, 0 in Tier 1)
 	paramCount  uint32                 // total Wasm parameter count of fn_fast
 	argParamIdx [maxFastABIArgs]uint32 // Wasm local index of formal parameter i
 	icInParam5  bool                   // true iff param 5 is icData (argCount >= 3 && usesIC)

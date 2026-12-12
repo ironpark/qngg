@@ -285,8 +285,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			inlinedCalleeBCs: outItem.InlinedCalleeBCs,
 			checks:           filterLiveChecks(job.checks, outItem.InlinedCalleeBCs),
 			protoEpoch:       job.protoEpoch,
-			alt:              outItem.Alt,
-			genCell:          itemGenCell(outItem, job),
+			genCell:          job.o2.genCell,
 			fastExport:       outItem.FastExport,
 		})
 	}
@@ -570,7 +569,7 @@ func (m *specManager) applyBatchResult(res *specBatchResult) {
 		entry.readyInlinedBCs = it.inlinedCalleeBCs
 		entry.readyChecks = it.checks
 		entry.readyProtoEpoch = it.protoEpoch
-		entry.o2.ready = it.alt
+		entry.o2.ready = true
 		entry.o2.readyGen = it.genCell
 		entry.o2.readyFast = 0
 

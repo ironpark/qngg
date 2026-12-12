@@ -35,7 +35,7 @@ func o2Rejects() map[string]int {
 	return maps.Clone(o2Counters.Rejects)
 }
 
-// o2MeasureLoad loads w with MIR mode mode (-1 off) and speculation on or
+// o2MeasureLoad loads w with speculation on or
 // off, runs it until its speculation settles, and returns it with what
 // its speculative compiles cost.
 func o2MeasureLoad(t *testing.T, w mirWorkload, spec bool) *o2Load {
@@ -90,7 +90,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, spec bool) *o2Load {
 	sAfter, oAfter := specCompiles.snapshot(), o2Snapshot()
 	l.spec = specCompileStats{
 		Modules: sAfter.Modules - sBefore.Modules, Funcs: sAfter.Funcs - sBefore.Funcs,
-		AltFuncs: sAfter.AltFuncs - sBefore.AltFuncs, WasmBytes: sAfter.WasmBytes - sBefore.WasmBytes,
+		WasmBytes: sAfter.WasmBytes - sBefore.WasmBytes,
 		Cranelift: sAfter.Cranelift - sBefore.Cranelift, Rejected: sAfter.Rejected - sBefore.Rejected,
 	}
 
@@ -103,8 +103,8 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, spec bool) *o2Load {
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
 		Capped: oAfter.Capped - oBefore.Capped, Generic: oAfter.Generic - oBefore.Generic, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
 		Inlined: oAfter.Inlined - oBefore.Inlined, Intrinsics: oAfter.Intrinsics - oBefore.Intrinsics,
-		Compiled: oAfter.Compiled - oBefore.Compiled, M4aCallDefers: oAfter.M4aCallDefers - oBefore.M4aCallDefers,
-		NoSpec: oAfter.NoSpec - oBefore.NoSpec, Funcs: oAfter.Funcs - oBefore.Funcs,
+		Compiled: oAfter.Compiled - oBefore.Compiled,
+		NoSpec:   oAfter.NoSpec - oBefore.NoSpec, Funcs: oAfter.Funcs - oBefore.Funcs,
 	}
 	l.o2.Spec.Deopting = oAfter.Spec.Deopting - oBefore.Spec.Deopting
 	l.o2.Ctors, l.o2.ThrowDeopts = oAfter.Ctors-oBefore.Ctors, oAfter.ThrowDeopts-oBefore.ThrowDeopts

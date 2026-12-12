@@ -218,7 +218,7 @@ func isAsyncCandidate(fb *rtmod.SpecFeedback) bool {
 }
 
 // minGlobalConstSites is the number of constant global variable reads that
-// makes a function worth a Tier 1.5 compile on their own.
+// makes a function worth a MIR O2 compile on their own.
 const minGlobalConstSites = 2
 
 func hasAtLeastTwoNumericFields(fb *rtmod.SpecFeedback) bool {

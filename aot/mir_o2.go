@@ -22,20 +22,9 @@ import (
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
-// MIR O2 (docs/mir-plan.md M4a): with
-//
-//	QNGG_AOT_MIR=o2
-//
-// Tier 1 stays baseline's (O0 by default). The speculation manager compiles the
-// functions whose Tier 1 budget runs out with MIR O2 instead of baseline's
-// Tier 1.5: the function is built from bytecode, its IC ops are lowered
-// into guards and concrete ops from the feedback in b->aot_ic
-// (opt.Speculate, fed by o2Feedback), GVN removes the guards and loads a
-// dominating one makes redundant, and the RC pass and mir/codegen finish
-// it inside the speculation batch's module (rtmod.SpecBatchItem.Alt).
-// A function MIR does not build, or whose site numbering differs from
-// baseline's (both tiers share IC numbering), is compiled by baseline's Tier
-// 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
+// The speculation manager feeds O0 inline cache observations to opt.Speculate.
+// O2 builds from bytecode, removes redundant guards and loads, and emits
+// into a shared batch. Rejected functions retain their O0 entries.
 
 // o2Mode is the guard mode O2 compiles with (tests switch it; a
 // specManager captures it when it is made).
@@ -44,8 +33,8 @@ var o2Mode = opt.GuardDeopt
 // Invalidation policy (plan §6.4): the o2DeoptLimit-th deopt of a
 // function's O2 code reverts it to Tier 1 and re-arms its speculation
 // budget; the next compile gives the instructions that deopted slow-path
-// guards. After o2MaxRecompiles invalidations O2 gives the function up:
-// it speculates once more, with baseline's Tier 1.5. Sites with o2SlowWays ways or more get slow-path guards from the
+// guards. After the retry budget expires the function stays on O0.
+// Sites with o2SlowWays ways or more get slow-path guards from the
 // start: a site that saw that many shapes is likely to see another.
 const (
 	o2DeoptLimit    = 8
@@ -131,7 +120,7 @@ type o2Stats struct {
 	mu sync.Mutex
 	// Funcs counts the functions offered to O2; Compiled those it
 	// compiled; Rejects the rest by reason; SiteMismatch the functions
-	// whose MIR site numbering differed from baseline's.
+	// whose MIR site numbering differed from rtmod's.
 	Funcs, Compiled, SiteMismatch int
 	// Invalidations counts O2 functions reverted to Tier 1 by their
 	// deopts, Recompiles those compiled again, NoSpec the instructions
@@ -152,13 +141,10 @@ type o2Stats struct {
 	Escape opt.EscapeStats
 	// ThrowDeopts counts the throws of inlined bodies made deopts.
 	ThrowDeopts int
-	// M4aCallDefers counts the functions M4a's policy would have left to
-	// Tier 1.5 for its call site speculation (o2CountM4aCallDefer).
-	M4aCallDefers int
 	// Installed counts O2 code installed; Unverified O2 code dropped
 	// because a callee it pinned failed its live check.
 	Installed, Unverified int
-	// Capped counts functions O2 gave up to Tier 1.5 after
+	// Capped counts functions O2 left on O0 after
 	// o2MaxRecompiles invalidations; Generic those it gave up because
 	// their deopts came from megamorphic sites (mir_o2_policy.go).
 	Capped, Generic int
@@ -211,16 +197,16 @@ type o2Prepared struct {
 	// body counts the generic ops of bodies to inline made guarded.
 	body opt.BodyStats
 	in   *o2Input
-	bfb  *rtmod.SpecFeedback // Tier 1.5's feedback: call targets
-	// t15 are the calls Tier 1.5 inlines with bfb (rtmod.InlinedCalls).
-	t15   map[int]rtmod.InlinedCall
-	f     *mir.Func
-	res   *rc.Result
-	spec  opt.SpecStats
-	gvn   opt.GVNStats
-	loops opt.LoopStats
-	build time.Duration
-	pass  time.Duration
+	bfb  *rtmod.SpecFeedback // call target feedback
+	// planned are the inline sites identified by the batch planner (rtmod.InlinedCalls).
+	planned map[int]rtmod.InlinedCall
+	f       *mir.Func
+	res     *rc.Result
+	spec    opt.SpecStats
+	gvn     opt.GVNStats
+	loops   opt.LoopStats
+	build   time.Duration
+	pass    time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -228,7 +214,7 @@ type o2Prepared struct {
 	direct o2DirectCalls
 }
 
-// funcStats maps p's statistics onto Tier 1.5's: speculated property
+// funcStats maps p's statistics onto runtime metrics: speculated property
 // sites are its constant-shape sites, guards GVN removed its reused shape
 // checks, tag-checked numeric gets its unboxed fields, inlined calls its
 // inlined sites.
@@ -268,7 +254,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 }
 
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
-// or returns nil when MIR does not take the function. sm is baseline's
+// or returns nil when MIR does not take the function. sm is rtmod's
 // site map of fn, which the MIR sites must match.
 func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
 	s := o2Counters
@@ -299,7 +285,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtab
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, t15: rtmod.InlinedCalls(fn, fb, abi)}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, planned: rtmod.InlinedCalls(fn, fb, abi)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -317,9 +303,9 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtab
 	return p
 }
 
-// sitesMatch reports whether every IC site of baseline's site map is a
+// sitesMatch reports whether every IC site of rtmod's site map is a
 // site of f with the same kind and instruction (the hidden coupling of plan §10 M4: the
-// feedback is recorded by baseline's Tier 1 code).
+// feedback is recorded by MIR O0).
 func sitesMatch(f *mir.Func, sm *rtmod.FuncSiteMap) bool {
 	if sm == nil || sm.ICCount != f.ICCount {
 		return false
@@ -545,7 +531,7 @@ type o2Input struct {
 	fastUsed bool              // modules may call the function through its fast cell
 	callees  map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
 	external map[uint32]rtmod.FastTarget
-	// calleeMisses are Tier 1.5's inline targets not in callees, by call
+	// calleeMisses are planned inline targets not in callees, by call
 	// instruction: why (measurements).
 	calleeMisses map[int]string
 	intr         map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
@@ -615,7 +601,7 @@ var o2LoopVersioning = os.Getenv("QNGG_MIR_O2_LOOPS") != "0"
 // o2Loops configures opt.Loops (tests set the mutations).
 var o2Loops opt.LoopOptions
 
-// withO2Feedback returns Tier 1.5's feedback fb, or empty feedback when it
+// withO2Feedback returns call feedback fb, or empty feedback when it
 // has nothing (nil) but O2 has something to speculate on.
 func withO2Feedback(fb *rtmod.SpecFeedback, in *o2Input) *rtmod.SpecFeedback {
 	if fb == nil && in != nil && o2Speculative(in.fb) {
@@ -769,8 +755,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 // o2Invalidated handles a function whose O2 code reverted it to Tier 1:
 // unless it was recompiled o2MaxRecompiles times already, the instructions
 // that deopted (by the runtime's per-site counts) get slow-path guards and
-// the function may speculate again; after that, it may speculate once
-// more with Tier 1.5 in mixed mode only.
+// the function may speculate again. After that it stays in MIR O0.
 func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.o2.live = false
 	m.retireGenCell(entry)
@@ -851,18 +836,13 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.state = specIdle
 }
 
-// specCompiles counts the speculative modules compiled (Tier 1.5 and O2
-// alike), for measurements.
+// specCompiles counts speculative modules for measurements.
 var specCompiles specCompileStats
 
 type specCompileStats struct {
-	mu sync.Mutex
-	// Modules counts the modules, Funcs their exported functions, of
-	// which AltFuncs O2's; WasmBytes their size; Cranelift the time
-	// Wasmtime took to compile them; Rejected the modules Wasmtime
-	// rejected (their whole batch is declined: a bug).
-	Modules, Funcs, AltFuncs, WasmBytes, Rejected int
-	Cranelift                                     time.Duration
+	mu                                  sync.Mutex
+	Modules, Funcs, WasmBytes, Rejected int
+	Cranelift                           time.Duration
 }
 
 func (s *specCompileStats) add(out *rtmod.SpecBatchOutput, d time.Duration, err error) {
@@ -877,12 +857,6 @@ func (s *specCompileStats) add(out *rtmod.SpecBatchOutput, d time.Duration, err 
 	s.Funcs += len(out.Items)
 	s.WasmBytes += len(out.Wasm)
 	s.Cranelift += d
-
-	for _, it := range out.Items {
-		if it.Alt {
-			s.AltFuncs++
-		}
-	}
 }
 
 func (s *specCompileStats) snapshot() specCompileStats {
@@ -890,7 +864,7 @@ func (s *specCompileStats) snapshot() specCompileStats {
 	defer s.mu.Unlock()
 
 	return specCompileStats{
-		Modules: s.Modules, Funcs: s.Funcs, AltFuncs: s.AltFuncs, WasmBytes: s.WasmBytes, Cranelift: s.Cranelift,
+		Modules: s.Modules, Funcs: s.Funcs, WasmBytes: s.WasmBytes, Cranelift: s.Cranelift,
 		Rejected: s.Rejected,
 	}
 }

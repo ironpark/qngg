@@ -345,7 +345,7 @@ func emitBatchDirectCallGuards(
 		pCtx, pCallerRT, nil, 0)
 
 	// 3. slot = CalleeBC->aot_slot; require slot != 0 && slot != Tier1Slot
-	//    so we only bypass call_indirect once CalleeBC's Tier 1.5 slot is
+	//    so we only bypass call_indirect once CalleeBC's MIR O2 slot is
 	//    installed (and stop immediately if CalleeBC deopts or unbinds).
 	c.I32Const(int32(dc.target.CalleeBC))
 	c.Mem(opI32Load, 2, abi.OffFuncBCAOTSlot)

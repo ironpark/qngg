@@ -7,11 +7,11 @@ import (
 
 // Epoch cells.
 //
-// A guard of Tier 1.5 code that trusts an address it was compiled against
+// A guard of MIR O2 code that trusts an address it was compiled against
 // (the prototype holding an inlined method or a prototype field, the
 // function object an inline or direct call compares its callee with) is
 // valid only while rt->proto_epoch is unchanged since the assumption was
-// checked. Tier 1.5 code is never recompiled, so comparing with the epoch
+// checked. Comparing with the fixed epoch
 // the feedback was read at fails forever after one unrelated bump during
 // warm-up. When the feedback carries an epoch cell (an address in
 // JSRuntime.aot_gconst that Go allocated), the guard compares rt->proto_epoch

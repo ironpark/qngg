@@ -23,7 +23,7 @@ import (
 //	QNGG_AOT_DEOPT_STRESS=<seed>[:<rate>]
 //
 // where rate is the probability that a check fires (default 0.01). The mode
-// turns speculation (Tier 1.5) and Tier 2 off and changes cache keys.
+// turns speculation (MIR O2) and Tier 2 off and changes cache keys.
 
 // deoptStressEnv names the environment variable that turns the mode on.
 const deoptStressEnv = "QNGG_AOT_DEOPT_STRESS"

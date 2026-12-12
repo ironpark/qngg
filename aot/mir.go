@@ -140,9 +140,11 @@ func o0Emitter(
 		if s != nil {
 			s.recordCodegen(file, fn, name, t0, t1, t2, err)
 		}
+
 		if err != nil {
 			return wasmmod.Func{}, 0, err.Error()
 		}
+
 		return wf, uint32(f.ICCount), ""
 	}
 }
@@ -179,7 +181,6 @@ func (s *mirStats) recordCodegen(file *qjsbc.File, fn *qjsbc.Func, name string, 
 	if mirCompiled != nil {
 		mirCompiled(jsFuncLabel(file, fn, name))
 	}
-
 }
 
 // mirPasses runs DCE and type propagation, versions restartable loops

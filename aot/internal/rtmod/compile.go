@@ -36,7 +36,7 @@ type Options struct {
 	// EnableICFastPath enables Phase 3 inline property IC guards.
 	EnableICFastPath bool
 	// EnableSpeculate emits the Tier 1 prologue budget countdown that triggers
-	// automatic Tier 1.5 speculative recompilation once IC feedback warms up.
+	// automatic MIR O2 speculative recompilation once IC feedback warms up.
 	EnableSpeculate bool
 	// SkipPreorder, if non-nil, omits the listed preorder function indices from
 	// compilation (used by automatic tier-up to skip already-bound children).

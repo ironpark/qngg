@@ -56,18 +56,18 @@ func WithCacheDir(dir string) Option {
 }
 
 // WithSpeculateThreshold sets the per-function Tier 1 call budget before
-// triggering Tier 1.5 speculative recompilation.
+// triggering MIR O2 speculative recompilation.
 func WithSpeculateThreshold(calls uint32) Option {
 	return func(c *TieredConfig) { c.SpeculateThreshold = calls }
 }
 
-// WithDisableSpeculate disables automatic Tier 1 -> Tier 1.5 speculative
+// WithDisableSpeculate disables automatic Tier 1 -> MIR O2 speculative
 // recompilation.
 func WithDisableSpeculate() Option {
 	return func(c *TieredConfig) { c.DisableSpeculate = true }
 }
 
-// WithSyncSpeculate runs Tier 1.5 speculative recompilation synchronously on
+// WithSyncSpeculate runs MIR O2 speculative recompilation synchronously on
 // the Runtime goroutine instead of in a background goroutine.
 func WithSyncSpeculate() Option {
 	return func(c *TieredConfig) { c.SyncSpeculate = true }

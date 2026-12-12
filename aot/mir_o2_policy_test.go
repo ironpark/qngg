@@ -56,11 +56,11 @@ t()`,
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withO2Policy(parseO2Policy(""), func() {
-				r0, s0 := o2Rejects(), specCompiles.snapshot()
+				r0 := o2Rejects()
 
 				assert.Equal(t, interpCase(t, tc.src), runO2Case(t, tc.src))
 
-				r1, s1 := o2Rejects(), specCompiles.snapshot()
+				r1 := o2Rejects()
 
 				for _, k := range tc.taken {
 					assert.Positive(t, r1[k]-r0[k], "%s: %v", k, r1)
@@ -69,8 +69,6 @@ t()`,
 				declined := r1["admission: declined"] - r0["admission: declined"]
 				assert.GreaterOrEqual(t, declined, tc.declined, "declined: %v", r1)
 
-				// Nothing went to Tier 1.5.
-				assert.Equal(t, s1.Funcs-s0.Funcs, s1.AltFuncs-s0.AltFuncs, "Tier 1.5 compiled a function")
 			})
 		})
 	}

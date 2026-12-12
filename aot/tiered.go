@@ -36,7 +36,7 @@ type TieredConfig struct {
 	// functions (sin, cos, tan, exp, log, pow) when compiling Tier 2 code.
 	FastMath bool
 
-	// DisableSpeculate disables automatic Tier 1 -> Tier 1.5 feedback-guided
+	// DisableSpeculate disables automatic Tier 1 -> MIR O2 feedback-guided
 	// speculative recompilation after hot functions warm up their ICs.
 	DisableSpeculate bool
 
@@ -45,7 +45,7 @@ type TieredConfig struct {
 	// DefaultSpeculateThreshold (four times that for asynchronous strict O2).
 	SpeculateThreshold uint32
 
-	// SyncSpeculate forces Tier 1 -> Tier 1.5 speculative recompilation to run
+	// SyncSpeculate forces Tier 1 -> MIR O2 speculative recompilation to run
 	// synchronously on the Runtime goroutine instead of compiling coalesced
 	// batches asynchronously in a background goroutine. Small thresholds
 	// (SpeculateThreshold <= 16) also run synchronously for deterministic
@@ -102,7 +102,7 @@ type TieredStats struct {
 	// from Cache or CacheDir without running bytecode decode or Cranelift.
 	CacheHits int
 	// SpeculatedFunctions is the number of hot Tier 1 functions upgraded to
-	// Tier 1.5 speculative code using live IC feedback.
+	// MIR O2 speculative code using live IC feedback.
 	SpeculatedFunctions int
 	// InlinedCallSites is the total number of guarded small-method call sites
 	// inlined across speculated functions.

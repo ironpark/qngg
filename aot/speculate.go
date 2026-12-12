@@ -16,7 +16,7 @@ import (
 )
 
 // EscapeStats reports cumulative escape-analysis and scalar-replacement
-// diagnostics across speculated functions, Tier 1.5's and MIR O2's (M4d:
+// diagnostics across MIR O2 functions (M4d:
 // its objects scalar-replaced, and those of them no frame state names as
 // dead constructors), exposed only in tests via export_test.go.
 type escapeStats struct {
@@ -78,7 +78,7 @@ func recordBatchCtorElimination(items []rtmod.SpecBatchItem, wasmBytes []byte) {
 }
 
 // DefaultSpeculateThreshold is the default number of Tier 1 calls a function
-// with inline cache sites executes before triggering automatic Tier 1.5
+// with inline cache sites executes before triggering automatic MIR O2
 // speculative recompilation (guarded small-method inlining, speculative
 // numeric property unboxing, and intra-batch direct Wasm calls).
 const DefaultSpeculateThreshold uint32 = 256
@@ -89,7 +89,7 @@ const (
 	// loops upgrade deterministically without racing a background worker.
 	syncSpeculateThresholdCutoff uint32 = 16
 
-	// maxSpecCallerInsts and maxSpecCallerICs bound Tier 1.5 recompilation.
+	// maxSpecCallerInsts and maxSpecCallerICs bound MIR O2 recompilation.
 	// With Cranelift running off the JS thread in coalesced batches, larger hot
 	// callers (such as RayTrace.rayTrace) can be specialized without stalling JS.
 	maxSpecCallerInsts = 512
@@ -112,15 +112,15 @@ func shouldUseSyncSpeculate(syncFlag bool, threshold uint32) bool {
 	return syncFlag || (threshold > 0 && threshold <= syncSpeculateThresholdCutoff)
 }
 
-// specOwner receives newly compiled Tier 1.5 modules, slots, and metrics so
-// Close() releases all Tier 1 and Tier 1.5 resources together.
+// specOwner receives newly compiled MIR O2 modules, slots, and metrics so
+// Close() releases all Tier 1 and MIR O2 resources together.
 type specOwner interface {
 	addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64)
 	recordSpecFunc(st specFuncStats)
 	isClosed() bool
 }
 
-// specFuncStats are the metrics of one installed Tier 1.5 function.
+// specFuncStats are the metrics of one installed MIR O2 function.
 type specFuncStats struct {
 	inlined    int // guarded inline call sites
 	unboxed    int // pure-prefix unboxed numeric field loads
@@ -237,7 +237,7 @@ func (e *specEntry) ensureSiteMap() *rtmod.FuncSiteMap {
 }
 
 // liveTargetCheckKind identifies how a resolved callee JSObject* is re-verified
-// on the JS thread before installing an asynchronously compiled Tier 1.5 slot
+// on the JS thread before installing an asynchronously compiled MIR O2 slot
 // and passing its CalleeBC pointers to C for aot_inlined marking.
 type liveTargetCheckKind uint8
 
@@ -311,7 +311,6 @@ type specBatchItemResult struct {
 	inlinedCalleeBCs []uint32
 	checks           []liveTargetCheck
 	protoEpoch       uint32
-	alt              bool   // compiled by MIR O2
 	genCell          uint32 // its generation cell (O2), 0 if none
 	fastExport       string // the export of its fast-ABI entry (O2), for its fast cell, or ""
 }
@@ -325,7 +324,7 @@ type specBatchResult struct {
 	declined  []*specEntry
 }
 
-// specManager coordinates Tier 1 -> Tier 1.5 speculative recompilation for one
+// specManager coordinates Tier 1 -> MIR O2 speculative recompilation for one
 // qngg.Runtime. All Store, Table, Memory, and entry mutations run exclusively
 // on the Runtime's JS goroutine; Cranelift compilation of coalesced batches
 // runs on a lazy background worker goroutine using only the thread-safe Engine.
@@ -629,7 +628,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 
 	// Proactively promote specIdle direct-call targets (1..4-way polymorphic
 	// and monomorphic callees) into the same coalesced batch so callers and
-	// callees co-compile as full first-class Tier 1.5 batch members sharing
+	// callees co-compile as full first-class MIR O2 batch members sharing
 	// intra-module fast-ABI direct calls.
 	m.promoteDirectCallees(ctxPtr, entry.owner, rctx.directCallees)
 
@@ -764,13 +763,8 @@ func (m *specManager) compileSync(
 	entry.state = specDone
 
 	var (
-		alt   func(*wasmmod.Module, string, *rtmod.BatchCalls) (wasmmod.Func, bool)
-		preps []*o2Prepared
-	)
-
-	var (
-		genCell, fastCell uint32
-		altFast           func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool)
+		fastCell uint32
+		altFast  func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool)
 	)
 
 	if o2 != nil && o2.members == nil {
@@ -784,14 +778,12 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
-	if p != nil {
-		alt, preps, genCell = p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
-		if m.knobs.o2Fast {
-			altFast = p.altFast(&m.abi, entry.opt)
+	alt, preps, genCell := p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
+	if m.knobs.o2Fast {
+		altFast = p.altFast(&m.abi, entry.opt)
 
-			if o2.fastUsed {
-				fastCell = o2.fastCell
-			}
+		if o2.fastUsed {
+			fastCell = o2.fastCell
 		}
 	}
 

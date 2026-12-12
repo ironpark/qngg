@@ -16,11 +16,7 @@ import (
 // settings keep each runtime's (compiles run in the background, after the
 // globals may have changed).
 type specKnobs struct {
-	// noCall, noInline, noDirect and noIntrinsic make Tier 1.5 compile
-	// without what it does at call sites (all of it, inlining and
-	// constructor templates, direct and polymorphic direct calls,
-	// intrinsics): docs/mir-plan.md M4b step 0 compares O2 with that
-	// Tier 1.5. noFastABI keeps direct calls but not the fast ABI.
+	// Measurement switches for call specialization and fast entries.
 	noCall, noInline, noDirect, noIntrinsic, noFastABI bool
 
 	// o2Mode is O2's guard mode.
@@ -85,7 +81,7 @@ func (m *specManager) buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
 
 // Generation cells (rtmod.SpecBatchItem.AltGenCell): a function O2
 // compiles may be compiled again after an invalidation, and code that
-// calls it directly (a $call helper of BatchCalls or of Tier 1.5) must
+// calls it directly (a $call helper of BatchCalls) must
 // then call the new code, not the module's copy of the old: each compile
 // gets a word, 1 while its code is the one to call, which Go clears when
 // the function's code changes.
@@ -156,17 +152,8 @@ func (m *specManager) retireGenCell(entry *specEntry) {
 	m.setFastCell(entry, 0, 0)
 }
 
-// itemGenCell returns the generation cell of batch output item it of job.
-func itemGenCell(it rtmod.SpecBatchFuncOutput, job specJob) uint32 {
-	if it.Alt && job.o2 != nil {
-		return job.o2.genCell
-	}
-
-	return 0
-}
-
 // directCall returns the codegen.Input.DirectCall hook of p: a call whose
-// Tier 1.5 feedback has direct call targets calls them through calls.
+// batch feedback has direct call targets calls them through calls.
 func (p *o2Prepared) directCall(calls *rtmod.BatchCalls) func(*mir.Value, int) (uint32, bool) {
 	if calls == nil || p.bfb == nil || len(p.bfb.DirectCalls)+len(p.bfb.PolyDirectCalls) == 0 {
 		return nil
@@ -209,7 +196,7 @@ func (p *o2Prepared) directCall(calls *rtmod.BatchCalls) func(*mir.Value, int) (
 	}
 }
 
-// directTarget reports whether Tier 1.5's feedback has direct call
+// directTarget reports whether the batch feedback has direct call
 // targets at call instruction idx: O2 untails a tail call there, which
 // then calls them directly (the fast-ABI entries of a batch's functions
 // take calls, not tail calls).
@@ -219,36 +206,28 @@ func (p *o2Prepared) directTarget(idx int) bool {
 	return fb != nil && (fb.DirectCalls[idx].CalleeBC != 0 || len(fb.PolyDirectCalls[idx]) > 0)
 }
 
-// hasDirectTargets reports whether Tier 1.5's feedback fb has direct call
+// hasDirectTargets reports whether the batch feedback fb has direct call
 // targets, which O2 calls directly too.
 func hasDirectTargets(fb *rtmod.SpecFeedback) bool {
 	return fb != nil && len(fb.DirectCalls)+len(fb.PolyDirectCalls) > 0
 }
 
-// tier15Only returns what Tier 1.5's feedback fb specializes at call sites
-// that O2 does not (intrinsics, constructors, polymorphic inlining), or "".
-// O2 inlines monomorphic calls itself; when it inlines fewer than Tier 1.5
-// would, o2Prepare defers too.
-func tier15Only(fb *rtmod.SpecFeedback) string {
-	switch {
-	case fb == nil:
-		return ""
-	case o2IntrinsicKinds(fb) < len(fb.Intrinsics):
-		return "tier 1.5 intrinsics"
-	case len(fb.Ctors) > 0 && !o2TemplatesCtors(fb):
-		return "tier 1.5 constructors"
+// supportsCallTargets checks whether O2 can specialize each requested call kind.
+func supportsCallTargets(fb *rtmod.SpecFeedback) bool {
+	if o2IntrinsicKinds(fb) < len(fb.Intrinsics) || len(fb.Ctors) > 0 && !o2TemplatesCtors(fb) {
+		return false
 	}
 
 	for _, arms := range fb.Inlines {
 		if len(arms) > 1 && !o2PolyInline {
-			return "tier 1.5 polymorphic inlines"
+			return false
 		}
 	}
 
-	return ""
+	return true
 }
 
-// Inlining (opt.Inline): the callees of Tier 1.5's inline targets, read on
+// Inlining (opt.Inline): the callees of the planned inline targets, read on
 // the JS thread with their own O2 feedback, and built, speculated and
 // inlined by the worker.
 
@@ -267,11 +246,11 @@ type o2Callee struct {
 	// the o2Callee is unset).
 	arms    []*o2Callee
 	callees map[int]*o2Callee // its own, by call instruction
-	misses  map[int]string    // its Tier 1.5 inline targets not offered, by call instruction: why
+	misses  map[int]string    // its planned inline targets not offered, by call instruction: why
 	intr    map[int]*opt.IntrinsicCall
 }
 
-// o2InlineMisses, if set, receives each Tier 1.5 inline target O2 does not
+// o2InlineMisses, if set, receives each planned inline target O2 does not
 // inline (measurements): the caller's and callee's source lines, the
 // depth of the call (0: the compiled function's own) and why.
 var o2InlineMisses func(callerLine, calleeLine, depth int, why string)
@@ -280,7 +259,7 @@ var o2InlineMisses func(callerLine, calleeLine, depth int, why string)
 // function O2 compiles (measurements).
 var o2CompiledHook func(line int, f *mir.Func)
 
-// inlineMiss reports a Tier 1.5 inline target of the function at
+// inlineMiss reports a planned inline target of the function at
 // callerLine that O2 does not inline.
 func inlineMiss(callerLine, calleeLine, depth int, why string) {
 	if o2InlineMisses != nil {
@@ -288,7 +267,7 @@ func inlineMiss(callerLine, calleeLine, depth int, why string) {
 	}
 }
 
-// o2Callees returns the callees of Tier 1.5's inline targets of tfb, by
+// o2Callees returns the callees of the planned inline targets of tfb, by
 // call instruction, with their O2 feedback.
 func (rc *specReadCtx) o2Callees(tfb *rtmod.SpecFeedback, depth int) (map[int]*o2Callee, map[int]string) {
 	if tfb == nil || len(tfb.Inlines) == 0 || depth >= o2InlineDepth || rc.m.knobs.noInline ||
@@ -337,8 +316,7 @@ func (rc *specReadCtx) o2Callees(tfb *rtmod.SpecFeedback, depth int) (map[int]*o
 	return out, misses
 }
 
-// o2PolyCallee returns the callee of a polymorphic inline site of Tier
-// 1.5 (arms t, at most maxPolyArms functions: arms of the same function
+// o2PolyCallee returns the callee of a polymorphic inline site (arms t, at most maxPolyArms functions: arms of the same function
 // for different receivers are one), or nil and why not.
 func (rc *specReadCtx) o2PolyCallee(t []rtmod.SpecInlineTarget, depth int) (*o2Callee, string) {
 	if !o2PolyInline {
@@ -373,7 +351,7 @@ func (rc *specReadCtx) o2PolyCallee(t []rtmod.SpecInlineTarget, depth int) (*o2C
 	return c, ""
 }
 
-// o2CalleeOf returns the callee of Tier 1.5's inline target t, or nil
+// o2CalleeOf returns the callee of the planned inline target t, or nil
 // and why not.
 func (rc *specReadCtx) o2CalleeOf(t *rtmod.SpecInlineTarget, depth int) (*o2Callee, string) {
 	if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
@@ -423,7 +401,7 @@ var o2InlineMissCalls = true
 var o2PolyMissLastArm, o2BodyNoArrayCheck bool
 
 // o2PolyInline inlines polymorphic call sites (tests switch it off), of at
-// most o2MaxPolyArms functions (Tier 1.5's maxPolyInlineArms).
+// most o2MaxPolyArms functions (rtmod's maxPolyInlineArms).
 var o2PolyInline = true
 
 const o2MaxPolyArms = 4
@@ -434,21 +412,21 @@ func (p *o2Prepared) inline(f *mir.Func, in *o2Input) error {
 		return nil
 	}
 
-	return p.inlineInto(f, p.fn, in.callees, in.calleeMisses, p.t15, in, 0)
+	return p.inlineInto(f, p.fn, in.callees, in.calleeMisses, p.planned, in, 0)
 }
 
 // inlineInto inlines callees (by call instruction) into f; misses are
-// the Tier 1.5 inline targets of f not offered (measurements).
+// the planned inline targets of f not offered (measurements).
 func (p *o2Prepared) inlineInto(
 	f *mir.Func, fn *qjsbc.Func, callees map[int]*o2Callee, misses map[int]string,
-	t15 map[int]rtmod.InlinedCall, in *o2Input, depth int,
+	planned map[int]rtmod.InlinedCall, in *o2Input, depth int,
 ) error {
 	line := fn.Line
 	seen := map[int]bool{}
 
-	// The misses, marked by whether Tier 1.5 inlines the call.
+	// The misses, marked by whether planned inlines the call.
 	miss := func(idx, callee int, why string) {
-		if _, ok := t15[idx]; ok {
+		if _, ok := planned[idx]; ok {
 			why = "T1.5 " + why
 		} else {
 			why = "cand " + why
@@ -497,7 +475,7 @@ func (p *o2Prepared) inlineInto(
 				return nil
 			}
 
-			ic, why := p.inlineCallee(c, in, t15[idx], depth)
+			ic, why := p.inlineCallee(c, in, planned[idx], depth)
 			if ic == nil {
 				miss(idx, c.line(), why)
 
@@ -531,10 +509,10 @@ func (c *o2Callee) line() int {
 }
 
 // inlineCallee builds c (each arm of a polymorphic c) to inline at a call
-// of a function at depth (t15: what Tier 1.5 inlines there), or returns
+// of a function at depth (planned: what planned inlines there), or returns
 // nil and why not: a polymorphic site inlines all its arms or none.
 func (p *o2Prepared) inlineCallee(
-	c *o2Callee, in *o2Input, t15 rtmod.InlinedCall, depth int,
+	c *o2Callee, in *o2Input, planned rtmod.InlinedCall, depth int,
 ) (*opt.InlineCallee, string) {
 	arms := c.arms
 	if len(arms) == 0 {
@@ -544,7 +522,7 @@ func (p *o2Prepared) inlineCallee(
 	out := make([]*opt.InlineCallee, 0, len(arms))
 
 	for _, a := range arms {
-		cf, why := p.buildInlinee(a, in, t15Nested(t15, a.bc), depth+1)
+		cf, why := p.buildInlinee(a, in, plannedNested(planned, a.bc), depth+1)
 		if cf == nil {
 			if len(c.arms) > 0 {
 				why = fmt.Sprintf("polymorphic arm L%d: %s", a.line(), why)
@@ -567,9 +545,9 @@ func (p *o2Prepared) inlineCallee(
 	return &opt.InlineCallee{Poly: out}, ""
 }
 
-// t15Nested returns the calls Tier 1.5 inlines in the arm of c that
+// plannedNested returns the calls planned inlines in the arm of c that
 // inlines the callee at bc.
-func t15Nested(c rtmod.InlinedCall, bc uint32) map[int]rtmod.InlinedCall {
+func plannedNested(c rtmod.InlinedCall, bc uint32) map[int]rtmod.InlinedCall {
 	for _, a := range c.Arms {
 		if a.CalleeBC == bc {
 			return a.Nested
@@ -582,7 +560,7 @@ func t15Nested(c rtmod.InlinedCall, bc uint32) map[int]rtmod.InlinedCall {
 // buildInlinee returns the MIR of callee c ready to inline, or nil and
 // why not.
 func (p *o2Prepared) buildInlinee(
-	c *o2Callee, in *o2Input, t15 map[int]rtmod.InlinedCall, depth int,
+	c *o2Callee, in *o2Input, planned map[int]rtmod.InlinedCall, depth int,
 ) (*mir.Func, string) {
 	cf, rej := build.Build(c.fn, build.Options{})
 	if rej != nil {
@@ -643,7 +621,7 @@ func (p *o2Prepared) buildInlinee(
 				return nil
 			}
 
-			return p.inlineInto(f, c.fn, c.callees, c.misses, t15, in, depth)
+			return p.inlineInto(f, c.fn, c.callees, c.misses, planned, in, depth)
 		}},
 		mir.Pass{Name: "throws", Run: func(f *mir.Func) error {
 			if !o2DeoptThrows {
@@ -702,7 +680,7 @@ func (p *o2Prepared) pinInlined(calls *rtmod.BatchCalls) bool {
 	return true
 }
 
-// o2Intrinsics returns the intrinsic calls O2 makes of Tier 1.5's
+// o2Intrinsics returns the intrinsic calls O2 makes of the planner's
 // intrinsic targets of tfb, by call instruction.
 func o2Intrinsics(tfb *rtmod.SpecFeedback, abi *rtabi.ABI) map[int]*opt.IntrinsicCall {
 	if tfb == nil || len(tfb.Intrinsics) == 0 || !abi.HasIntrinsicGuards() {
@@ -776,7 +754,7 @@ func o2Intrinsic(t *rtmod.SpecIntrinsicTarget) *opt.IntrinsicCall {
 // code (tests switch it off).
 var o2ArrayIntrinsics = true
 
-// o2IntrinsicKinds counts Tier 1.5's intrinsic targets of fb O2 makes too.
+// o2IntrinsicKinds counts planned intrinsic targets of fb O2 makes too.
 func o2IntrinsicKinds(fb *rtmod.SpecFeedback) int {
 	n := 0
 
@@ -826,18 +804,16 @@ func (p *o2Prepared) intrinsicsIn(f *mir.Func, intr map[int]*opt.IntrinsicCall, 
 	return err //nolint:wrapcheck // the pipeline names the pass
 }
 
-// coversCalls reports whether p does at its call sites what Tier 1.5
-// would: the same inlining and intrinsic calls, and nothing Tier 1.5 does
-// that O2 cannot.
+// coversCalls reports whether O2 specialized every planned call site.
 func (p *o2Prepared) coversCalls() bool {
 	fb := p.bfb
 
-	return fb == nil || tier15Only(fb) == "" && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
+	return fb == nil || supportsCallTargets(fb) && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
 }
 
 // coversInlines checks coverage of the batch planner's inline candidates.
 func (p *o2Prepared) coversInlines() bool {
-	for idx := range p.t15 {
+	for idx := range p.planned {
 		if !p.topInlinedAt[idx] {
 			return false
 		}

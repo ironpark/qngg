@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// evalEpochCellParity runs script on the interpreter and on Tier 1.5, like
+// evalEpochCellParity runs script on the interpreter and on MIR O2, like
 // evalDiffParity, and also returns the runtime's epoch cell counters, read
 // before the runtime closes.
-func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellStats {
+func evalEpochCellParity(t *testing.T, script, filename string, requireInline bool) aot.EpochCellStats {
 	t.Helper()
 
 	ctx := context.Background()
@@ -32,7 +32,6 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	require.NoError(t, err)
 
 	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
-
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -45,20 +44,20 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	st, err := aot.SpecEpochCellStats(rtAOT)
 	require.NoError(t, err)
 
-	if filename != "epoch_func_closure.js" {
+	if requireInline {
 		assert.Positive(t, binding.Stats().InlinedCallSites)
 	} else {
 		assert.Positive(t, binding.Stats().CompiledFunctions)
 	}
 	require.NoError(t, binding.Close())
-	require.NoError(t, rtAOT.Close(), "Tier 1.5 AOT leak check must report zero leaks")
-	assert.Equal(t, want, got, "Tier 1.5 AOT must match QuickJS interpreter bit-for-bit")
+	require.NoError(t, rtAOT.Close(), "MIR O2 AOT leak check must report zero leaks")
+	assert.Equal(t, want, got, "MIR O2 AOT must match QuickJS interpreter bit-for-bit")
 	t.Logf("epoch cells: %+v", st)
 
 	return st
 }
 
-// An unrelated prototype change after Tier 1.5 compiled an inlined method
+// An unrelated prototype change after MIR O2 compiled an inlined method
 // call must not fail the call site for good: its epoch cell revalidates
 // once and the site keeps its fast path.
 func TestSpecEpochCellRefreshAfterUnrelatedProtoChange(t *testing.T) {
@@ -80,7 +79,7 @@ func TestSpecEpochCellRefreshAfterUnrelatedProtoChange(t *testing.T) {
 		r + q.y + q.z;
 	`
 
-	st := evalEpochCellParity(t, script, "epoch_refresh.js")
+	st := evalEpochCellParity(t, script, "epoch_refresh.js", true)
 
 	assert.Positive(t, st.Cells)
 	assert.Positive(t, st.OK, "the stale cell must revalidate")
@@ -111,7 +110,7 @@ func TestSpecEpochCellManyRefreshes(t *testing.T) {
 		r + q.p59;
 	`
 
-	st := evalEpochCellParity(t, script, "epoch_many.js")
+	st := evalEpochCellParity(t, script, "epoch_many.js", true)
 
 	assert.Zero(t, st.Fail)
 	assert.Zero(t, st.Skip)
@@ -138,12 +137,12 @@ func TestSpecEpochCellShadowedProtoField(t *testing.T) {
 		out.join(",").length + ":" + out[0] + ":" + out[out.length - 1];
 	`
 
-	st := evalEpochCellParity(t, script, "epoch_shadow.js")
+	st := evalEpochCellParity(t, script, "epoch_shadow.js", true)
 
 	assert.Positive(t, st.Fail, "revalidation must see the shadowing property")
 }
 
-// A function whose inlined body Tier 1.5 compiled dies, and a function of
+// A function whose inlined body MIR O2 compiled dies, and a function of
 // another bytecode is allocated at its address: the call site compares the
 // callee with the address it was compiled against, so revalidation must
 // compare bytecode identity, not only the address.
@@ -155,7 +154,7 @@ func TestSpecEpochCellFunctionABA(t *testing.T) {
 		function callB(f, x) { return f(x); }
 
 		// Inlining a closure of makeB elsewhere marks its bytecode as a
-		// Tier 1.5 target too, so only bytecode identity tells them apart.
+		// MIR O2 target too, so only bytecode identity tells them apart.
 		var b0 = makeB(), a = makeA(), s = 0;
 		for (var i = 0; i < 3000; i++) s += call(a, i) + callB(b0, i);
 		a = null; // frees the function the site was compiled against
@@ -170,7 +169,7 @@ func TestSpecEpochCellFunctionABA(t *testing.T) {
 		s + ":" + bad;
 	`
 
-	st := evalEpochCellParity(t, script, "epoch_func_aba.js")
+	st := evalEpochCellParity(t, script, "epoch_func_aba.js", true)
 
 	assert.Positive(t, st.Fail, "a function of another bytecode at the old address must fail revalidation")
 }
@@ -199,5 +198,5 @@ func TestSpecEpochCellSameBytecodeClosure(t *testing.T) {
 		s + ":" + bad;
 	`
 
-	evalEpochCellParity(t, script, "epoch_func_closure.js")
+	evalEpochCellParity(t, script, "epoch_func_closure.js", false)
 }

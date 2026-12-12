@@ -85,8 +85,8 @@ func TestMIRO2InlineGaps(t *testing.T) {
 			hist[fmt.Sprintf("d%d %s", min(m.depth, 1), m.why)] += n
 		}
 
-		t.Logf("%s: O2 %d/%d functions, inlined %d; functions where Tier 1.5 inlines more: %d",
-			w.name, l.spec.AltFuncs, l.spec.Funcs, l.o2.Inlined, deferred)
+		t.Logf("%s: O2 %d functions, inlined %d, partial coverage: %d",
+			w.name, l.spec.Funcs, l.o2.Inlined, deferred)
 
 		for _, k := range slices.SortedFunc(maps.Keys(hist), func(a, b string) int {
 			return cmp.Or(hist[b]-hist[a], strings.Compare(a, b))

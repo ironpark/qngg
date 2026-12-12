@@ -253,7 +253,7 @@ func TestSpeculateConstShapeProtoEpochCell(t *testing.T) {
 		r + q.y + q.z;
 	`
 
-	st := evalEpochCellParity(t, script, "const_shape_epoch_cell.js")
+	st := evalEpochCellParity(t, script, "const_shape_epoch_cell.js", true)
 	// Two sites (the inlined get and the constant-shape o.k) revalidate
 	// once for each of the two unrelated changes.
 	assert.GreaterOrEqual(t, st.OK, 4, "the constant-shape site must revalidate through its cell")
@@ -287,6 +287,6 @@ func TestSpeculateConstShapeProtoLengthParity(t *testing.T) {
 		r + q.y + q.z;
 	`
 
-	st := evalEpochCellParity(t, script, "const_shape_proto_length.js")
+	st := evalEpochCellParity(t, script, "const_shape_proto_length.js", true)
 	assert.Zero(t, st.Fail, "only the inlined get revalidates, and it holds")
 }

@@ -114,7 +114,7 @@ type SpecIntrinsicTarget struct {
 }
 
 // SpecGlobalConst describes an OpGetVar / OpGetVarUndef site whose global
-// variable Tier 1.5 code treats as a constant.
+// variable MIR O2 code treats as a constant.
 type SpecGlobalConst struct {
 	// Value is the NaN-boxed value the site reads. It is never refcounted.
 	Value uint64
@@ -125,7 +125,7 @@ type SpecGlobalConst struct {
 	CellAddr uint32
 }
 
-// SpecFeedback supplies live runtime IC observations for speculative Tier 1.5
+// SpecFeedback supplies live runtime IC observations for speculative MIR O2
 // compilation of one hot function.
 type SpecFeedback struct {
 	Fields          map[int]SpecFieldFeedback      // icIndex -> monomorphic field/global/instanceof feedback

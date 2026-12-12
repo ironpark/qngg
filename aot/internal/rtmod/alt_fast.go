@@ -62,16 +62,11 @@ func emitGenCellGuard(c *wasmmod.Code, cell, missDepth uint32) {
 	c.BrIf(missDepth)
 }
 
-// memberFastSpec returns the fast-ABI spec of batch member p, a direct
-// call target, ineligible if it gets no fast-ABI entry. An Alt member's is
-// baseline's layout, as able to throw (its code may deopt into the
-// interpreter), if AltFast may compile it.
+// O2 entries can throw through deoptimization even for a leaf body.
 func memberFastSpec(p preparedBatchItem, abi *rtabi.ABI) fastABISpec {
 	switch {
 	case p.item.Opt.DisableFastABI:
 		return fastABISpec{}
-	case p.item.Alt == nil:
-		return analyzeFastABI(p.cfg, abi, p.item.BC)
 	case p.item.AltFast == nil:
 		return fastABISpec{}
 	}
@@ -95,7 +90,7 @@ func compileAltFast(
 
 	for i := range fastTargets {
 		ft := &fastTargets[i]
-		if ft.prepIdx != idx || !ft.alt {
+		if ft.prepIdx != idx {
 			continue
 		}
 

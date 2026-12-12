@@ -12,7 +12,7 @@ import (
 
 // maxInlinedCalleeBCs matches the fixed buffer capacity of inlined_buf in
 // internal/qjswasm/aot_rt.c:qjs_rt_speculate. Every CalleeBC referenced by a
-// Tier 1.5 function (either via guarded inlining or an intra-batch direct Wasm
+// MIR O2 function (either via guarded inlining or an intra-batch direct Wasm
 // call) must fit within this cap so C marks cb->aot_inlined = 1 for GC/ABA
 // proto_epoch invalidation.
 const maxInlinedCalleeBCs = 32
@@ -31,13 +31,13 @@ type SpecDirectCallTarget struct {
 	CallInstIdx  int    // CFG inst index of OpCall* / OpTailCall*
 	ExpectedFunc uint64 // expected NaN-boxed JSValue of the callee function object
 	CalleeBC     uint32 // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
-	Tier1Slot    uint32 // callee's Tier 1 aot_slot (guards Tier 1.5 active state)
+	Tier1Slot    uint32 // callee's Tier 1 aot_slot (guards MIR O2 active state)
 	ProtoEpoch   uint32 // expected rt->proto_epoch when feedback was sampled
 	EpochCell    uint32 // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
 // SpecBatchItem describes one hot function to compile inside a coalesced
-// multi-function Tier 1.5 Wasm module.
+// multi-function MIR O2 Wasm module.
 type SpecBatchItem struct {
 	BC            uint32        // live JSFunctionBytecode* of this function
 	Tier1Slot     uint32        // current Tier 1 aot_slot of this function
@@ -50,12 +50,11 @@ type SpecBatchItem struct {
 	// AltGenCell is the address of the generation cell of the code Alt
 	// compiles: a word that is non-zero while that code may be called
 	// directly (its compile may be replaced by another of the same
-	// function, whose code is the one to call). 0: none (only Tier 1.5
-	// calls the function directly).
+	// function, whose code is the one to call). Zero disables direct calls.
 	AltGenCell uint32
 	// AltFast, if non-nil, compiles the fast-ABI entry of the function
 	// when Alt compiled it and the batch calls it directly (alt_fast.go);
-	// calls is Alt's. When it reports false, baseline compiles the entry.
+	// calls is Alt's. When it reports false, rtmod emits a generic body for the entry.
 	AltFast func(m *wasmmod.Module, calls *BatchCalls, e AltFastEntry) (wasmmod.Func, bool)
 	// AltFastCell is the address of the function's fast cell, or 0
 	// (alt_fast.go). With a fast cell, the function gets a fast-ABI entry
@@ -73,14 +72,13 @@ type SpecBatchFuncOutput struct {
 	IntrinsicSites   int      // verified C builtin intrinsic sites
 	DirectBatchCalls int      // call sites lowered to intra-batch direct Wasm `call`
 	InlinedCalleeBCs []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
-	Alt              bool     // compiled by SpecBatchItem.Alt (no baseline metrics)
 	// FastExport exports the fast-ABI entry AltFast compiled, for the
 	// fast cell (SpecBatchItem.AltFastCell), or is "".
 	FastExport string
 }
 
 // SpecBatchOutput is the compiled single-module result for a batch of hot
-// Tier 1.5 functions sharing one Wasm module, VMContext, and internal helpers.
+// MIR O2 functions sharing one Wasm module, VMContext, and internal helpers.
 type SpecBatchOutput struct {
 	Output
 
@@ -118,15 +116,13 @@ type batchCompileCtx struct {
 }
 
 type preparedFastTarget struct {
-	prepIdx   int
-	spec      fastABISpec
-	companion bool
-	// alt: an Alt member's entry, which AltFast may compile (done).
-	alt, done bool
+	prepIdx int
+	spec    fastABISpec
+	done    bool
 }
 
 // CompileSpeculativeBatch compiles a batch of hot functions into ONE shared
-// Tier 1.5 Wasm module exporting "f0".."f{k-1}". Functions share one VMContext,
+// MIR O2 Wasm module exporting "f0".."f{k-1}". Functions share one VMContext,
 // one JIT code buffer, and one set of internal helpers ($call0..$call3), and
 // monomorphic call sites targeting another function in the same batch lower to
 // guarded direct Wasm `call` instructions (skipping call_indirect + table lookup).
@@ -222,7 +218,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 		}
 
 		// Alt's direct calls (BatchCalls) are fast-ABI calls too, except
-		// at the sites Tier 1.5 would inline.
+		// at the sites the planner selects for inlining.
 		var inlinedSites map[int]*preparedInline
 		if len(fb.Inlines) > 0 {
 			inlinedSites, _ = prepareSpecInlinesWithABI(p.cfg, fb, abi)
@@ -275,23 +271,21 @@ func registerBatchFastTargets(
 
 		// Code Alt compiles is a direct call target with a generation
 		// cell; its fast-ABI entry is AltFast's (alt_fast.go).
-		alt := p.item.Alt != nil
-		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 && (!alt || p.item.AltGenCell != 0) {
+
+		if p.item.BC != 0 && p.item.Tier1Slot != 0 && p.item.Func.VarRefCount == 0 && p.item.AltGenCell != 0 {
 			if _, exists := bctx.bcToFuncIdx[p.item.BC]; !exists {
 				bctx.bcToFuncIdx[p.item.BC] = modFuncIdx
 				bctx.bcToTier1Slot[p.item.BC] = p.item.Tier1Slot
 				bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
 
-				if alt {
-					bctx.bcToGenCell[p.item.BC] = p.item.AltGenCell
-					bctx.bcToFastCell[p.item.BC] = p.item.AltFastCell
-				}
+				bctx.bcToGenCell[p.item.BC] = p.item.AltGenCell
+				bctx.bcToFastCell[p.item.BC] = p.item.AltFastCell
 
-				if targetedBCs[p.item.BC] || alt && p.item.AltFastCell != 0 {
+				if targetedBCs[p.item.BC] || p.item.AltFastCell != 0 {
 					if spec := memberFastSpec(p, abi); spec.eligible {
 						spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
 						bctx.bcToFastABI[p.item.BC] = spec
-						fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec, alt: alt})
+						fastTargets = append(fastTargets, preparedFastTarget{prepIdx: idx, spec: spec})
 					}
 				}
 			}
@@ -346,7 +340,7 @@ func registerCompanionFastTarget(
 	bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
 	bctx.bcIsCompanion[p.item.BC] = true
 
-	return preparedFastTarget{prepIdx: idx, spec: spec, companion: true}, true
+	return preparedFastTarget{prepIdx: idx, spec: spec}, true
 }
 
 func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*SpecBatchOutput, int) {
@@ -376,27 +370,25 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
-		if p.item.Alt != nil {
-			calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
-			if wf, ok := p.item.Alt(&mod.Module, exportName, calls); ok {
-				fastExport := compileAltFast(mod, p, idx, fastTargets, calls, exportName)
+		calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
 
-				mod.Funcs = append(mod.Funcs, wf)
-				out.Funcs = append(out.Funcs, CompiledFunc{
-					PreorderIndex: p.itemIdx, ExportName: exportName, Name: "<spec>",
-					ICCount: uint32(p.cfg.icCount), Reducible: true,
-				})
-				out.Items = append(out.Items, SpecBatchFuncOutput{
-					ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount), Alt: true,
-					DirectBatchCalls: calls.Sites(), InlinedCalleeBCs: calls.Pinned(),
-					InlinedSites: calls.inlined, IntrinsicSites: calls.intrinsics, FastExport: fastExport,
-				})
-
-				continue
-			}
+		wf, ok := p.item.Alt(&mod.Module, exportName, calls)
+		if !ok {
+			return nil, idx
 		}
 
-		return nil, idx
+		fastExport := compileAltFast(mod, p, idx, fastTargets, calls, exportName)
+
+		mod.Funcs = append(mod.Funcs, wf)
+		out.Funcs = append(out.Funcs, CompiledFunc{
+			PreorderIndex: p.itemIdx, ExportName: exportName, Name: "<spec>",
+			ICCount: uint32(p.cfg.icCount), Reducible: true,
+		})
+		out.Items = append(out.Items, SpecBatchFuncOutput{
+			ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount),
+			DirectBatchCalls: calls.Sites(), InlinedCalleeBCs: calls.Pinned(),
+			InlinedSites: calls.inlined, IntrinsicSites: calls.intrinsics, FastExport: fastExport,
+		})
 	}
 
 	for _, ft := range fastTargets {

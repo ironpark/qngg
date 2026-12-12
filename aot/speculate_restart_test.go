@@ -80,10 +80,9 @@ armed = true;
 // otherShape fails the guard of f's first o.a.
 const otherShape = `f({ z: 0, a: 10, b: 20 }, 1)`
 
-// TestMIRO2RestartAfterEffect runs every restart case on Tier 1.5 and on
+// TestMIRO2ResumeAfterEffect runs every restart case on MIR O2 and on
 // the interpreter.
-func TestMIRO2RestartAfterEffect(t *testing.T) {
-
+func TestMIRO2ResumeAfterEffect(t *testing.T) {
 	for _, c := range restartCases {
 		t.Run(c.name, func(t *testing.T) {
 			setup, call := restartCaseSrc(c.op, c.warm, c.eff)
@@ -101,13 +100,12 @@ func TestMIRO2RestartAfterEffect(t *testing.T) {
 	}
 }
 
-// TestMIRO2PurePrefixRestartsCleanly checks the restart itself: a guard
+// TestMIRO2ResumeAfterPurePrefix checks that a guard
 // failing after only restartable instructions ran (local and argument
 // writes, arithmetic and concatenation of primitives, typeof, strict
 // equality, copies and overwrites of an object argument) deopts and gives
 // the interpreter's result.
-func TestMIRO2PurePrefixRestartsCleanly(t *testing.T) {
-
+func TestMIRO2ResumeAfterPurePrefix(t *testing.T) {
 	setup := `
 function V() { this.a = 1; this.b = 2; }
 const v = new V();
@@ -121,7 +119,7 @@ let r = 0;
 for (let i = 0; i < 40; i++) r += f(v, i);
 `
 	// v2 has v's shape, so the guard of o.a passes and that of o.b, after
-	// everything else, fails on its tag; the restart must still see the
+	// everything else, fails on its tag; the resumed frame must retain the
 	// object argument the first run read, copied and overwrote.
 	restartCase(t, setup, `r`, `(() => { const v2 = new V(); v2.b = "x"; return f(v2, { x: "o" }); })()`)
 }
@@ -145,7 +143,7 @@ func restartCase(t *testing.T, setup string, calls ...string) {
 	st := b.Stats()
 	assert.Positive(t, st.SpeculatedFunctions, "f must be speculated")
 	assert.GreaterOrEqual(t, st.SpecUnboxedFields, 2, "f's first o.a and o.b must be unboxed")
-	assert.NotZero(t, fallbackSlot(t, rt, "f"), "f must run Tier 1.5 code")
+	assert.NotZero(t, fallbackSlot(t, rt, "f"), "f must run MIR O2 code")
 
 	before := functionDeopts(t, rt, "f")
 	got := make([]string, len(calls))
@@ -171,7 +169,7 @@ func restartCase(t *testing.T, setup string, calls ...string) {
 }
 
 // fallbackSlot returns the Tier 1 slot the bytecode of global function
-// name keeps while it runs Tier 1.5 code; qjs_rt_deopt clears it.
+// name keeps while it runs MIR O2 code; an invalidation restores it.
 func fallbackSlot(t *testing.T, rt *qngg.Runtime, name string) uint32 {
 	t.Helper()
 
@@ -195,6 +193,7 @@ func fallbackSlot(t *testing.T, rt *qngg.Runtime, name string) uint32 {
 	require.NoError(t, err)
 	return binary.LittleEndian.Uint32(raw)
 }
+
 func functionDeopts(t *testing.T, rt *qngg.Runtime, name string) uint32 {
 	t.Helper()
 	host, err := aotbridge.HostFor(rt)
@@ -215,13 +214,9 @@ func functionDeopts(t *testing.T, rt *qngg.Runtime, name string) uint32 {
 	return total
 }
 
-// TestMIRO2InlineAbortAfterEffect covers the other way Tier 1.5 runs code
-// again: an inlined body that meets what its guards do not expect aborts
-// to a regular call of the callee, which runs the body from its start.
-// The body's arithmetic and property reads must abort before running any
-// JavaScript (the operand's valueOf, a getter), so eff runs once.
+// A failed guard in an inlined body must preserve the observable
+// effects of valueOf and getter calls exactly once.
 func TestMIRO2InlineAbortAfterEffect(t *testing.T) {
-
 	cases := []struct{ name, op, warm, eff string }{
 		{"add", "var s = w + 1;", "i", valueOfW},
 		{"mul", "var s = w * 2;", "i", valueOfW},

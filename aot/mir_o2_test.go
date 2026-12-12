@@ -269,7 +269,7 @@ func o2Snapshot() o2Stats {
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
 		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped, Generic: s.Generic,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
-		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
+		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics,
 		FastEntries: s.FastEntries, Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,
 		Loops: loops, Rejects: maps.Clone(s.Rejects),
 		Ctors: s.Ctors, Escape: esc, ThrowDeopts: s.ThrowDeopts,
@@ -473,16 +473,15 @@ function t() {
 t()`
 
 	withO2(func() {
-		before, sBefore := o2Snapshot(), specCompiles.snapshot()
+		before := o2Snapshot()
 		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
-		after, sAfter := o2Snapshot(), specCompiles.snapshot()
+		after := o2Snapshot()
 
 		assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
 		assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
 		assert.Equal(t, 1, after.Capped-before.Capped, "capped")
 
-		base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
-		assert.Zero(t, base, "O2 give-up must stay in Tier 1")
+		assert.Equal(t, o2MaxRecompiles+1, after.Installed-before.Installed)
 	})
 }
 

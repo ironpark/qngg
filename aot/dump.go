@@ -16,7 +16,7 @@ import (
 
 // DumpEnv names an environment variable holding a directory. When it is set,
 // every Wasm module the AOT compiler compiles into a runtime (Tier 1
-// baseline, Tier 1.5 speculative batches, automatic and shared Tier 2) is
+// baseline, MIR O2 speculative batches, automatic and shared Tier 2) is
 // written there for inspection, as
 //
 //	<pid>-<seq>.wasm   the emitted Wasm (wasm-tools print, wasm-dis, wasm2wat)
