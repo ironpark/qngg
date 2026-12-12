@@ -33,6 +33,24 @@ func evalInterpString(t *testing.T, script string) string {
 func evalAOTSpecString(t *testing.T, filename, script string) (string, aot.BaselineStats) {
 	t.Helper()
 
+	return evalSpecString(t, filename, script, 4, false)
+}
+
+// Check parity on the selected compiler too, but measure Tier 1.5's
+// inlining decisions only on the legacy compiler.
+func evalLegacySpecString(t *testing.T, filename, script string) (string, aot.BaselineStats) {
+	t.Helper()
+
+	got, stats := evalSpecString(t, filename, script, 4, true)
+	current, _ := evalAOTSpecString(t, filename, script)
+	assert.Equal(t, got, current)
+
+	return got, stats
+}
+
+func evalSpecString(t *testing.T, filename, script string, threshold uint32, legacy bool) (string, aot.BaselineStats) {
+	t.Helper()
+
 	ctx := context.Background()
 
 	rt, err := qngg.New(qngg.WithLeakCheck())
@@ -40,9 +58,10 @@ func evalAOTSpecString(t *testing.T, filename, script string) (string, aot.Basel
 	defer func() { require.NoError(t, rt.Close()) }()
 
 	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		LegacyBaseline:     legacy,
 		Filename:           filename,
 		NonStrict:          true,
-		SpeculateThreshold: 4,
+		SpeculateThreshold: threshold,
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, binding.Close()) }()
@@ -446,7 +465,7 @@ func TestSpeculateInlinedInstanceof(t *testing.T) {
 	`
 
 	want := evalInterpString(t, script)
-	got, st := evalAOTSpecString(t, "inline_instanceof.js", script)
+	got, st := evalLegacySpecString(t, "inline_instanceof.js", script)
 	assert.Equal(t, want, got)
 	assert.Positive(t, st.InlinedCallSites, "expected isPair (OpInstanceof) to be inlined into countPairs")
 }

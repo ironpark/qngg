@@ -58,6 +58,7 @@ type o2EntryState struct {
 	live       bool // the installed speculative code is O2's
 	ready      bool // the compiled, not yet installed code is O2's
 	recompiles int  // invalidations so far
+	only       bool // O2 is the only speculative tier for this binding.
 	off        bool // Tier 1.5 only (legacy binding or O2 gave up)
 	// genCell and readyGen are the generation cells of the live and of
 	// the compiled, not yet installed O2 code (baseline.SpecBatchItem.
@@ -269,16 +270,11 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 	}
 
 	if in.all {
-		// Every function O2 speculates in, but not at the price of
-		// calls Tier 1.5 would inline (step 0: inlining is most of the
-		// gap; intrinsics and constructors little).
-		covers := p.coversInlines()
-		if !covers {
-			inlineMiss(p.fn.Line, -1, -1, "function deferred")
+		// A missed inline does not erase the benefit of the other sites.
+		if !p.coversInlines() {
+			inlineMiss(p.fn.Line, -1, -1, "incomplete coverage")
 
-			// With o2AllOverInlines, only if admission takes it: else
-			// Tier 1.5 inlines there, rather than Tier 1 running it.
-			if !in.calls.allInlines || in.admit && !p.o2Benefits(in) {
+			if !in.calls.allInlines {
 				o2Counters.reject("all: tier 1.5 inlines more")
 
 				return false
@@ -674,11 +670,9 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 	return ""
 }
 
-// o2AllOverInlines makes QNGG_MIR_O2_ALL take even the functions Tier 1.5
-// inlines more calls of (QNGG_MIR_O2_ALL_INLINES=1). Off: with M4f's
-// admission the deferral still pays on RayTrace (16 workloads, 5 rounds:
-// geomean 1.047 with it, 1.062 without; RayTrace 1.020 against 1.151).
-var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") == "1"
+// o2AllOverInlines allows partial inline coverage in O2 everywhere.
+// QNGG_MIR_O2_ALL_INLINES=0 leaves those functions in Tier 1.
+var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") != "0"
 
 // o2LoopVersioning turns on O2's loop versioning (M4c; tests and
 // measurements switch it off with QNGG_MIR_O2_LOOPS=0).
@@ -714,8 +708,7 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 }
 
 // o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
-// take it or it has nothing to speculate on (baseline's Tier 1.5 then
-// compiles it). o2Prepare caches it.
+// take it or it has nothing to speculate on. o2Prepare caches it.
 func (m *specManager) o2PrepareFresh(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
@@ -798,6 +791,7 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 			}
 
 			preps[i] = p
+			items[i].AltOnly = job.entry.o2.only
 			items[i].Alt = p.alt(&m.abi, job.opt)
 			items[i].AltGenCell = p.in.genCell
 
@@ -910,7 +904,7 @@ func (s *o2Stats) report(w io.Writer) bool {
 // unless it was recompiled o2MaxRecompiles times already, the instructions
 // that deopted (by the runtime's per-site counts) get slow-path guards and
 // the function may speculate again; after that, it may speculate once
-// more with baseline's Tier 1.5 (O2 gives it up).
+// more with Tier 1.5 in mixed mode only.
 func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	entry.o2.live = false
 	m.retireGenCell(entry)

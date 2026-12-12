@@ -32,6 +32,7 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	require.NoError(t, err)
 
 	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
+		LegacyBaseline:     true,
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: 8,

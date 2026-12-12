@@ -51,6 +51,8 @@ type SpecBatchItem struct {
 	// calls gives it direct calls to the batch's functions. (MIR O2, see
 	// aot/mir_o2.go.)
 	Alt func(m *wasmmod.Module, exportName string, calls *BatchCalls) (wasmmod.Func, bool)
+	// AltOnly drops this member and rebuilds the batch if Alt fails.
+	AltOnly bool
 	// AltGenCell is the address of the generation cell of the code Alt
 	// compiles: a word that is non-zero while that code may be called
 	// directly (its compile may be replaced by another of the same
@@ -426,6 +428,10 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 
 				continue
 			}
+		}
+
+		if p.item.AltOnly {
+			return nil, idx
 		}
 
 		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)

@@ -594,3 +594,19 @@ func TestMIRO2DeoptStubs(t *testing.T) {
 		assert.Positive(t, wrong, "swapping two slots of the shared stubs changed no result")
 	})
 }
+
+// A proactively promoted target can lack ICs entirely. It has no o2Input
+// on which to mark a decline. Its binding still determines eligibility.
+func TestMIRO2OnlyMissingInput(t *testing.T) {
+	m := &specManager{o2: true, knobs: specKnobs{o2All: true}}
+	target := &specEntry{o2: o2EntryState{only: true}}
+	legacy := &specEntry{o2: o2EntryState{off: true}}
+	group, items, _, declined := m.o2BatchItems([]specJob{
+		{bcPtr: 1, entry: target}, {bcPtr: 2, entry: legacy},
+	})
+	require.Len(t, group, 1)
+	require.Len(t, items, 1)
+	require.Len(t, declined, 1)
+	assert.Same(t, legacy, group[0].entry)
+	assert.Same(t, target, declined[0])
+}

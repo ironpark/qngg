@@ -493,9 +493,8 @@ const w = { valueOf() { delete v.a; v.c = 0; v.a = 100; return 1; } };
 }
 
 // TestMIRO2RecompileCap checks that a function whose O2 code is
-// invalidated more than o2MaxRecompiles times is given up to baseline's
-// Tier 1.5 (deliverable of plan M4b), not left in Tier 1: each phase
-// makes another argument's get fail.
+// invalidated more than o2MaxRecompiles times stays in Tier 1. The
+// mixed-tier control exercises the old Tier 1.5 handoff (M4b).
 func TestMIRO2RecompileCap(t *testing.T) {
 	src := `
 const K1 = 1, K2 = 2;
@@ -517,19 +516,25 @@ function t() {
 }
 t()`
 
-	withO2(func() {
-		before, sBefore := o2Snapshot(), specCompiles.snapshot()
-		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
-		after, sAfter := o2Snapshot(), specCompiles.snapshot()
+	for _, mixed := range []bool{false, true} {
+		withO2(func() {
+			o2PolicyKnob.t15GiveUp = mixed
+			before, sBefore := o2Snapshot(), specCompiles.snapshot()
+			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+			after, sAfter := o2Snapshot(), specCompiles.snapshot()
 
-		assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
-		assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
-		assert.Equal(t, 1, after.Capped-before.Capped, "capped")
+			assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
+			assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
+			assert.Equal(t, 1, after.Capped-before.Capped, "capped")
 
-		// The last compile is baseline's.
-		base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
-		assert.Positive(t, base, "Tier 1.5 must compile the function O2 gave up")
-	})
+			base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
+			if mixed {
+				assert.Positive(t, base, "Tier 1.5 must compile the function O2 gave up")
+			} else {
+				assert.Zero(t, base, "O2 give-up must stay in Tier 1")
+			}
+		})
+	}
 }
 
 // TestMIRO2DirectCalls checks that O2 code calls the functions of its
