@@ -297,7 +297,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is baseline's
 // site map of fn, which the MIR sites must match.
-func mirO2Prepare(fn *qjsbc.Func, in *o2Input, t15 map[int]baseline.InlinedCall) *o2Prepared {
+func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
 	s := o2Counters
 
 	s.mu.Lock()
@@ -326,7 +326,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, t15 map[int]baseline.InlinedCall)
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), t15: t15}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, t15: t15Inlines(fn, in, fb, abi)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -389,7 +389,8 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	captured := hasVarRefs(fn)
 	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
 		opt.Untail(f, func(idx int) bool {
-			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured
+			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured ||
+				in.callees[idx] == nil && p.directTarget(idx)
 		})
 
 		return nil
@@ -546,7 +547,7 @@ func (p *o2Prepared) alt(
 		}
 
 		if o2CompiledHook != nil {
-			o2CompiledHook(p.fn.Line)
+			o2CompiledHook(p.fn.Line, p.f)
 		}
 
 		return wf, true
@@ -704,12 +705,10 @@ func (m *specManager) o2PrepareFresh(
 		return nil
 	}
 
-	p := mirO2Prepare(fn, in, baseline.InlinedCalls(fn, fb, &m.abi))
+	p := mirO2Prepare(fn, in, fb, &m.abi)
 	if p == nil {
 		return nil
 	}
-
-	p.bfb = fb
 
 	// Tier 1.5 would inline calls O2 did not (rejected bodies), or make
 	// intrinsic calls O2 did not.

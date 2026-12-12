@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ironpark/qngg/aot/internal/mir"
 )
 
 // TestMIRO2InlineGaps loads workloads with O2 taking every function, the
@@ -147,7 +149,7 @@ func TestMIRO2InlineBisect(t *testing.T) {
 			deferred = map[int]bool{}
 		)
 
-		o2CompiledHook = func(line int) {
+		o2CompiledHook = func(line int, _ *mir.Func) {
 			mu.Lock()
 			compiled[line] = true
 			mu.Unlock()
@@ -226,6 +228,46 @@ func TestMIRO2InlineBisect(t *testing.T) {
 			slices.Sort(r)
 			t.Logf("%s %-8s %.3f (%d/%d O2, inlined %d)", w.name, v.name, r[len(r)/2],
 				v.load.spec.AltFuncs, v.load.spec.Funcs, v.load.o2.Inlined)
+		}
+	}
+}
+
+// TestMIRO2DumpLine loads the workload QNGG_MIR_MEASURE_ONLY names with O2
+// everywhere and the inline deferral off, and prints the MIR O2 compiled
+// for the functions at the source lines QNGG_MIR_DUMP_LINES lists (a
+// debugging aid).
+func TestMIRO2DumpLine(t *testing.T) {
+	sel := os.Getenv("QNGG_MIR_DUMP_LINES")
+	if sel == "" {
+		t.Skip("set QNGG_MIR_DUMP_LINES=line,...")
+	}
+
+	lines := map[int]bool{}
+
+	for s := range strings.SplitSeq(sel, ",") {
+		if n, err := strconv.Atoi(s); err == nil {
+			lines[n] = true
+		}
+	}
+
+	oldAll, oldInl := o2DeferToTier15, o2AllOverInlines
+	o2DeferToTier15, o2AllOverInlines = false, true
+
+	defer func() {
+		o2DeferToTier15, o2AllOverInlines = oldAll, oldInl
+		o2CompiledHook = nil
+		mirOverride.Store(0)
+	}()
+
+	o2CompiledHook = func(line int, f *mir.Func) {
+		if lines[line] {
+			fmt.Fprintf(os.Stderr, "=== L%d %s\n%s\n", line, f.Name, mir.Format(f))
+		}
+	}
+
+	for _, w := range mirMeasureWorkloads(t) {
+		if w.name == os.Getenv("QNGG_MIR_MEASURE_ONLY") {
+			_ = o2MeasureLoad(t, w, mirO2, true)
 		}
 	}
 }

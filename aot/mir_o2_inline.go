@@ -202,6 +202,27 @@ func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int
 	}
 }
 
+// directTarget reports whether Tier 1.5's feedback has direct call
+// targets at call instruction idx: O2 untails a tail call there, which
+// then calls them directly (the fast-ABI entries of a batch's functions
+// take calls, not tail calls).
+func (p *o2Prepared) directTarget(idx int) bool {
+	fb := p.bfb
+
+	return fb != nil && (fb.DirectCalls[idx].CalleeBC != 0 || len(fb.PolyDirectCalls[idx]) > 0)
+}
+
+// t15Inlines returns the calls Tier 1.5 inlines with fb
+// (baseline.InlinedCalls) when O2 compares its inlining with them: when O2
+// takes every function, or for measurements.
+func t15Inlines(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI) map[int]baseline.InlinedCall {
+	if !in.all && o2InlineMisses == nil {
+		return nil
+	}
+
+	return baseline.InlinedCalls(fn, fb, abi)
+}
+
 // hasDirectTargets reports whether Tier 1.5's feedback fb has direct call
 // targets, which O2 calls directly too.
 func hasDirectTargets(fb *baseline.SpecFeedback) bool {
@@ -256,9 +277,9 @@ type o2Callee struct {
 // depth of the call (0: the compiled function's own) and why.
 var o2InlineMisses func(callerLine, calleeLine, depth int, why string)
 
-// o2CompiledHook, if set, receives the source line of each function O2
-// compiles (measurements).
-var o2CompiledHook func(line int)
+// o2CompiledHook, if set, receives the source line and MIR of each
+// function O2 compiles (measurements).
+var o2CompiledHook func(line int, f *mir.Func)
 
 // inlineMiss reports a Tier 1.5 inline target of the function at
 // callerLine that O2 does not inline.
