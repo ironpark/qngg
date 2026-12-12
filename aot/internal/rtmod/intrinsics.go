@@ -94,68 +94,6 @@ func (p *preparedIntrinsic) isSupportedByABI(abi *rtabi.ABI) bool {
 	}
 }
 
-// prepareSpecIntrinsics validates SpecIntrinsicTarget entries in fb against
-// cfg and abi, recording deferrable lookup indices into *skipLookup.
-func prepareSpecIntrinsics(
-	cfg *funcCFG,
-	fb *SpecFeedback,
-	abi *rtabi.ABI,
-	inlines map[int]*preparedInline,
-	skipLookup *map[int]bool,
-) map[int]*preparedIntrinsic {
-	if fb == nil || len(fb.Intrinsics) == 0 || !abi.HasIntrinsicGuards() {
-		return nil
-	}
-
-	callIdxs := make([]int, 0, len(fb.Intrinsics))
-	for callIdx := range fb.Intrinsics {
-		callIdxs = append(callIdxs, callIdx)
-	}
-
-	slices.Sort(callIdxs)
-
-	out := make(map[int]*preparedIntrinsic)
-
-	for _, callIdx := range callIdxs {
-		if inlines[callIdx] != nil || callIdx < 0 || callIdx >= len(cfg.insts) {
-			continue
-		}
-
-		t := fb.Intrinsics[callIdx]
-		if t.Kind == IntrinsicNone || t.ExpectedFunc < rtabi.ObjectTagThreshold || t.ExpectedCFunc == 0 {
-			continue
-		}
-
-		callCI := &cfg.insts[callIdx]
-		if !isInlineableCallSiteOp(callCI.inst.Op, t.LookupKind) || !t.Kind.validArity(int(callCI.inst.A)) {
-			continue
-		}
-
-		prep := &preparedIntrinsic{target: t}
-		if !prep.isSupportedByABI(abi) {
-			continue
-		}
-
-		if canDeferIntrinsicLookup(cfg, &t, callIdx) {
-			prep.deferLookup = true
-
-			if *skipLookup == nil {
-				*skipLookup = make(map[int]bool)
-			}
-
-			(*skipLookup)[t.LookupInstIdx] = true
-		}
-
-		out[callIdx] = prep
-	}
-
-	if len(out) == 0 {
-		return nil
-	}
-
-	return out
-}
-
 func canDeferIntrinsicLookup(cfg *funcCFG, t *SpecIntrinsicTarget, callIdx int) bool {
 	if t.LookupInstIdx < 0 || t.LookupInstIdx >= callIdx || t.ShapeID == 0 {
 		return false
@@ -168,8 +106,6 @@ func canDeferIntrinsicLookup(cfg *funcCFG, t *SpecIntrinsicTarget, callIdx int) 
 	return sameBlockPureBetween(cfg, t.LookupInstIdx, callIdx)
 }
 
-// emitGuardedIntrinsicCall lowers a verified C builtin call site (Math.*,
-// Array.prototype.{push,pop}, Function.prototype.call) at depth 0 with clean
 func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *rtabi.ABI) {
 	if fb == nil || len(fb.Intrinsics) == 0 {
 		return

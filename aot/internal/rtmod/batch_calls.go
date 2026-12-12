@@ -149,13 +149,8 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 			continue
 		}
 
-		extra := fc.collectNewDirectArmBCs(dt.CalleeBC, arm.isCompanion, bc.bcSet)
-		if len(bc.bcs)+len(extra) > maxInlinedCalleeBCs {
+		if !bc.Pin(dt.CalleeBC) {
 			continue
-		}
-
-		for _, b := range extra {
-			bc.Pin(b)
 		}
 
 		seen[dt.ExpectedFunc] = true

@@ -278,124 +278,19 @@ func TestFastABIParamLayoutAndWasmValidation(t *testing.T) {
 			}
 
 			// Test exact, missing (if argCount > 0), and extra argument call sites.
-			callArities := []int{argCount, argCount + 2}
-			if argCount > 0 {
-				callArities = append(callArities, argCount-1)
-			}
-
-			for _, callArgc := range callArities {
-				callerInsts := []qjsbc.Inst{
-					{Op: qjsbc.OpGetVar, Atom: 40, PC: 0},
-				}
-				cpc := 5
-				for j := range callArgc {
-					callerInsts = append(callerInsts, qjsbc.Inst{Op: qjsbc.OpPushI32, A: int32(j + 1), PC: cpc})
-					cpc += 5
-				}
-
-				callInstIdx := len(callerInsts)
-				callerInsts = append(callerInsts,
-					qjsbc.Inst{Op: qjsbc.OpCall, A: int32(callArgc), PC: cpc},
-					qjsbc.Inst{Op: qjsbc.OpReturn, PC: cpc + 3},
-				)
-
-				caller := &qjsbc.Func{
-					Kind:     qjsbc.FuncNormal,
-					ArgCount: 0,
-					Strict:   true,
-					Insts:    callerInsts,
-				}
-
-				out, err := CompileSpeculativeBatch([]SpecBatchItem{
-					{
-						BC:        0x1000,
-						Tier1Slot: 101,
-						Func:      caller,
-						Opt:       opt,
-						Feedback: &SpecFeedback{
-							ProtoEpoch: 3,
-							DirectCalls: map[int]SpecDirectCallTarget{
-								callInstIdx: {
-									CallInstIdx:  callInstIdx,
-									ExpectedFunc: rtabi.ObjectTagThreshold | 0x4000,
-									CalleeBC:     0x2000,
-									Tier1Slot:    102,
-									ProtoEpoch:   3,
-								},
-							},
-						},
-					},
-					{
-						BC:        0x2000,
-						Tier1Slot: 102,
-						Func:      callee,
-						Opt:       opt,
-					},
-				}, abi)
-				require.NoError(t, err, "argCount=%d withIC=%v callArgc=%d", argCount, withIC, callArgc)
-				require.Len(t, out.Items, 2)
-				assert.Equal(t, 1, out.Items[0].DirectBatchCalls)
-				validateWasmModule(t, out.Wasm)
-			}
+			cfg, err := buildCFG(callee)
+			require.NoError(t, err)
+			spec := analyzeFastABI(cfg, &abi, 0x2000)
+			require.True(t, spec.eligible)
+			mod := &wasmModule{}
+			wf, err := compileFuncFastABI(mod, cfg, &abi, opt, &batchCompileCtx{}, spec, &lazyFrameHelperCache{})
+			require.NoError(t, err)
+			mod.AddExtraHelper(wf)
+			data, _, _ := mod.Encode()
+			validateWasmModule(t, data)
 		}
 	}
 }
-
-func TestCompileTier1SelfRecursionFastABIValidation(t *testing.T) {
-	t.Parallel()
-
-	abi := rtabi.DefaultABI()
-
-	// Named function expression self-recursion with icCount == 0.
-	nfeSelf := &qjsbc.Func{
-		Kind:     qjsbc.FuncNormal,
-		ArgCount: 1,
-		Strict:   true,
-		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, A: 0, PC: 0},
-			{Op: qjsbc.OpPushI32, A: 1, PC: 2},
-			{Op: qjsbc.OpLte, PC: 7},
-			{Op: qjsbc.OpIfFalse, Target: 6, PC: 8},
-			{Op: qjsbc.OpGetArg, A: 0, PC: 13},
-			{Op: qjsbc.OpReturn, PC: 15},
-			{Op: qjsbc.OpSpecialObject, A: rtabi.SpecialObjectThisFunc, PC: 16},
-			{Op: qjsbc.OpGetArg, A: 0, PC: 18},
-			{Op: qjsbc.OpPushI32, A: 1, PC: 20},
-			{Op: qjsbc.OpSub, PC: 25},
-			{Op: qjsbc.OpCall, A: 1, PC: 26},
-			{Op: qjsbc.OpReturn, PC: 29},
-		},
-	}
-
-	file := &qjsbc.File{}
-	// Compile directly via compileFuncTier1 to exercise Tier 1 fast-ABI self-call.
-	cfg, err := buildCFG(nfeSelf)
-	require.NoError(t, err)
-	require.Equal(t, 0, cfg.icCount)
-
-	for _, enableSpec := range []bool{false, true} {
-		mod := &wasmModule{}
-		lazyCache := &lazyFrameHelperCache{}
-		opt := Options{
-			EnableArrayFastPath: true,
-			EnableICFastPath:    true,
-			EnableSpeculate:     enableSpec,
-		}
-
-		wf, err := compileFuncTier1(mod, cfg, &abi, opt, "f0", lazyCache)
-		require.NoError(t, err)
-		mod.Funcs = append(mod.Funcs, wf)
-
-		// Both modes should emit the Tier 1 fast-ABI self-recursion helper when icCount == 0.
-		assert.NotEmpty(t, mod.ExtraHelpers)
-
-		wasmBytes, _, _ := mod.Encode()
-		validateWasmModule(t, wasmBytes)
-	}
-
-	_ = file
-}
-
 func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	t.Parallel()
 
@@ -429,9 +324,9 @@ func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	mod := &wasmModule{}
 	badLayout := abi
 	badLayout.OffStackFrameCurFunc = 4 // misaligned -> forces fallback loop
-	wf, err := compileFuncTier1(mod, cfg, &badLayout, Options{EnableICFastPath: true}, "f0", &lazyFrameHelperCache{})
+	wf, err := compileFuncFastABI(mod, cfg, &badLayout, Options{EnableICFastPath: true}, &batchCompileCtx{}, analyzeFastABI(cfg, &badLayout, 0x2000), &lazyFrameHelperCache{})
 	require.NoError(t, err)
-	mod.Funcs = append(mod.Funcs, wf)
+	mod.AddExtraHelper(wf)
 	wasmBytes, _, _ := mod.Encode()
 	validateWasmModule(t, wasmBytes)
 }

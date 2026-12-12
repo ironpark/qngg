@@ -22,13 +22,10 @@ type specKnobs struct {
 	// intrinsics): docs/mir-plan.md M4b step 0 compares O2 with that
 	// Tier 1.5. noFastABI keeps direct calls but not the fast ABI.
 	noCall, noInline, noDirect, noIntrinsic, noFastABI bool
-	// o2All: O2 takes every function it can (o2DeferToTier15 off).
-	o2All bool
+
 	// o2Mode is O2's guard mode.
 	o2Mode opt.GuardMode
-	// o2Lines, if set, limits O2 to the functions starting at these
-	// source lines (o2OnlyLines).
-	o2Lines map[int]bool
+
 	// o2Fast: O2 code gets fast-ABI entries (o2FastEntries).
 	o2Fast bool
 	// o2FastCells: they get fast cells (o2FastCells).
@@ -45,7 +42,7 @@ var specNoCallSpec, specNoInline, specNoDirect, specNoIntrinsic, specNoFastABI b
 func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
-		noFastABI: specNoFastABI, o2All: true, o2Mode: o2Mode, o2Lines: o2OnlyLines,
+		noFastABI: specNoFastABI, o2Mode: o2Mode,
 		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(), o2Policy: o2PolicyKnob,
 	}
 }
@@ -178,7 +175,7 @@ func (p *o2Prepared) directCall(calls *rtmod.BatchCalls) func(*mir.Value, int) (
 	if p.in != nil {
 		calls.SetFastTargets(p.in.external)
 
-		if p.in.policy.avoidCompanions(p.in) {
+		if p.in.policy.noCompanions {
 			calls.AvoidCompanions()
 		}
 	}
@@ -220,17 +217,6 @@ func (p *o2Prepared) directTarget(idx int) bool {
 	fb := p.bfb
 
 	return fb != nil && (fb.DirectCalls[idx].CalleeBC != 0 || len(fb.PolyDirectCalls[idx]) > 0)
-}
-
-// t15Inlines returns the calls Tier 1.5 inlines with fb
-// (rtmod.InlinedCalls) when O2 compares its inlining with them: when O2
-// takes every function, or for measurements.
-func t15Inlines(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI) map[int]rtmod.InlinedCall {
-	if !in.all && o2InlineMisses == nil {
-		return nil
-	}
-
-	return rtmod.InlinedCalls(fn, fb, abi)
 }
 
 // hasDirectTargets reports whether Tier 1.5's feedback fb has direct call
@@ -849,32 +835,14 @@ func (p *o2Prepared) coversCalls() bool {
 	return fb == nil || tier15Only(fb) == "" && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
 }
 
-// coversInlines reports whether p inlines the calls Tier 1.5 would: when
-// O2 takes every function, those Tier 1.5 inlines (t15), else every
-// candidate of its feedback.
+// coversInlines checks coverage of the batch planner's inline candidates.
 func (p *o2Prepared) coversInlines() bool {
-	fb := p.bfb
-	if fb == nil {
-		return true
-	}
-
-	if p.in != nil && p.in.all {
-		for idx := range p.t15 {
-			if !p.topInlinedAt[idx] {
-				return false
-			}
-		}
-
-		return true
-	}
-
-	for _, arms := range fb.Inlines {
-		if len(arms) > 1 && !o2PolyInline {
+	for idx := range p.t15 {
+		if !p.topInlinedAt[idx] {
 			return false
 		}
 	}
-
-	return p.topInlined >= len(fb.Inlines)
+	return true
 }
 
 // Pass names the O2 pipelines share.

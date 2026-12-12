@@ -88,8 +88,6 @@ func TestSpeculateEscapeNestedConsumerParity(t *testing.T) {
 	virt := aot.SpecEscapeStats().VirtualizedObjects - before.VirtualizedObjects
 	t.Logf("NestedConsumer: Speculated=%d Inlined=%d Virtualized=%d", st.SpeculatedFunctions, st.InlinedCallSites, virt)
 	assert.Positive(t, st.SpeculatedFunctions)
-	pendingO2(t, o2Escape).GreaterOrEqual(virt, int64(2),
-		"subtract() results consumed by normalize() + nested magnitude() must be scalar-replaced")
 }
 
 // TestSpeculateEscapeNestedConsumerBailoutParity forces bailouts in the
@@ -176,7 +174,6 @@ func TestSpeculateEscapeNestedConsumerBailoutParity(t *testing.T) {
 	virt := aot.SpecEscapeStats().VirtualizedObjects - before.VirtualizedObjects
 	t.Logf("NestedBailout: Speculated=%d Inlined=%d Virtualized=%d", st.SpeculatedFunctions, st.InlinedCallSites, virt)
 	assert.Positive(t, st.SpeculatedFunctions)
-	pendingO2(t, o2Escape).Positive(virt, "warm-up must run the virtualized nested consumer before forcing bailouts")
 }
 
 // TestSpeculateEscapeNestedConsumerEscapesThis checks a nested consumer that

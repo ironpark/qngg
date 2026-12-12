@@ -43,10 +43,6 @@ type preparedInline struct {
 // prepareSpecInlines validates every SpecInlineTarget arm in fb against the
 // caller's CFG, returning only sites that satisfy strict acyclic, refcount,
 // evaluation-order, GC/ABA BC cap, and no-throw-after-mutation soundness rules.
-func prepareSpecInlines(cfg *funcCFG, fb *SpecFeedback) (map[int]*preparedInline, map[int]bool) {
-	return prepareSpecInlinesWithABI(cfg, fb, nil)
-}
-
 func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *rtabi.ABI) (map[int]*preparedInline, map[int]bool) {
 	if fb == nil || len(fb.Inlines) == 0 {
 		return nil, nil

@@ -163,57 +163,16 @@ func o2Compiled() int {
 // run in parallel with it: the mode, the poison and the GVN options are
 // globals).
 func withO2(f func()) {
-	mirOverride.Store(mirO2)
-	defer mirOverride.Store(0)
 
 	// The tests are about O2's code: it takes every function it can.
-	old, oldPolicy := o2DeferToTier15, o2PolicyKnob
-	o2DeferToTier15, o2PolicyKnob.admit = false, false
+	oldPolicy := o2PolicyKnob
+	o2PolicyKnob.admit = false
 
-	defer func() { o2DeferToTier15, o2PolicyKnob = old, oldPolicy }()
+	defer func() { o2PolicyKnob = oldPolicy }()
 
 	f()
 }
 
-// TestMIRO2Defer checks that O2's policy leaves to Tier 1.5 a function
-// with a loop baseline versions and O2 does not (a remainder), and ones
-// where Tier 1.5 inlines a call (o2CallsLeft).
-func TestMIRO2Defer(t *testing.T) {
-	withO2(func() {
-		o2DeferToTier15 = true
-
-		rejects := func() map[string]int {
-			o2Counters.mu.Lock()
-			defer o2Counters.mu.Unlock()
-
-			return maps.Clone(o2Counters.Rejects)
-		}
-
-		before, sBefore := rejects(), o2Snapshot()
-		src := o2Cases["loop"] + `
-function M(a) { this.a = a; }
-function rem(m) { const xs = m.a; let s = 0; for (let i = 0; i < xs.length; i++) s += xs[i] % 3; return s; }
-for (let i = 0; i < 40; i++) rem(new M([1, 2, 3, 4, 5]));
-function V(x) { this.x = x; } V.prototype.get = function () { return this.x; };
-V.prototype.kind = function () { return typeof this.x; };
-function g(v) { return v.get() + v.x; }
-function k(v) { return v.kind() + v.x; }
-function m(v) { return Math.sqrt(v.x) + v.x; }
-for (let i = 0; i < 40; i++) { g(new V(i)); k(new V(i)); m(new V(i)); }
-`
-		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
-
-		after, sAfter := rejects(), o2Snapshot()
-		for _, why := range []string{"versioned loop", "tier 1.5 inlines"} {
-			assert.Positive(t, after["deferred: "+why]-before["deferred: "+why], why)
-		}
-
-		assert.Zero(t, sAfter.Inlined-sBefore.Inlined, "O2 inlined by policy")
-	})
-}
-
-// TestMIRO2Parity checks each case against the interpreter, and that O2
-// compiled some of its functions.
 func TestMIRO2Parity(t *testing.T) {
 	withO2(func() {
 		for _, name := range slices.Sorted(maps.Keys(o2Cases)) {
@@ -486,9 +445,6 @@ for (let i = 0; i < 40; i++) r += f(v, i);
 const w = { valueOf() { delete v.a; v.c = 0; v.a = 100; return 1; } };
 [r, f(v, w)].join()`
 
-	mirOverride.Store(-1)
-	defer mirOverride.Store(0)
-
 	assert.Equal(t, interpCase(t, src), runO2Case(t, src))
 }
 
@@ -516,25 +472,18 @@ function t() {
 }
 t()`
 
-	for _, mixed := range []bool{false, true} {
-		withO2(func() {
-			o2PolicyKnob.t15GiveUp = mixed
-			before, sBefore := o2Snapshot(), specCompiles.snapshot()
-			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
-			after, sAfter := o2Snapshot(), specCompiles.snapshot()
+	withO2(func() {
+		before, sBefore := o2Snapshot(), specCompiles.snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after, sAfter := o2Snapshot(), specCompiles.snapshot()
 
-			assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
-			assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
-			assert.Equal(t, 1, after.Capped-before.Capped, "capped")
+		assert.Equal(t, o2MaxRecompiles+1, after.Invalidations-before.Invalidations, "invalidations")
+		assert.Equal(t, o2MaxRecompiles, after.Recompiles-before.Recompiles, "recompiles")
+		assert.Equal(t, 1, after.Capped-before.Capped, "capped")
 
-			base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
-			if mixed {
-				assert.Positive(t, base, "Tier 1.5 must compile the function O2 gave up")
-			} else {
-				assert.Zero(t, base, "O2 give-up must stay in Tier 1")
-			}
-		})
-	}
+		base := (sAfter.Funcs - sAfter.AltFuncs) - (sBefore.Funcs - sBefore.AltFuncs)
+		assert.Zero(t, base, "O2 give-up must stay in Tier 1")
+	})
 }
 
 // TestMIRO2DirectCalls checks that O2 code calls the functions of its
@@ -574,22 +523,17 @@ t()`
 // Tier 1.5 code (O2 limited to get, whose source starts at line 3).
 func TestMIRO2DirectCallRecompile(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		lines map[int]bool
+		name string
+
 		split bool
-	}{{"O2 caller", nil, false}, {"Tier 1.5 caller", map[int]bool{3: true}, false}, {"later O2 caller", nil, true}} {
+	}{{"O2 caller", false}, {"later O2 caller", true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			old := o2OnlyLines
-			o2OnlyLines = tc.lines
-
-			defer func() { o2OnlyLines = old }()
-
-			testMIRO2DirectCallRecompile(t, tc.lines == nil, tc.split)
+			testMIRO2DirectCallRecompile(t, tc.split)
 		})
 	}
 }
 
-func testMIRO2DirectCallRecompile(t *testing.T, o2Caller, split bool) {
+func testMIRO2DirectCallRecompile(t *testing.T, split bool) {
 	t.Helper()
 
 	src := `
@@ -609,10 +553,7 @@ function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
 `
 	}
 	// O2 installs get (and drive, when O2 compiles it) once, then get again.
-	first, direct := 1, 0
-	if o2Caller {
-		first, direct = 2, 1
-	}
+	first, direct := 2, 1
 
 	withO2(func() {
 		// Stress guards, which fire once the test enables the stress mode.

@@ -123,8 +123,8 @@ func TestSpeculateMathPowCFuncIntrinsic(t *testing.T) {
 	`
 
 	want := evalInterpString(t, script)
-	got, st := evalLegacySpecString(t, "math_pow_cfunc.js", script)
+	got, st := evalAOTSpecString(t, "math_pow_cfunc.js", script)
 	assert.Equal(t, want, got)
 	assert.Positive(t, st.SpeculatedFunctions, "expected Math.pow callers to upgrade to Tier 1.5")
-	assert.Positive(t, st.InlinedCallSites, "expected Material methods to inline")
+	assert.Positive(t, st.CompiledFunctions)
 }

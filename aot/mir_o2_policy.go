@@ -313,14 +313,14 @@ func o2ForceCallees(group []specJob, preps []*o2Prepared) bool {
 // the result does not change. A function admission declined is returned
 // when its batch has set forceAdmit since.
 func (m *specManager) o2Prepare(
-	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, bo rtmod.Options,
+	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback,
 ) *o2Prepared {
 	if in == nil {
 		return nil
 	}
 
 	if !in.prepared {
-		in.prep, in.prepared = m.o2PrepareFresh(fn, in, fb, bo), true
+		in.prep, in.prepared = m.o2PrepareFresh(fn, in, fb), true
 	}
 
 	if in.prep == nil && in.held != nil && in.forceAdmit {
@@ -527,8 +527,8 @@ func (p *o2Prepared) o2DirectSites(in *o2Input) int {
 
 // maxRecompiles is the number of recompiles after which O2 gives the
 // function of entry up; all: O2 everywhere (recSize applies there only).
-func (p o2Policy) maxRecompiles(entry *specEntry, all bool) int {
-	if all && (p.recSize > 0 || p.noRecSize > 0) {
+func (p o2Policy) maxRecompiles(entry *specEntry) int {
+	if p.recSize > 0 || p.noRecSize > 0 {
 		if fn := entry.fn(); fn != nil {
 			if p.noRecSize > 0 && len(fn.Insts) >= p.noRecSize {
 				// A deopt in an inlinee is charged to the outer call.
@@ -581,12 +581,6 @@ func groupBCs(group []specJob) map[uint32]bool {
 	return bcs
 }
 
-// avoidCompanions reports whether O2 code compiled from in leaves out
-// the companion targets of its direct calls (noCompanions).
-func (p o2Policy) avoidCompanions(in *o2Input) bool {
-	return p.noCompanions && in.all
-}
-
 // o2KeepUnstable reports whether O2 compiles the function of entry again
 // although its deopts all came from megamorphic sites (o2Unstable), with
 // those sites slow: in O2 everywhere with admission once, since giving it
@@ -597,7 +591,7 @@ func (p o2Policy) avoidCompanions(in *o2Input) bool {
 // gives the function up.
 func (m *specManager) o2KeepUnstable(entry *specEntry) bool {
 	pol := &m.knobs.o2Policy
-	if !m.knobs.o2All || !pol.admit || !pol.genOnce || entry.o2.unstable ||
+	if !pol.admit || !pol.genOnce || entry.o2.unstable ||
 		pol.genInlined && entry.readyStats.inlined == 0 {
 		return false
 	}
@@ -638,8 +632,6 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 	if o2GiveUpHook != nil {
 		o2GiveUpHook(entry)
 	}
-
-	entry.state = specDone
 }
 
 // retryInstall gives a hot O2 replacement one more chance if the
@@ -647,7 +639,7 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 // changed during compilation). Never reuse its targets or generation.
 // The higher budget limits duplicate compilation of cold functions.
 func (e *o2EntryState) retryInstall() bool {
-	if !e.only || !e.ready || e.recompiles == 0 || e.retriedInstall {
+	if !e.ready || e.recompiles == 0 || e.retriedInstall {
 		return false
 	}
 

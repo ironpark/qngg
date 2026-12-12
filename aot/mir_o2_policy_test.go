@@ -100,7 +100,7 @@ function run() { return t(); }`
 	// The caller reaches its budget before leaf, so promotion collects
 	// leaf in the same callback even on slow runners.
 	withO2Policy(parseO2Policy(""), func() {
-		rejects := o2MeasureLoad(t, w, mirO2, true).rejects
+		rejects := o2MeasureLoad(t, w, true).rejects
 		assert.Positive(t, rejects["admission: direct call target"], "%v", rejects)
 	})
 }
@@ -412,10 +412,7 @@ t()`
 	}
 }
 
-// TestMIRO2PolicyAllOnly checks that the M4h and M4i rules apply to O2
-// everywhere only: policy mode keeps companions and three recompiles, and
-// old turns them all off.
-func TestMIRO2PolicyAllOnly(t *testing.T) {
+func TestMIRO2PolicyDefaults(t *testing.T) {
 	p := parseO2Policy("")
 	assert.True(t, !p.noCompanions && p.memberDirect && p.genOnce)
 	assert.Equal(t, o2InstsPerCall, p.callDiv)
@@ -423,12 +420,7 @@ func TestMIRO2PolicyAllOnly(t *testing.T) {
 	assert.Equal(t, o2NoRecompileSize, p.noRecSize)
 	assert.True(t, p.numberHints)
 
-	assert.False(t, p.avoidCompanions(&o2Input{all: false}), "policy mode avoids companions")
-	p = parseO2Policy("nocompanions")
-	assert.True(t, p.avoidCompanions(&o2Input{all: true}))
-	assert.False(t, p.avoidCompanions(&o2Input{}))
-	assert.Equal(t, o2MaxRecompiles, p.maxRecompiles(nil, false), "policy mode: recsize")
-
+	assert.True(t, parseO2Policy("nocompanions").noCompanions)
 	old := parseO2Policy("old")
 	assert.False(t, old.noCompanions || old.memberDirect || old.genOnce)
 	assert.Zero(t, old.callDiv+old.recSize+old.noRecSize)
@@ -599,16 +591,14 @@ func TestMIRO2DeoptStubs(t *testing.T) {
 // A proactively promoted target can lack ICs entirely. It has no o2Input
 // on which to mark a decline. Its binding still determines eligibility.
 func TestMIRO2OnlyMissingInput(t *testing.T) {
-	m := &specManager{o2: true, knobs: specKnobs{o2All: true}}
-	target := &specEntry{o2: o2EntryState{only: true}}
-	legacy := &specEntry{o2: o2EntryState{off: true}}
+	m := &specManager{}
+	target := &specEntry{}
 	group, items, _, declined := m.o2BatchItems([]specJob{
-		{bcPtr: 1, entry: target}, {bcPtr: 2, entry: legacy},
+		{bcPtr: 1, entry: target},
 	})
-	require.Len(t, group, 1)
-	require.Len(t, items, 1)
+	require.Empty(t, group)
+	require.Empty(t, items)
 	require.Len(t, declined, 1)
-	assert.Same(t, legacy, group[0].entry)
 	assert.Same(t, target, declined[0])
 }
 
@@ -645,12 +635,10 @@ t()`
 }
 
 func TestMIRO2RetryInstall(t *testing.T) {
-	e := o2EntryState{only: true, ready: true}
+	e := o2EntryState{ready: true}
 	assert.False(t, e.retryInstall(), "first speculative load")
 	e.recompiles = 1
-	e.only = false
-	assert.False(t, e.retryInstall(), "mixed mode")
-	e.only = true
+
 	e.ready = false
 	assert.False(t, e.retryInstall(), "non-O2 result")
 	e.ready = true
@@ -706,31 +694,9 @@ const c = {get text(){calls++;return "x"},set total(x){calls+=x}};
 
 func TestMIRO2SpeculateThreshold(t *testing.T) {
 	withO2Policy(parseO2Policy(""), func() {
-		assert.Equal(t, uint32(1024), speculateThreshold(0, false, false))
-		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, true, false))
-		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, false, true))
-		assert.Equal(t, uint32(256), speculateThreshold(256, false, false))
+		assert.Equal(t, uint32(1024), speculateThreshold(0, false))
+		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, true))
+		assert.Equal(t, uint32(256), speculateThreshold(256, false))
 
-		o2DeferToTier15 = true
-		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, false, false))
 	})
-}
-
-// TestO2DeferDefault pins how QNGG_MIR_O2_ALL and QNGG_AOT_MIR select
-// strict O2 (no Tier 1.5) or the policy mode.
-func TestO2DeferDefault(t *testing.T) {
-	for _, tc := range []struct {
-		all, mode string
-		deferT15  bool
-	}{
-		{"", "", false},
-		{"1", "", false},
-		{"0", "", true},
-		{"", "o2", true},
-		{"1", "o2", false},
-		{"", "o0", true},
-		{"", "off", true},
-	} {
-		assert.Equal(t, tc.deferT15, o2DeferDefault(tc.all, tc.mode), "QNGG_MIR_O2_ALL=%q QNGG_AOT_MIR=%q", tc.all, tc.mode)
-	}
 }

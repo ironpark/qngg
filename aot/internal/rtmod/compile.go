@@ -117,6 +117,7 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 	if opt.Alt == nil {
 		return nil, errors.New("rtmod: missing O0 emitter")
 	}
+
 	mod := &wasmModule{}
 	out := &Output{}
 
@@ -157,7 +158,9 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 
 			continue
 		}
-		out.Skipped = append(out.Skipped, SkippedFunc{PreorderIndex: preIdx, Name: name, PC: -1, Reason: "MIR declined function"})
+
+		out.Skipped = append(out.Skipped, SkippedFunc{PreorderIndex: preIdx, Name: name,
+			PC: -1, Reason: "MIR declined function"})
 	}
 
 	if len(mod.Funcs) > 0 {
@@ -383,8 +386,6 @@ type scratchLocals struct {
 
 // funcCompiler lowers one verified funcCFG to a Func.
 type funcCompiler struct {
-	skipInlineLookup map[int]bool
-	batchCtx         *batchCompileCtx
 	storageState
 	prologueState
 	directABIState
@@ -392,6 +393,9 @@ type funcCompiler struct {
 	loopVerState
 	controlState
 	scratchLocals
+
+	skipInlineLookup map[int]bool
+	batchCtx         *batchCompileCtx
 
 	mod *wasmModule
 	cfg *funcCFG
@@ -929,8 +933,7 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		return
 	}
 
-	var plan blockBorrowPlan
-	plan = fc.analyzeBorrowedObjs(b)
+	plan := fc.analyzeBorrowedObjs(b)
 
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]

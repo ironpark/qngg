@@ -266,13 +266,6 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	dumpModule(batchOut.Wasm, mod)
 
-	regularBCs := make(map[uint32]bool, len(group))
-	for _, job := range group {
-		if job.bcPtr != 0 {
-			regularBCs[job.bcPtr] = true
-		}
-	}
-
 	compiled := make(map[int]bool, len(batchOut.Items))
 	results := make([]specBatchItemResult, 0, len(batchOut.Items))
 
@@ -281,7 +274,6 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		compiled[outItem.ItemIndex] = true
 
 		// (O2 code guards its inlined and intrinsic callees itself.)
-		keepIntr := false
 
 		results = append(results, specBatchItemResult{
 			entry:            job.entry,
@@ -291,7 +283,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			stats:            itemStats(outItem, preps),
 			directBatchCalls: outItem.DirectBatchCalls,
 			inlinedCalleeBCs: outItem.InlinedCalleeBCs,
-			checks:           collectJobLiveChecks(job, regularBCs, outItem.InlinedCalleeBCs, keepIntr),
+			checks:           filterLiveChecks(job.checks, outItem.InlinedCalleeBCs),
 			protoEpoch:       job.protoEpoch,
 			alt:              outItem.Alt,
 			genCell:          itemGenCell(outItem, job),
@@ -345,52 +337,12 @@ func buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
 				Tier1Slot:     comp.tier1Slot,
 				Func:          comp.fn,
 				Opt:           comp.opt,
-				Feedback:      comp.fb,
 				CompanionOnly: true,
 			})
 		}
 	}
 
 	return items
-}
-
-func collectJobLiveChecks(
-	job specJob,
-	regularBCs map[uint32]bool,
-	usedBCs []uint32,
-	keepIntr bool,
-) []liveTargetCheck {
-	allChecks := job.checks
-
-	if len(job.companions) > 0 && len(usedBCs) > 0 {
-		used := make(map[uint32]bool, len(usedBCs))
-		for _, bc := range usedBCs {
-			used[bc] = true
-		}
-
-		copied := false
-
-		for _, comp := range job.companions {
-			if !used[comp.bcPtr] || regularBCs[comp.bcPtr] {
-				continue
-			}
-
-			if comp.hasIntr {
-				keepIntr = true
-			}
-
-			if len(comp.checks) > 0 {
-				if !copied {
-					allChecks = append([]liveTargetCheck(nil), job.checks...)
-					copied = true
-				}
-
-				allChecks = append(allChecks, comp.checks...)
-			}
-		}
-	}
-
-	return filterLiveChecks(allChecks, usedBCs, keepIntr)
 }
 
 func selectProfitableBatchJobs(
@@ -406,7 +358,6 @@ func selectProfitableBatchJobs(
 	}
 
 	for _, outItem := range batchOut.Items {
-
 		keepIdx[outItem.ItemIndex] = true
 
 		specGlobalConstSites.Add(int64(itemGlobalConsts(outItem, preps)))
@@ -482,8 +433,8 @@ func jobEntries(group []specJob) []*specEntry {
 	return out
 }
 
-func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32, keepIntrinsics bool) []liveTargetCheck {
-	if len(checks) == 0 || (len(usedBCs) == 0 && !keepIntrinsics) {
+func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32) []liveTargetCheck {
+	if len(checks) == 0 || (len(usedBCs) == 0) {
 		return nil
 	}
 
@@ -495,7 +446,7 @@ func filterLiveChecks(checks []liveTargetCheck, usedBCs []uint32, keepIntrinsics
 	filtered := make([]liveTargetCheck, 0, len(usedBCs))
 
 	for _, chk := range checks {
-		if (chk.isIntrinsic && keepIntrinsics) || (!chk.isIntrinsic && used[chk.calleeBC]) {
+		if !chk.isIntrinsic && used[chk.calleeBC] {
 			filtered = append(filtered, chk)
 		}
 	}

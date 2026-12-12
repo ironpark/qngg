@@ -1156,26 +1156,19 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 
 	// The EvalBaseline configuration: plain Array variants and Tier 1
 	// fallback.
-	module, plainIdx := addPlainArrayVariants(res.Module)
+	plainIdx := wasmgen.PlainArrayIndices(res.Module)
 	specs, _ := selectTier2Specs(res, byBindName, tier2SelectOptions{
 		fastMath: opt.fastMath, typedArrayEvidence: true, plainIdx: plainIdx,
 	})
 	require.NotEmpty(t, specs)
 	require.True(t, slices.ContainsFunc(specs, func(s wasmgen.SharedFuncSpec) bool { return s.HasPlain }))
 
-	out, err := wasmgen.EmitShared(module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+	out, err := wasmgen.EmitKernels(res.Module, plainIdx, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
 		FastMath: true,
 		Funcs:    specs,
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, out.Wasm)
-
-	mirOut, err := wasmgen.EmitKernels(res.Module, plainIdx, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
-		FastMath: true,
-		Funcs:    specs,
-	})
-	require.NoError(t, err)
-	require.Equal(t, out, mirOut, "MIR lowering must preserve the shared artifact, including ERGs and SIMD tails")
 
 	sum := sha256.Sum256(out.Wasm)
 	gotDigest := hex.EncodeToString(sum[:])

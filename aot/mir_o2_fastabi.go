@@ -33,11 +33,6 @@ var o2FastEntries = os.Getenv("QNGG_MIR_O2_FAST") != "0"
 // them off).
 var o2FastCells = os.Getenv("QNGG_MIR_O2_FAST_CELLS") != "0"
 
-// o2OnlyLines, if set, limits O2 to the functions whose source starts at
-// these lines (measurements of a function in O2 behind callers in Tier
-// 1.5; a specManager captures it when it is made).
-var o2OnlyLines map[int]bool
-
 // altFast returns the rtmod.SpecBatchItem.AltFast hook compiling p's
 // fast-ABI entry.
 func (p *o2Prepared) altFast(

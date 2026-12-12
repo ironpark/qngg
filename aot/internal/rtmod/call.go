@@ -37,7 +37,6 @@ func (fc *funcCompiler) emitCallDirect(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-
 	info := fc.activeCallBorrow
 	hid := wasmmod.DirectCallHelperID(argc)
 

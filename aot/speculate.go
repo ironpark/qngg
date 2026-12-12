@@ -282,9 +282,6 @@ type specDirectCompanion struct {
 	tier1Slot uint32
 	fn        *qjsbc.Func
 	opt       rtmod.Options
-	fb        *rtmod.SpecFeedback
-	checks    []liveTargetCheck
-	hasIntr   bool
 }
 
 // specJob is an immutable compilation request sent from the JS goroutine to
@@ -344,9 +341,9 @@ type specManager struct {
 	builtins       map[uint64]rtmod.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
-	o2             bool                      // MIR O2 available to non-legacy bindings
-	knobs          specKnobs                 // settings captured when the manager was made
-	genCells       uint64                    // generation cells allocated (genCell keys)
+
+	knobs    specKnobs // settings captured when the manager was made
+	genCells uint64    // generation cells allocated (genCell keys)
 
 	jobCh   chan specJob
 	readyCh chan *specBatchResult
@@ -412,7 +409,7 @@ func getOrCreateSpecManager(
 			stopCh:    make(chan struct{}),
 			knobs:     captureSpecKnobs(),
 		}
-		mgr.o2 = true
+
 		mgr.deoptState = deoptStressStateAddr(host)
 
 		specManagers[tbl] = mgr
@@ -470,7 +467,6 @@ func (m *specManager) register(
 			opt:       opt,
 			syncMode:  syncMode,
 			// Automatic and eager bindings can share one runtime manager.
-			o2: o2EntryState{only: true},
 		}
 	}
 }
@@ -782,7 +778,7 @@ func (m *specManager) compileSync(
 		o2.members = map[uint32]bool{bcPtr: true}
 	}
 
-	p := m.o2Prepare(fn, o2, fb, entry.opt)
+	p := m.o2Prepare(fn, o2, fb)
 	if p == nil {
 		// O2 everywhere leaves it in Tier 1 (mir_o2_policy.go).
 		return 0, nil
@@ -822,7 +818,6 @@ func (m *specManager) compileSync(
 			Tier1Slot:     comp.tier1Slot,
 			Func:          comp.fn,
 			Opt:           comp.opt,
-			Feedback:      comp.fb,
 			CompanionOnly: true,
 		})
 	}

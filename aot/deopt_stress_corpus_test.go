@@ -40,22 +40,6 @@ var deoptStressCorpusTests = []string{
 // deoptStressCorpusSeeds are the fixed QNGG_AOT_DEOPT_STRESS settings.
 var deoptStressCorpusSeeds = []string{"1:0.01", "2:0.002", "3:0.02", "4:0.0005"}
 
-// deoptStressCategories are the counters each seed's run must make non-zero.
-// entry_interrupt comes from TestDeoptStressCorpusEntryInterrupt's forced
-// interrupts only: the counters of runtimes interrupted by their context
-// cannot be read back.
-var deoptStressCategories = []string{
-	"varrefs", "varref_shared", "gosub", "ctor_before_super", "ctor_after_super",
-	"for_of", "for_in", "try", "catch_handler", "entry_interrupt", "exception", "nested",
-	"fast_abi", "mapped_args", "direct",
-}
-
-// deoptStressMIRCategories are the counters of MIR exits (mir_*) each
-// seed's run must make non-zero with QNGG_AOT_MIR=o0: baseline's categories
-// but fast_abi (MIR compiles no fast-ABI bodies) and mapped_args (MIR
-// rejects functions with a mapped arguments object; baseline compiles them,
-// with stress sites), plus deopts at the function's entry state, where the
-// spill holds the captured variables' values.
 var deoptStressMIRCategories = []string{
 	"mir_varrefs", "mir_varref_shared", "mir_gosub", "mir_ctor_before_super", "mir_ctor_after_super",
 	"mir_for_of", "mir_for_in", "mir_try", "mir_catch_handler", "mir_entry_interrupt", "mir_exception",
@@ -63,9 +47,6 @@ var deoptStressMIRCategories = []string{
 }
 
 // TestDeoptStressCorpus runs deoptStressCorpusTests in deopt stress mode, in
-// a child process per seed, and checks every deopt category occurred. With
-// QNGG_AOT_MIR=o0 (inherited by the children) the code is MIR's, and the
-// categories are checked for MIR's exits.
 func TestDeoptStressCorpus(t *testing.T) {
 	if _, _, ok := aot.ActiveDeoptStress(); ok {
 		t.Skip("already in deopt stress mode")
@@ -109,10 +90,7 @@ func TestDeoptStressCorpus(t *testing.T) {
 		t.Logf("seed %s: %s", seed, formatDeoptStats(stats))
 		addDeoptStats(total, stats)
 
-		categories := deoptStressCategories
-		if aot.MIRO0Enabled() {
-			categories = deoptStressMIRCategories
-		}
+		categories := deoptStressMIRCategories
 
 		for _, c := range categories {
 			assert.NotZero(t, stats[c], "seed %s: no deopt of category %s", seed, c)
@@ -178,7 +156,6 @@ func runMIRGuardCorpus(t *testing.T, guards, stress string) map[string]uint64 {
 
 	cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=30m")
 	cmd.Env = append(os.Environ(),
-		"QNGG_AOT_MIR=o0",
 		"QNGG_AOT_DEOPT_STRESS="+stress,
 		aot.MIRGuardsEnv+"="+guards,
 		aot.DeoptStressStatsFileEnv+"="+statsFile,

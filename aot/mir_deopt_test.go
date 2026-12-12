@@ -16,10 +16,8 @@ import (
 // the others do not.
 func TestMIRCheckTagTypes(t *testing.T) {
 	// Not parallel: mirGuards and mirOverride apply to every compile.
-	defer mirOverride.Store(0)
-	defer mirGuards.Store(nil)
 
-	mirOverride.Store(1)
+	defer mirGuards.Store(nil)
 
 	const script = `
 function f(x) { return x === 1 ? 1 : 0; }

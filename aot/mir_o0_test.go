@@ -16,8 +16,6 @@ import (
 func TestMIRO0LoopFallback(t *testing.T) {
 	mirNoTier2.Store(true)
 	defer mirNoTier2.Store(false)
-	mirOverride.Store(mirO0)
-	defer mirOverride.Store(0)
 
 	for _, tc := range []struct {
 		name, src string
@@ -142,21 +140,20 @@ func TestMIRO0LoopFallback(t *testing.T) {
 // TestMIRO0Coverage checks both execution and admission. Equal results
 // alone would also pass if both compilers skipped the affected function.
 func TestMIRO0Coverage(t *testing.T) {
-	defer mirOverride.Store(0)
 
 	for _, tc := range []struct {
-		name, src, baselineSkip, o0Skip string
+		name, src, o0Skip string
 	}{
 		{"with-get", `
 function read(o) { let x=7; with(o) { return x } }
 [read({x:3}), read({x:4, [Symbol.unscopables]:{x:true}})].join()`,
-			"unsupported opcode with_get_var", "unsupported opcode with_get_var"},
+			"unsupported opcode with_get_var"},
 		{"with-ref", `
 function update(o) { with(o) { x++ } return o.x }
-String(update({x:41}))`, "unsupported opcode with_make_ref", "unsupported opcode with_make_ref"},
+String(update({x:41}))`, "unsupported opcode with_make_ref"},
 		{"direct-eval", `
 function direct(s) { "use strict"; let n = 5; eval(s); return n }
-String(direct("n += 3"))`, "unsupported opcode eval", "unsupported opcode eval"},
+String(direct("n += 3"))`, "unsupported opcode eval"},
 		{"using", `
 let log = [];
 function resource() {
@@ -164,7 +161,7 @@ function resource() {
   log.push("body"); throw "caught";
 }
 try { resource() } catch (e) { log.push(e) }
-log.join()`, "unsupported opcode using_check", "unsupported opcode using_check"},
+log.join()`, "unsupported opcode using_check"},
 		{"iterator-return", `
 let log = [];
 function seq(tag, fail) {
@@ -176,8 +173,8 @@ function first(fail) {
     for (let x of seq("outer", false)) for (let y of seq("inner", fail)) return x + y;
   } catch (e) { return "caught " + e }
 }
-log.push(first(false), first(true)); log.join()`, "cfg (iterator_close)", ""},
-		{"large-frame", largeO0Frame(), "", ""},
+log.push(first(false), first(true)); log.join()`, ""},
+		{"large-frame", largeO0Frame(), ""},
 		{"computed-class", `
 function define(key, Base) {
   try {
@@ -185,7 +182,7 @@ function define(key, Base) {
     return o[key].name + ":" + String(new o[key]().value());
   } catch (e) { return e.name }
 }
-[define("cls", Object), define(Symbol("sym"), Object), define("bad", 0)].join()`, "", ""},
+[define("cls", Object), define(Symbol("sym"), Object), define("bad", 0)].join()`, ""},
 		{"scoped-refs", `
 function make(o) {
   with (o) {
@@ -197,12 +194,11 @@ function make(o) {
   }
 }
 const f = make({arg:9,local:8});
-[f(0)(), f(1)()].join()`, "", ""},
+[f(0)(), f(1)()].join()`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want := runO0Case(t, tc.src, mirOff, "")
-			require.Equal(t, want, runO0Case(t, tc.src, -1, tc.baselineSkip))
-			require.Equal(t, want, runO0Case(t, tc.src, mirO0, tc.o0Skip))
+			want := runO0Case(t, tc.src, false, "")
+			require.Equal(t, want, runO0Case(t, tc.src, true, tc.o0Skip))
 		})
 	}
 }
@@ -221,19 +217,18 @@ func largeO0Frame() string {
 	return src.String()
 }
 
-func runO0Case(t *testing.T, src string, mode int32, skip string) string {
+func runO0Case(t *testing.T, src string, compiled bool, skip string) string {
 	t.Helper()
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
-	if mode == mirOff {
+	if !compiled {
 		v, err := rt.Eval(t.Context(), src, qngg.WithNonStrict())
 		require.NoError(t, err)
 		defer v.Free()
 		return v.String()
 	}
 
-	mirOverride.Store(mode)
 	before := mirCounters.MIRFuncs
 	v, b, err := EvalBaseline(t.Context(), rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
 	require.NoError(t, err)
@@ -245,7 +240,7 @@ func runO0Case(t *testing.T, src string, mode int32, skip string) string {
 		require.Len(t, b.Skipped(), 1)
 		require.Equal(t, skip, baselineSkipClass(b.Skipped()[0].Reason))
 	}
-	if mode == mirO0 {
+	if compiled {
 		require.Positive(t, b.Stats().CompiledFunctions)
 		require.Equal(t, b.Stats().CompiledFunctions, mirCounters.MIRFuncs-before)
 	}
@@ -259,8 +254,6 @@ func runO0Case(t *testing.T, src string, mode int32, skip string) string {
 func TestMIRO0GridLoops(t *testing.T) {
 	mirNoTier2.Store(true)
 	defer mirNoTier2.Store(false)
-	mirOverride.Store(mirO0)
-	defer mirOverride.Store(0)
 
 	for _, tc := range tier2PlainCases {
 		t.Run(tc.name, func(t *testing.T) {

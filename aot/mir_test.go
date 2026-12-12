@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 
 	"github.com/ironpark/qngg"
@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 
-	if mirMode() == mirDefault || os.Getenv(mirEnv) != "" || os.Getenv("QNGG_MIR_REPORT") != "" {
+	{
 		s := mirCounters
 		s.mu.Lock()
 		fmt.Fprintf(os.Stderr, "MIR O0: %d/%d functions, %d/%d bytecode instructions; build %v, passes %v, codegen %v\n",
@@ -152,8 +152,6 @@ String(gl() + gl())`,
 }
 
 func TestMIRO0Smoke(t *testing.T) {
-	mirOverride.Store(1)
-	defer mirOverride.Store(0)
 
 	ctx := context.Background()
 
@@ -289,67 +287,12 @@ func TestMIRCacheKey(t *testing.T) {
 	assert.NotEqual(t, current, baselineCacheKey(&p))
 }
 
-// TestMIRFeedbackParity checks that MIR O0 code gives Tier 1.5 what
-// baseline's does: the same IC slot counts per function on Octane, and
-// the same speculation outcome (synchronous, so deterministic).
-func TestMIRFeedbackParity(t *testing.T) {
-	defer mirOverride.Store(0)
-
-	dir := filepath.Join("..", "benchmarks", "octane")
-	base, err := os.ReadFile(filepath.Join(dir, "base.js"))
-	require.NoError(t, err)
-
-	const driver = `
-const __suite = BenchmarkSuite.suites[BenchmarkSuite.suites.length - 1];
-BenchmarkSuite.ResetRNG();
-for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].Setup();
-for (let k = 0; k < 3; k++) for (let i = 0; i < __suite.benchmarks.length; i++) __suite.benchmarks[i].run();
-`
-
-	for _, suite := range []string{"richards", "deltablue", "raytrace", "navier-stokes"} {
-		t.Run(suite, func(t *testing.T) {
-			src, err := os.ReadFile(filepath.Join(dir, suite+".js"))
-			require.NoError(t, err)
-
-			stats := func(on int32) BaselineStats {
-				mirOverride.Store(on)
-
-				rt, err := qngg.New()
-				require.NoError(t, err)
-
-				defer func() { _ = rt.Close() }()
-
-				v, b, err := EvalBaseline(context.Background(), rt, string(base)+"\n"+string(src)+driver, BaselineConfig{
-					Filename: suite + ".js", NonStrict: true, SyncSpeculate: true, SpeculateThreshold: 8,
-				})
-				require.NoError(t, err)
-				v.Free()
-
-				st := b.Stats()
-				require.NoError(t, b.Close())
-
-				return st
-			}
-
-			off, on := stats(-1), stats(1)
-			t.Logf("baseline %+v", off)
-			t.Logf("MIR      %+v", on)
-			assert.Equal(t, off.CompiledFunctions, on.CompiledFunctions)
-			assert.Equal(t, off.ICSites, on.ICSites)
-			assert.Equal(t, off.SpeculatedFunctions, on.SpeculatedFunctions)
-			assert.Equal(t, off.InlinedCallSites, on.InlinedCallSites)
-			assert.Equal(t, off.SpecUnboxedFields, on.SpecUnboxedFields)
-		})
-	}
-}
-
 // TestMIRUncatchableThroughHandlerPad interrupts a callee inside a
 // try/catch around a for-of: the exception reaches the handler's landing
 // pad, which closes the iterator, finds the exception uncatchable and
 // leaves by its exit (padExit). The catch must not run (it would return
 // normally) and the runtime must close without leaks.
 func TestMIRUncatchableThroughHandlerPad(t *testing.T) {
-	defer mirOverride.Store(0)
 
 	const src = `
 function spin() { for (;;) {} }
@@ -368,8 +311,7 @@ function run(xs) {
 	mirCompiled = func(l string) { labels = append(labels, l) }
 	defer func() { mirCompiled = nil }()
 
-	for _, on := range []int32{-1, 1} {
-		mirOverride.Store(on)
+	{
 
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
@@ -378,7 +320,7 @@ function run(xs) {
 		require.NoError(t, err)
 		v.Free()
 
-		if on == 1 {
+		{
 			assert.Contains(t, labels, "run <eval>:4", "run must be compiled by MIR")
 			assert.Contains(t, labels, "spin <eval>:2")
 		}
@@ -395,82 +337,21 @@ function run(xs) {
 		cancel()
 
 		if err == nil {
-			t.Errorf("mir=%d: the catch ran: %s", on, res.String())
+			t.Errorf("the catch ran: %s", res.String())
 			res.Free()
 		}
 
-		require.ErrorIs(t, err, qngg.ErrInterrupted, "mir=%d", on)
+		require.ErrorIs(t, err, qngg.ErrInterrupted)
 
 		arr.Free()
 		run.Free()
 		require.NoError(t, b.Close())
-		require.NoError(t, rt.Close(), "mir=%d", on)
+		require.NoError(t, rt.Close())
 	}
 }
 
 // o2Report reports what MIR O2 compiled, if it is on, and returns whether
 // it met errors.
 func o2Report() bool {
-	if !mirO2Enabled() {
-		return false
-	}
-
 	return o2Counters.report(os.Stderr)
-}
-
-// Exercise both entry points with the same cache across compiler changes.
-// The script needs ICs and speculation and cannot be promoted to Tier 2.
-func TestLegacyBaseline(t *testing.T) {
-	mirOverride.Store(mirDefault)
-	defer mirOverride.Store(0)
-
-	const src = `
- function sum(o) { return o.x + o.y + o.x; }
- const p = {x: 3, y: 4};
- let s = 0;
- for (let i = 0; i < 100; i++) s += sum(p);
- s;`
-	for _, automatic := range []bool{false, true} {
-		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
-			cache := newMemBaselineCache()
-			for i, legacy := range []bool{false, true, true, false} {
-				before := specCompiles.snapshot()
-				var options []qngg.Option
-				if automatic {
-					opts := []Option{WithThreshold(2), WithSpeculateThreshold(4), WithCache(cache)}
-					if legacy {
-						opts = append(opts, WithLegacyBaseline())
-					}
-					options = append(options, WithAOT(opts...))
-				}
-				rt, err := qngg.New(options...)
-				require.NoError(t, err)
-				if automatic {
-					got, err := rt.EvalAs[int64](context.Background(), src)
-					require.NoError(t, err)
-					require.EqualValues(t, 1000, got)
-				} else {
-					v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{LegacyBaseline: legacy, Cache: cache, SpeculateThreshold: 4})
-					require.NoError(t, err)
-					require.EqualValues(t, 1000, v.Int64())
-					v.Free()
-					require.Equal(t, i >= 2, b.Stats().CacheHit)
-					require.NoError(t, b.Close())
-				}
-				require.NoError(t, rt.Close())
-				require.Equal(t, min(i+1, 2), cache.len())
-				after := specCompiles.snapshot()
-				require.Greater(t, after.Funcs, before.Funcs)
-				require.Equal(t, !legacy, after.AltFuncs > before.AltFuncs)
-			}
-		})
-	}
-}
-
-func TestMIRMode(t *testing.T) {
-	assert.Equal(t, mirO0|mirO2, parseMIRMode(""))
-	assert.Equal(t, mirOff, parseMIRMode("off"))
-	assert.Equal(t, mirOff, parseMIRMode(" Baseline "))
-	assert.Equal(t, mirO0, parseMIRMode("o0"))
-	assert.Equal(t, mirO2, parseMIRMode("O2"))
 }

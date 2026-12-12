@@ -239,33 +239,6 @@ func parseCtorFieldInit(
 	return CtorFieldSpec{}, 0, false
 }
 
-// resolveCtorTemplate returns ct's verified CtorTemplate, extracting it from
-// ct.CtorFn if ct.Template is nil.
-func resolveCtorTemplate(ct *SpecCtorTarget) *CtorTemplate {
-	if ct == nil {
-		return nil
-	}
-
-	if ct.Template != nil {
-		if len(ct.Template.Fields) > 0 && len(ct.Template.Fields) <= maxVirtualFields {
-			return ct.Template
-		}
-
-		return nil
-	}
-
-	if ct.CtorFn == nil {
-		return nil
-	}
-
-	tmpl, ok := AnalyzeCtorTemplate(ct.CtorFn)
-	if !ok {
-		return nil
-	}
-
-	return tmpl
-}
-
 // inlineFreshObjInfo tracks a private newly-constructed local object inside an
 // inlined callee (e.g. Color.add: `var result = new Color(0,0,0); result.red = ...; return result;`).
 // Because the object does not escape until OpReturn, writes to its own fields

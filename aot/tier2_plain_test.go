@@ -618,9 +618,7 @@ func TestTier2KernelTransitions(t *testing.T) {
  scale(b,2); save(b);
  log.join("|");
  `
-	for _, legacy := range []bool{false, true} {
-		_, _, native, declines := runTier2PlainParity(t, src, "transitions.js", BaselineConfig{LegacyBaseline: legacy})
-		assert.Equal(t, uint64(3), native)
-		assert.Equal(t, uint64(4), declines)
-	}
+	_, _, native, declines := runTier2PlainParity(t, src, "transitions.js", BaselineConfig{})
+	assert.Equal(t, uint64(3), native)
+	assert.Equal(t, uint64(4), declines)
 }

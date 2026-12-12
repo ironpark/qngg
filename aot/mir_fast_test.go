@@ -272,8 +272,6 @@ t()`,
 // TestMIRFastPaths checks each case against the interpreter with leak
 // checking, and that MIR O0 compiled every function of it.
 func TestMIRFastPaths(t *testing.T) {
-	mirOverride.Store(1)
-	defer mirOverride.Store(0)
 
 	ctx := context.Background()
 

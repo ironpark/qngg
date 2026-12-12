@@ -150,12 +150,6 @@ func (p *o2Prepared) escape(f *mir.Func, in *o2Input) error {
 	return opt.EscapeAnalysis(f, opt.EscapeOptions{Stats: &p.esc}) //nolint:wrapcheck // the pipeline names the pass
 }
 
-// coversCtors reports whether p compiles every constructor target of
-// Tier 1.5's feedback fb as an allocation.
-func (p *o2Prepared) coversCtors(fb *rtmod.SpecFeedback) bool {
-	return fb == nil || p.topCtors >= len(fb.Ctors)
-}
-
 // o2TemplatesCtors reports whether every constructor target of fb has a
 // template O2 can compile (o2Ctor's static conditions).
 func o2TemplatesCtors(fb *rtmod.SpecFeedback) bool {

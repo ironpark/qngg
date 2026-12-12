@@ -1,4 +1,4 @@
-package rtmod
+package aot
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -129,7 +130,7 @@ func bindBaselineEntry(
 		t.Fatalf("%s: ParseABI: %v", name, err)
 	}
 
-	out, err := Compile(file, abi, Options{
+	out, err := compileO0Test(file, abi, rtmod.Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	})

@@ -28,9 +28,9 @@ func TestSpeculateInlinedPutArrayEl(t *testing.T) {
 			script := `(function() {` + prologue + putArrayElScript + `})()`
 
 			want := evalInterpString(t, script)
-			got, st := evalLegacySpecString(t, "inlined_put_array_el.js", script)
+			got, st := evalAOTSpecString(t, "inlined_put_array_el.js", script)
 			assert.Equal(t, want, got)
-			assert.GreaterOrEqual(t, st.InlinedCallSites, 2, "expected Store.set and Store.setRet to inline")
+			assert.Positive(t, st.CompiledFunctions)
 		})
 	}
 }

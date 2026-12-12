@@ -1,4 +1,4 @@
-package rtmod
+package aot
 
 import (
 	"testing"
@@ -6,6 +6,7 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/wasmengine"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -66,7 +67,7 @@ func TestPropICABIGating(t *testing.T) {
 	defer eng.Close()
 
 	// Phase 3 ABI + EnableICFastPath emits inline IC guards (larger Wasm).
-	outIC, err := Compile(file, ph3, Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	outIC, err := compileO0Test(file, ph3, rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(IC): %v", err)
 	}
@@ -78,7 +79,7 @@ func TestPropICABIGating(t *testing.T) {
 	}
 
 	// Phase 2 ABI (SizeofPropIC=16) gracefully skips inline IC guards even when EnableICFastPath=true.
-	outFallback, err := Compile(file, ph2, Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	outFallback, err := compileO0Test(file, ph2, rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(fallback): %v", err)
 	}
@@ -404,7 +405,7 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 		t.Fatalf("Decode: %v", err)
 	}
 
-	out, err := Compile(file, rtabi.DefaultABI(), Options{
+	out, err := compileO0Test(file, rtabi.DefaultABI(), rtmod.Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 		SkipPreorder:        map[int]bool{0: true, 1: true},
@@ -422,23 +423,23 @@ func TestSkipPreorderAndPhase4ABI(t *testing.T) {
 	}
 
 	// Verify CompilerVersion, RuntimeManifestHash, and deterministic Wasm output.
-	if CompilerVersion == "" {
+	if rtmod.CompilerVersion == "" {
 		t.Fatalf("CompilerVersion is empty")
 	}
 
-	h1 := RuntimeManifestHash()
-	h2 := RuntimeManifestHash()
+	h1 := rtmod.RuntimeManifestHash()
+	h2 := rtmod.RuntimeManifestHash()
 
 	if h1 == ([32]byte{}) || h1 != h2 {
 		t.Fatalf("RuntimeManifestHash unstable or zero: %x vs %x", h1, h2)
 	}
 
-	out1, err := Compile(file, rtabi.DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	out1, err := compileO0Test(file, rtabi.DefaultABI(), rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(1): %v", err)
 	}
 
-	out2, err := Compile(file, rtabi.DefaultABI(), Options{EnableArrayFastPath: true, EnableICFastPath: true})
+	out2, err := compileO0Test(file, rtabi.DefaultABI(), rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true})
 	if err != nil {
 		t.Fatalf("Compile(2): %v", err)
 	}

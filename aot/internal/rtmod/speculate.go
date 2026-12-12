@@ -160,10 +160,6 @@ type FuncSite struct {
 	PC          int   // bytecode offset of the instruction
 }
 
-// specFuncName names the functions of speculative batches in
-// CompiledFunc.
-const specFuncName = "<spec>"
-
 // FuncSiteMap summarizes a function's IC sites and call pairings so the
 // runtime speculative controller can inspect live b->aot_ic without duplicating
 // CFG analysis.

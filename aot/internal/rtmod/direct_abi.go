@@ -735,7 +735,6 @@ func compileFuncFastABI(
 	fc.assignLocals()
 
 	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
-
 		return wasmmod.Func{}, fmt.Errorf(
 			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
 		)
@@ -745,7 +744,6 @@ func compileFuncFastABI(
 	fc.emitBodyAndEpilogue()
 
 	if err := fc.checkSSACost(); err != nil {
-
 		return wasmmod.Func{}, err
 	}
 

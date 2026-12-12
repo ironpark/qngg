@@ -300,24 +300,3 @@ func checkInlineCallCtor(
 
 	return true
 }
-
-func (p *preparedInline) usesCtorCall() bool {
-	if len(p.polyArms) > 0 {
-		for _, arm := range p.polyArms {
-			if arm.hasCtorCall {
-				return true
-			}
-		}
-
-		return false
-	}
-
-	return p.hasCtorCall
-}
-
-// ctorDirectFillOnlyFlag matches QJS_CTOR_FLAG_DIRECT_FILL_ONLY in aot_rt.c.
-// When set on argc, qjs_rt_call_ctor executes ONLY verified direct-fill
-// fixed-shape constructors (never running arbitrary JS or throwing user
-// exceptions) and returns JS_UNINITIALIZED (borrowing all operands) on any
-// decline so inline callers abort cleanly to Tier 1.
-const ctorDirectFillOnlyFlag int32 = 0x40000000

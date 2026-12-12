@@ -103,39 +103,6 @@ func TestMIRO2FastEntry(t *testing.T) {
 	})
 }
 
-// TestMIRO2FastEntryTier15Callers runs o2FastCases with O2 limited to
-// the callees (the functions at the given source lines) and their
-// callers in Tier 1.5 or the interpreter, then again with the deopt
-// stress mode on, which must deopt from fast-ABI entries (the callees'
-// own recursion at least: a caller here reaches them through their
-// JSAOTFunc entry or a Tier 1.5 companion copy;
-// TestMIRO2FastEntryUnlinksFrame and TestMIRO2DirectCallRecompile have
-// Tier 1.5 code call fast-ABI entries of O2 code).
-func TestMIRO2FastEntryTier15Callers(t *testing.T) {
-	withO2(func() {
-		for name, line := range map[string]int{"stale-frame": 3, "throw": 2, "methods": 3} {
-			old := o2OnlyLines
-			o2OnlyLines = map[int]bool{line: true}
-
-			src := o2FastCases[name]
-			want := interpCase(t, src)
-			before := o2Snapshot()
-			got := runO2Case(t, src)
-			after := o2Snapshot()
-
-			assert.Equal(t, want, got, name)
-			assert.Positive(t, after.FastEntries-before.FastEntries, "%s: no fast-ABI entry of O2 code", name)
-
-			o2StressGuards = true
-			fast := o2FastStress(t, name, src, want)
-			o2StressGuards = false
-			o2OnlyLines = old
-
-			assert.Positive(t, fast, "%s: no deopt from a fast-ABI entry of O2 code", name)
-		}
-	})
-}
-
 // o2FastStress runs src with the deopt stress mode on (three seeds),
 // checks it returns want, and returns the deopts from fast-ABI entries of
 // O2 code.
@@ -293,7 +260,7 @@ func o2FastCellAt(t *testing.T, rt *qngg.Runtime, line int) (slot, fast, live ui
 func TestMIRO2FastEntryUnlinksFrame(t *testing.T) {
 	const src = `
 function A() { this.x = 1; }
-function get(o, n) { const s = "k" + n; return o.x + s.length; }
+function get(o, n, a, b, c) { const s = "k" + n; return o.x + s.length; }
 function drive(o, j) { const v = get(o, j); return j % 10 === 9 ? String(new Error("e").stack).split("\n").length * 1000 + v : v; }
 var a = new A(), total = 0, j = 0;
 `
@@ -303,11 +270,6 @@ var a = new A(), total = 0, j = 0;
 	withO2(func() {
 		o2StressGuards = true
 		defer func() { o2StressGuards = false }()
-
-		old := o2OnlyLines
-		o2OnlyLines = map[int]bool{3: true}
-
-		defer func() { o2OnlyLines = old }()
 
 		ctx := context.Background()
 

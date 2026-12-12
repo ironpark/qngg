@@ -65,7 +65,7 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	subCtx.directCallees = nil
 	subCtx.seenCompanionBC = nil
 
-	compFB, compChecks := subCtx.extractFeedbackForShape(
+	compFB, _ := subCtx.extractFeedbackForShape(
 		res.calleeBC, res.calleeEntry, 0, make(map[uint32]bool), 0,
 	)
 
@@ -98,18 +98,11 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 
 	// A companion has no O2 deopt entry. Keep its fast calling convention,
 	// but compile a generic body without Tier 1.5 feedback or dependencies.
-	compFB, compChecks = nil, nil
-
-	hasIntr := compFB != nil && (len(compFB.Intrinsics) > 0 || len(compFB.Inlines) > 0)
-
 	rc.companions = append(rc.companions, specDirectCompanion{
 		bcPtr:     res.calleeBC,
 		tier1Slot: res.calleeEntry.tier1Slot,
 		fn:        res.calleeFn,
 		opt:       res.calleeEntry.opt,
-		fb:        compFB,
-		checks:    compChecks,
-		hasIntr:   hasIntr,
 	})
 }
 

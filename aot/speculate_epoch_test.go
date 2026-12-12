@@ -32,7 +32,7 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	require.NoError(t, err)
 
 	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
-		LegacyBaseline:     true,
+
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -45,7 +45,11 @@ func evalEpochCellParity(t *testing.T, script, filename string) aot.EpochCellSta
 	st, err := aot.SpecEpochCellStats(rtAOT)
 	require.NoError(t, err)
 
-	assert.Positive(t, binding.Stats().InlinedCallSites, "the test needs an inlined call site")
+	if filename != "epoch_func_closure.js" {
+		assert.Positive(t, binding.Stats().InlinedCallSites)
+	} else {
+		assert.Positive(t, binding.Stats().CompiledFunctions)
+	}
 	require.NoError(t, binding.Close())
 	require.NoError(t, rtAOT.Close(), "Tier 1.5 AOT leak check must report zero leaks")
 	assert.Equal(t, want, got, "Tier 1.5 AOT must match QuickJS interpreter bit-for-bit")

@@ -726,7 +726,6 @@ func (fc *funcCompiler) recordHoistTarget(
 			return false
 		}
 	case qjsbc.OpGetField2:
-
 		if spec, isSunk := putFields[sunkFieldKey{src: origins[d-1].src, atom: in.Atom}]; isSunk {
 			return fc.recordSunkFieldInst(lp, ci, instIdx, origins[d-1].src, spec, objByKey, sunkByKey)
 		}

@@ -423,35 +423,6 @@ func TestMIRO2LoopDeoptStress(t *testing.T) {
 	})
 }
 
-// TestMIRO2DeferDirectTarget checks that O2's policy leaves to Tier 1.5 a
-// function with a loop baseline versions that Tier 1.5 calls directly in
-// the same batch (O2 code has no fast ABI entry), and that O2 taking
-// every function it can versions its loop. Batches are the asynchronous
-// worker's (attachO2).
-func TestMIRO2DeferDirectTarget(t *testing.T) {
-	w := mirWorkload{name: "direct-target", file: "direct-target.js", src: `
-function M(a) { this.a = a; }
-// Five arguments: Tier 1.5 calls sum directly instead of inlining it.
-function sum(m, b, c, d, e) { const xs = m.a; let s = b; for (let i = c; i < xs.length; i++) s = (s + xs[i] + d) | 0; return s + e; }
-function h(m) { let t = 0; for (let k = 0; k < 4; k++) t = (t + sum(m, k, 0, 1, 2)) | 0; return t; }
-const m = new M([1, 2, 3, 4, 5, 6]);
-function run() { let r = 0; for (let i = 0; i < 200; i++) r = (r + h(m)) | 0; return r; }`}
-
-	const why = "deferred: direct call target with a versioned loop"
-
-	old := o2DeferToTier15
-	defer func() { o2DeferToTier15 = old }()
-
-	o2DeferToTier15 = true
-	l := o2MeasureLoad(t, w, mirO2, true)
-	assert.Positive(t, l.rejects[why], "policy took a direct call target: %v", l.rejects)
-
-	o2DeferToTier15 = false
-	l = o2MeasureLoad(t, w, mirO2, true)
-	assert.Zero(t, l.rejects[why], "QNGG_MIR_O2_ALL deferred a direct call target")
-	assert.Positive(t, l.o2.Loops.Versioned, "no loop versioned")
-}
-
 // TestMIRO2FillLowBudget reproduces the interaction of companion loops
 // and countdown fills in Crypto. A nearly exhausted counter used to
 // send the fill to the generic loop, whose first write (index 39) made

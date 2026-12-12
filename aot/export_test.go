@@ -19,17 +19,8 @@ import (
 // the public package API.
 type EscapeStats = escapeStats
 
-// SpecEscapeStats returns cumulative escape-analysis diagnostics (Tier
-// 1.5's and MIR O2's; only O2's with QNGG_TEST_O2_ESCAPE_ONLY=1, to see
-// what O2 does of the escape tests).
+// SpecEscapeStats returns cumulative MIR escape statistics.
 func SpecEscapeStats() EscapeStats {
-	if os.Getenv("QNGG_TEST_O2_ESCAPE_ONLY") == "1" {
-		s := specEscapeStats()
-		s.VirtualizedObjects, s.DeadCtorsElided = o2VirtualObjects.Load(), o2DeadAllocs.Load()
-
-		return s
-	}
-
 	return specEscapeStats()
 }
 
@@ -194,11 +185,6 @@ var _ = func() struct{} {
 	return struct{}{}
 }()
 
-// MIRO0Enabled reports whether MIR O0 compiles Tier 1 code
-// (QNGG_AOT_MIR=o0): in the deopt stress mode, MIR code deopts at its own
-// guards.
-func MIRO0Enabled() bool { return mirO0Enabled() }
-
 // ActiveDeoptStress returns the QNGG_AOT_DEOPT_STRESS configuration.
 func ActiveDeoptStress() (seed uint64, rate float64, ok bool) {
 	cfg := activeDeoptStress()
@@ -261,14 +247,7 @@ func SpecEpochCellStats(rt *qngg.Runtime) (EpochCellStats, error) {
 	return st, nil
 }
 
-// MIRO2Enabled reports whether MIR O2 replaces Tier 1.5 (QNGG_AOT_MIR=o2).
-func MIRO2Enabled() bool { return mirO2Enabled() }
-
 // MIRO2DeoptGuards reports whether O2's guards deoptimize (otherwise they
 // fall back to the generic op, which keeps the facts a guard established
 // from reaching past its join).
 func MIRO2DeoptGuards() bool { return o2Mode == opt.GuardDeopt }
-
-// MIRO2All reports whether O2 takes every function it can
-// (QNGG_MIR_O2_ALL=1), not leaving any to Tier 1.5 by policy.
-func MIRO2All() bool { return !o2DeferToTier15 }

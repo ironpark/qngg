@@ -109,10 +109,7 @@ var deoptHeapStats = []string{"heap_objects", "heap_strings", "heap_atoms", "hea
 func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) bool {
 	t.Helper()
 
-	stats := deoptHeapStats
-	if aot.MIRO0Enabled() {
-		stats = stats[:4]
-	}
+	stats := deoptHeapStats[:4]
 
 	for _, k := range stats {
 		if !assert.Equal(t, want[k], got[k], "%s: %s differs from the run without deopts", what, k) {
@@ -494,11 +491,8 @@ function caller(n) {
 function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 [caller(3), fib(6)].join(";")
 `
-	st := deoptSweep(t, script, sloppy, 0)
+	deoptSweep(t, script, sloppy, 0)
 
-	if !aot.MIRO0Enabled() { // MIR compiles no fast-ABI bodies
-		assert.NotZero(t, st["fast_abi"])
-	}
 }
 
 func TestDeoptStressNested(t *testing.T) {

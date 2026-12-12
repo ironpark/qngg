@@ -9,60 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAnalyzePurePrefixAndSpecFieldTypes(t *testing.T) {
-	t.Parallel()
-
-	// Pure prefix: get_arg 0, get_field (ic 0), get_arg 0, get_field (ic 1), add, return.
-	// Post-side-effect: put_var followed by get_arg 0, get_field (ic 2) must NOT be speculatively unboxed.
-	fn := &qjsbc.Func{
-		Kind:     qjsbc.FuncNormal,
-		ArgCount: 1,
-		VarCount: 0,
-		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, A: 0, PC: 0},
-			{Op: qjsbc.OpGetField, Atom: 10, PC: 2},
-			{Op: qjsbc.OpGetArg, A: 0, PC: 7},
-			{Op: qjsbc.OpGetField, Atom: 11, PC: 9},
-			{Op: qjsbc.OpAdd, PC: 14},
-			{Op: qjsbc.OpPutVar, Atom: 12, PC: 15},
-			{Op: qjsbc.OpGetArg, A: 0, PC: 20},
-			{Op: qjsbc.OpGetField, Atom: 13, PC: 22},
-			{Op: qjsbc.OpReturn, PC: 27},
-		},
-	}
-
-	cfg, err := buildCFG(fn)
-	require.NoError(t, err)
-
-	ic0 := cfg.insts[1].icIndex
-	ic1 := cfg.insts[3].icIndex
-	ic2 := cfg.insts[7].icIndex
-	require.GreaterOrEqual(t, ic0, 0)
-	require.GreaterOrEqual(t, ic1, 0)
-	require.GreaterOrEqual(t, ic2, 0)
-
-	fb := &SpecFeedback{
-		Fields: map[int]SpecFieldFeedback{
-			ic0: {ShapeID: 100, SlotOffset: 0, ValHint: rtabi.ValHintInt},
-			ic1: {ShapeID: 100, SlotOffset: 8, ValHint: rtabi.ValHintFloat64},
-			ic2: {ShapeID: 100, SlotOffset: 16, ValHint: rtabi.ValHintInt},
-		},
-	}
-
-	pure := analyzePurePrefix(cfg, fb)
-	require.Len(t, pure, len(cfg.insts))
-	assert.True(t, pure[1], "first GetField is in pure prefix")
-	assert.True(t, pure[3], "second GetField is in pure prefix")
-	assert.True(t, pure[4], "the add of two unboxed fields is in pure prefix")
-	assert.False(t, pure[7], "GetField after PutVar must not be in pure prefix")
-
-	types, count := computeSpecFieldTypes(cfg, pure, fb)
-	assert.Equal(t, 2, count)
-	assert.Equal(t, vtInt32, types[1])
-	assert.Equal(t, vtNum, types[3])
-	assert.Equal(t, vtBot, types[7])
-}
-
 func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 	t.Parallel()
 
@@ -139,14 +85,11 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 		ProtoEpoch: 7,
 	}
 
-	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
-		EnableArrayFastPath: true,
-		EnableICFastPath:    true,
-	}, callerFB)
+	out, err := inlineSitesForTest(caller, callerFB)
 	require.NoError(t, err)
 	assert.Equal(t, 1, out.InlinedSites)
 	assert.Equal(t, []uint32{0x3000}, out.InlinedCalleeBCs)
-	assert.NotEmpty(t, out.Wasm)
+
 }
 
 func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
@@ -202,69 +145,18 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 // analyzePurePrefix lets run before an unboxed field load: f(o, w) runs
 // ops, then loads o.a (ic of the last get_field), which must be unboxed
 // only when ops are restartable.
-func TestAnalyzePurePrefixRestartable(t *testing.T) {
-	t.Parallel()
 
-	arg := func(n int32) qjsbc.Inst { return qjsbc.Inst{Op: qjsbc.OpGetArg, A: n} }
-	op := func(o qjsbc.Op) qjsbc.Inst { return qjsbc.Inst{Op: o} }
-	i32 := func(n int32) qjsbc.Inst { return qjsbc.Inst{Op: qjsbc.OpPushI32, A: n} }
-	field := qjsbc.Inst{Op: qjsbc.OpGetField, Atom: 10}
+type inlineSummary struct {
+	InlinedSites     int
+	InlinedCalleeBCs []uint32
+}
 
-	cases := []struct {
-		name string
-		ops  []qjsbc.Inst // net stack effect 0
-		pure bool
-	}{
-		{"none", nil, true},
-		{"int-arith", []qjsbc.Inst{i32(1), i32(2), op(qjsbc.OpAdd), i32(3), op(qjsbc.OpLt), op(qjsbc.OpDrop)}, true},
-		{"unboxed-field-arith", []qjsbc.Inst{arg(0), field, i32(1), op(qjsbc.OpMul), op(qjsbc.OpDrop)}, true},
-		{"string-concat", []qjsbc.Inst{{Op: qjsbc.OpPushAtomValue, Atom: 1}, i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, true},
-		{"arg-strict-eq-typeof", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpStrictEq), arg(1), op(qjsbc.OpTypeof), op(qjsbc.OpDrop), op(qjsbc.OpDrop)}, true},
-		{"put-arg-prim", []qjsbc.Inst{i32(1), {Op: qjsbc.OpPutArg, A: 1}, arg(1), i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, true},
-		{"arg-add", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpAdd), op(qjsbc.OpDrop)}, false},
-		{"arg-loose-eq", []qjsbc.Inst{arg(1), i32(1), op(qjsbc.OpEq), op(qjsbc.OpDrop)}, false},
-		{"arg-neg", []qjsbc.Inst{arg(1), op(qjsbc.OpNeg), op(qjsbc.OpDrop)}, false},
-		{"arg-inc", []qjsbc.Inst{arg(1), op(qjsbc.OpInc), op(qjsbc.OpDrop)}, false},
-		{"this-lt", []qjsbc.Inst{op(qjsbc.OpPushThis), i32(1), op(qjsbc.OpLt), op(qjsbc.OpDrop)}, false},
-		{"boxed-field", []qjsbc.Inst{arg(1), {Op: qjsbc.OpGetField, Atom: 11}, op(qjsbc.OpDrop)}, false},
-		{"get-length", []qjsbc.Inst{arg(1), op(qjsbc.OpGetLength), op(qjsbc.OpDrop)}, false},
-		{"get-array-el", []qjsbc.Inst{arg(1), i32(0), op(qjsbc.OpGetArrayEl), op(qjsbc.OpDrop)}, false},
-		{"get-var", []qjsbc.Inst{{Op: qjsbc.OpGetVar, Atom: 12}, op(qjsbc.OpDrop)}, false},
+func inlineSitesForTest(fn *qjsbc.Func, fb *SpecFeedback) (inlineSummary, error) {
+	cfg, err := buildCFG(fn)
+	if err != nil {
+		return inlineSummary{}, err
 	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-
-			insts := append(append([]qjsbc.Inst{}, c.ops...), arg(0), field, op(qjsbc.OpReturn))
-			for k := range insts {
-				insts[k].PC = 8 * k
-			}
-
-			fn := &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 2, Insts: insts}
-
-			cfg, err := buildCFG(fn)
-			require.NoError(t, err)
-
-			fb := &SpecFeedback{Fields: map[int]SpecFieldFeedback{}}
-			last := len(insts) - 2
-
-			for k := range cfg.insts {
-				// Every field load but o.b's has monomorphic numeric feedback.
-				if ic := cfg.insts[k].icIndex; ic >= 0 && cfg.insts[k].inst.Atom != 11 {
-					fb.Fields[ic] = SpecFieldFeedback{ShapeID: 100, ValHint: rtabi.ValHintInt}
-				}
-			}
-
-			pure := analyzePurePrefix(cfg, fb)
-			assert.Equal(t, c.pure, pure[last])
-
-			types, _ := computeSpecFieldTypes(cfg, pure, fb)
-			if c.pure {
-				assert.Equal(t, vtInt32, types[last])
-			} else if types != nil {
-				assert.Equal(t, vtBot, types[last])
-			}
-		})
-	}
+	abi := rtabi.DefaultABI()
+	sites, _ := prepareSpecInlinesWithABI(cfg, fb, &abi)
+	return inlineSummary{len(sites), collectInlinedBCs(sites)}, nil
 }

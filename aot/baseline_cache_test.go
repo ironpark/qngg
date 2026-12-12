@@ -2,8 +2,6 @@ package aot
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,8 +9,6 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
-	"github.com/ironpark/qngg/aot/internal/qjsbc"
-	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -590,74 +586,4 @@ func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
 	assert.True(t, mod6.CacheHit(), "Tier 2 Compile should inherit runtime's WithCache")
 	require.NoError(t, mod6.Close())
 	require.NoError(t, rt6.Close())
-}
-
-// TestCompilerVersionMatchesCodegenFingerprint guards persistent native-code
-// caches against silent staleness: if baseline Wasm emission changes across
-// representative kernels (loopver/specI32, arrays, IC, instanceof, literals,
-// typeof/string-eq, closures), this test fails until rtmod.CompilerVersion
-// is bumped alongside the recorded digest.
-func TestCompilerVersionMatchesCodegenFingerprint(t *testing.T) {
-	t.Parallel()
-
-	const corpus = `
-function Pair(a, b) { this.a = a; this.b = b; }
-function kernelArithAndLoop(arr, w, n) {
-	let acc = 0;
-	for (let i = 0; i < n; i++) {
-		const xl = arr[i] & 0x3fff;
-		const wl = w[i] & 0x3fff;
-		acc = (acc + xl * wl) | 0;
-	}
-	return acc;
-}
-function kernelObjectsAndChecks(x, s) {
-	const lit = { left: x, right: s.length };
-	const isP = x instanceof Pair;
-	const isStr = typeof s === "string" && s === "ok";
-	return (isP ? lit.left.a : lit.right) + (isStr ? 1 : 0);
-}
-function kernelClosure(base) {
-	return function(v) { return base + v; };
-}
-function kernelManyCaptured(a) {
-	let c0 = a + 0, c1 = a + 1, c2 = a + 2, c3 = a + 3, c4 = a + 4, c5 = a + 5, c6 = a + 6, c7 = a + 7, c8 = a + 8,
-		c9 = a + 9, c10 = a + 10, c11 = a + 11, c12 = a + 12, c13 = a + 13, c14 = a + 14, c15 = a + 15, c16 = a + 16;
-	c0++;
-	return function() { return c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13 + c14 + c15 + c16; };
-}
-`
-
-	rt, err := qngg.New()
-	require.NoError(t, err)
-	defer func() { _ = rt.Close() }()
-
-	prog, err := rt.Compile(corpus, qngg.WithFilename("fingerprint.js"))
-	require.NoError(t, err)
-
-	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
-	require.NoError(t, err)
-
-	out, err := rtmod.Compile(file, rtabi.DefaultABI(), rtmod.Options{
-		EnableArrayFastPath: true,
-		EnableICFastPath:    true,
-		EnableSpeculate:     true,
-	})
-	require.NoError(t, err)
-	require.NotEmpty(t, out.Wasm)
-
-	sum := sha256.Sum256(out.Wasm)
-	gotDigest := hex.EncodeToString(sum[:])
-
-	// Pair rtmod.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
-	const (
-		wantVersion = "baseline-v2.17"
-		wantDigest  = "23ca1341ea31bcac7a6fd3a9f61e8b5c22348280ceb1c2a96a52010670afdad6"
-	)
-
-	assert.Equal(t, wantVersion, rtmod.CompilerVersion,
-		"rtmod.CompilerVersion changed; update wantVersion and wantDigest together")
-	assert.Equal(t, wantDigest, gotDigest,
-		"baseline Wasm codegen changed without bumping rtmod.CompilerVersion (%s); bump CompilerVersion and update wantDigest to %s",
-		rtmod.CompilerVersion, gotDigest)
 }

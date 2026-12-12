@@ -58,8 +58,8 @@ type o2EntryState struct {
 	live       bool // the installed speculative code is O2's
 	ready      bool // the compiled, not yet installed code is O2's
 	recompiles int  // invalidations so far
-	only       bool // O2 is the only speculative tier for this binding.
-	off        bool // Tier 1.5 only (legacy binding or O2 gave up)
+
+	off bool // O2 gave up
 	// genCell and readyGen are the generation cells of the live and of
 	// the compiled, not yet installed O2 code (rtmod.SpecBatchItem.
 	// AltGenCell), 0 if none.
@@ -299,7 +299,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtab
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, t15: t15Inlines(fn, in, fb, abi)}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, t15: rtmod.InlinedCalls(fn, fb, abi)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -550,8 +550,8 @@ type o2Input struct {
 	calleeMisses map[int]string
 	intr         map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
 	mode         opt.GuardMode              // the guard mode (o2Mode when the manager was made)
-	all          bool                       // O2 takes every function it can (o2DeferToTier15 was off)
-	calls        o2CallPolicy               // the deferrals for calls (mir_o2_fastabi.go)
+
+	calls o2CallPolicy // the deferrals for calls (mir_o2_fastabi.go)
 	// admit: O2 everywhere takes the function only for its benefit
 	// (mir_o2_policy.go); declined: it did not, and the function stays in
 	// Tier 1; forceAdmit: its batch calls it directly, take it anyway.
@@ -575,7 +575,7 @@ func (in *o2Input) numberHints() bool {
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
 func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *rtmod.SpecFeedback) *o2Input {
-	if !rc.m.o2 || entry == nil || entry.o2.off {
+	if entry == nil || entry.o2.off {
 		return nil
 	}
 
@@ -596,8 +596,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *rtmod.SpecFe
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
 		noPrune: entry.o2.recompiles > 0 && !rc.m.knobs.o2Policy.prune,
 		rearm:   rc.m.knobs.o2Policy.o2Rearm(rc.m.threshold, entry.o2.recompiles),
-		admit:   rc.m.knobs.o2All && rc.m.knobs.o2Policy.admit, policy: rc.m.knobs.o2Policy,
-		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
+		admit:   rc.m.knobs.o2Policy.admit, policy: rc.m.knobs.o2Policy,
+		mode: rc.m.knobs.o2Mode, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
 		external: rc.external, fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
 		callees: callees, calleeMisses: misses,
 		intr: o2Intrinsics(tfb, &rc.m.abi),
@@ -628,7 +628,7 @@ func withO2Feedback(fb *rtmod.SpecFeedback, in *o2Input) *rtmod.SpecFeedback {
 // o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
 // take it or it has nothing to speculate on. o2Prepare caches it.
 func (m *specManager) o2PrepareFresh(
-	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, bo rtmod.Options,
+	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback,
 ) *o2Prepared {
 	if in == nil || fn == nil ||
 		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
@@ -656,15 +656,12 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 	targets := directCallTargets(group)
 
 	for i, job := range group {
-		if m.knobs.o2Lines != nil && (job.fn == nil || !m.knobs.o2Lines[job.fn.Line]) {
-			continue
-		}
 
 		if job.o2 != nil && job.o2.members == nil {
 			job.o2.members = groupBCs(group)
 		}
 
-		if p := m.o2Prepare(job.fn, job.o2, job.fb, job.opt); p != nil {
+		if p := m.o2Prepare(job.fn, job.o2, job.fb); p != nil {
 			if preps == nil {
 				preps = make([]*o2Prepared, len(items))
 			}
@@ -784,7 +781,7 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	s.Invalidations++
 	s.mu.Unlock()
 
-	if entry.o2.recompiles >= m.knobs.o2Policy.maxRecompiles(entry, m.knobs.o2All) {
+	if entry.o2.recompiles >= m.knobs.o2Policy.maxRecompiles(entry) {
 		s.mu.Lock()
 		s.Capped++
 		s.mu.Unlock()

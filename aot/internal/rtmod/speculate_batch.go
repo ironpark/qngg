@@ -104,13 +104,12 @@ type resolvedBatchDirectCall struct {
 }
 
 type batchCompileCtx struct {
-	bcToFuncIdx       map[uint32]uint32
-	bcToTier1Slot     map[uint32]uint32
-	bcToStrict        map[uint32]bool
-	bcToFastABI       map[uint32]fastABISpec
-	bcIsCompanion     map[uint32]bool
-	companionExtraBCs map[uint32][]uint32
-	lazyFrameHelper   lazyFrameHelperCache
+	bcToFuncIdx     map[uint32]uint32
+	bcToTier1Slot   map[uint32]uint32
+	bcToStrict      map[uint32]bool
+	bcToFastABI     map[uint32]fastABISpec
+	bcIsCompanion   map[uint32]bool
+	lazyFrameHelper lazyFrameHelperCache
 	// bcToGenCell maps the functions Alt compiles to their generation
 	// cells (SpecBatchItem.AltGenCell).
 	bcToGenCell map[uint32]uint32
@@ -347,26 +346,18 @@ func registerCompanionFastTarget(
 	bctx.bcToStrict[p.item.BC] = p.item.Func.Strict
 	bctx.bcIsCompanion[p.item.BC] = true
 
-	if p.item.Feedback != nil && len(p.item.Feedback.Inlines) > 0 {
-		compInlines, _ := prepareSpecInlinesWithABI(p.cfg, p.item.Feedback, abi)
-		if extra := collectInlinedBCs(compInlines); len(extra) > 0 {
-			bctx.companionExtraBCs[p.item.BC] = extra
-		}
-	}
-
 	return preparedFastTarget{prepIdx: idx, spec: spec, companion: true}, true
 }
 
 func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*SpecBatchOutput, int) {
 	bctx := &batchCompileCtx{
-		bcToFuncIdx:       make(map[uint32]uint32, len(prepared)),
-		bcToTier1Slot:     make(map[uint32]uint32, len(prepared)),
-		bcToStrict:        make(map[uint32]bool, len(prepared)),
-		bcToFastABI:       make(map[uint32]fastABISpec, len(prepared)),
-		bcIsCompanion:     make(map[uint32]bool),
-		companionExtraBCs: make(map[uint32][]uint32),
-		bcToGenCell:       make(map[uint32]uint32),
-		bcToFastCell:      make(map[uint32]uint32),
+		bcToFuncIdx:   make(map[uint32]uint32, len(prepared)),
+		bcToTier1Slot: make(map[uint32]uint32, len(prepared)),
+		bcToStrict:    make(map[uint32]bool, len(prepared)),
+		bcToFastABI:   make(map[uint32]fastABISpec, len(prepared)),
+		bcIsCompanion: make(map[uint32]bool),
+		bcToGenCell:   make(map[uint32]uint32),
+		bcToFastCell:  make(map[uint32]uint32),
 	}
 
 	targetedBCs := collectNonInlinedDirectCallBCs(prepared, abi)
@@ -382,6 +373,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		if p.item.CompanionOnly {
 			continue
 		}
+
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
 		if p.item.Alt != nil {
@@ -474,24 +466,4 @@ func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolved
 		genCell:       fc.batchCtx.bcToGenCell[dt.CalleeBC],
 		fastCell:      fc.batchCtx.bcToFastCell[dt.CalleeBC],
 	}, true
-}
-
-func (fc *funcCompiler) collectNewDirectArmBCs(calleeBC uint32, isComp bool, bcSet map[uint32]bool) []uint32 {
-	var added []uint32
-
-	add := func(bc uint32) {
-		if bc != 0 && !bcSet[bc] && !slices.Contains(added, bc) {
-			added = append(added, bc)
-		}
-	}
-
-	add(calleeBC)
-
-	if isComp {
-		for _, bc := range fc.batchCtx.companionExtraBCs[calleeBC] {
-			add(bc)
-		}
-	}
-
-	return added
 }

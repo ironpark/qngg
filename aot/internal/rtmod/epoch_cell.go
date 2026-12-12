@@ -49,51 +49,10 @@ type epochGuard struct {
 	calleeBC uint32 // its JSFunctionBytecode*
 }
 
-// protoLookupGuard returns the guard of a prototype lookup of a receiver
-// held in recv, made by the instruction at pc of bytecode bc (0 = this
-// function), with feedback (cell, epoch, holder, slotOff).
-func protoLookupGuard(cell, epoch, recv, bc uint32, pc int, holder, slotOff uint32) epochGuard {
-	return epochGuard{cell: cell, baked: epoch, recv: recv, bc: bc, pc: pc, holder: holder, slotOff: slotOff}
-}
-
 // funcIdentityGuard returns the guard of a callee already compared equal to
 // expected.
 func funcIdentityGuard(cell, epoch uint32, expected uint64, calleeBC uint32) epochGuard {
 	return epochGuard{cell: cell, baked: epoch, expected: expected, calleeBC: calleeBC}
-}
-
-// withFunc adds the function identity check (F) to a prototype lookup guard.
-func (g epochGuard) withFunc(expected uint64, calleeBC uint32) epochGuard {
-	g.expected = expected
-	g.calleeBC = calleeBC
-
-	return g
-}
-
-// emitEpochGuard emits g, branching to bailDepth when the site may not use
-// its fast path.
-func (fc *funcCompiler) emitEpochGuard(g epochGuard, bailDepth uint32) {
-	fc.mod.NeedMemory = true
-
-	if g.cell != 0 {
-		fc.mod.UseRT(rtabi.SpecRevalidate)
-	}
-
-	emitEpochGuardCode(fc.c, fc.abi, g, paramCtx, fc.fnRT, fc.emitOwnBytecodePtr, bailDepth)
-}
-
-// emitOwnBytecodePtr pushes the JSFunctionBytecode* of the function being
-// compiled.
-func (fc *funcCompiler) emitOwnBytecodePtr() {
-	if fc.curBC != 0 {
-		fc.c.I32Const(int32(fc.curBC))
-
-		return
-	}
-
-	fc.c.LocalGet(paramFuncObj)
-	fc.c.Op(opI32WrapI64)
-	fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
 }
 
 // emitEpochGuardCode emits g into c, for code that keeps the JSContext* in

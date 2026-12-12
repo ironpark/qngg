@@ -74,17 +74,13 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		}
 	}
 
-	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
-		EnableArrayFastPath: true,
-		EnableICFastPath:    true,
-	}, &SpecFeedback{
+	out, err := inlineSitesForTest(caller, &SpecFeedback{
 		Inlines:    map[int][]SpecInlineTarget{2: targets},
 		ProtoEpoch: 9,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 1, out.InlinedSites)
 	assert.Equal(t, []uint32{0x3000, 0x3010, 0x3020, 0x3030}, out.InlinedCalleeBCs)
-	assert.NotEmpty(t, out.Wasm)
 
 	// Replace arm 2 with a cyclic (ineligible) callee; the remaining 3 arms must still inline.
 	targetsWithCyclic := append([]SpecInlineTarget(nil), targets...)
@@ -96,10 +92,7 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		},
 	}
 
-	out3, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
-		EnableArrayFastPath: true,
-		EnableICFastPath:    true,
-	}, &SpecFeedback{
+	out3, err := inlineSitesForTest(caller, &SpecFeedback{
 		Inlines:    map[int][]SpecInlineTarget{2: targetsWithCyclic},
 		ProtoEpoch: 9,
 	})
@@ -164,9 +157,7 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 		Insts:    insts,
 	}
 
-	out, err := CompileSpeculative(caller, rtabi.DefaultABI(), Options{
-		EnableICFastPath: true,
-	}, &SpecFeedback{
+	out, err := inlineSitesForTest(caller, &SpecFeedback{
 		Inlines:    inlines,
 		ProtoEpoch: 3,
 	})

@@ -31,22 +31,6 @@ func (fc *funcCompiler) varRefSpillBytes() int32 {
 	return int32((fc.fn.VarRefCount*4 + 15) &^ 15)
 }
 
-// emitReserveVarRefSpill reserves the JSVarRef pointer array on
-// __stack_pointer and stores its base in fc.vrBase. Each slot is written
-// (by emitInitCapturedVR) before any read. Every return after this point
-// must call emitReleaseVarRefSpill.
-func (fc *funcCompiler) emitReserveVarRefSpill() {
-	if !fc.vrSpill {
-		return
-	}
-
-	fc.c.GlobalGet(0) // imported __stack_pointer is global 0
-	fc.c.I32Const(fc.varRefSpillBytes())
-	fc.c.Op(opI32Sub)
-	fc.c.LocalTee(fc.vrBase)
-	fc.c.GlobalSet(0)
-}
-
 // emitReleaseVarRefSpill restores __stack_pointer reserved by
 // emitReserveVarRefSpill. It must come after every call of the epilogue,
 // since callees may use the stack below the restored pointer. (Functions

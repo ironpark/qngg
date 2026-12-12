@@ -675,7 +675,7 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 	deadline := time.Now().Add(20 * time.Second)
 
 	wantSpec := 2
-	if aot.MIRO2Enabled() {
+	{
 		wantSpec = 1
 	}
 

@@ -903,6 +903,7 @@ func loadOrCompileBaseline(
 	}
 
 	enableMIRO0(&abi, &opt)
+
 	out, err := rtmod.Compile(file, abi, opt)
 	if err != nil {
 		return nil, baselineCacheMeta{}, false, &InternalError{Stage: baselineStage, Cause: err}

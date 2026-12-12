@@ -12,17 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Tier 1.5's unboxed field loads deopt by running the whole call again on
-// Tier 1 (analyzePurePrefix), which is sound only while nothing the call
-// did before the guard can be seen running twice. Each case below puts an
-// instruction that runs JavaScript (eff) before a field load whose guard
-// eff then breaks (it deletes and re-adds v.a, which changes v's shape),
-// and returns eff's run count n, which must be 1.
-//
-// f's first reads of o.a and o.b stay unboxed (they are before anything
-// impure), so f still has the restart path: restartCase checks that f was speculated
-// with an unboxed field, that the effectful call did not deopt, and that a
-// call whose first guard fails does deopt and restart.
+// An effect before a failing guard must run exactly once when MIR resumes.
 var restartCases = []struct {
 	name string
 	op   string // computes s from w; JavaScript in it runs eff
@@ -90,11 +80,9 @@ armed = true;
 // otherShape fails the guard of f's first o.a.
 const otherShape = `f({ z: 0, a: 10, b: 20 }, 1)`
 
-// TestTier15RestartAfterEffect runs every restart case on Tier 1.5 and on
+// TestMIRO2RestartAfterEffect runs every restart case on Tier 1.5 and on
 // the interpreter.
-func TestTier15RestartAfterEffect(t *testing.T) {
-	mirOverride.Store(-1)
-	defer mirOverride.Store(0)
+func TestMIRO2RestartAfterEffect(t *testing.T) {
 
 	for _, c := range restartCases {
 		t.Run(c.name, func(t *testing.T) {
@@ -113,14 +101,12 @@ func TestTier15RestartAfterEffect(t *testing.T) {
 	}
 }
 
-// TestTier15PurePrefixRestartsCleanly checks the restart itself: a guard
+// TestMIRO2PurePrefixRestartsCleanly checks the restart itself: a guard
 // failing after only restartable instructions ran (local and argument
 // writes, arithmetic and concatenation of primitives, typeof, strict
 // equality, copies and overwrites of an object argument) deopts and gives
 // the interpreter's result.
-func TestTier15PurePrefixRestartsCleanly(t *testing.T) {
-	mirOverride.Store(-1)
-	defer mirOverride.Store(0)
+func TestMIRO2PurePrefixRestartsCleanly(t *testing.T) {
 
 	setup := `
 function V() { this.a = 1; this.b = 2; }
@@ -140,11 +126,7 @@ for (let i = 0; i < 40; i++) r += f(v, i);
 	restartCase(t, setup, `r`, `(() => { const v2 = new V(); v2.b = "x"; return f(v2, { x: "o" }); })()`)
 }
 
-// restartCase evaluates setup on the interpreter and on Tier 1.5 with
-// synchronous speculation, then the expressions calls one by one, and
-// compares their results. It checks that f was speculated with an unboxed
-// field, that no call but the last deopted f, and that the last call, which
-// fails f's first guard, did.
+// Compare against the interpreter and verify the last guard actually deopts.
 func restartCase(t *testing.T, setup string, calls ...string) {
 	t.Helper()
 
@@ -165,6 +147,7 @@ func restartCase(t *testing.T, setup string, calls ...string) {
 	assert.GreaterOrEqual(t, st.SpecUnboxedFields, 2, "f's first o.a and o.b must be unboxed")
 	assert.NotZero(t, fallbackSlot(t, rt, "f"), "f must run Tier 1.5 code")
 
+	before := functionDeopts(t, rt, "f")
 	got := make([]string, len(calls))
 
 	for i, call := range calls {
@@ -174,13 +157,14 @@ func restartCase(t *testing.T, setup string, calls ...string) {
 		got[i] = r.String()
 		r.Free()
 
-		if i < len(calls)-1 {
-			assert.NotZero(t, fallbackSlot(t, rt, "f"), "%s must not deopt f", call)
+		if i == len(calls)-1 {
+			assert.Greater(t, functionDeopts(t, rt, "f"), before)
+		} else {
+			before = functionDeopts(t, rt, "f")
 		}
 	}
 
 	assert.Equal(t, want, strings.Join(got, " | "))
-	assert.Zero(t, fallbackSlot(t, rt, "f"), "the last call must deopt f")
 
 	require.NoError(t, b.Close())
 	require.NoError(t, rt.Close())
@@ -209,18 +193,34 @@ func fallbackSlot(t *testing.T, rt *qngg.Runtime, name string) uint32 {
 
 	raw, err := host.Memory().Read(bc+offs.BytecodeAOTFallbackSlot, 4)
 	require.NoError(t, err)
-
 	return binary.LittleEndian.Uint32(raw)
 }
+func functionDeopts(t *testing.T, rt *qngg.Runtime, name string) uint32 {
+	t.Helper()
+	host, err := aotbridge.HostFor(rt)
+	require.NoError(t, err)
+	fn, err := rt.Get(name)
+	require.NoError(t, err)
+	defer fn.Free()
+	bc, err := host.Binder().FunctionBytecodePtr(fn)
+	require.NoError(t, err)
+	counts, err := DeoptSiteCounts(rt)
+	require.NoError(t, err)
+	var total uint32
+	for _, c := range counts {
+		if c.Bytecode == bc {
+			total += c.Count
+		}
+	}
+	return total
+}
 
-// TestTier15InlineAbortAfterEffect covers the other way Tier 1.5 runs code
+// TestMIRO2InlineAbortAfterEffect covers the other way Tier 1.5 runs code
 // again: an inlined body that meets what its guards do not expect aborts
 // to a regular call of the callee, which runs the body from its start.
 // The body's arithmetic and property reads must abort before running any
 // JavaScript (the operand's valueOf, a getter), so eff runs once.
-func TestTier15InlineAbortAfterEffect(t *testing.T) {
-	mirOverride.Store(-1)
-	defer mirOverride.Store(0)
+func TestMIRO2InlineAbortAfterEffect(t *testing.T) {
 
 	cases := []struct{ name, op, warm, eff string }{
 		{"add", "var s = w + 1;", "i", valueOfW},

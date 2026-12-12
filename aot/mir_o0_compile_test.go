@@ -1,4 +1,4 @@
-package rtmod
+package aot
 
 import (
 	"os"
@@ -8,12 +8,13 @@ import (
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/wasmengine"
 	"github.com/ironpark/qngg/internal/wasmnames"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
 
-func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, name, src string) *Output {
+func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, name, src string) *rtmod.Output {
 	t.Helper()
 
 	bc, err := rt.Compile(src, qngg.WithFilename(name))
@@ -26,7 +27,7 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 		t.Fatalf("qjsbc.Decode(%s): %v", name, err)
 	}
 
-	out, err := Compile(file, rtabi.DefaultABI(), Options{
+	out, err := compileO0Test(file, rtabi.DefaultABI(), rtmod.Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 	})
@@ -87,7 +88,7 @@ func compileAndValidate(t *testing.T, rt *qngg.Runtime, eng *wasmtime.Engine, na
 
 // checkFuncNames checks that Output.FuncNames names the exports at their
 // defined function indices, and that the bytecode's source locations decode.
-func checkFuncNames(t *testing.T, name string, file *qjsbc.File, out *Output) {
+func checkFuncNames(t *testing.T, name string, file *qjsbc.File, out *rtmod.Output) {
 	t.Helper()
 
 	parsed, err := wasmnames.Parse(out.Wasm)
@@ -351,7 +352,7 @@ func TestCompileAndValidateJSFeatures(t *testing.T) {
 }
 
 func TestCompileAndValidateOctane2(t *testing.T) {
-	octaneDir := filepath.Join("..", "..", "..", "benchmarks", "octane")
+	octaneDir := filepath.Join("..", "benchmarks", "octane")
 	suites := []string{
 		"base.js",
 		"richards.js",
@@ -400,60 +401,7 @@ func TestCompileAndValidateOctane2(t *testing.T) {
 	t.Logf("Octane 2.0 total: compiled=%d skipped=%d", totalCompiled, totalSkipped)
 }
 
-func TestCompileIrreducibleCFG(t *testing.T) {
-	t.Parallel()
-
-	// Synthesize a minimal irreducible two-entry loop:
-	//   B0: arg0 -> if_false B2 (else B1)
-	//   B1: arg0 -> if_false B2 (else B3)
-	//   B2: arg0 -> if_true  B1 (else B3)
-	//   B3: push_i32 7; return
-	fn := &qjsbc.Func{
-		Kind:      qjsbc.FuncNormal,
-		ArgCount:  1,
-		StackSize: 2,
-		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetArg, PC: 0, A: 0, Target: -1},   // 0: B0
-			{Op: qjsbc.OpIfFalse, PC: 1, Target: 4},         // 1 -> B2(4) or B1(2)
-			{Op: qjsbc.OpGetArg, PC: 6, A: 0, Target: -1},   // 2: B1
-			{Op: qjsbc.OpIfFalse, PC: 7, Target: 6},         // 3 -> B3(6) or B2(4)
-			{Op: qjsbc.OpGetArg, PC: 12, A: 0, Target: -1},  // 4: B2
-			{Op: qjsbc.OpIfTrue, PC: 13, Target: 2},         // 5 -> B1(2) or B3(6)
-			{Op: qjsbc.OpPushI32, PC: 18, A: 7, Target: -1}, // 6: B3
-			{Op: qjsbc.OpReturn, PC: 19, Target: -1},        // 7
-		},
-	}
-
-	cfg, err := buildCFG(fn)
-	if err != nil {
-		t.Fatalf("buildCFG: %v", err)
-	}
-
-	if cfg.reducible {
-		t.Fatal("expected synthetic two-entry loop CFG to be irreducible")
-	}
-
-	if err := VerifyRefcount(cfg); err != nil {
-		t.Fatalf("VerifyRefcount: %v", err)
-	}
-
-	abi := rtabi.DefaultABI()
-	mod := &wasmModule{}
-
-	wf, err := compileFunc(mod, cfg, &abi, Options{}, "f0")
-	if err != nil {
-		t.Fatalf("compileFunc: %v", err)
-	}
-
-	mod.Funcs = append(mod.Funcs, wf)
-	wasmBytes, _, _ := mod.Encode()
-
-	eng := wasmengine.NewEngine()
-	defer eng.Close()
-
-	wm, err := wasmtime.NewModule(eng, wasmBytes)
-	if err != nil {
-		t.Fatalf("wasmtime.NewModule(irreducible) failed: %v", err)
-	}
-	defer wm.Close()
+func compileO0Test(file *qjsbc.File, abi rtabi.ABI, o rtmod.Options) (*rtmod.Output, error) {
+	enableMIRO0(&abi, &o)
+	return rtmod.Compile(file, abi, o)
 }
