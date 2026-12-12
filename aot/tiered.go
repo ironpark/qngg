@@ -21,7 +21,7 @@ const DefaultTierUpThreshold uint16 = 50
 type TieredConfig struct {
 	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
 	//
-	// Deprecated: This escape hatch will be removed after one release.
+	// Deprecated: This escape hatch will be removed in v0.12.0.
 	LegacyBaseline bool
 
 	// Threshold is the per-function call count at which QuickJS triggers

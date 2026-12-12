@@ -40,7 +40,7 @@ func WithAOT(opts ...Option) qngg.Option {
 // WithLegacyBaseline restores baseline Tier 1 and Tier 1.5 speculation,
 // overriding QNGG_AOT_MIR for this controller.
 //
-// Deprecated: This escape hatch will be removed after one release.
+// Deprecated: This escape hatch will be removed in v0.12.0.
 func WithLegacyBaseline() Option {
 	return func(c *TieredConfig) { c.LegacyBaseline = true }
 }

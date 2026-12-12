@@ -28,7 +28,7 @@ Strict O2 is the default since M4o ([measurements](research/mir-m4n.md): Octane 
 
 `WithDisableSpeculate()` disables speculative recompilation. Automatic Tier 2, the explicit numeric API and the RegExp JIT keep their own selection rules.
 
-To restore the previous compilers for one controller, use `aot.WithAOT(aot.WithLegacyBaseline())`. For direct calls, set `LegacyBaseline: true` in `aot.TieredConfig` or `aot.BaselineConfig`. These deprecated settings override the environment for that controller or binding and will be removed after one release.
+To restore the previous compilers for one controller, use `aot.WithAOT(aot.WithLegacyBaseline())`. For direct calls, set `LegacyBaseline: true` in `aot.TieredConfig` or `aot.BaselineConfig`. These deprecated settings override the environment for that controller or binding and will be removed in v0.12.0.
 
 ### Invariants
 

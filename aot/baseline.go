@@ -25,7 +25,7 @@ const (
 type BaselineConfig struct {
 	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
 	//
-	// Deprecated: This escape hatch will be removed after one release.
+	// Deprecated: This escape hatch will be removed in v0.12.0.
 	LegacyBaseline bool
 
 	// Filename sets the source filename used for stack traces and relative
