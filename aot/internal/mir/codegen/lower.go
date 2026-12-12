@@ -290,7 +290,7 @@ func (g *gen) excDepth(v *mir.Value) uint32 {
 		return g.mustDepth(frameBlock, b.Succs[1].ID)
 	}
 
-	return g.mustDepth(frameExit, g.exitOf[exitKey{v: v}])
+	return g.mustDepth(frameExit, g.exitOf[v.ID])
 }
 
 // checkVal branches to v's exception target if v's result is
@@ -1525,7 +1525,7 @@ func (g *gen) throwTerm(b *mir.Block) error {
 		return g.doBranch(b, 0)
 	}
 
-	c.Br(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
+	c.Br(g.mustDepth(frameExit, g.exitOf[g.f.NumValues+b.ID]))
 
 	return nil
 }
@@ -1558,7 +1558,7 @@ func (g *gen) tailCall(b *mir.Block) {
 	c.LocalTee(g.tmpL0)
 	c.U64Const(rtabi.JSException)
 	g.op(wasmenc.OpI64Eq)
-	c.BrIf(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
+	c.BrIf(g.mustDepth(frameExit, g.exitOf[g.f.NumValues+b.ID]))
 	c.LocalGet(g.tmpL0)
 	g.releaseVarRefSpill()
 	g.entryLeave(false)

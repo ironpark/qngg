@@ -154,8 +154,9 @@ type gen struct {
 	cfg   *structure
 	ctx   []frame
 	exits *exitTrie
-	// exitOf is the exit node of each exception exit (see exitKey).
-	exitOf map[exitKey]int
+	// Exception exit nodes indexed by value ID, then by block ID
+	// for terminators and landing pads.
+	exitOf []int
 	// projs[v] are the projections of multi-result op v, by result index.
 	projs map[*mir.Value][]*mir.Value
 	// dx is the state of the deopt exits (deopt.go).
@@ -171,12 +172,6 @@ type prologueNeeds struct {
 	rt, bytecode, bcBuf, cpool, outerVarRefs, stackFrame, countdown, specBudget bool
 }
 
-// exitKey names an exception exit: an op, a terminator or a landing pad.
-type exitKey struct {
-	v *mir.Value
-	b *mir.Block
-}
-
 func newGen(in Input) (*gen, error) {
 	f := in.F
 
@@ -187,8 +182,10 @@ func newGen(in Input) (*gen, error) {
 		f:      f,
 		opt:    in.Options,
 		unwind: in.Unwind,
-		c:      &wasmmod.Code{},
-		exitOf: map[exitKey]int{},
+		// Allow for the prologue and common tagged operations, bounding
+		// the estimate for very large functions.
+		c:      wasmmod.NewCode(192 + min(f.NumValues, 1024)*64),
+		exitOf: make([]int, f.NumValues+len(f.Blocks)),
 		projs:  map[*mir.Value][]*mir.Value{},
 	}
 
@@ -236,7 +233,7 @@ func newGen(in Input) (*gen, error) {
 
 	g.cfg = cfg
 
-	uses := g.usesWithExits()
+	uses, exits := g.usesWithExits()
 
 	live := computeLiveness(f, uses)
 	alloc := allocate(f, in.Fn, dom, live, uses, g.fixedParam)
@@ -245,42 +242,82 @@ func newGen(in Input) (*gen, error) {
 	g.scanNeeds()
 	g.layoutDeopt()
 
-	if err := g.buildExits(); err != nil {
+	if err := g.buildExits(exits); err != nil {
 		return nil, err
 	}
 
 	return g, nil
 }
 
-type usePos struct {
-	b *mir.Block
-	i int
+type exceptionExit struct {
+	key  int
+	vals []*mir.Value
 }
 
-// usesWithExits returns the uses at each position: the operands, and for
-// an exception exit the owned values it frees (built once per position).
-func (g *gen) usesWithExits() usesFunc {
-	withExits := make([][][]*mir.Value, len(g.f.Blocks))
+// usesWithExits collects exception exits in emission order and adds
+// their unwind operands to liveness. Keep the original sets for the
+// exit trie, which can only be built after local allocation.
+func (g *gen) usesWithExits() (usesFunc, []exceptionExit) {
+	var exits []exceptionExit
 
-	for p, x := range g.exitUses() {
+	extra := make([][][]*mir.Value, len(g.f.Blocks))
+
+	add := func(b *mir.Block, i int, x []*mir.Value) {
 		if len(x) == 0 {
-			continue
+			return
 		}
 
-		if withExits[p.b.ID] == nil {
-			withExits[p.b.ID] = make([][]*mir.Value, len(p.b.Insts)+1)
+		if extra[b.ID] == nil {
+			extra[b.ID] = make([][]*mir.Value, len(b.Insts)+1)
 		}
 
-		base := p.b.Term.Args
-		if p.i < len(p.b.Insts) {
-			base = p.b.Insts[p.i].Args
+		w := extra[b.ID]
+		if w[i] == nil {
+			base := b.Term.Args
+			if i < len(b.Insts) {
+				base = b.Insts[i].Args
+			}
+
+			w[i] = slices.Clip(base)
 		}
 
-		withExits[p.b.ID][p.i] = append(slices.Clip(base), x...)
+		w[i] = append(w[i], x...)
 	}
 
+	for _, b := range g.f.Blocks {
+		for i, v := range b.Insts {
+			if g.throwsToExit(b, i) {
+				vals := g.unwind.UnwindSet(v)
+				add(b, i, vals)
+				exits = append(exits, exceptionExit{v.ID, vals})
+			}
+		}
+
+		key := g.f.NumValues + b.ID
+		switch {
+		case isPad(b):
+			vals := padExit(g.unwind, b)
+			add(b, len(b.Insts), vals)
+
+			if b.Term.Kind == mir.TermJump || len(b.Succs) == 0 {
+				exits = append(exits, exceptionExit{key, vals})
+			}
+		case b.Term.Kind == mir.TermTailCall, b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
+			vals := g.unwind.TermUnwindSet(b)
+			add(b, len(b.Insts), vals)
+
+			if b.Term.Kind == mir.TermTailCall {
+				vals = nil // tailCall frees them before the call.
+			}
+
+			exits = append(exits, exceptionExit{key, vals})
+		}
+	}
+
+	g.deoptUses(add)
+
 	return func(b *mir.Block, i int) []*mir.Value {
-		if w := withExits[b.ID]; w != nil && w[i] != nil {
+		if w := extra[b.ID]; w != nil && w[i] != nil {
 			return w[i]
 		}
 
@@ -289,32 +326,7 @@ func (g *gen) usesWithExits() usesFunc {
 		}
 
 		return b.Term.Args
-	}
-}
-
-// exitUses returns the owned values each exception exit frees, by the
-// position that reads them.
-func (g *gen) exitUses() map[usePos][]*mir.Value {
-	m := map[usePos][]*mir.Value{}
-
-	for _, b := range g.f.Blocks {
-		for i, v := range b.Insts {
-			if g.throwsToExit(b, i) {
-				m[usePos{b, i}] = g.unwind.UnwindSet(v)
-			}
-		}
-
-		switch {
-		case isPad(b):
-			m[usePos{b, len(b.Insts)}] = padExit(g.unwind, b)
-		case b.Term.Kind == mir.TermTailCall, b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
-			m[usePos{b, len(b.Insts)}] = g.unwind.TermUnwindSet(b)
-		}
-	}
-
-	g.deoptUses(m)
-
-	return m
+	}, exits
 }
 
 // throwsToExit reports whether an exception of b.Insts[i] leaves the
@@ -642,33 +654,8 @@ func (g *gen) releaseVarRefSpill() {
 	g.c.GlobalSet(0)
 }
 
-// buildExits collects the exception exits and builds the exit trie.
-func (g *gen) buildExits() error {
-	type exit struct {
-		key  exitKey
-		vals []*mir.Value
-	}
-
-	var exits []exit
-
-	for _, b := range g.f.Blocks {
-		for i, v := range b.Insts {
-			if g.throwsToExit(b, i) {
-				exits = append(exits, exit{exitKey{v: v}, g.unwind.UnwindSet(v)})
-			}
-		}
-
-		switch {
-		case isPad(b) && (b.Term.Kind == mir.TermJump || len(b.Succs) == 0):
-			exits = append(exits, exit{exitKey{b: b}, padExit(g.unwind, b)})
-		case b.Term.Kind == mir.TermTailCall:
-			// Its TermUnwindSet is freed before the call (tailCall).
-			exits = append(exits, exit{exitKey{b: b}, nil})
-		case b.Term.Kind == mir.TermThrow && len(b.Succs) == 0:
-			exits = append(exits, exit{exitKey{b: b}, g.unwind.TermUnwindSet(b)})
-		}
-	}
-
+// buildExits builds the exception exit trie.
+func (g *gen) buildExits(exits []exceptionExit) error {
 	// The locals are dense (below g.nParams+len(g.locals)): deduplicate
 	// each set with a stamp per local.
 	nloc := int(g.nParams) + len(g.locals)
@@ -700,8 +687,8 @@ func (g *gen) buildExits() error {
 
 	g.exits.order()
 
-	for k, n := range g.exitOf {
-		g.exitOf[k] = g.exits.pos[n]
+	for _, e := range exits {
+		g.exitOf[e.key] = g.exits.pos[g.exitOf[e.key]]
 	}
 
 	return nil

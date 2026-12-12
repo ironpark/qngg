@@ -435,7 +435,7 @@ func (g *gen) pad(b *mir.Block) error {
 		// unsupported rather than lowered untested.
 		return fmt.Errorf("%w: landing pad rethrowing into another", ErrUnsupported)
 	case b.Term.Kind != mir.TermJump:
-		g.c.Br(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
+		g.c.Br(g.mustDepth(frameExit, g.exitOf[g.f.NumValues+b.ID]))
 
 		return nil
 	}
@@ -445,7 +445,7 @@ func (g *gen) pad(b *mir.Block) error {
 	g.c.LocalTee(g.tmpL0)
 	g.c.U64Const(rtabi.JSException)
 	g.op(wasmenc.OpI64Eq)
-	g.c.BrIf(g.mustDepth(frameExit, g.exitOf[exitKey{b: b}]))
+	g.c.BrIf(g.mustDepth(frameExit, g.exitOf[g.f.NumValues+b.ID]))
 
 	if l := g.loc[catch.ID]; l != noLocal {
 		g.c.LocalGet(g.tmpL0)

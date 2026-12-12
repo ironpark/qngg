@@ -104,7 +104,7 @@ type mirStats struct {
 	Stress mir.DeoptStressStats
 }
 
-var mirCounters = &mirStats{Rejects: map[string]int{}}
+var mirCounters *mirStats // installed by TestMain
 
 func (s *mirStats) reject(fn *qjsbc.Func, key string) {
 	s.mu.Lock()
@@ -113,6 +113,12 @@ func (s *mirStats) reject(fn *qjsbc.Func, key string) {
 	s.Funcs++
 	s.Insts += len(fn.Insts)
 	s.Rejects[key]++
+}
+
+func enableMIRO0(abi *rtabi.ABI, opt *baseline.Options) {
+	opt.Alt = mirAlt(abi, *opt)
+	// Test hooks observe export names and compilation order.
+	opt.ParallelAlt = mirTrace == nil && mirCompiled == nil && !opt.DeoptStress && mirGuards.Load() == nil
 }
 
 // mirAlt returns the baseline.Options.Alt hook compiling with MIR O0.
@@ -131,7 +137,12 @@ func mirAlt(
 	return func(
 		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
 	) (wasmmod.Func, uint32, bool) {
-		t0 := time.Now()
+		s := mirCounters
+
+		var t0, t1, t2 time.Time
+		if s != nil {
+			t0 = time.Now()
+		}
 
 		// Code with deopt exits cannot resume in a frame with a mapped
 		// arguments object (build.Options.MappedArguments).
@@ -139,24 +150,32 @@ func mirAlt(
 
 		f, rej := build.Build(fn, build.Options{MappedArguments: !guards, O0: !guards})
 		if rej != nil {
-			mirCounters.reject(fn, "build: "+rej.Key())
+			if s != nil {
+				s.reject(fn, "build: "+rej.Key())
+			}
 
 			return wasmmod.Func{}, 0, false
 		}
 
-		t1 := time.Now()
+		if s != nil {
+			t1 = time.Now()
+		}
 
 		res, err := mirPasses(f, fn, opt.DeoptStress, opt.EnableArrayFastPath)
 		if err != nil {
-			mirCounters.reject(fn, "passes")
-			mirCounters.mu.Lock()
-			mirCounters.Errors = append(mirCounters.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
-			mirCounters.mu.Unlock()
+			if s != nil {
+				s.reject(fn, "passes")
+				s.mu.Lock()
+				s.Errors = append(s.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
+				s.mu.Unlock()
+			}
 
 			return wasmmod.Func{}, 0, false
 		}
 
-		t2 := time.Now()
+		if s != nil {
+			t2 = time.Now()
+		}
 
 		if mirTrace != nil {
 			mirTrace(exportName, f)
@@ -166,9 +185,12 @@ func mirAlt(
 			Module: m, ABI: abi, Fn: fn, F: f, Unwind: res, Options: cgOpt, Name: exportName,
 		})
 
+		if s == nil {
+			return wf, uint32(f.ICCount), err == nil
+		}
+
 		t3 := time.Now()
 
-		s := mirCounters
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
@@ -247,13 +269,18 @@ func mirPasses(f *mir.Func, fn *qjsbc.Func, stress, arrays bool) (*rc.Result, er
 		return nil, err //nolint:wrapcheck // names the pass
 	}
 
-	if stress {
+	if stress && mirCounters != nil {
 		mirCounters.mu.Lock()
 		mirCounters.Stress.Add(stats)
 		mirCounters.mu.Unlock()
 	}
 
-	res, err := rc.Insert(f)
+	insert := rc.Insert
+	if !stress && !mirVerifyOwnership {
+		insert = rc.InsertO0
+	}
+
+	res, err := insert(f)
 	if err != nil {
 		return nil, fmt.Errorf("rc: %w", err)
 	}

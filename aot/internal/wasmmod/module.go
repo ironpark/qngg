@@ -92,6 +92,32 @@ func (m *Module) UseHelper(h HelperID, build func() Func) {
 	m.helperFuncs[h] = build()
 }
 
+// MergeRequirements collects independently emitted Tier 1 bodies' imports
+// and fixed helpers. Encode assigns both sets of indices in ID order.
+func (m *Module) MergeRequirements(src *Module) {
+	if len(src.ExtraHelpers)+len(src.ExtraExports)+len(src.IndirectSigs)+len(src.Funcs) != 0 {
+		panic("wasmmod: cannot merge module-local indices")
+	}
+
+	m.NeedMemory = m.NeedMemory || src.NeedMemory
+	m.NeedSP = m.NeedSP || src.NeedSP
+	m.NeedTable = m.NeedTable || src.NeedTable
+	m.NeedCFuncTypes = m.NeedCFuncTypes || src.NeedCFuncTypes
+
+	for i, used := range src.rtUsed {
+		if used {
+			m.rtUsed[i] = true
+		}
+	}
+
+	for i, used := range src.helperUsed {
+		if used && !m.helperUsed[i] {
+			m.helperUsed[i] = true
+			m.helperFuncs[i] = src.helperFuncs[i]
+		}
+	}
+}
+
 // AddExtraHelper appends wf to ExtraHelpers and returns its index.
 func (m *Module) AddExtraHelper(wf Func) uint32 {
 	idx := uint32(len(m.ExtraHelpers))
@@ -275,7 +301,14 @@ func (m *Module) encodeExports(nFuncImports, extraBase uint32) []byte {
 }
 
 func encodeCodeList(funcs []Func, rtIndex, helperIndex []uint32, funcBase, extraBase uint32) []byte {
-	sec := wasmenc.AppendULEB(nil, uint64(len(funcs)))
+	// Reserve room for call indices (usually one byte), local runs
+	// and body lengths so large code sections rarely have to move.
+	size := 5
+	for _, f := range funcs {
+		size += f.Body.Len() + 2*len(f.Body.fixups) + 2*len(f.Locals) + 10
+	}
+
+	sec := wasmenc.AppendULEB(make([]byte, 0, size), uint64(len(funcs)))
 
 	for _, f := range funcs {
 		sec = wasmenc.AppendFuncBody(

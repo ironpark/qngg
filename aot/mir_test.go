@@ -29,6 +29,7 @@ import (
 // compiled, and fails the run on unexpected MIR
 // errors.
 func TestMain(m *testing.M) {
+	mirCounters = &mirStats{Rejects: map[string]int{}}
 	mirVerifyOwnership = os.Getenv("QNGG_MIR_NO_VERIFY") == ""
 
 	code := m.Run()

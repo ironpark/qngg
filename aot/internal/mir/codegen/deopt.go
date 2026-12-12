@@ -235,35 +235,37 @@ func (g *gen) deoptExit(b *mir.Block, v *mir.Value) rc.DeoptExit {
 	return d
 }
 
-// deoptUses adds to m the values each guard's exit reads: its state's
+// deoptUses adds the values each guard's exit reads: its state's
 // slots and the references it frees.
-func (g *gen) deoptUses(m map[usePos][]*mir.Value) {
+func (g *gen) deoptUses(record func(*mir.Block, int, []*mir.Value)) {
 	if g.dx.guards == 0 {
 		return
 	}
 
-	add := func(p usePos, d rc.DeoptExit) {
+	add := func(b *mir.Block, i int, d rc.DeoptExit) {
+		var vals []*mir.Value
+
 		for st := d.State; st != nil; st = st.Outer {
 			for i := range st.NumSlots() {
 				if x := st.Slot(i).V; x != nil {
-					m[p] = append(m[p], x)
+					vals = append(vals, x)
 				}
 			}
 		}
 
-		m[p] = objectValues(d.State, m[p])
-		m[p] = append(m[p], d.Free...)
+		vals = objectValues(d.State, vals)
+		record(b, i, append(vals, d.Free...))
 	}
 
 	for _, b := range g.f.Blocks {
 		for i, v := range b.Insts {
 			if v.Info().Flags&mir.FMayDeopt != 0 && !g.dx.redundant[v] {
-				add(usePos{b, i}, g.deoptExit(b, v))
+				add(b, i, g.deoptExit(b, v))
 			}
 		}
 
 		if b.Term.Kind == mir.TermDeopt {
-			add(usePos{b, len(b.Insts)}, g.deoptExit(b, nil))
+			add(b, len(b.Insts), g.deoptExit(b, nil))
 		}
 	}
 }

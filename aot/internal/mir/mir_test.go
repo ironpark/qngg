@@ -436,7 +436,7 @@ func TestPipelineVerifiesEachPass(t *testing.T) {
 		vals["g"].State = nil
 
 		return nil
-	}}}, Verify: false}
+	}}}, Verify: false, Stats: []PassStat{}}
 
 	if err := p.Run(tt.f); err != nil {
 		t.Fatal(err)

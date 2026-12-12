@@ -21,18 +21,29 @@ var Pass = mir.Pass{Name: "rc", Run: func(f *mir.Func) error {
 // Insert leaves it Finalize'd and valid. See the package documentation
 // for the rules.
 func Insert(f *mir.Func) (*Result, error) {
+	return insert(f, true)
+}
+
+// InsertO0 omits the comparison with naive RC and the held references
+// used only for deoptimization and ownership verification. It still
+// records every exception unwind set.
+func InsertO0(f *mir.Func) (*Result, error) { return insert(f, false) }
+
+func insert(f *mir.Func, full bool) (*Result, error) {
 	r := &Result{
 		unwind:     map[*mir.Value][]*mir.Value{},
 		termUnwind: map[*mir.Block][]*mir.Value{},
-		held:       map[*mir.Value][]*mir.Value{},
-		termHeld:   map[*mir.Block][]*mir.Value{},
 	}
 
 	if err := precheck(f); err != nil {
 		return nil, err
 	}
 
-	r.Stats.NaiveDups, r.Stats.NaiveFrees = naiveCounts(f)
+	if full {
+		r.held = map[*mir.Value][]*mir.Value{}
+		r.termHeld = map[*mir.Block][]*mir.Value{}
+		r.Stats.NaiveDups, r.Stats.NaiveFrees = naiveCounts(f)
+	}
 
 	if err := ensureProjs(f); err != nil {
 		return nil, err
@@ -42,7 +53,7 @@ func Insert(f *mir.Func) (*Result, error) {
 		return nil, err
 	}
 
-	ins := &inserter{f: f, r: r, live: computeLiveness(f)}
+	ins := &inserter{f: f, r: r, live: computeLiveness(f), full: full}
 	if err := ins.run(); err != nil {
 		return nil, err
 	}
@@ -256,45 +267,42 @@ type plan struct {
 	orig     []*mir.Value
 	pre, dup [][]*mir.Value
 	end      []*mir.Value
-}
-
-type inserter struct {
-	f    *mir.Func
-	r    *Result
-	live *liveness
-
-	plans map[*mir.Block]*plan
-	byID  []*mir.Value
-	// split are the blocks that split critical edges.
-	split []*mir.Block
 	// heldEnd is what a block holds at its end (after its trying op, with
 	// the op's result, for a TermTry block); heldExc what the landing pad
 	// edge of a TermTry or TermThrow block carries.
-	heldEnd, heldExc map[*mir.Block]*heldSet
+	heldEnd, heldExc *heldSet
+}
+
+type inserter struct {
+	f     *mir.Func
+	r     *Result
+	live  *liveness
+	full  bool
+	plans []plan
+	byID  []*mir.Value
 }
 
 func (ins *inserter) run() error {
 	f := ins.f
-	ins.plans = make(map[*mir.Block]*plan, len(f.Blocks))
-	ins.heldEnd = map[*mir.Block]*heldSet{}
-	ins.heldExc = map[*mir.Block]*heldSet{}
-
-	blocks := slices.Clone(f.Blocks)
+	// Finalize assigned dense IDs. NewBlock appends split blocks after
+	// this prefix. NewValue only appends to the instruction slices, so
+	// keep their original lengths without copying the operands.
+	blocks := f.Blocks
+	ins.plans = make([]plan, len(blocks))
 	ins.byID = make([]*mir.Value, f.NumValues)
 
 	for _, b := range blocks {
-		for _, v := range slices.Concat(b.Phis, b.Insts) {
+		for _, v := range b.Phis {
 			ins.byID[v.ID] = v
 		}
-	}
 
-	for _, b := range blocks {
-		n := len(b.Insts)
-		ins.plans[b] = &plan{
-			orig: slices.Clone(b.Insts),
-			pre:  make([][]*mir.Value, n+1),
-			dup:  make([][]*mir.Value, n+1),
+		for _, v := range b.Insts {
+			ins.byID[v.ID] = v
 		}
+
+		n := len(b.Insts) + 1
+		slots := make([][]*mir.Value, 2*n)
+		ins.plans[b.ID] = plan{orig: b.Insts, pre: slots[:n:n], dup: slots[n:]}
 	}
 
 	for _, b := range blocks {
@@ -309,7 +317,7 @@ func (ins *inserter) run() error {
 		}
 	}
 
-	for _, b := range slices.Concat(blocks, ins.split) {
+	for _, b := range f.Blocks {
 		ins.materialize(b)
 	}
 
@@ -351,7 +359,7 @@ func (ins *inserter) consumeOperands(b *mir.Block, p int, op mir.Op, args []*mir
 	var taken []*mir.Value
 
 	moved := map[*mir.Value]bool{}
-	pl := ins.plans[b]
+	pl := &ins.plans[b.ID]
 
 	for i, a := range args {
 		if own(i) != mir.Consume || KindOf(a) == KindNone {
@@ -381,7 +389,7 @@ func (ins *inserter) consumeOperands(b *mir.Block, p int, op mir.Op, args []*mir
 
 // walk inserts the Dups and Frees inside b and records its exits.
 func (ins *inserter) walk(b *mir.Block) error {
-	pl := ins.plans[b]
+	pl := &ins.plans[b.ID]
 	n := len(pl.orig)
 	d := ins.live.scanDeaths(b)
 	held := newHeldSet()
@@ -413,7 +421,7 @@ func (ins *inserter) walk(b *mir.Block) error {
 	}
 
 	if n > 0 && ins.trying(b, n-1) {
-		ins.heldEnd[b] = held
+		pl.heldEnd = held
 
 		return nil
 	}
@@ -423,7 +431,7 @@ func (ins *inserter) walk(b *mir.Block) error {
 
 // inst handles instruction i of b.
 func (ins *inserter) inst(b *mir.Block, i int, v *mir.Value, d *blockDeaths, held *heldSet) error {
-	pl := ins.plans[b]
+	pl := &ins.plans[b.ID]
 	dies := map[*mir.Value]bool{}
 
 	for _, h := range d.dies[i] {
@@ -446,7 +454,7 @@ func (ins *inserter) inst(b *mir.Block, i int, v *mir.Value, d *blockDeaths, hel
 			v.SetArg, held)
 	}
 
-	if v.State != nil {
+	if ins.full && v.State != nil {
 		ins.r.held[v] = held.list()
 	}
 
@@ -459,7 +467,7 @@ func (ins *inserter) inst(b *mir.Block, i int, v *mir.Value, d *blockDeaths, hel
 	}
 
 	if ins.trying(b, i) {
-		ins.heldExc[b] = held.clone()
+		pl.heldExc = held.clone()
 
 		if KindOf(v) == KindOwned {
 			held.add(v)
@@ -490,7 +498,7 @@ func (ins *inserter) inst(b *mir.Block, i int, v *mir.Value, d *blockDeaths, hel
 
 // term handles b's terminator (b does not end in a trying op).
 func (ins *inserter) term(b *mir.Block, d *blockDeaths, held *heldSet) error {
-	pl := ins.plans[b]
+	pl := &ins.plans[b.ID]
 	n := len(pl.orig)
 	t := &b.Term
 
@@ -511,7 +519,7 @@ func (ins *inserter) term(b *mir.Block, d *blockDeaths, held *heldSet) error {
 		consumed := ins.consumeOperands(b, n, mir.OpInvalid, t.Args, func(int) mir.Own { return mir.Consume },
 			func(h *mir.Value) bool { return !dies[h] }, set, held)
 
-		if t.State != nil {
+		if ins.full && t.State != nil {
 			ins.r.termHeld[b] = held.list()
 		}
 
@@ -525,14 +533,18 @@ func (ins *inserter) term(b *mir.Block, d *blockDeaths, held *heldSet) error {
 				pl.end = append(pl.end, ins.newFree(b, h))
 			}
 		case t.Kind == mir.TermThrow && len(b.Succs) == 1:
-			ins.heldExc[b] = held
+			pl.heldExc = held
 		default:
 			ins.r.termUnwind[b] = held.list()
 		}
 	case mir.TermDeopt:
+		if !ins.full {
+			return fmt.Errorf("rc: unexpected deopt in O0 block %v", b)
+		}
+
 		ins.r.termHeld[b] = held.list()
 	case mir.TermJump, mir.TermBranch:
-		ins.heldEnd[b] = held
+		pl.heldEnd = held
 	default:
 		return fmt.Errorf("rc: %v: unexpected %v", b, t.Kind)
 	}
@@ -544,7 +556,7 @@ func (ins *inserter) valueByID(id int) *mir.Value { return ins.byID[id] }
 
 // trying reports whether instruction i of b is its trying op.
 func (ins *inserter) trying(b *mir.Block, i int) bool {
-	return b.Term.Kind == mir.TermTry && i == len(ins.plans[b].orig)-1
+	return b.Term.Kind == mir.TermTry && i == len(ins.plans[b.ID].orig)-1
 }
 
 // afterRun returns the position after instruction i of insts and the
@@ -571,9 +583,9 @@ func (ins *inserter) edges(b *mir.Block) error {
 	for j, s := range slices.Clone(b.Succs) {
 		pad := b.Term.Kind == mir.TermTry && j == 1 || b.Term.Kind == mir.TermThrow
 
-		held := ins.heldEnd[b]
+		held := ins.plans[b.ID].heldEnd
 		if pad {
-			held = ins.heldExc[b]
+			held = ins.plans[b.ID].heldExc
 		}
 
 		if held == nil {
@@ -653,17 +665,17 @@ func (ins *inserter) edgeNeeds(held *heldSet, s *mir.Block, k int) (dupArgs, fre
 func (ins *inserter) edgeHome(b *mir.Block, j int, s *mir.Block, pad bool) (*mir.Block, *[]*mir.Value) {
 	switch {
 	case pad:
-		pl := ins.plans[s]
+		pl := &ins.plans[s.ID]
 
 		return s, &pl.pre[min(1, len(pl.orig))]
 	case len(b.Succs) == 1:
-		return b, &ins.plans[b].end
+		return b, &ins.plans[b.ID].end
 	case len(s.Preds) == 1 && len(s.Phis) == 0:
-		pl := ins.plans[s]
+		pl := &ins.plans[s.ID]
 		at := 0
 
 		if b.Term.Kind == mir.TermTry {
-			trying := ins.plans[b].orig[len(ins.plans[b].orig)-1]
+			trying := ins.plans[b.ID].orig[len(ins.plans[b.ID].orig)-1]
 			for at < len(pl.orig) && pl.orig[at].Op == mir.OpProj && pl.orig[at].Args[0] == trying {
 				at++
 			}
@@ -682,9 +694,8 @@ func (ins *inserter) edgeHome(b *mir.Block, j int, s *mir.Block, pad bool) (*mir
 
 	ins.r.Stats.SplitEdges++
 
-	pl := &plan{pre: make([][]*mir.Value, 1), dup: make([][]*mir.Value, 1)}
-	ins.plans[nb] = pl
-	ins.split = append(ins.split, nb)
+	ins.plans = append(ins.plans, plan{pre: make([][]*mir.Value, 1), dup: make([][]*mir.Value, 1)})
+	pl := &ins.plans[nb.ID]
 
 	return nb, &pl.end
 }
@@ -715,7 +726,7 @@ func predIndex(b *mir.Block, j int, s *mir.Block) int {
 
 // materialize lays out b's instructions with the inserted ops.
 func (ins *inserter) materialize(b *mir.Block) {
-	pl := ins.plans[b]
+	pl := &ins.plans[b.ID]
 	out := make([]*mir.Value, 0, len(b.Insts))
 
 	for p := range len(pl.orig) + 1 {
