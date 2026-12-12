@@ -25,6 +25,10 @@ const (
 // SpecOptions configures Speculate.
 type SpecOptions struct {
 	Mode GuardMode
+	// NumberHints accepts either numeric tag at a get whose feedback
+	// contains only numbers. Integer-valued results can change tag as
+	// arithmetic on a field moves between int32 and double.
+	NumberHints bool
 	// NoSpec lists the bytecode offsets of instructions to leave generic.
 	NoSpec map[int32]bool
 	// SlowPCs lists the bytecode offsets of instructions whose guards
@@ -306,6 +310,10 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 	replaceUses(v, phi, phi)
 
 	if ts := hintTypes(ways); ts != 0 && fail != at {
+		if s.o.NumberHints {
+			ts = mir.TNumber
+		}
+
 		// Every way saw only numbers there: check the value's tag once,
 		// deopting at the get (through a counting deopt block, like the
 		// shape guards), so its uses know its type.

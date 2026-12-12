@@ -708,9 +708,6 @@ func (p *o2Prepared) pinInlined(calls *baseline.BatchCalls) bool {
 	return true
 }
 
-// Intrinsics (opt.Intrinsics): Tier 1.5's numeric Math.* and C function
-// intrinsic targets.
-
 // o2Intrinsics returns the intrinsic calls O2 makes of Tier 1.5's
 // intrinsic targets of tfb, by call instruction.
 func o2Intrinsics(tfb *baseline.SpecFeedback, abi *rtabi.ABI) map[int]*opt.IntrinsicCall {
@@ -723,7 +720,9 @@ func o2Intrinsics(tfb *baseline.SpecFeedback, abi *rtabi.ABI) map[int]*opt.Intri
 	for idx, t := range tfb.Intrinsics {
 		ic := o2Intrinsic(&t)
 		if ic == nil || t.ExpectedFunc < rtabi.ObjectTagThreshold ||
-			ic.Kind != opt.IntrinsicMath && (!o2ArrayIntrinsics || !abi.HasFastArrayIntrinsic()) {
+			ic.Kind == opt.IntrinsicCharCodeAt && !abi.HasStringCharCodeAtIntrinsic() ||
+			ic.Kind == opt.IntrinsicFuncCall && !abi.HasDirectCall() ||
+			ic.IsArray() && (!o2ArrayIntrinsics || !abi.HasFastArrayIntrinsic()) {
 			continue
 		}
 
@@ -752,6 +751,10 @@ func o2Intrinsic(t *baseline.SpecIntrinsicTarget) *opt.IntrinsicCall {
 	case ops[t.Kind] != 0:
 		ic.Op = ops[t.Kind]
 		ic.Arity = ic.Op.Arity()
+	case t.Kind == baseline.IntrinsicStringCharCodeAt:
+		ic.Kind, ic.Arity = opt.IntrinsicCharCodeAt, 1
+	case t.Kind == baseline.IntrinsicFuncCall:
+		ic.Kind = opt.IntrinsicFuncCall
 	case t.Kind == baseline.IntrinsicArrayPush:
 		ic.Kind, ic.Arity = opt.IntrinsicArrayPush, 1
 	case t.Kind == baseline.IntrinsicArrayPop:
@@ -784,7 +787,7 @@ func o2IntrinsicKinds(fb *baseline.SpecFeedback) int {
 	n := 0
 
 	for _, t := range fb.Intrinsics {
-		if ic := o2Intrinsic(&t); ic != nil && (ic.Kind == opt.IntrinsicMath || o2ArrayIntrinsics) {
+		if ic := o2Intrinsic(&t); ic != nil && (!ic.IsArray() || o2ArrayIntrinsics) {
 			n++
 		}
 	}

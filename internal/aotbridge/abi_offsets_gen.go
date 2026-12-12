@@ -154,6 +154,9 @@ type ABIOffsets struct {
 	ObjNumElemsOff          uint32
 	ObjNumElemsMask         uint32
 	BytecodeAOTFallbackSlot uint32
+
+	// JSStringRope left child (cached string after linearization).
+	RopeLeft uint32
 }
 
 const (
@@ -279,6 +282,7 @@ const (
 	abiObjNumElemsOff          = 121
 	abiObjNumElemsMask         = 122
 	abiBytecodeAOTFallbackSlot = 123
+	abiRopeLeft                = 124
 )
 
 func populateABIOffsets(out *ABIOffsets, raw []uint32) {
@@ -428,5 +432,9 @@ func populateABIOffsets(out *ABIOffsets, raw []uint32) {
 		out.ObjNumElemsOff = raw[abiObjNumElemsOff]
 		out.ObjNumElemsMask = raw[abiObjNumElemsMask]
 		out.BytecodeAOTFallbackSlot = raw[abiBytecodeAOTFallbackSlot]
+	}
+
+	if len(raw) > 124 {
+		out.RopeLeft = raw[abiRopeLeft]
 	}
 }

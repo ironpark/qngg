@@ -27,9 +27,11 @@ type IntrinsicKind uint8
 
 // Intrinsic kinds.
 const (
-	IntrinsicMath      IntrinsicKind = iota // a numeric function (Op)
-	IntrinsicArrayPush                      // Array.prototype.push(x)
-	IntrinsicArrayPop                       // Array.prototype.pop()
+	IntrinsicMath       IntrinsicKind = iota // a numeric function (Op)
+	IntrinsicArrayPush                       // Array.prototype.push(x)
+	IntrinsicArrayPop                        // Array.prototype.pop()
+	IntrinsicCharCodeAt                      // String.prototype.charCodeAt(index)
+	IntrinsicFuncCall                        // Function.prototype.call([thisArg, ...args])
 )
 
 // IntrinsicCall is what Intrinsics replaces a call with.
@@ -39,6 +41,11 @@ type IntrinsicCall struct {
 	Arity    int    // operand count the C function takes
 	Expected uint64 // the function's bits
 	CFunc    uint64 // its u.cfunc signature
+}
+
+// IsArray reports whether the call requires fast array support.
+func (ic *IntrinsicCall) IsArray() bool {
+	return ic.Kind == IntrinsicArrayPush || ic.Kind == IntrinsicArrayPop
 }
 
 // IntrinsicOptions configures Intrinsics.
@@ -77,7 +84,8 @@ func Intrinsics(f *mir.Func, o IntrinsicOptions) error {
 			args = v.Args[2:]
 		}
 
-		if len(args) != ic.Arity || ic.Kind != IntrinsicMath && v.Op != mir.OpCallMethod {
+		if ic.Kind != IntrinsicFuncCall && len(args) != ic.Arity ||
+			ic.Kind != IntrinsicMath && v.Op != mir.OpCallMethod {
 			continue
 		}
 
@@ -108,13 +116,19 @@ func intrinsicAt(f *mir.Func, v *mir.Value, args []*mir.Value, ic *IntrinsicCall
 	b := v.Block
 	call := v.State
 
-	// A call ending a try block: the operation does not throw.
-	if isTryOp(v) {
-		removeSucc(b, 1)
-		b.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+	var post *mir.Block
+	if ic.Kind == IntrinsicFuncCall {
+		// The forwarded call can still throw. Keep its exception edge.
+		post = splitBefore(f, b, slices.Index(b.Insts, v))
+	} else {
+		if isTryOp(v) {
+			removeSucc(b, 1)
+			b.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+		}
+
+		post = splitAfter(f, b, v)
 	}
 
-	post := splitAfter(f, b, v)
 	clearTerm(b)
 
 	deopt := func() *mir.Block {
@@ -160,6 +174,30 @@ func intrinsicAt(f *mir.Func, v *mir.Value, args []*mir.Value, ic *IntrinsicCall
 	var r *mir.Value
 
 	switch ic.Kind {
+	case IntrinsicFuncCall:
+		// f.call(receiver, args...) becomes a normal call of f. Guard
+		// before changing operands so a miss resumes the original call.
+		ok := cur.NewValue(mir.OpIsBytecodeFunc, 0, v.Args[1])
+		ok.PC = v.PC
+		cur = guard(cur, ok, false)
+
+		v.RemoveArg(0)
+
+		if len(v.Args) == 1 {
+			v.AddArg(cur.NewValue(mir.OpConstUndef, 0))
+		}
+
+		v.Aux = int64(len(v.Args) - 2)
+		delete(f.CallInst, v) // the old site's feedback names .call
+		setJump(cur, post)
+
+		return nil
+	case IntrinsicCharCodeAt:
+		ok := cur.NewValue(mir.OpCharCodeAtOK, 0, v.Args[1], args[0])
+		ok.PC = v.PC
+		cur = guard(cur, ok, false)
+		r = cur.NewValue(mir.OpCharCodeAt, 0, v.Args[1], args[0])
+		r.PC = v.PC
 	case IntrinsicArrayPush, IntrinsicArrayPop:
 		r = arrayIntrinsic(cur, guard, v, ic.Kind)
 		cur = r.Block

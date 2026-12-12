@@ -423,7 +423,8 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
 				Mode: in.mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
-				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
+				NumberHints: in.admit && in.policy.numberHints,
+				DeoptLimit:  o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
 		mir.Pass{Name: "ctors", Run: func(f *mir.Func) error { return p.ctorTemplates(f, in.fb, in, 0) }},

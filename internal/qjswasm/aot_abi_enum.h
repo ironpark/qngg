@@ -152,5 +152,8 @@ enum {
     QJS_ABI_OBJ_NUM_ELEMS_MASK     = 122,
     QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT = 123,
 
-    QJS_ABI_NUM_FIELDS             = 124
+    /* JSStringRope left child (cached string after linearization) */
+    QJS_ABI_ROPE_OFF_LEFT          = 124,
+
+    QJS_ABI_NUM_FIELDS             = 125
 };

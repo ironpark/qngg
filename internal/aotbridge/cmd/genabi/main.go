@@ -213,6 +213,12 @@ var abiFields = []abiField{
 	},
 	{c: "QJS_ABI_OBJ_NUM_ELEMS_MASK", br: "ObjNumElemsMask", bl: "MaskObjNumElems", grp: 9},
 	{c: "QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT", br: "BytecodeAOTFallbackSlot", bl: "OffFuncBCAOTFallbackSlot", grp: 9},
+
+	// Group 10: a linearized rope caches its entire string on the left.
+	{
+		c: "QJS_ABI_ROPE_OFF_LEFT", br: "RopeLeft", bl: "OffRopeLeft", grp: 10,
+		sec: "JSStringRope left child (cached string after linearization)",
+	},
 }
 
 func main() {

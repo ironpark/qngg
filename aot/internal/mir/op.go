@@ -453,6 +453,14 @@ const (
 	// undefined when it is empty.
 	OpArrayPop
 
+	// OpCharCodeAtOK accepts a flat string (including the cached string
+	// of a linearized rope) and an int32 index.
+	// OpCharCodeAt then returns the UTF-16 code unit, or NaN out of bounds.
+	OpCharCodeAtOK
+	OpCharCodeAt
+	// OpIsBytecodeFunc tests the target of Function.prototype.call.
+	OpIsBytecodeFunc
+
 	NumOps
 )
 
@@ -867,6 +875,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Reads: EElements | EShapesProto | EArrayLen},
 	OpArrayPop: {Name: "arraypop", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TJS, ResOwn: ResOwned,
 		Reads: EElements | EArrayLen, Writes: EElements | EArrayLen},
+	OpCharCodeAtOK:   {Name: "charcodeatok", Args: 2, ArgRep: RepTagged, Result: RepBool, Type: TBool, Pure: true},
+	OpCharCodeAt:     {Name: "charcodeat", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TNumber, Pure: true},
+	OpIsBytecodeFunc: {Name: "isbytecodefunc", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool, Pure: true},
 })
 
 // constant is a constant op: borrowed from the function (see

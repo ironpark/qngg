@@ -2,6 +2,7 @@ package aot
 
 import (
 	"context"
+	"encoding/binary"
 	"maps"
 	"slices"
 	"strings"
@@ -449,4 +450,53 @@ function run() { let r = 0; for (let i = 0; i < 200; i++) r = (r + h(m)) | 0; re
 	l = o2MeasureLoad(t, w, mirO2, true)
 	assert.Zero(t, l.rejects[why], "QNGG_MIR_O2_ALL deferred a direct call target")
 	assert.Positive(t, l.o2.Loops.Versioned, "no loop versioned")
+}
+
+// TestMIRO2FillLowBudget reproduces the interaction of companion loops
+// and countdown fills in Crypto. A nearly exhausted counter used to
+// send the fill to the generic loop, whose first write (index 39) made
+// the array slow for every subsequent user of it.
+func TestMIRO2FillLowBudget(t *testing.T) {
+	withO2(func() {
+		ctx := context.Background()
+		rt, err := qngg.New(qngg.WithLeakCheck())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rt.Close()) }()
+		const src = `
+function fill() {
+  const h = {a: []}, a = h.a;
+  let n = 40;
+  while (--n >= 0) a[n] = 7;
+  return a;
+}
+for(let k=0;k<80;k++) fill();`
+		before := o2Snapshot()
+		v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
+		require.NoError(t, err)
+		v.Free()
+		defer func() { require.NoError(t, b.Close()) }()
+		require.Positive(t, o2Snapshot().Loops.PreExtends-before.Loops.PreExtends)
+		host, err := aotbridge.HostFor(rt)
+		require.NoError(t, err)
+		abi, err := host.ABIOffsets()
+		require.NoError(t, err)
+		cp, ok := host.(aotbridge.ContextProvider)
+		require.True(t, ok)
+		vi, ok := host.Binder().(aotbridge.ValueInspector)
+		require.True(t, ok)
+		fill, err := rt.Get("fill")
+		require.NoError(t, err)
+		defer fill.Free()
+
+		require.NoError(t, host.Memory().Write(cp.ContextPtr()+abi.CtxInterruptCounter, binary.LittleEndian.AppendUint32(nil, 16)))
+		arr, err := fill.Call(ctx, nil)
+		require.NoError(t, err)
+		defer arr.Free()
+		bits, err := vi.ValueBits(arr)
+		require.NoError(t, err)
+		flags, err := host.Memory().Read(uint32(bits)+abi.ObjFastArrayOff, 1)
+		require.NoError(t, err)
+		assert.NotZero(t, uint32(flags[0])&abi.ObjFastArrayMask)
+		assert.Equal(t, strings.Repeat("7,", 39)+"7", arr.String())
+	})
 }

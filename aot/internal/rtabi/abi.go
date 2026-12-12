@@ -209,6 +209,7 @@ func DefaultABI() ABI {
 		MaskStrAtomType:           0xc0,
 		ValStrAtomTypeString:      0x40,
 		OffRopeLen:                0,
+		OffRopeLeft:               8,
 		OffRTAtomArray:            64,
 		AtomUndefined:             73,
 		AtomBoolean:               75,

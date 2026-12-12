@@ -287,9 +287,41 @@ t()`
 	}
 }
 
-// TestMIRO2RecompileSize checks recsize: a function of that many
-// instructions or more is given up (capped) at its second invalidation,
-// after one recompile; a shorter one is not.
+// TestMIRO2NumberHints checks that a guarded numeric field can switch
+// from int32 to double. A non-number must still deopt at the get.
+func TestMIRO2NumberHints(t *testing.T) {
+	const src = `
+function get(o) { return o.a + o.b + o.c; }
+function t(v) {
+  const o = {a: 1, b: 2, c: 3};
+  let s = 0;
+  for (let i = 0; i < 400; i++) s += get(o);
+  o.a = v;
+  for (let i = 0; i < 400; i++) s += get(o);
+  return s;
+}
+`
+	for _, tc := range []struct {
+		pol, call     string
+		invalidations int
+	}{
+		{"", "t(0.5)", 0},
+		{"narrowhints", "t(0.5)", 1},
+		{"", "t(null)", 1},
+	} {
+		withO2Policy(parseO2Policy(tc.pol), func() {
+			before := o2Snapshot()
+			assert.Equal(t, interpCase(t, src+tc.call), runO2Case(t, src+tc.call))
+			after := o2Snapshot()
+
+			require.Positive(t, after.Spec.Unboxed-before.Spec.Unboxed)
+			assert.Equal(t, tc.invalidations, after.Invalidations-before.Invalidations, "%s %s", tc.pol, tc.call)
+		})
+	}
+}
+
+// TestMIRO2RecompileSize checks the two size caps: recsize allows
+// one recompile and norecsize gives up at the first invalidation.
 func TestMIRO2RecompileSize(t *testing.T) {
 	src := `
 function A() { this.a = 1; this.b = 2; this.c = 3; }
@@ -307,7 +339,7 @@ function t() {
 }
 t()`
 
-	for _, pol := range []string{"recsize=0", "recsize=5"} {
+	for _, pol := range []string{"recsize=0", "recsize=5", "norecsize=5"} {
 		withO2Policy(parseO2Policy(pol), func() {
 			o2PolicyKnob.admit = false
 
@@ -316,6 +348,14 @@ t()`
 			after := o2Snapshot()
 
 			rec, capped := after.Recompiles-before.Recompiles, after.Capped-before.Capped
+			if pol == "norecsize=5" {
+				require.Equal(t, 1, after.Invalidations-before.Invalidations)
+				assert.Zero(t, rec)
+				assert.Equal(t, 1, capped)
+
+				return
+			}
+
 			require.Equal(t, 2, after.Invalidations-before.Invalidations, "%s: invalidations", pol)
 			assert.Equal(t, 1, rec, "%s: recompiles", pol)
 
@@ -330,29 +370,33 @@ t()`
 	}
 }
 
-// TestMIRO2PolicyAllOnly checks that the M4h rules apply to O2
+// TestMIRO2PolicyAllOnly checks that the M4h and M4i rules apply to O2
 // everywhere only: policy mode keeps companions and three recompiles, and
 // old turns them all off.
 func TestMIRO2PolicyAllOnly(t *testing.T) {
 	p := parseO2Policy("")
-	assert.True(t, p.noCompanions && p.memberDirect && p.genOnce)
+	assert.True(t, !p.noCompanions && p.memberDirect && p.genOnce)
 	assert.Equal(t, o2InstsPerCall, p.callDiv)
 	assert.Equal(t, o2RecompileSize, p.recSize)
+	assert.Equal(t, o2NoRecompileSize, p.noRecSize)
+	assert.True(t, p.numberHints)
 
 	assert.False(t, p.avoidCompanions(&o2Input{all: false}), "policy mode avoids companions")
+	p = parseO2Policy("nocompanions")
 	assert.True(t, p.avoidCompanions(&o2Input{all: true}))
+	assert.False(t, p.avoidCompanions(&o2Input{}))
 	assert.Equal(t, o2MaxRecompiles, p.maxRecompiles(nil, false), "policy mode: recsize")
 
 	old := parseO2Policy("old")
 	assert.False(t, old.noCompanions || old.memberDirect || old.genOnce)
-	assert.Zero(t, old.callDiv+old.recSize)
+	assert.Zero(t, old.callDiv+old.recSize+old.noRecSize)
+	assert.False(t, old.numberHints)
 }
 
 // TestMIRO2Companions checks O2 everywhere's direct calls to companions
 // (a callee compiled in another batch, of which the caller's batch has a
 // Tier 1.5 copy): by default O2 code calls the copy; with nocompanions it
-// calls the callee through its slot (Crypto's bnpMultiplyTo calling am3:
-// 1.57-1.97x Tier 1.5 calling the copies, 1.04-1.11x without), and with
+// calls the callee through its slot, and with
 // memberdirect a direct call to a function outside the batch is no
 // benefit, so a caller with nothing else is declined. A synchronous
 // compile's batch is the function and its companions.
@@ -371,7 +415,7 @@ function caller(o) { let s = 0; for (let i = 0; i < 4; i++) s += leaf(o, i); ret
 function t() { const c = new C(2); let s = 0; for (let i = 0; i < 300; i++) s += caller(c); return s; }
 t()`
 
-	for _, pol := range []string{"companions,anydirect", "nocompanions,anydirect", "nocompanions,memberdirect"} {
+	for _, pol := range []string{"anydirect", "nocompanions,anydirect", "nocompanions,memberdirect"} {
 		withO2Policy(parseO2Policy(pol), func() {
 			before, r0 := o2Snapshot(), o2Rejects()
 			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
@@ -381,7 +425,7 @@ t()`
 			declined := r1["admission: declined"] - r0["admission: declined"]
 
 			switch pol {
-			case "companions,anydirect":
+			case "anydirect":
 				assert.Positive(t, direct, "%s: no direct call to the companion", pol)
 				assert.Zero(t, declined, "%s: declined", pol)
 			case "nocompanions,anydirect":

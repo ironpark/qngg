@@ -272,7 +272,3 @@ func MIRO2DeoptGuards() bool { return o2Mode == opt.GuardDeopt }
 // MIRO2All reports whether O2 takes every function it can
 // (QNGG_MIR_O2_ALL=1), not leaving any to Tier 1.5 by policy.
 func MIRO2All() bool { return !o2DeferToTier15 }
-
-// MIRO2Admits reports whether O2 everywhere leaves the functions it gains
-// nothing on at Tier 1 (QNGG_MIR_O2_POLICY).
-func MIRO2Admits() bool { return MIRO2All() && o2PolicyKnob.admit }

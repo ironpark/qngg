@@ -95,3 +95,20 @@ func TestLoopsCorpus(t *testing.T) {
 		t.Error("no loop versioned")
 	}
 }
+
+// Intrinsic loads dereference guarded pointers. An invariant input may
+// be any JS value on entry, including when the loop never runs.
+func TestIntrinsicLoadsStayGuarded(t *testing.T) {
+	t.Parallel()
+
+	lp := loopPlan{}
+	arg := &mir.Value{Op: mir.OpParam}
+	for _, v := range []*mir.Value{
+		{Op: mir.OpCFuncNe, Args: []*mir.Value{arg}},
+		{Op: mir.OpCharCodeAt, Args: []*mir.Value{arg, arg}},
+	} {
+		if lp.movable(v, 0) {
+			t.Errorf("%v may move above its guard", v.Op)
+		}
+	}
+}
