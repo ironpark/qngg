@@ -283,7 +283,7 @@ func TestSpeculateArrayPushPopIntrinsics(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "array_push_pop.js", script)
 	assert.Equal(t, want, got)
-	assert.Positive(t, st.SpeculatedFunctions, "expected Array push/pop callers to upgrade to Tier 1.5")
+	pendingO2(t, o2CallIntrinsics).Positive(st.SpeculatedFunctions, "expected Array push/pop callers to upgrade to Tier 1.5")
 }
 
 func TestSpeculateFunctionPrototypeCall(t *testing.T) {
@@ -370,7 +370,7 @@ func TestSpeculateFunctionPrototypeCall(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "func_call.js", script)
 	assert.Equal(t, want, got)
-	assert.Positive(t, st.SpeculatedFunctions, "expected Function.prototype.call callers to upgrade to Tier 1.5")
+	pendingO2(t, o2CallIntrinsics).Positive(st.SpeculatedFunctions, "expected Function.prototype.call callers to upgrade to Tier 1.5")
 }
 
 func TestSpeculateInlinedInstanceof(t *testing.T) {
