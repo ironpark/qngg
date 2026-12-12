@@ -192,6 +192,9 @@ type o2Prepared struct {
 	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
 	// the inlined bodies too.
 	topInlined, topIntrinsics, intrinsicSites int
+	// topInlinedAt are the call instructions of the function's own calls
+	// inlined.
+	topInlinedAt map[int]bool
 	// ctorSites counts the new expressions allocated (inlined bodies'
 	// included), topCtors the function's own; esc what escape analysis
 	// did.
@@ -199,15 +202,19 @@ type o2Prepared struct {
 	esc                 opt.EscapeStats
 	// throwDeopts counts the throws of inlined bodies made deopts.
 	throwDeopts int
-	in          *o2Input
-	bfb         *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	f           *mir.Func
-	res         *rc.Result
-	spec        opt.SpecStats
-	gvn         opt.GVNStats
-	loops       opt.LoopStats
-	build       time.Duration
-	pass        time.Duration
+	// body counts the generic ops of bodies to inline made guarded.
+	body opt.BodyStats
+	in   *o2Input
+	bfb  *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	// t15 are the calls Tier 1.5 inlines with bfb (baseline.InlinedCalls).
+	t15   map[int]baseline.InlinedCall
+	f     *mir.Func
+	res   *rc.Result
+	spec  opt.SpecStats
+	gvn   opt.GVNStats
+	loops opt.LoopStats
+	build time.Duration
+	pass  time.Duration
 	// shapeReuse counts the shape loads GVN removed (a dominating guard
 	// covered them).
 	shapeReuse int
@@ -217,8 +224,8 @@ type o2Prepared struct {
 
 // funcStats maps p's statistics onto Tier 1.5's: speculated property
 // sites are its constant-shape sites, guards GVN removed its reused shape
-// checks, tag-checked numeric gets its unboxed fields. O2 inlines nothing
-// yet (M4b).
+// checks, tag-checked numeric gets its unboxed fields, inlined calls its
+// inlined sites.
 func (p *o2Prepared) funcStats() specFuncStats {
 	return specFuncStats{
 		constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed,
@@ -257,10 +264,17 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		// Every function O2 speculates in, but not at the price of
 		// calls Tier 1.5 would inline (step 0: inlining is most of the
 		// gap; intrinsics and constructors little).
-		if !p.coversInlines() && !in.calls.allInlines {
-			o2Counters.reject("all: tier 1.5 inlines more")
+		covers := p.coversInlines()
+		if !covers {
+			inlineMiss(p.fn.Line, -1, -1, "function deferred")
 
-			return false
+			// With o2AllOverInlines, only if admission takes it: else
+			// Tier 1.5 inlines there, rather than Tier 1 running it.
+			if !in.calls.allInlines || in.admit && !p.o2Benefits(in) {
+				o2Counters.reject("all: tier 1.5 inlines more")
+
+				return false
+			}
 		}
 
 		if in.admit {
@@ -291,7 +305,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is baseline's
 // site map of fn, which the MIR sites must match.
-func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
+func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
 	s := o2Counters
 
 	s.mu.Lock()
@@ -320,7 +334,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input) *o2Prepared {
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0)}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, t15: t15Inlines(fn, in, fb, abi)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -383,7 +397,8 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	captured := hasVarRefs(fn)
 	passes := []mir.Pass{{Name: "untail", Run: func(f *mir.Func) error {
 		opt.Untail(f, func(idx int) bool {
-			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured
+			return in.intr[idx] != nil && in.callees[idx] == nil || in.callees[idx] != nil && !captured ||
+				in.callees[idx] == nil && p.directTarget(idx)
 		})
 
 		return nil
@@ -539,6 +554,10 @@ func (p *o2Prepared) alt(
 			mirTrace(exportName, p.f)
 		}
 
+		if o2CompiledHook != nil {
+			o2CompiledHook(p.fn.Line, p.f)
+		}
+
 		return wf, true
 	}
 }
@@ -547,18 +566,21 @@ func (p *o2Prepared) alt(
 type o2Input struct {
 	fb       *opt.Feedback
 	siteMap  *baseline.FuncSiteMap
-	slowPCs  map[int32]bool             // bytecode positions whose guards take the slow path
-	againPCs map[int32]bool             // slow positions that deopted again
-	noPrune  bool                       // a recompile: no call pruning
-	rearm    uint32                     // the speculation budget invalidation re-arms
-	genCell  uint32                     // the generation cell of the code compiled from this input, 0 if none
-	fastCell uint32                     // the function's fast cell, 0 if none
-	fastUsed bool                       // modules may call the function through its fast cell
-	callees  map[int]*o2Callee          // the callees to inline, by call instruction (mir_o2_inline.go)
-	intr     map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
-	mode     opt.GuardMode              // the guard mode (o2Mode when the manager was made)
-	all      bool                       // O2 takes every function it can (o2DeferToTier15 was off)
-	calls    o2CallPolicy               // the deferrals for calls (mir_o2_fastabi.go)
+	slowPCs  map[int32]bool    // bytecode positions whose guards take the slow path
+	againPCs map[int32]bool    // slow positions that deopted again
+	noPrune  bool              // a recompile: no call pruning
+	rearm    uint32            // the speculation budget invalidation re-arms
+	genCell  uint32            // the generation cell of the code compiled from this input, 0 if none
+	fastCell uint32            // the function's fast cell, 0 if none
+	fastUsed bool              // modules may call the function through its fast cell
+	callees  map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
+	// calleeMisses are Tier 1.5's inline targets not in callees, by call
+	// instruction: why (measurements).
+	calleeMisses map[int]string
+	intr         map[int]*opt.IntrinsicCall // the intrinsic calls, by call instruction
+	mode         opt.GuardMode              // the guard mode (o2Mode when the manager was made)
+	all          bool                       // O2 takes every function it can (o2DeferToTier15 was off)
+	calls        o2CallPolicy               // the deferrals for calls (mir_o2_fastabi.go)
 	// admit: O2 everywhere takes the function only for its benefit
 	// (mir_o2_policy.go); declined: it did not, and the function stays in
 	// Tier 1; forceAdmit: its batch calls it directly, take it anyway.
@@ -588,6 +610,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 
 	fb.Ctors = rc.o2Ctors(tfb)
 
+	callees, misses := rc.o2Callees(tfb, 0)
+
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
 		noPrune: entry.o2.recompiles > 0 && !rc.m.knobs.o2Policy.prune,
@@ -595,8 +619,8 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 		admit:   rc.m.knobs.o2All && rc.m.knobs.o2Policy.admit, policy: rc.m.knobs.o2Policy,
 		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
 		fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
-		callees: rc.o2Callees(tfb, 0),
-		intr:    o2Intrinsics(tfb, &rc.m.abi),
+		callees: callees, calleeMisses: misses,
+		intr: o2Intrinsics(tfb, &rc.m.abi),
 	}
 }
 
@@ -633,8 +657,9 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 }
 
 // o2AllOverInlines makes QNGG_MIR_O2_ALL take even the functions Tier 1.5
-// inlines more calls of (QNGG_MIR_O2_ALL_INLINES=1; measurements of O2's
-// own code, the loops of such functions included).
+// inlines more calls of (QNGG_MIR_O2_ALL_INLINES=1). Off: with M4f's
+// admission the deferral still pays on RayTrace (16 workloads, 5 rounds:
+// geomean 1.047 with it, 1.062 without; RayTrace 1.020 against 1.151).
 var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") == "1"
 
 // o2LoopVersioning turns on O2's loop versioning (M4c; tests and
@@ -689,12 +714,10 @@ func (m *specManager) o2PrepareFresh(
 		return nil
 	}
 
-	p := mirO2Prepare(fn, in)
+	p := mirO2Prepare(fn, in, fb, &m.abi)
 	if p == nil {
 		return nil
 	}
-
-	p.bfb = fb
 
 	// Tier 1.5 would inline calls O2 did not (rejected bodies), or make
 	// intrinsic calls O2 did not.

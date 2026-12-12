@@ -76,7 +76,13 @@ func o2CallVariants() []o2Variant {
 		{name: "O2-policy-old", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), knob(&o2DeferCallsOld))},
 		{name: "O2-policy-none", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), both(knobOff(&o2DeferInlines), knobOff(&o2DeferDirectLoop)))},
 		{name: "O2-policy-noloop", mode: mirO2, spec: true, setup: both(o2(false, opt.GuardDeopt), knobOff(&o2DeferDirectLoop))},
+		{name: "O2-all-defer", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knobOff(&o2AllOverInlines))},
 		{name: "O2-all-inlines", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knob(&o2AllOverInlines))},
+		{name: "O2-all-inlines-nopoly", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2PolyInline)))},
+		{name: "O2-all-inlines-nobody", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineBodyOps)))},
+		{name: "O2-all-inlines-noretry", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineRetry)))},
+		{name: "O2-all-inlines-nomisscall", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineMissCalls)))},
+		{name: "O2-all-inlines-noarr", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2ArrayIntrinsics)))},
 		{name: "T1", mode: -1},
 		{name: "O0", mode: mirO0},
 	}

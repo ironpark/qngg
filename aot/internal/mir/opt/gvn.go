@@ -129,6 +129,12 @@ func (g *gvn) writesOf(v *mir.Value) mir.Effects {
 		return 0
 	}
 
+	// A generic operator on numbers runs no JavaScript and writes nothing
+	// (inline_check.go: what inlined bodies may hold).
+	if numericSafe(v) {
+		return 0
+	}
+
 	return in.Writes
 }
 

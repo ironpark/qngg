@@ -21,16 +21,18 @@ func TestModuleUsesEveryHelper(t *testing.T) {
 	m := &Module{}
 
 	builders := map[HelperID]func() Func{
-		HelperTAGet:       func() Func { return BuildTAGet(&abi) },
-		HelperTAPut:       func() Func { return BuildTAPut(&abi) },
-		HelperArrAppend:   func() Func { return BuildArrAppend(&abi) },
-		HelperCall0:       func() Func { return BuildDirectCallFixed(m, &abi, 0) },
-		HelperCall1:       func() Func { return BuildDirectCallFixed(m, &abi, 1) },
-		HelperCall2:       func() Func { return BuildDirectCallFixed(m, &abi, 2) },
-		HelperCall3:       func() Func { return BuildDirectCallFixed(m, &abi, 3) },
-		HelperCallN:       func() Func { return BuildDirectCallVar(m, &abi) },
-		HelperIntrArrPush: func() Func { return BuildIntrArrPush(&abi) },
-		HelperIntrArrPop:  func() Func { return BuildIntrArrPop(&abi) },
+		HelperTAGet:         func() Func { return BuildTAGet(&abi) },
+		HelperTAPut:         func() Func { return BuildTAPut(&abi) },
+		HelperArrAppend:     func() Func { return BuildArrAppend(&abi) },
+		HelperCall0:         func() Func { return BuildDirectCallFixed(m, &abi, 0) },
+		HelperCall1:         func() Func { return BuildDirectCallFixed(m, &abi, 1) },
+		HelperCall2:         func() Func { return BuildDirectCallFixed(m, &abi, 2) },
+		HelperCall3:         func() Func { return BuildDirectCallFixed(m, &abi, 3) },
+		HelperCallN:         func() Func { return BuildDirectCallVar(m, &abi) },
+		HelperIntrArrPush:   func() Func { return BuildIntrArrPush(&abi) },
+		HelperIntrArrPop:    func() Func { return BuildIntrArrPop(&abi) },
+		HelperIntrArrPushOK: func() Func { return BuildIntrArrPushOK(&abi) },
+		HelperIntrArrPopOK:  func() Func { return BuildIntrArrPopOK(&abi) },
 	}
 
 	// Register the helpers in reverse to check that Encode orders them by ID.

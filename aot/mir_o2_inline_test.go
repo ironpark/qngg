@@ -176,6 +176,77 @@ o.f = function (x) { return x - 1; };
 r.push(t(30));
 r.join()`,
 
+	// Lengths and elements of fast arrays in inlined bodies
+	// (opt.InlineBodyOps): an array-like object, a string and an index out
+	// of bounds deopt at the op.
+	"array-ops": `
+function C(a) { this.a = a; }
+C.prototype.size = function () { return this.a.length; };
+C.prototype.at = function (i) { return this.a[i]; };
+function t(c, n) { let s = 0; for (let i = 0; i < n; i++) s += c.size() + c.at(i % 3); return s; }
+const r = [], c = new C([1, 2, 3]);
+for (let k = 0; k < 30; k++) r[0] = t(c, 20);
+r.push(t(new C({ length: 3, 0: 4, 1: 5, 2: 6 }), 10), t(new C([7]), 4), t(new C("xyz"), 5));
+r.join()`,
+
+	// Array.prototype.push and pop in inlined bodies: arrays that are not
+	// plain fast arrays (frozen, a read-only length, a subclass, a proxy)
+	// deopt at the call before the array changes, and the interpreter
+	// pushes, or throws.
+	"push-pop": `
+function S() { this.e = []; }
+S.prototype.add = function (x) { this.e.push(x); };
+S.prototype.take = function () { return this.e.pop(); };
+function t(s, n) {
+  for (let i = 0; i < n; i++) s.add(i);
+  let q = 0;
+  for (let i = 0; i < n + 2; i++) { const v = s.take(); q += v === undefined ? 100 : v; }
+  return q;
+}
+const r = [];
+for (let k = 0; k < 30; k++) r[0] = t(new S(), 20);
+const f = new S(); f.e = Object.freeze([1, 2]);
+try { t(f, 3); } catch (e) { r.push(e.name, f.e.length); }
+const g = new S(); g.e = [1, 2, 3]; Object.defineProperty(g.e, "length", { writable: false });
+try { t(g, 2); } catch (e) { r.push(e.name, g.e.length); }
+class Arr extends Array {}
+const u = new S(); u.e = new Arr(); r.push(t(u, 4));
+const p = new S(); p.e = new Proxy([], {}); r.push(t(p, 4));
+r.join()`,
+
+	// A polymorphic call inlines each callee behind a check of the
+	// function: one of none of them deopts at the call, one breaking an
+	// arm's speculation inside its body.
+	"polymorphic": `
+function A(x) { this.x = x; } A.prototype.v = function () { return this.x + 1; };
+function B(x) { this.y = x; } B.prototype.v = function () { return this.y * 2; };
+function C(x) { this.z = x; } C.prototype.v = function () { return this.z - 3; };
+function D(x) { this.w = x; } D.prototype.v = function () { return -this.w; };
+function t(a, n) { let s = 0; for (let i = 0; i < n; i++) s += a[i % a.length].v(); return s; }
+const r = [], xs = [new A(1), new B(2), new C(3)];
+for (let k = 0; k < 30; k++) r[0] = t(xs, 21);
+r.push(t([new A(1), new D(5)], 10), t([new C(1), new B("s"), new A({})], 6));
+r.join()`,
+
+	// == and != in inlined bodies compare numbers, or objects and nullish
+	// values, behind guards: a string, an object with valueOf and a
+	// number where an object was deopt.
+	"equality": `
+function N(m) { this.m = m; this.d = null; }
+N.prototype.is = function (k) { return this.m == k; };
+N.prototype.free = function (o) { return this.d != o; };
+function t(ns, k, o, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) { const x = ns[i % ns.length]; if (x.is(k)) s++; if (x.free(o)) s += 10; }
+  return s;
+}
+const r = [], o = {}, ns = [new N(1), new N(2)]; ns[1].d = o;
+for (let k = 0; k < 30; k++) r[0] = t(ns, 1, o, 20);
+r.push(t(ns, "1", o, 4), t(ns, 1, 5, 4));
+const w = new N({ valueOf() { r.push("vo"); return 1; } });
+r.push(t([w], 1, o, 2));
+r.join()`,
+
 	"throw-after-deopt": `
 function P(x) { this.x = x; }
 P.prototype.get = function () { return this.x.y.z; };
@@ -203,6 +274,10 @@ var o2InlineDeopts = map[string][]string{
 	"tail-nested":         {"mir_inlined", "mir_inlined_nested"},
 	"tail-top":            {"mir_inlined"},
 	"throws":              {"mir_inlined"},
+	"array-ops":           {"mir_inlined"},
+	"push-pop":            {"mir_inlined"},
+	"polymorphic":         {"mir_inlined"},
+	"equality":            {"mir_inlined"},
 }
 
 func TestMIRO2Inline(t *testing.T) {
@@ -220,8 +295,9 @@ func TestMIRO2Inline(t *testing.T) {
 				}
 
 				// A deopt in an inlined body marks the call slow: the
-				// recompile does not inline it (no recompile loop).
-				assert.LessOrEqual(t, after.Invalidations-before.Invalidations, 2, "invalidations")
+				// recompile inlines it once more, the next not (no
+				// recompile loop).
+				assert.LessOrEqual(t, after.Invalidations-before.Invalidations, 3, "invalidations")
 				t.Logf("inlined %d, invalidations %d, recompiles %d", after.Inlined-before.Inlined,
 					after.Invalidations-before.Invalidations, after.Recompiles-before.Recompiles)
 			})
@@ -270,6 +346,10 @@ var o2InlineReruns = map[string]string{
 	"throws":              "t(20, 1)",
 	"other-function":      "t(20)",
 	"throw-after-deopt":   "t(p, 10)",
+	"array-ops":           "t(c, 20)",
+	"push-pop":            "t(new S(), 20)",
+	"polymorphic":         "t(xs, 21)",
+	"equality":            "t(ns, 1, o, 20)",
 }
 
 // TestMIRO2InlineDeoptStress warms each inline case up, then calls its

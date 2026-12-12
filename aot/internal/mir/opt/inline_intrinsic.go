@@ -16,8 +16,25 @@ import (
 // operand is a number. With numbers, the builtins neither throw nor run
 // JavaScript.
 
+// Array.prototype.push with one operand and pop (M4.5) become
+// OpArrayPush and OpArrayPop of the receiver, behind the same function
+// guards and a guard that it is a plain fast array (OpArrayPushOK, which
+// makes room for the element, OpArrayPopOK): everything that can fail
+// deopts at the call before the array changes.
+
+// IntrinsicKind is what kind of builtin an IntrinsicCall calls.
+type IntrinsicKind uint8
+
+// Intrinsic kinds.
+const (
+	IntrinsicMath      IntrinsicKind = iota // a numeric function (Op)
+	IntrinsicArrayPush                      // Array.prototype.push(x)
+	IntrinsicArrayPop                       // Array.prototype.pop()
+)
+
 // IntrinsicCall is what Intrinsics replaces a call with.
 type IntrinsicCall struct {
+	Kind     IntrinsicKind
 	Op       mir.MathOp
 	Arity    int    // operand count the C function takes
 	Expected uint64 // the function's bits
@@ -60,11 +77,11 @@ func Intrinsics(f *mir.Func, o IntrinsicOptions) error {
 			args = v.Args[2:]
 		}
 
-		if len(args) != ic.Arity {
+		if len(args) != ic.Arity || ic.Kind != IntrinsicMath && v.Op != mir.OpCallMethod {
 			continue
 		}
 
-		if slices.ContainsFunc(args, func(a *mir.Value) bool { return a.Type&mir.TNumber == 0 }) {
+		if ic.Kind == IntrinsicMath && slices.ContainsFunc(args, func(a *mir.Value) bool { return a.Type&mir.TNumber == 0 }) {
 			continue // an operand is never a number
 		}
 
@@ -140,6 +157,60 @@ func intrinsicAt(f *mir.Func, v *mir.Value, args []*mir.Value, ic *IntrinsicCall
 	cne.PC = v.PC
 	cur = guard(cur, cne, true)
 
+	var r *mir.Value
+
+	switch ic.Kind {
+	case IntrinsicArrayPush, IntrinsicArrayPop:
+		r = arrayIntrinsic(cur, guard, v, ic.Kind)
+		cur = r.Block
+	default:
+		cur, r = mathIntrinsic(cur, guard, v, args, ic)
+	}
+
+	setJump(cur, post)
+	v.ReplaceAllUsesWith(r)
+
+	if err := f.RemoveValue(v); err != nil {
+		return fmt.Errorf("intrinsic: %w", err)
+	}
+
+	return nil
+}
+
+// arrayIntrinsic makes push or pop call v (a method call) in cur: the
+// receiver guard, then the op, which it returns.
+func arrayIntrinsic(
+	cur *mir.Block, guard func(*mir.Block, *mir.Value, bool) *mir.Block, v *mir.Value, kind IntrinsicKind,
+) *mir.Value {
+	this := v.Args[1]
+	okOp, op := mir.OpArrayPopOK, mir.OpArrayPop
+
+	if kind == IntrinsicArrayPush {
+		okOp, op = mir.OpArrayPushOK, mir.OpArrayPush
+	}
+
+	ok := cur.NewValue(okOp, 0, this)
+	ok.PC = v.PC
+	cur = guard(cur, ok, false)
+
+	args := []*mir.Value{this}
+	if kind == IntrinsicArrayPush {
+		args = append(args, v.Args[2])
+	}
+
+	r := cur.NewValue(op, 0, args...)
+	r.PC = v.PC
+
+	return r
+}
+
+// mathIntrinsic makes numeric intrinsic call v in cur: the operand
+// guards, then the operation; it returns the block it ends in and the
+// result.
+func mathIntrinsic(
+	cur *mir.Block, guard func(*mir.Block, *mir.Value, bool) *mir.Block, v *mir.Value, args []*mir.Value,
+	ic *IntrinsicCall,
+) (*mir.Block, *mir.Value) {
 	nums := make([]*mir.Value, len(args))
 
 	for i, a := range args {
@@ -168,14 +239,7 @@ func intrinsicAt(f *mir.Func, v *mir.Value, args []*mir.Value, ic *IntrinsicCall
 	r := cur.NewValue(mir.OpBox, 0, m)
 	r.Type, r.PC = mir.TNumber, v.PC
 
-	setJump(cur, post)
-	v.ReplaceAllUsesWith(r)
-
-	if err := f.RemoveValue(v); err != nil {
-		return fmt.Errorf("intrinsic: %w", err)
-	}
-
-	return nil
+	return cur, r
 }
 
 // objConstOf returns the constant op of a NaN-boxed object: a global

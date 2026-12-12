@@ -616,7 +616,10 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 		deadline := time.Now().Add(3 * time.Second)
 		calls := 0
 
-		for binding.Stats().SpeculatedFunctions == 0 && time.Now().Before(deadline) {
+		// Until hotLoop's inlined version is in (with O2 everywhere,
+		// Box.prototype.get may be compiled first).
+		for st := binding.Stats(); (st.SpeculatedFunctions == 0 || st.InlinedCallSites == 0) &&
+			time.Now().Before(deadline); st = binding.Stats() {
 			time.Sleep(5 * time.Millisecond)
 
 			res, callErr := hotLoop.Call(ctx, nil, boxVal, argN)
@@ -636,7 +639,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 
 		st := binding.Stats()
 		assert.Positive(t, st.SpeculatedFunctions, "expected hot loop to accelerate Tier 1.5 before 256 calls (calls=%d)", calls)
-		pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+		assert.Positive(t, st.InlinedCallSites)
 
 		require.NoError(t, binding.Close())
 	})
