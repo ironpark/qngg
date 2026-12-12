@@ -390,6 +390,9 @@ const (
 	OpI32ArithOK // whether Args[0] op Args[1] (Aux add, sub, mul) is exact: no int32 overflow, no -0
 	OpI32NegOK   // whether -Args[0] is an int32 (not 0, whose negation is -0, nor INT32_MIN)
 	OpI32Cmp     // Args[0] cmp Args[1] (Aux CompareOp; eq and neq also stand for === and !==)
+	OpBoxDouble  // Box as a double, normalizing NaN but keeping integral doubles
+	OpF64Cmp     // unboxed number comparison
+	OpF64Arith   // Args[0] op Args[1] on unboxed numbers (Aux add, sub, mul, div)
 	OpNumArith   // Args[0] op Args[1] on numbers (tagged, Aux add, sub, mul, div), boxed as the fast paths box
 	OpNumCmp     // Args[0] cmp Args[1] on numbers (tagged, Aux CompareOp)
 	OpIndexOK    // whether 0 <= Args[0] < Args[1] (int32s)
@@ -403,6 +406,10 @@ const (
 	// variable (Args[2] its entry value), every index the loop can use is
 	// in [0, Args[3]). Aux packs the test and the steps (LoopRange).
 	OpLoopRangeOK
+	// OpArrayDistinct compares tagged receiver bits before moving a
+	// store past another array's loads.
+	OpArrayDistinct
+
 	OpArrayFastOK // whether Args[0] is a fast JS_CLASS_ARRAY object
 	OpArrayNumsOK // whether every element of fast array Args[0] is a number (its aot_num_elems bit)
 	OpArrayCount  // u.array.count of fast array Args[0]
@@ -412,7 +419,10 @@ const (
 	OpLoadElem    // element Args[2] of Args[0] (values Args[1]), in bounds
 	OpLoadElemI32 // element Args[2] of Args[0] (values Args[1]), in bounds, known int32, untagged
 	OpLoadElemNum // element Args[2] of Args[0] (values Args[1]), in bounds, known a number
-	OpStoreElem   // element Args[2] of Args[0] (values Args[1]) = Args[3], in bounds; clears aot_num_elems unless a number
+	// OpStoreElem replaces element Args[2] of Args[0] (values Args[1])
+	// with Args[3], in bounds. With Aux 1, the old and new elements are
+	// known numbers. Otherwise clear aot_num_elems unless storing a number.
+	OpStoreElem
 	// OpArrayPreExtend appends zeros to fast array Args[0] until it has
 	// Args[1] elements (a countdown fill's pre-extension, baseline's
 	// emitCountdownPreExtend), and reports whether it did; false leaves
@@ -828,6 +838,11 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpI32NegOK: {Name: "i32negok", Args: 1, ArgRep: RepInt32, Result: RepBool, Type: TBool, Pure: true},
 	OpI32Cmp: {Name: "i32cmp", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxCompare,
 		Pure: true},
+	OpBoxDouble: {Name: "boxdouble", Args: 1, ArgRep: RepFloat64, Result: RepTagged, Type: TDouble, ResOwn: ResOwned,
+		Pure: true},
+	OpF64Cmp: {Name: "f64cmp", Args: 2, ArgRep: RepFloat64, Result: RepBool, Type: TBool, Aux: AuxCompare, Pure: true},
+	OpF64Arith: {Name: "f64arith", Args: 2, ArgRep: RepFloat64, Result: RepFloat64, Type: TNumber, Aux: AuxBinary,
+		Pure: true},
 	OpNumArith: {Name: "numarith", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TNumber, ResOwn: ResOwned,
 		Aux: AuxBinary, Pure: true},
 	OpNumCmp: {Name: "numcmp", Args: 2, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxCompare,
@@ -836,6 +851,8 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Aux: AuxInt, Pure: true},
 	OpIndexOK:     {Name: "indexok", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Pure: true},
 	OpLoopRangeOK: {Name: "looprangeok", Args: 4, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
+	OpArrayDistinct: {Name: "arraydistinct", Args: 2, ArgRep: RepTagged, Result: RepBool, Type: TBool,
+		Pure: true},
 	OpArrayFastOK: {Name: "arrayfastok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
 		Reads: EElements | EShapesProto},
 	OpArrayNumsOK: {Name: "arraynumsok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
@@ -853,7 +870,7 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpLoadElemI32: {Name: "loadelemi32", Args: 3, Result: RepInt32, Type: TInt32, Reads: EElemValues},
 	OpLoadElemNum: {Name: "loadelemnum", Args: 3, Result: RepTagged, Type: TNumber, ResOwn: ResOwned,
 		Reads: EElemValues},
-	OpStoreElem: {Name: "storeelem", Args: 4, Own: []Own{borr, borr, borr, cons}, Writes: EElemValues,
+	OpStoreElem: {Name: "storeelem", Args: 4, Aux: AuxBool, Own: []Own{borr, borr, borr, cons}, Writes: EElemValues,
 		Flags: FMayRelease},
 	OpArrayPreExtend: {Name: "arraypreextend", Args: 2, Result: RepBool, Type: TBool,
 		Reads: EElements, Writes: EElements | EArrayLen | EAlloc, Flags: thr},

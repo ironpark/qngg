@@ -37,6 +37,11 @@ func (g *gen) arrayInst(v *mir.Value) {
 	a := v.Args
 
 	switch v.Op {
+	case mir.OpArrayDistinct:
+		g.get(a[0])
+		g.get(a[1])
+		g.op(wasmenc.OpI64Ne)
+		g.set(v)
 	case mir.OpArrayFastOK:
 		g.arrayFastOK(a[0])
 		g.set(v)
@@ -201,6 +206,14 @@ func (g *gen) storeElem(v *mir.Value) {
 	val := a[3]
 
 	g.elemAddr(a[1], a[2])
+
+	if v.Aux != 0 { // numeric array, numeric store: no old reference to release
+		g.get(val)
+		g.mem(wasmenc.OpI64Store, 3, 0)
+
+		return
+	}
+
 	c.LocalTee(g.fx.i2)
 	g.mem(wasmenc.OpI64Load, 3, 0)
 	c.LocalSet(g.fx.l0)

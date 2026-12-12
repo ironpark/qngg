@@ -69,6 +69,34 @@ func (g *gen) loopInst(v *mir.Value) error {
 		g.get(a[1])
 		g.op(intRelOp(compareOpcodes[v.Aux]))
 		g.set(v)
+	case mir.OpBoxDouble:
+		g.get(a[0])
+		c.LocalSet(g.fx.f0)
+		g.boxF64(g.fx.f0)
+		g.set(v)
+	case mir.OpF64Cmp:
+		g.get(a[0])
+		g.get(a[1])
+		g.op(floatCmpOp(compareOpcodes[v.Aux]))
+		g.set(v)
+	case mir.OpF64Arith:
+		g.get(a[0])
+		g.get(a[1])
+
+		switch mir.BinaryOp(v.Aux) {
+		case mir.BinAdd:
+			g.op(wasmenc.OpF64Add)
+		case mir.BinSub:
+			g.op(wasmenc.OpF64Sub)
+		case mir.BinMul:
+			g.op(wasmenc.OpF64Mul)
+		case mir.BinDiv:
+			g.op(wasmenc.OpF64Div)
+		default:
+			return fmt.Errorf("%w: invalid f64 arithmetic %v", ErrUnsupported, v)
+		}
+
+		g.set(v)
 	case mir.OpNumArith:
 		if !isNum(a[0]) || !isNum(a[1]) {
 			return fmt.Errorf("%w: %v of non-numbers", ErrUnsupported, v)

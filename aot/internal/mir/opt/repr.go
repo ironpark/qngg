@@ -56,7 +56,9 @@ type rewriter struct {
 	ranges map[*mir.Value]i32Range
 	// storage holds each array's count and element pointer.
 	storage map[*mir.Value][2]*mir.Value
-	phis    [][2]*mir.Value // (original phi, int32 phi)
+	// firstStore is the first deferred write in the current O0 latch.
+	firstStore *mir.Value
+	phis       [][2]*mir.Value // (original phi, int32 phi)
 }
 
 func newRewriter(lp *loopPlan) *rewriter {
@@ -455,6 +457,12 @@ func (r *rewriter) inst(v *mir.Value) {
 			r.replace(v, r.i32(a[0]))
 			r.remove(v)
 		}
+	case mir.OpToPropKey2:
+		// Guard the receiver even if the consumer uses a different
+		// array. Every use checks the integer key in bounds.
+		r.storageOf(a[0])
+		v.ReplaceAllUsesWith(a[1])
+		r.remove(v)
 	case mir.OpGetElem:
 		r.getElem(v)
 	case mir.OpPutElem:
@@ -466,7 +474,18 @@ func (r *rewriter) inst(v *mir.Value) {
 			x = r.num(x)
 		}
 
-		r.ins(v, mir.OpStoreElem, 0, a[0], vals, k, x)
+		store := r.ins(v, mir.OpStoreElem, 0, a[0], vals, k, x)
+		if lp.o.RestartOnMiss {
+			if r.firstStore == nil || r.firstStore.Block != v.Block {
+				r.firstStore = store
+			}
+
+			if r.numsOK[a[0]] {
+				// numStores ensures all writes (even aliases) are numeric.
+				store.Aux = 1
+			}
+		}
+
 		r.remove(v)
 
 		lp.o.Stats.Elems++
@@ -629,7 +648,14 @@ func (r *rewriter) storageOf(a *mir.Value) (cnt, vals *mir.Value) {
 // element pointer.
 func (r *rewriter) bounds(v, a, k *mir.Value) *mir.Value {
 	cnt, vals := r.storageOf(a)
-	r.guard(v, r.ins(v, mir.OpIndexOK, 0, k, cnt), v.State)
+	// Each guard splits the block. The first store moves with the
+	// remaining stores to the success block, behind every check.
+	before := v
+	if r.firstStore != nil && r.firstStore.Block == v.Block {
+		before = r.firstStore
+	}
+
+	r.guard(before, r.ins(before, mir.OpIndexOK, 0, k, cnt), v.State)
 
 	return vals
 }
