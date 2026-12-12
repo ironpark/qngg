@@ -148,7 +148,7 @@ func mirAlt(
 		// arguments object (build.Options.MappedArguments).
 		guards := opt.DeoptStress || mirGuards.Load() != nil
 
-		f, rej := build.Build(fn, build.Options{MappedArguments: !guards})
+		f, rej := build.Build(fn, build.Options{MappedArguments: !guards, O0: !guards})
 		if rej != nil {
 			mirCounters.reject(fn, "build: "+rej.Key())
 
@@ -157,7 +157,7 @@ func mirAlt(
 
 		t1 := time.Now()
 
-		res, err := mirPasses(f, fn, opt.DeoptStress)
+		res, err := mirPasses(f, fn, opt.DeoptStress, opt.EnableArrayFastPath)
 		if err != nil {
 			mirCounters.reject(fn, "passes")
 			mirCounters.mu.Lock()
@@ -214,12 +214,10 @@ func mirAlt(
 	}
 }
 
-// mirPasses runs the O0 pipeline on a built function: the frame states'
-// values are dropped (O0 code without guards never resumes at a state),
-// DCE, type propagation (opt.InferTypes), the deopt stress guards if
-// stress is set (which keeps the states' values), then the RC pass
-// (rc.Insert), whose exit annotations the code generator takes.
-func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
+// mirPasses runs DCE and type propagation, versions restartable loops
+// and inserts RC operations. Stress builds retain full states and use
+// their guards in place of loop versioning.
+func mirPasses(f *mir.Func, fn *qjsbc.Func, stress, arrays bool) (*rc.Result, error) {
 	var (
 		stats mir.DeoptStressStats
 		so    mir.DeoptStressOptions
@@ -235,12 +233,21 @@ func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
 		return nil
 	}}
 
-	var passes []mir.Pass
-	if !stress {
-		passes = append(passes, opt.DropStateValuesPass)
-	}
+	passes := []mir.Pass{mir.DCEPass, types}
 
-	passes = append(passes, mir.DCEPass, types)
+	if !stress && arrays && o0LoopCandidate(f) {
+		var stats opt.LoopStats
+
+		passes = append(passes, mir.Pass{Name: "loops", Run: func(f *mir.Func) error {
+			return opt.Loops(f, opt.LoopOptions{RestartOnMiss: true, Stats: &stats})
+		}}, mir.Pass{Name: "loop-gvn", Run: func(f *mir.Func) error {
+			if stats.Versioned == 0 {
+				return nil
+			}
+
+			return opt.GVN(f, opt.GVNOptions{})
+		}}, types)
+	}
 
 	if stress {
 		so.Stats = &stats
@@ -269,4 +276,22 @@ func mirPasses(f *mir.Func, fn *qjsbc.Func, stress bool) (*rc.Result, error) {
 	}
 
 	return res, nil
+}
+
+// o0LoopCandidate skips straight-line code and bounds the cost of
+// rediscovering the loop forest after each rewrite in large functions.
+func o0LoopCandidate(f *mir.Func) bool {
+	if f.NumValues > 1000 {
+		return false
+	}
+
+	for _, b := range f.Blocks {
+		for _, s := range b.Succs {
+			if s.ID <= b.ID {
+				return true
+			}
+		}
+	}
+
+	return false
 }

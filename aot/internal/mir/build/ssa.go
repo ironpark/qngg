@@ -13,6 +13,7 @@ import (
 // is NumArgs+NumVars+k. Captured arguments and locals are not variables:
 // they are read and written through their var_refs.
 type builder struct {
+	o0       bool
 	fn       *qjsbc.Func
 	c        *funcCFG
 	f        *mir.Func
@@ -94,7 +95,7 @@ func newBuilder(fn *qjsbc.Func, c *funcCFG, opts Options) *builder {
 		nargs:    fn.ArgCount,
 		nslots:   fn.ArgCount + fn.VarCount,
 		captured: make([]bool, fn.ArgCount+fn.VarCount),
-		live:     liveFrameSlots(c),
+		o0:       opts.O0,
 		head:     make([]*mir.Block, len(c.blocks)),
 		pending:  make([]int, len(c.blocks)),
 		consts:   map[constKey]*mir.Value{},
@@ -103,6 +104,10 @@ func newBuilder(fn *qjsbc.Func, c *funcCFG, opts Options) *builder {
 		retAddr:  &mir.Value{ID: -2},
 		stateIdx: -1,
 		copyIDs:  map[string]int32{},
+	}
+
+	if !b.o0 {
+		b.live = liveFrameSlots(c)
 	}
 
 	if fn.VarRefCount > 0 && len(fn.VarDefs) == b.nslots {
@@ -346,13 +351,16 @@ func (b *builder) tryRemoveTrivialPhi(phi *mir.Value) *mir.Value {
 
 	b.forward[phi] = same
 
+	// A recursive read may still be filling a user's remaining
+	// operands. It will do its own triviality check once complete.
 	for _, u := range users {
-		if u.Block != nil {
+		if u.Block != nil && len(u.Args) == len(u.Block.Preds) {
 			b.tryRemoveTrivialPhi(u)
 		}
 	}
 
-	return same
+	// Removing a user may have replaced same as well.
+	return b.resolve(same)
 }
 
 func (b *builder) seal(blk *mir.Block) {
@@ -453,7 +461,7 @@ func (b *builder) makeState(i int, pc int32, mode mir.ResumeMode, depth int, cat
 		switch {
 		case b.captured[k]:
 			slots[k] = mir.Slot{Kind: mir.SlotInVarRef}
-		case live != nil && !live[k]:
+		case b.o0 || live != nil && !live[k]:
 			slots[k] = mir.Slot{Kind: mir.SlotDead}
 		default:
 			slots[k] = b.valueSlot(b.readVar(k, b.cur))
@@ -505,13 +513,19 @@ func (b *builder) makeState(i int, pc int32, mode mir.ResumeMode, depth int, cat
 		}
 	}
 
-	s.This = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamThis]}
-	s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamNewTarget]}
+	if !b.o0 {
+		s.This = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamThis]}
+		s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamNewTarget]}
+	}
 
 	return b.f.NewState(s)
 }
 
 func (b *builder) valueSlot(v *mir.Value) mir.Slot {
+	if b.o0 {
+		return mir.Slot{Kind: mir.SlotDead}
+	}
+
 	if v.Op.IsConst() {
 		return mir.Slot{Kind: mir.SlotConst, V: v}
 	}

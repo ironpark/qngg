@@ -478,7 +478,15 @@ func (g *gen) padOp(b *mir.Block, i int, v *mir.Value) error {
 		g.op(wasmenc.OpDrop)
 
 		return nil
-	case v.Op.IsConst(), v.Op == mir.OpDup, v.Op == mir.OpFree:
+	case v.Op == mir.OpFree:
+		// Landing pads are cold. Use the same compact release as the
+		// shared exception exits, especially for nested for-of loops.
+		g.c.LocalGet(paramCtx)
+		g.get(v.Args[0])
+		g.call(rtabi.FreeValue)
+
+		return nil
+	case v.Op.IsConst(), v.Op == mir.OpDup:
 		return g.inst(b, i, v)
 	default:
 		return fmt.Errorf("%w: %v in a landing pad", ErrUnsupported, v.Op)

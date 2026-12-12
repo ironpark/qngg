@@ -484,7 +484,9 @@ func negateCmp(c mir.CompareOp) mir.CompareOp {
 func (lp *loopPlan) countdownFill(
 	ivs map[*mir.Value]*iv, t *trip, dom func(a, b *mir.Block) bool, ranged map[*mir.Block]bool,
 ) *mir.Value {
-	if t.cmp != mir.CmpGte || t.p.step != -1 {
+	// A length read (including through an alias) must see the original
+	// length on the first iteration and the extended one thereafter.
+	if lp.readsLength || t.cmp != mir.CmpGte || t.p.step != -1 {
 		return nil
 	}
 
@@ -516,7 +518,7 @@ func (lp *loopPlan) countdownFill(
 
 				arr = v.Args[0]
 				stores++
-			case mir.OpElemIsI32, mir.OpLoadElem, mir.OpLoadElemI32, mir.OpArrayLength:
+			case mir.OpElemIsI32, mir.OpLoadElem, mir.OpLoadElemI32, mir.OpLoadElemNum:
 				uses[v.Args[0]]++
 			default:
 			}

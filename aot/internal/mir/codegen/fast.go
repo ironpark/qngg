@@ -24,7 +24,7 @@ type fastLocals struct {
 	l0             uint32 // i64
 	cond           uint32 // i32: a comparison fused into the ToBool that follows it
 	// fused marks the ToBool ops whose operand's lowering left the truth
-	// value in cond.
+	// value in cond, and frame Dups deferred until a slow call.
 	fused map[*mir.Value]bool
 	// lits maps each fused object literal's NewObject to its fields'
 	// DefineFields by slot (scanFastNeeds).

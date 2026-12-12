@@ -135,6 +135,15 @@ misc(5, 6, 7)`,
 function sw(x) { switch (x) { case 1: return "one"; case "a": return "A"; default: return "d" + x; } }
 function sw2() { let r = ""; for (let i = 0; i < 4; i++) { r += sw(i); } return r + sw("a"); }
 sw2()`,
+	"borrowed-call": `
+function first(x, y) { return x; }
+function fail(x, y) { throw y; }
+function invoke(f, a) {
+  try { const result = f(a, a); return result === a || result === String(a); }
+  catch (e) { return e === a; }
+}
+const arg = { toString() { return "argument"; } };
+[invoke(first, arg), invoke(String, arg), invoke(fail, arg), arg.toString()].join()`,
 	"globals": `
 var gx = 1; globalThis.gy = 2;
 function gl() { gx = gx + 1; gy += gx; return gx + gy; }
@@ -251,8 +260,8 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	sum := sha256.Sum256(out.Wasm)
 
 	const (
-		wantVersion = "mir-v11"
-		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
+		wantVersion = "mir-v12"
+		wantDigest  = "d66a640576223ca1b5c43b486f53bdfa51b64baee3573884f0c62fab8f4d4e89"
 	)
 
 	assert.Equal(t, wantVersion, codegen.Version, "codegen.Version changed; update wantVersion and wantDigest together")

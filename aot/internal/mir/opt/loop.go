@@ -23,6 +23,9 @@ const (
 
 // LoopOptions configures Loops.
 type LoopOptions struct {
+	// RestartOnMiss versions only restartable loops in a generic O0 graph.
+	// A failed in-loop check transfers to the generic copy, without deopt.
+	RestartOnMiss bool
 	// SlowPCs are the bytecode offsets of instructions that deopted: an
 	// arithmetic op or element load there is not speculated to be an
 	// int32 (a load keeps its in-loop bounds check, unless the entry
@@ -99,8 +102,9 @@ const defaultMaxLoopInsts = 300
 // assumes of the values entering it (int32 tags, fast arrays, element
 // ranges, hoisted shape guards) and runs either the fast version, with
 // int32 arithmetic, inline element accesses and the guards that cannot
-// be hoisted (which deopt), or a copy of the loop as it was (the generic
-// version). Then f is Finalized.
+// be hoisted, or a copy of the loop as it was (the generic version).
+// Failed checks inside the loop deopt in O2 and restart the iteration
+// in the generic version under RestartOnMiss. Then f is Finalized.
 func Loops(f *mir.Func, o LoopOptions) error {
 	if o.Stats == nil {
 		o.Stats = &LoopStats{}
@@ -246,6 +250,8 @@ type loopPlan struct {
 	// proven holds the fast version's blocks whose guard moved to the
 	// entry (loop_licm.go): the loads it protected may move too.
 	proven map[*mir.Block]bool
+	// readsLength records even length reads that LICM later hoists.
+	readsLength bool
 	// fillState is the state of a countdown fill's pre-extension.
 	fillState *mir.FrameState
 
@@ -407,6 +413,10 @@ func (lp *loopPlan) analyze() string {
 
 	for _, b := range lp.blocks {
 		for _, v := range b.Insts {
+			if v.Op == mir.OpGetLength || v.Op == mir.OpArrayLength {
+				lp.readsLength = true
+			}
+
 			if why := lp.fastForm(v); why != "" {
 				return why
 			}
@@ -417,6 +427,10 @@ func (lp *loopPlan) analyze() string {
 				phis++
 			}
 		}
+	}
+
+	if lp.o.RestartOnMiss && !lp.restartable() {
+		return "not restartable"
 	}
 
 	if len(lp.arrays) == 0 && phis == 0 {
@@ -837,8 +851,17 @@ func (lp *loopPlan) version() {
 	k := slices.Index(lp.pre.Succs, lp.h)
 	lp.entry = &entryChain{f: f, cur: splitEdge(f, lp.pre, k), fail: gin, pc: lp.h.PC}
 
+	var retry *mir.Block
+	if lp.o.RestartOnMiss {
+		retry = lp.retryEdge()
+	}
+
 	lp.rw = newRewriter(lp)
 	lp.rw.run()
 	lp.hoist()
 	lp.ranges()
+
+	if retry != nil {
+		lp.redirectChecks(retry)
+	}
 }

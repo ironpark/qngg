@@ -141,3 +141,39 @@ func writeBeforeState(f *mir.Func) *mir.Value {
 
 	return nil
 }
+
+// TestO0NestedPhis exercises lazy reads through nested loop headers.
+// With no state uses to force early reads, simplifying the inner phis
+// used to leave references to removed phis in the outer loop.
+func TestO0NestedPhis(t *testing.T) {
+	t.Parallel()
+	file := mirtest.CompileSource(t, `
+ function scan(text,limit) {
+  let pos=0,depth=0,indent=0,out="";
+  while(depth<limit) {
+   let i=pos, n=indent;
+   while(text[i]===" " || text[i]==="\t") {n++; i++;}
+   if(text[i]!==">") break;
+   out+=text[i]; depth++; pos=i+1; indent=n+1;
+  }
+  if(!depth)return text;
+  let tail="";
+  while(text[pos]===" " || text[pos]==="\t") { tail+=text[pos++]; }
+  return out+tail+indent;
+ }`)
+	fn := mirtest.FindFunc(file, "scan")
+	f, rej := Build(fn, Options{O0: true})
+	if rej != nil {
+		t.Fatal(rej)
+	}
+	if err := mir.Verify(f); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range f.States {
+		for i := range s.NumSlots() {
+			if s.Slot(i).V != nil {
+				t.Fatalf("O0 state %d: slot %d retains a value", s.ID, i)
+			}
+		}
+	}
+}
