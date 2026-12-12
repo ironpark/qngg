@@ -244,7 +244,7 @@ func tier15Only(fb *baseline.SpecFeedback) string {
 	}
 
 	for _, arms := range fb.Inlines {
-		if len(arms) > 1 {
+		if len(arms) > 1 && !o2PolyInline {
 			return "tier 1.5 polymorphic inlines"
 		}
 	}
@@ -267,9 +267,12 @@ type o2Callee struct {
 	cell     uint32
 	fb       *opt.Feedback
 	siteMap  *baseline.FuncSiteMap
-	callees  map[int]*o2Callee // its own, by call instruction
-	misses   map[int]string    // its Tier 1.5 inline targets not offered, by call instruction: why
-	intr     map[int]*opt.IntrinsicCall
+	// arms, if set, are the callees of a polymorphic site (the rest of
+	// the o2Callee is unset).
+	arms    []*o2Callee
+	callees map[int]*o2Callee // its own, by call instruction
+	misses  map[int]string    // its Tier 1.5 inline targets not offered, by call instruction: why
+	intr    map[int]*opt.IntrinsicCall
 }
 
 // o2InlineMisses, if set, receives each Tier 1.5 inline target O2 does not
@@ -311,61 +314,110 @@ func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) (map[int
 	}
 
 	for idx, arms := range tfb.Inlines {
-		// Monomorphic sites (polymorphic dispatch is not built).
-		if len(arms) != 1 {
-			miss(idx, "polymorphic")
+		var (
+			c   *o2Callee
+			why string
+		)
+
+		if len(arms) == 1 {
+			c, why = rc.o2CalleeOf(&arms[0], depth)
+		} else {
+			c, why = rc.o2PolyCallee(arms, depth)
+		}
+
+		if c == nil {
+			miss(idx, why)
 
 			continue
 		}
-
-		t := arms[0]
-		if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
-			miss(idx, "target")
-
-			continue
-		}
-
-		slot, ok := rc.m.readU32(t.CalleeBC + rc.m.abi.OffFuncBCAOTSlot)
-		if !ok {
-			miss(idx, "no slot")
-
-			continue
-		}
-
-		entry := rc.m.bySlot[slot]
-		if entry == nil || entry.owner.isClosed() {
-			miss(idx, "no entry")
-
-			continue
-		}
-
-		cfb := rc.o2Feedback(t.CalleeBC, entry)
-		if sm := entry.ensureSiteMap(); cfb == nil && sm != nil && sm.ICCount == 0 {
-			cfb = &opt.Feedback{} // no IC sites
-		}
-
-		if cfb == nil {
-			miss(idx, "no feedback")
-
-			continue
-		}
-
-		cfb.Ctors = rc.o2Ctors(t.CalleeFeedback)
-		callees, cmisses := rc.o2Callees(t.CalleeFeedback, depth+1)
 
 		if out == nil {
 			out = map[int]*o2Callee{}
 		}
 
-		out[idx] = &o2Callee{
-			fn: t.Callee, bc: t.CalleeBC, expected: t.ExpectedFunc, cell: t.EpochCell,
-			fb: cfb, siteMap: entry.siteMap, callees: callees, misses: cmisses,
-			intr: o2Intrinsics(t.CalleeFeedback, &rc.m.abi),
-		}
+		out[idx] = c
 	}
 
 	return out, misses
 }
+
+// o2PolyCallee returns the callee of a polymorphic inline site of Tier
+// 1.5 (arms t, at most maxPolyArms functions: arms of the same function
+// for different receivers are one), or nil and why not.
+func (rc *specReadCtx) o2PolyCallee(t []baseline.SpecInlineTarget, depth int) (*o2Callee, string) {
+	if !o2PolyInline {
+		return nil, "polymorphic"
+	}
+
+	c := &o2Callee{}
+	seen := map[uint64]bool{}
+
+	for i := range t {
+		if seen[t[i].ExpectedFunc] {
+			continue
+		}
+
+		seen[t[i].ExpectedFunc] = true
+
+		a, why := rc.o2CalleeOf(&t[i], depth)
+		if a == nil {
+			return nil, "polymorphic: " + why
+		}
+
+		c.arms = append(c.arms, a)
+	}
+
+	switch {
+	case len(c.arms) > o2MaxPolyArms:
+		return nil, "polymorphic: too many arms"
+	case len(c.arms) == 1:
+		return c.arms[0], ""
+	}
+
+	return c, ""
+}
+
+// o2CalleeOf returns the callee of Tier 1.5's inline target t, or nil
+// and why not.
+func (rc *specReadCtx) o2CalleeOf(t *baseline.SpecInlineTarget, depth int) (*o2Callee, string) {
+	if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
+		return nil, "target"
+	}
+
+	slot, ok := rc.m.readU32(t.CalleeBC + rc.m.abi.OffFuncBCAOTSlot)
+	if !ok {
+		return nil, "no slot"
+	}
+
+	entry := rc.m.bySlot[slot]
+	if entry == nil || entry.owner.isClosed() {
+		return nil, "no entry"
+	}
+
+	cfb := rc.o2Feedback(t.CalleeBC, entry)
+	if sm := entry.ensureSiteMap(); cfb == nil && sm != nil && sm.ICCount == 0 {
+		cfb = &opt.Feedback{} // no IC sites
+	}
+
+	if cfb == nil {
+		return nil, "no feedback"
+	}
+
+	cfb.Ctors = rc.o2Ctors(t.CalleeFeedback)
+	callees, cmisses := rc.o2Callees(t.CalleeFeedback, depth+1)
+
+	return &o2Callee{
+		fn: t.Callee, bc: t.CalleeBC, expected: t.ExpectedFunc, cell: t.EpochCell,
+		fb: cfb, siteMap: entry.siteMap, callees: callees, misses: cmisses,
+		intr: o2Intrinsics(t.CalleeFeedback, &rc.m.abi),
+	}, ""
+}
+
+// o2PolyInline inlines polymorphic call sites (tests switch it off), of at
+// most o2MaxPolyArms functions (Tier 1.5's maxPolyInlineArms).
+var o2PolyInline = true
+
+const o2MaxPolyArms = 4
 
 // inline is the O2 pipeline's inlining pass.
 func (p *o2Prepared) inline(f *mir.Func, in *o2Input) error {
@@ -404,7 +456,7 @@ func (p *o2Prepared) inlineInto(
 		defer func() {
 			for idx, c := range callees {
 				if !seen[idx] {
-					miss(idx, c.fn.Line, "call not in the graph")
+					miss(idx, c.line(), "call not in the graph")
 				}
 			}
 		}()
@@ -427,28 +479,78 @@ func (p *o2Prepared) inlineInto(
 			// A call where an inlined body deopted (counted at the
 			// outermost call): the interpreter's frames make it now.
 			if depth == 0 && in.slowPCs[v.PC] {
-				miss(idx, c.fn.Line, "slow pc")
+				miss(idx, c.line(), "slow pc")
 
 				return nil
 			}
 
-			cf, why := p.buildInlinee(c, in, t15Nested(t15[idx], c.bc), depth+1)
-			if cf == nil {
-				miss(idx, c.fn.Line, why)
+			ic, why := p.inlineCallee(c, in, t15[idx], depth)
+			if ic == nil {
+				miss(idx, c.line(), why)
 
 				return nil
 			}
-
-			p.inlined = append(p.inlined, c.bc)
 
 			if depth == 0 {
 				p.topInlined++
+
+				if p.topInlinedAt == nil {
+					p.topInlinedAt = map[int]bool{}
+				}
+
+				p.topInlinedAt[idx] = true
 			}
 
-			return &opt.InlineCallee{F: cf, Expected: c.expected, Cell: c.cell, CalleeBC: c.bc}
+			return ic
 		},
 		DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.inl,
 	})
+}
+
+// line is the source line of c's function (0 for a polymorphic site).
+func (c *o2Callee) line() int {
+	if c.fn == nil {
+		return 0
+	}
+
+	return c.fn.Line
+}
+
+// inlineCallee builds c (each arm of a polymorphic c) to inline at a call
+// of a function at depth (t15: what Tier 1.5 inlines there), or returns
+// nil and why not: a polymorphic site inlines all its arms or none.
+func (p *o2Prepared) inlineCallee(
+	c *o2Callee, in *o2Input, t15 baseline.InlinedCall, depth int,
+) (*opt.InlineCallee, string) {
+	arms := c.arms
+	if len(arms) == 0 {
+		arms = []*o2Callee{c}
+	}
+
+	out := make([]*opt.InlineCallee, 0, len(arms))
+
+	for _, a := range arms {
+		cf, why := p.buildInlinee(a, in, t15Nested(t15, a.bc), depth+1)
+		if cf == nil {
+			if len(c.arms) > 0 {
+				why = "polymorphic arm: " + why
+			}
+
+			return nil, why
+		}
+
+		out = append(out, &opt.InlineCallee{F: cf, Expected: a.expected, Cell: a.cell, CalleeBC: a.bc})
+	}
+
+	for _, a := range arms {
+		p.inlined = append(p.inlined, a.bc)
+	}
+
+	if len(c.arms) == 0 {
+		return out[0], ""
+	}
+
+	return &opt.InlineCallee{Poly: out}, ""
 }
 
 // t15Nested returns the calls Tier 1.5 inlines in the arm of c that
@@ -714,15 +816,27 @@ func (p *o2Prepared) coversCalls() bool {
 	return fb == nil || tier15Only(fb) == "" && p.topInlined >= len(fb.Inlines) && p.topIntrinsics >= len(fb.Intrinsics)
 }
 
-// coversInlines reports whether p inlines the calls Tier 1.5 would.
+// coversInlines reports whether p inlines the calls Tier 1.5 would: when
+// O2 takes every function, those Tier 1.5 inlines (t15), else every
+// candidate of its feedback.
 func (p *o2Prepared) coversInlines() bool {
 	fb := p.bfb
 	if fb == nil {
 		return true
 	}
 
+	if p.in != nil && p.in.all {
+		for idx := range p.t15 {
+			if !p.topInlinedAt[idx] {
+				return false
+			}
+		}
+
+		return true
+	}
+
 	for _, arms := range fb.Inlines {
-		if len(arms) > 1 {
+		if len(arms) > 1 && !o2PolyInline {
 			return false
 		}
 	}

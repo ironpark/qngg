@@ -111,7 +111,9 @@ func numericSafe(v *mir.Value) bool {
 		return allNumeric(v.Args)
 	case mir.OpCompare:
 		if op := mir.CompareOp(v.Aux); op == mir.CmpEq || op == mir.CmpNeq {
-			if v.Args[0].Type&^mir.TNullish == 0 || v.Args[1].Type&^mir.TNullish == 0 {
+			a, b := v.Args[0].Type, v.Args[1].Type
+			// Nullish, or two objects (or null and undefined): identity.
+			if a&^mir.TNullish == 0 || b&^mir.TNullish == 0 || a&^objOrNullish == 0 && b&^objOrNullish == 0 {
 				return true
 			}
 		}
@@ -131,6 +133,9 @@ func allNumeric(args []*mir.Value) bool {
 
 	return true
 }
+
+// objOrNullish are the types == compares by identity with each other.
+const objOrNullish = mir.TObject | mir.TNullish
 
 // InlineNumericGuards adds before each numeric operator of cf whose
 // operands are not known numbers a guard deopting unless they are, then
@@ -167,6 +172,31 @@ func InlineNumericGuards(cf *mir.Func, fn *qjsbc.Func) int {
 	}
 
 	return n
+}
+
+// eqGuard returns the types a guard can make both operands of v, an == or
+// != that is not numericSafe, so that it is: numbers when one operand is
+// one, else objects or nullish values (compared by identity) when both
+// may be; 0 when none.
+func eqGuard(v *mir.Value) mir.TypeSet {
+	if v.Op != mir.OpCompare || numericSafe(v) {
+		return 0
+	}
+
+	if op := mir.CompareOp(v.Aux); op != mir.CmpEq && op != mir.CmpNeq {
+		return 0
+	}
+
+	a, b := v.Args[0].Type, v.Args[1].Type
+
+	switch {
+	case (a&^mir.TNumber == 0 || b&^mir.TNumber == 0) && a&mir.TNumber != 0 && b&mir.TNumber != 0:
+		return mir.TNumber
+	case a&objOrNullish != 0 && b&objOrNullish != 0:
+		return objOrNullish
+	default:
+		return 0
+	}
 }
 
 // wantsNumeric reports whether v is an operator InlineNumericGuards

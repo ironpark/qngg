@@ -46,6 +46,13 @@ type InlineCallee struct {
 	Expected uint64
 	Cell     uint32
 	CalleeBC uint32
+	// Poly, if set, are the arms of a polymorphic call (2 to 4 callees,
+	// each with its F, Expected, Cell and CalleeBC): the call dispatches
+	// on the function's bits, and calls none of them deopt. F and the
+	// rest of ic are then unused.
+	Poly []*InlineCallee
+
+	values int // the values of the copy of F
 }
 
 // InlineOptions configures Inline.
@@ -91,7 +98,7 @@ func Inline(f *mir.Func, o InlineOptions) error {
 		}
 
 		ic := o.Callee(v)
-		if ic == nil || ic.F == nil || ic.Expected == 0 || ic.Cell == 0 {
+		if ic == nil || !ic.usable() {
 			continue
 		}
 
@@ -107,9 +114,23 @@ func Inline(f *mir.Func, o InlineOptions) error {
 	return mir.Finalize(f) //nolint:wrapcheck // the pipeline names the pass
 }
 
-// inlineAt splices ic's body in place of call v.
+// usable reports whether ic has what Inline needs.
+func (ic *InlineCallee) usable() bool {
+	if len(ic.Poly) > 0 {
+		return !slices.ContainsFunc(ic.Poly, func(a *InlineCallee) bool { return len(a.Poly) > 0 || !a.usable() })
+	}
+
+	return ic.F != nil && ic.Expected != 0 && ic.Cell != 0
+}
+
+// inlineAt splices ic's body (or with ic.Poly, each arm's, behind a
+// dispatch on the function's bits) in place of call v.
 func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) error {
-	cf := ic.F
+	arms := ic.Poly
+	if len(arms) == 0 {
+		arms = []*InlineCallee{ic}
+	}
+
 	b := v.Block
 	call := v.State
 
@@ -131,13 +152,13 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 
 	// A sloppy callee's this (OpToThis of its this): the call's, which
 	// must be an object (then it is itself).
-	if this != nil && sloppyThis(cf) && this.Type&^mir.TObject != 0 {
+	if this != nil && slices.ContainsFunc(arms, func(a *InlineCallee) bool { return sloppyThis(a.F) }) &&
+		this.Type&^mir.TObject != 0 {
 		g := b.NewValue(mir.OpCheckTag, int64(mir.TObject), this)
 		g.Type, g.PC, g.State = this.Type&mir.TObject, v.PC, f.CopyState(call)
 		this = g
 	}
 
-	// The guards, in b: the function's bits, then its identity cell.
 	deopt := func() *mir.Block {
 		d := f.NewBlock()
 		d.PC = v.PC
@@ -152,21 +173,87 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		return d
 	}
 
-	ne := b.NewValue(mir.OpBitsNe, int64(ic.Expected), fn)
-	ne.PC = v.PC
+	var rets []inlineReturn
 
-	cellBlk := f.NewBlock()
-	cellBlk.PC = v.PC
-	setBranch(b, ne, deopt(), cellBlk, v.PC)
+	// The guards, from b: each arm's function bits, then its identity
+	// cell; a call of none of them deopts.
+	cur := b
 
-	f.EpochGuards = append(f.EpochGuards, mir.EpochGuard{Cell: ic.Cell, Expected: ic.Expected, CalleeBC: ic.CalleeBC})
-	ok := cellBlk.NewValue(mir.OpEpochOK, int64(len(f.EpochGuards)-1), fn)
-	ok.PC = v.PC
+	for k, arm := range arms {
+		ne := cur.NewValue(mir.OpBitsNe, int64(arm.Expected), fn)
+		ne.PC = v.PC
 
-	undef := cellBlk.NewValue(mir.OpConstUndef, 0)
+		next := (*mir.Block)(nil)
+		if k < len(arms)-1 {
+			next = f.NewBlock()
+			next.PC = v.PC
+		} else {
+			next = deopt()
+		}
+
+		cellBlk := f.NewBlock()
+		cellBlk.PC = v.PC
+		setBranch(cur, ne, next, cellBlk, v.PC)
+
+		f.EpochGuards = append(f.EpochGuards, mir.EpochGuard{Cell: arm.Cell, Expected: arm.Expected, CalleeBC: arm.CalleeBC})
+		ok := cellBlk.NewValue(mir.OpEpochOK, int64(len(f.EpochGuards)-1), fn)
+		ok.PC = v.PC
+
+		entry, armRets, err := spliceArm(f, cellBlk, v, arm, fn, this, args)
+		if err != nil {
+			return err
+		}
+
+		setBranch(cellBlk, ok, entry, deopt(), v.PC)
+
+		rets = append(rets, armRets...)
+		o.Stats.Values += arm.values
+		cur = next
+	}
+
+	// The returns join in post.
+	var result *mir.Value
+
+	switch len(rets) {
+	case 0:
+		// Every path deopts: post is unreachable.
+		result = b.NewValue(mir.OpConstUndef, 0)
+	case 1:
+		result = rets[0].val
+		setJump(rets[0].b, post)
+	default:
+		vals := make([]*mir.Value, len(rets))
+		for i, r := range rets {
+			vals[i] = r.val
+			setJump(r.b, post)
+		}
+
+		result = post.NewPhi(mir.RepTagged, vals...)
+		result.Type = mir.TAny
+	}
+
+	v.ReplaceAllUsesWith(result)
+
+	if err := f.RemoveValue(v); err != nil {
+		return fmt.Errorf("inline: %w", err)
+	}
+
+	o.Stats.Sites++
+
+	return nil
+}
+
+// spliceArm copies the body of arm into f for call v and returns its
+// entry and returns; its undefined (for missing arguments and the
+// new.target) is made in blk, the arm's guard block.
+func spliceArm(
+	f *mir.Func, blk *mir.Block, v *mir.Value, arm *InlineCallee, fn, this *mir.Value, args []*mir.Value,
+) (*mir.Block, []inlineReturn, error) {
+	cf := arm.F
+	undef := blk.NewValue(mir.OpConstUndef, 0)
 
 	// The caller's state at the call, resumed after it.
-	outer := f.NewState(cloneOuter(call))
+	outer := f.NewState(cloneOuter(v.State))
 
 	sp := &splicer{f: f, cf: cf, outer: outer, fn: fn, vm: map[*mir.Value]*mir.Value{}, bm: map[*mir.Block]*mir.Block{}}
 
@@ -194,41 +281,12 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 
 	entry, rets, err := sp.clone()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	setBranch(cellBlk, ok, entry, deopt(), v.PC)
+	arm.values = sp.values
 
-	// The returns join in post.
-	result := undef
-
-	switch len(rets) {
-	case 0:
-		// Every path deopts: post is unreachable.
-	case 1:
-		result = rets[0].val
-		setJump(rets[0].b, post)
-	default:
-		vals := make([]*mir.Value, len(rets))
-		for i, r := range rets {
-			vals[i] = r.val
-			setJump(r.b, post)
-		}
-
-		result = post.NewPhi(mir.RepTagged, vals...)
-		result.Type = mir.TAny
-	}
-
-	v.ReplaceAllUsesWith(result)
-
-	if err := f.RemoveValue(v); err != nil {
-		return fmt.Errorf("inline: %w", err)
-	}
-
-	o.Stats.Sites++
-	o.Stats.Values += sp.values
-
-	return nil
+	return entry, rets, nil
 }
 
 // cloneOuter returns a copy of the call's state, resumed after the call.

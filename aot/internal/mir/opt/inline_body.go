@@ -28,13 +28,15 @@ type BodyOptions struct {
 // BodyStats counts what InlineBodyOps did.
 type BodyStats struct {
 	// Lengths and Elems count the array lengths and element loads
-	// guarded, Pruned the property sites made deopts.
-	Lengths, Elems, Pruned int
+	// guarded, Equalities the == and != guarded to compare numbers, or
+	// objects or nullish values, Pruned the property sites made deopts.
+	Lengths, Elems, Equalities, Pruned int
 }
 
 // InlineBodyOps rewrites the generic ops of f, a callee to inline, that
 // guards can make effect-free: get_length and get_array_el of a fast
-// array, and property sites that never ran. Each needs a state a guard
+// array, == and != of numbers or of objects or nullish values, and
+// property sites that never ran. Each needs a state a guard
 // may resume at (mir.Guardable, the checkpoint invariant). f is Finalized
 // when anything changed.
 func InlineBodyOps(f *mir.Func, o BodyOptions) error {
@@ -48,7 +50,7 @@ func InlineBodyOps(f *mir.Func, o BodyOptions) error {
 	for _, b := range f.Blocks {
 		for _, v := range b.Insts {
 			switch {
-			case v.Op == mir.OpGetLength, v.Op == mir.OpGetElem:
+			case v.Op == mir.OpGetLength, v.Op == mir.OpGetElem, eqGuard(v) != 0:
 			case v.Site >= 0 && prunableSite(v) && o.Feedback.Site(v.Site).State == SiteEmpty:
 			default:
 				continue
@@ -80,6 +82,9 @@ func InlineBodyOps(f *mir.Func, o BodyOptions) error {
 
 			bo.elem(v)
 			st.Elems++
+		case mir.OpCompare:
+			bo.eq(v, eqGuard(v))
+			st.Equalities++
 		default:
 			splitBefore(f, b, slices.Index(b.Insts, v))
 			clearTerm(b)
@@ -190,6 +195,23 @@ func (r *bodyRewriter) elem(v *mir.Value) {
 	x := r.at(rest, v, mir.OpLoadElem, 0, a, vals, k32)
 	x.Type = mir.TJS
 	r.replace(v, x)
+}
+
+// eq guards that both operands of == or != v are of types ts (numbers,
+// or objects or nullish values), which it then compares without running
+// JavaScript.
+func (r *bodyRewriter) eq(v *mir.Value, ts mir.TypeSet) {
+	for k, a := range v.Args {
+		if a.Type&^ts == 0 {
+			continue
+		}
+
+		rest := r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpTagIn, int64(ts), a) })
+
+		as := r.at(rest, v, mir.OpAssume, int64(ts), a)
+		as.Type = a.Type & ts
+		v.SetArg(k, as)
+	}
 }
 
 // replace replaces v with x and removes v.

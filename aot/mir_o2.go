@@ -192,6 +192,9 @@ type o2Prepared struct {
 	// topIntrinsics its intrinsic calls; intrinsicSites counts those of
 	// the inlined bodies too.
 	topInlined, topIntrinsics, intrinsicSites int
+	// topInlinedAt are the call instructions of the function's own calls
+	// inlined.
+	topInlinedAt map[int]bool
 	// ctorSites counts the new expressions allocated (inlined bodies'
 	// included), topCtors the function's own; esc what escape analysis
 	// did.
