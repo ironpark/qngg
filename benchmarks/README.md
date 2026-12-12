@@ -145,16 +145,16 @@ Vendored libraries ([scenarios/](scenarios)), unmodified from their npm packages
 
 ### Results
 
-Medians of `-count 3 -benchmem` on an **Apple M5 Ultra** (`darwin/arm64`, Go 1.27.4, load average 3–20 from other jobs; run-to-run spread mostly within ±5%; `qngg-aot-memcache` on `Marked` is the median of 6 runs repeated at load ~7–10). `aot` rows use the default compiler (MIR, see [docs/aot.md](../docs/aot.md)).
+Medians of `-count 3 -benchmem` on an **Apple M5 Ultra** (`darwin/arm64`, Go 1.27.4, load average 3–20 from other jobs; run-to-run spread mostly within ±5%; `aot` rows re-measured for v0.11.0 at load 3–9). `aot` rows use the default compiler (MIR, see [docs/aot.md](../docs/aot.md)).
 
 Steady-state scenarios (time per op; ratios < 1 mean faster than `qngg`):
 
 | Scenario | `qngg` | `qngg-aot` | `qngg-aot-tierup` | goja | v8go | aot / qngg | goja / qngg | qngg / v8go |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `JSONRoundTrip` | 7.54 ms | 6.88 ms | 6.85 ms | 7.36 ms | **1.17 ms** | 0.91 | 0.98 | 6.4× slower |
-| `Template` | 3.23 ms | 2.74 ms | 2.75 ms | 5.61 ms | **0.34 ms** | 0.85 | 1.74 | 9.5× slower |
-| `Markdown` | 16.9 ms | 11.5 ms | 12.2 ms | 52.1 ms | **0.99 ms** | 0.68 | 3.08 | 17× slower |
-| `RequestHandler` (per request) | 12.2 µs | 11.5 µs | 11.6 µs | 17.9 µs | **7.66 µs** | 0.95 | 1.47 | 1.59× slower |
+| `JSONRoundTrip` | 7.54 ms | 6.53 ms | 6.68 ms | 7.36 ms | **1.17 ms** | 0.87 | 0.98 | 6.4× slower |
+| `Template` | 3.23 ms | 2.65 ms | 2.62 ms | 5.61 ms | **0.34 ms** | 0.82 | 1.74 | 9.5× slower |
+| `Markdown` | 16.9 ms | 12.2 ms | 12.3 ms | 52.1 ms | **0.99 ms** | 0.72 | 3.08 | 17× slower |
+| `RequestHandler` (per request) | 12.2 µs | 11.5 µs | 11.5 µs | 17.9 µs | **7.66 µs** | 0.94 | 1.47 | 1.59× slower |
 | `TypeScript/transpile` (35 KB) | 3.41 ms | — | — | — | — | — | — | — |
 
 Go heap per op (`-benchmem`; excludes Wasm linear memory and V8's heap): QNGG stays at 3–14 allocs (the result string plus conversions) where goja allocates 108k–392k objects and 7.8–205 MB per op.
@@ -167,11 +167,11 @@ Cold start (time to first result, everything created and closed per op):
 | `qngg-program` | 3.82 ms | 61.6 µs |
 | `qngg-snapshot` | 1.41 ms | 61.9 µs |
 | `qngg-pool-reset` (reuse) | **1.37 ms** | 11.1 µs |
-| `qngg-aot` (no cache) | 611 ms | 1.59 ms |
-| `qngg-aot-memcache` | 10.4 ms | 180 µs |
-| `qngg-aot-memcache-norejit` | 11.6 ms | 177 µs |
+| `qngg-aot` (no cache) | 545 ms | 1.65 ms |
+| `qngg-aot-memcache` | 10.3 ms | 198 µs |
+| `qngg-aot-memcache-norejit` | 10.2 ms | 200 µs |
 | `qngg-process` | 10.8 ms | 1.37 ms |
-| `qngg-aot-process` | 12.5 ms | 1.58 ms |
+| `qngg-aot-process` | 12.5 ms | 1.52 ms |
 | `goja` | 10.6 ms | 10.1 µs |
 | `goja-program` | 7.42 ms | **5.54 µs** |
 | `v8go` | 12.7 ms | 492 µs |
@@ -180,11 +180,11 @@ Cold start (time to first result, everything created and closed per op):
 Takeaways:
 
 - **Host-call/conversion-heavy work** (`RequestHandler`) is where QNGG is closest to V8 (1.6×) and 1.5× faster than goja; `aot` barely matters because the time is in Go↔JS crossings and conversions, not JS code.
-- **Builtin-heavy work** (`JSONRoundTrip`) runs in QuickJS's C `JSON` code, so `aot` barely helps (9%); QNGG runs at goja's speed, V8 is 6.4× faster.
-- **Template rendering**: QNGG is 1.7× faster than goja. `aot` gains ~15%: Handlebars' compiled templates are created with `new Function` after `EvalBaseline` ran, and tier-up compiles them without a large win.
+- **Builtin-heavy work** (`JSONRoundTrip`) runs in QuickJS's C `JSON` code, so `aot` barely helps (13%); QNGG runs at goja's speed, V8 is 6.4× faster.
+- **Template rendering**: QNGG is 1.7× faster than goja. `aot` gains ~18%: Handlebars' compiled templates are created with `new Function` after `EvalBaseline` ran, and tier-up compiles them without a large win.
 - **Markdown** is regex-bound: interpreted QNGG is 3× faster than goja, and `aot`'s RegExp JIT takes another 32% off. `^`-anchored regexps without the `m` flag only try position 0, so marked's lexer, which re-tests anchored rules against the remaining source, is linear in document size.
 - **Cold start of a mid-size library**: interpreted QNGG gets the first result 1.5× sooner than goja and 1.8× sooner than V8; a `Snapshot` (1.41 ms) or `Pool` with `WithSnapshotReset` (1.37 ms) makes it 5× faster still. For tiny scripts goja's 10 µs beats QNGG's 70 µs (V8: 492 µs), and `Pool` reuse brings QNGG to 11 µs.
-- **`aot` with a warm cache starts almost like the interpreter**: compiling marked takes 611 ms, while a warm `qngg.Cache` cuts that to 10.4 ms (1.5× the interpreter) and a new process with a warm `NewDirCache` to 12.5 ms. Compiled RegExp JIT modules are shared across runtimes and stored in the cache, and cold patterns compile in the background, so the RegExp JIT no longer adds to cold starts (`-norejit` is within noise). Without a cache, prefer the interpreter or snapshots for short-lived runtimes.
+- **`aot` with a warm cache starts almost like the interpreter**: compiling marked takes 545 ms, while a warm `qngg.Cache` cuts that to 10.3 ms (1.5× the interpreter) and a new process with a warm `NewDirCache` to 12.5 ms. Compiled RegExp JIT modules are shared across runtimes and stored in the cache, and cold patterns compile in the background, so the RegExp JIT no longer adds to cold starts (`-norejit` is within noise). Without a cache, prefer the interpreter or snapshots for short-lived runtimes.
 
 ## Latest Results
 
@@ -195,58 +195,58 @@ Medians (`-benchtime=500ms -count=3`; Octane `-benchtime=2s`) on an **Apple M5 U
 | New runtime, run `1 + 1`, close | 48.2 µs | — | **1.3 µs** | 510 µs |
 | 10,000 calls from JavaScript into a Go function | **1.07 ms** typed, 1.22 ms `Function` | — | 2.75 ms | 12.6 ms |
 | Go struct → JavaScript function → Go map | 4.40 µs | — | **4.15 µs** | 4.84 µs (through JSON) |
-| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.1 ms | **1.39 ms** (**0.93 ms**) | 64.8 ms | 1.71 ms |
+| Compute: `Factorial` (100,000 × recursive `factorial(10)`) | 24.1 ms | **1.40 ms** (**0.94 ms**) | 64.8 ms | 1.71 ms |
 | Compute: `Sieve100k` (`Uint8Array` prime sieve) | 6.19 ms | **0.24 ms** (**0.22 ms**) | 16.6 ms | 0.29–1.47 ms¹ |
-| Compute: `Fib30` (recursive Fibonacci) | 84.5 ms | **3.69 ms** (3.76 ms) | 163 ms | 4.09 ms |
-| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 8.10 ms | 0.072 ms (**0.069 ms**) | 25.8 ms | 0.072 ms |
-| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`, 0-ULP `libm`) | 11.6 ms | 4.02 ms (3.72 ms) | 40.3 ms | **1.62 ms** |
+| Compute: `Fib30` (recursive Fibonacci) | 84.5 ms | **3.76 ms** (3.77 ms) | 163 ms | 4.09 ms |
+| Compute: `FloatMath100k` (`Math.sqrt`/`floor`/`abs` and `%`) | 8.10 ms | **0.065 ms** (**0.065 ms**) | 25.8 ms | 0.072 ms |
+| Compute: `Trig100k` (`Math.sin`/`cos`/`pow`/`log`, 0-ULP `libm`) | 11.6 ms | 4.16 ms (3.73 ms) | 40.3 ms | **1.62 ms** |
 | Compute: `Trig100k` (`aot.WithFastMath()`, ≤ 2–4 ULP) | — | **0.70 ms** (**0.68 ms**) | — | 1.62 ms |
 
 ¹ V8 runs `Sieve100k` either in ~0.3 ms or in ~1.4 ms depending on how a process tiers it up.
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG with inline-property slab allocator, closure fast-shape, & C-level RegExp fast paths (`qngg`), the default `aot` compiler (MIR: O0 for every function, O2 with shape/type speculation, inlining, loop versioning and deopt for hot ones, plus the Teddy SIMD128 RegExp JIT; `qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-count=3` medians, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG with inline-property slab allocator, closure fast-shape, & C-level RegExp fast paths (`qngg`), the default `aot` compiler (MIR: O0 for every function, O2 with shape/type speculation, inlining, loop versioning and deopt for every hot one, plus the Teddy SIMD128 RegExp JIT; `qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-count=3` medians, `aot` `-count=6`, load average 3–9, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot`) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Richards` | 2.58 ms | **371 µs** | 6.84 ms | **53.3 µs** | **6.96×** | **18.4×** |
-| `DeltaBlue` | 4.77 ms | **797 µs** | 10.4 ms | **29.2 µs** | **5.98×** | **13.1×** |
-| `Crypto` | 76.6 ms | **6.33 ms** | 358 ms | **978 µs** | **12.11×** | **56.5×** |
-| `RayTrace` | 28.3 ms | **6.1 ms** | 95 ms | **280 µs** | **4.64×** | **15.6×** |
-| `EarleyBoyer` | 80.5 ms | **23.5 ms** | 215 ms | **1.57 ms** | **3.43×** | **9.2×** |
-| `RegExp` | 88.9 ms | **14.1 ms** | 188 ms | **3.45 ms** | **6.31×** | **13.4×** |
-| `Splay` | 1.37 ms | **719 µs** | 3.14 ms | **101 µs** | **1.90×** | **4.4×** |
-| `NavierStokes` | 35.8 ms | **2.43 ms** | 264 ms | **1.77 ms** | **14.76×** | **108.8×** |
+| `Richards` | 2.58 ms | **369 µs** | 6.92 ms | **53.3 µs** | **6.98×** | **18.7×** |
+| `DeltaBlue` | 4.82 ms | **828 µs** | 10.6 ms | **29.2 µs** | **5.82×** | **12.8×** |
+| `Crypto` | 76.6 ms | **6.15 ms** | 364 ms | **978 µs** | **12.45×** | **59.2×** |
+| `RayTrace` | 29 ms | **5.87 ms** | 98.4 ms | **280 µs** | **4.95×** | **16.8×** |
+| `EarleyBoyer` | 82.7 ms | **24 ms** | 226 ms | **1.57 ms** | **3.45×** | **9.4×** |
+| `RegExp` | 95.2 ms | **15 ms** | 227 ms | **3.45 ms** | **6.35×** | **15.1×** |
+| `Splay` | 1.39 ms | **730 µs** | 3.67 ms | **101 µs** | **1.90×** | **5.0×** |
+| `NavierStokes` | 35.6 ms | **2.51 ms** | 260 ms | **1.77 ms** | **14.21×** | **103.8×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG `aot` is 5.88× faster than QuickJS-NG and 18.3× faster than `goja`** (interpreter-only QNGG is `3.11×` faster than `goja`; V8 is `~7.9×` faster than QNGG `aot`). The legacy compiler (`aot.WithLegacyBaseline()`, `QNGG_AOT_MIR=off`) measured in the same session is within 1% (MIR/legacy geomean 0.995).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG `aot` is 5.91× faster than QuickJS-NG and 19.1× faster than `goja`** (interpreter-only QNGG is `3.23×` faster than `goja`; V8 is `~8×` faster than QNGG `aot`). Against the legacy compiler (`aot.WithLegacyBaseline()`, `QNGG_AOT_MIR=off`) in the same session, the default is 1.2% faster (geomean 0.988; RayTrace 0.92, EarleyBoyer 0.96).
 
 ### Web Tooling Benchmark
 
-The 18 [V8 Web Tooling Benchmark](https://github.com/v8/web-tooling-benchmark) workloads (parsers, transpilers, minifiers, formatters and linters run on real libraries; `BenchmarkWebTooling`) on an **Apple M5 Ultra** (`darwin/arm64`, default `-benchtime`, `-count=3` medians per run of the workload after one warm-up run, load average 3–15; `prettier`'s `aot` cell is the median of 6 runs repeated at load ~10):
+The 18 [V8 Web Tooling Benchmark](https://github.com/v8/web-tooling-benchmark) workloads (parsers, transpilers, minifiers, formatters and linters run on real libraries; `BenchmarkWebTooling`) on an **Apple M5 Ultra** (`darwin/arm64`, default `-benchtime`, `-count=3` medians per run of the workload after one warm-up run, load average 3–20):
 
 | Workload | QNGG | QNGG (`aot`) | goja | v8go | `aot` vs. QNGG | QNGG vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
-| `acorn` | 715 ms | **370 ms** | 2.06 s | **17.4 ms** | **1.93×** | 2.88× |
-| `babel` | 322 ms | **193 ms** | 959 ms | **20.5 ms** | **1.66×** | 2.98× |
-| `babel-minify` | 244 ms | **179 ms** | 592 ms | **15.5 ms** | **1.36×** | 2.43× |
-| `babylon` | 524 ms | **245 ms** | 1.44 s | **15.4 ms** | **2.14×** | 2.75× |
-| `buble` | 263 ms | **209 ms** | 618 ms | **28.3 ms** | **1.26×** | 2.35× |
-| `chai` | 196 ms | **139 ms** | 534 ms | **12.3 ms** | **1.41×** | 2.72× |
-| `coffeescript` | 407 ms | **355 ms** | 3.53 s | **22.6 ms** | **1.15×** | 8.67× |
-| `espree` | 784 ms | **396 ms** | 2.21 s | **16.5 ms** | **1.98×** | 2.82× |
-| `esprima` | 672 ms | **328 ms** | 1.68 s | **19 ms** | **2.05×** | 2.50× |
-| `jshint` | 259 ms | **198 ms** | 951 ms | **14.8 ms** | **1.31×** | 3.67× |
-| `lebab` | 327 ms | **224 ms** | 762 ms | **15.8 ms** | **1.46×** | 2.33× |
-| `postcss` | 304 ms | **225 ms** | 1.26 s | **30.7 ms** | **1.35×** | 4.14× |
-| `prepack` | 284 ms | **208 ms** | 741 ms | **20.7 ms** | **1.36×** | 2.61× |
-| `prettier` | 467 ms | **395 ms** | 1.2 s | **19.5 ms** | **1.18×** | 2.56× |
-| `source-map` | 358 ms | **211 ms** | 901 ms | **18.8 ms** | **1.70×** | 2.52× |
-| `terser` | 116 ms | **90.8 ms** | 246 ms | **7.26 ms** | **1.27×** | 2.12× |
-| `typescript` | 221 ms | **149 ms** | 588 ms | **16.3 ms** | **1.49×** | 2.66× |
-| `uglify-js` | 416 ms | **326 ms** | 874 ms | **28.5 ms** | **1.28×** | 2.10× |
+| `acorn` | 724 ms | **362 ms** | 2.05 s | **17.4 ms** | **2.00×** | 2.84× |
+| `babel` | 320 ms | **194 ms** | 1.01 s | **20.5 ms** | **1.65×** | 3.17× |
+| `babel-minify` | 251 ms | **176 ms** | 635 ms | **15.5 ms** | **1.43×** | 2.53× |
+| `babylon` | 541 ms | **256 ms** | 1.44 s | **15.4 ms** | **2.11×** | 2.67× |
+| `buble` | 268 ms | **198 ms** | 630 ms | **28.3 ms** | **1.35×** | 2.35× |
+| `chai` | 202 ms | **139 ms** | 531 ms | **12.3 ms** | **1.46×** | 2.62× |
+| `coffeescript` | 415 ms | **351 ms** | 3.53 s | **22.6 ms** | **1.18×** | 8.51× |
+| `espree` | 780 ms | **374 ms** | 2.19 s | **16.5 ms** | **2.09×** | 2.80× |
+| `esprima` | 690 ms | **330 ms** | 1.67 s | **19 ms** | **2.09×** | 2.42× |
+| `jshint` | 264 ms | **203 ms** | 958 ms | **14.8 ms** | **1.30×** | 3.63× |
+| `lebab` | 334 ms | **223 ms** | 781 ms | **15.8 ms** | **1.50×** | 2.34× |
+| `postcss` | 317 ms | **226 ms** | 1.24 s | **30.7 ms** | **1.40×** | 3.90× |
+| `prepack` | 283 ms | **196 ms** | 754 ms | **20.7 ms** | **1.45×** | 2.66× |
+| `prettier` | 454 ms | **394 ms** | 1.11 s | **19.5 ms** | **1.15×** | 2.43× |
+| `source-map` | 346 ms | **207 ms** | 872 ms | **18.8 ms** | **1.67×** | 2.52× |
+| `terser` | 113 ms | **81.6 ms** | 246 ms | **7.26 ms** | **1.38×** | 2.18× |
+| `typescript` | 228 ms | **146 ms** | 596 ms | **16.3 ms** | **1.56×** | 2.61× |
+| `uglify-js` | 414 ms | **318 ms** | 849 ms | **28.5 ms** | **1.30×** | 2.05× |
 
-Geometric means: interpreter-only QNGG is **2.86× faster than `goja`** (V8 is ~19× faster than QNGG), and QNGG `aot` is **1.49× faster than QuickJS-NG** on all 18 workloads (V8 is ~13× faster than QNGG `aot`). Against the legacy compiler in the same session, MIR is 3.5% faster (geomean 0.965; acorn 0.89, uglify-js 0.83, espree 0.91).
+Geometric means: interpreter-only QNGG is **2.83× faster than `goja`** (V8 is ~19× faster than QNGG), and QNGG `aot` is **1.53× faster than QuickJS-NG** on all 18 workloads (V8 is ~13× faster than QNGG `aot`). Against the legacy compiler in the same session, the default is 4.7% faster (geomean 0.953; espree 0.84, acorn 0.90; babylon 1.02 is the only workload over 1.02).
 
 ### Tier 2 Wasm SIMD128 Auto-Vectorization (`v128`)
 
