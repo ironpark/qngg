@@ -393,6 +393,10 @@ const (
 	OpNumArith   // Args[0] op Args[1] on numbers (tagged, Aux add, sub, mul, div), boxed as the fast paths box
 	OpNumCmp     // Args[0] cmp Args[1] on numbers (tagged, Aux CompareOp)
 	OpIndexOK    // whether 0 <= Args[0] < Args[1] (int32s)
+	// OpI32MulZeroOK is whether int32 product Args[0]*Args[1], whose
+	// range makes it exact, is not -0 (a zero product with a negative
+	// operand); Aux 1 says Args[0] is not negative.
+	OpI32MulZeroOK
 	// OpLoopRangeOK checks a loop's element accesses at its entry: with
 	// the loop's trip test on an induction variable p (Args[0] its entry
 	// value, Args[1] the bound) and an index q+d of another induction
@@ -820,6 +824,8 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Aux: AuxBinary, Pure: true},
 	OpNumCmp: {Name: "numcmp", Args: 2, ArgRep: RepTagged, Result: RepBool, Type: TBool, Aux: AuxCompare,
 		Pure: true},
+	OpI32MulZeroOK: {Name: "i32mulzerook", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool,
+		Aux: AuxInt, Pure: true},
 	OpIndexOK:     {Name: "indexok", Args: 2, ArgRep: RepInt32, Result: RepBool, Type: TBool, Pure: true},
 	OpLoopRangeOK: {Name: "looprangeok", Args: 4, ArgRep: RepInt32, Result: RepBool, Type: TBool, Aux: AuxInt, Pure: true},
 	OpArrayFastOK: {Name: "arrayfastok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
@@ -830,7 +836,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpArrayValues: {Name: "arrayvalues", Args: 1, ArgRep: RepTagged, Result: RepPtr, Type: TNone, Reads: EElements},
 	OpArrayLength: {Name: "arraylength", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TNumber,
 		ResOwn: ResOwned, Reads: EArrayLen},
-	OpElemIsI32: {Name: "elemisi32", Args: 3, Result: RepBool, Type: TBool, Reads: EElemValues},
+	// With Aux 1 a float64 element holding an int32 (not -0) is made
+	// that int32 in place (the same JavaScript value) and passes.
+	OpElemIsI32: {Name: "elemisi32", Args: 3, Result: RepBool, Type: TBool, Aux: AuxInt, Reads: EElemValues},
 	// The element is dup'd: a borrow would end when the array is
 	// released, which Clobbers does not see (as OpLoadSlot).
 	OpLoadElem:    {Name: "loadelem", Args: 3, Result: RepTagged, Type: TJS, ResOwn: ResOwned, Reads: EElemValues},

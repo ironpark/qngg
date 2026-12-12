@@ -38,6 +38,25 @@ func (g *gen) loopInst(v *mir.Value) error {
 		c.I32Const(-1 << 31)
 		g.op(wasmenc.OpI32Ne, wasmenc.OpI32And)
 		g.set(v)
+	case mir.OpI32MulZeroOK:
+		// Aux 1 (a >= 0): !(a == 0 & b < 0); else
+		// !((a == 0 | b == 0) & (a | b) < 0).
+		g.get(a[0])
+		g.op(wasmenc.OpI32Eqz)
+
+		if v.Aux == 0 {
+			g.get(a[1])
+			g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Or)
+			g.get(a[0])
+			g.get(a[1])
+			g.op(wasmenc.OpI32Or)
+		} else {
+			g.get(a[1])
+		}
+
+		c.I32Const(0)
+		g.op(wasmenc.OpI32LtS, wasmenc.OpI32And, wasmenc.OpI32Eqz)
+		g.set(v)
 	case mir.OpNumToInt32:
 		if !isNum(a[0]) {
 			return fmt.Errorf("%w: %v of a non-number", ErrUnsupported, v)

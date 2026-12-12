@@ -31,6 +31,12 @@ type iv struct {
 	entry *mir.Value // its value entering the loop
 }
 
+// rangeKey is an array and an induction variable indexing it.
+type rangeKey struct {
+	arr *mir.Value
+	q   *iv
+}
+
 // ranges replaces the in-loop index checks it can prove by entry range
 // checks.
 func (lp *loopPlan) ranges() {
@@ -48,20 +54,15 @@ func (lp *loopPlan) ranges() {
 
 	dom := lp.domInLoop()
 
-	type key struct {
-		arr *mir.Value
-		q   *iv
-	}
-
 	type group struct {
 		dmin, dmax int64
 		guards     []*mir.Block
 	}
 
-	groups := map[key]*group{}
+	groups := map[rangeKey]*group{}
 	ranged := map[*mir.Block]bool{}
 
-	var order []key
+	var order []rangeKey
 
 	for _, b := range lp.liveBlocks() {
 		if b.Term.Kind != mir.TermBranch || deoptSucc(b) != 1 || !dom(t.stay, b) {
@@ -80,7 +81,7 @@ func (lp *loopPlan) ranges() {
 			continue
 		}
 
-		k := key{arr, q}
+		k := rangeKey{arr, q}
 
 		g := groups[k]
 		if g == nil {
@@ -124,6 +125,54 @@ func (lp *loopPlan) ranges() {
 			}
 
 			lp.o.Stats.Ranges++
+		}
+	}
+
+	lp.stepsOf(order, ivs, t, dom)
+}
+
+// stepsOf drops the step overflow checks of the ranged induction
+// variables (the keys' q; every one under StepsUnranged).
+func (lp *loopPlan) stepsOf(keys []rangeKey, ivs map[*mir.Value]*iv, t *trip, dom func(a, b *mir.Block) bool) {
+	var stepped []*iv
+
+	for _, k := range keys {
+		if !slices.Contains(stepped, k.q) {
+			stepped = append(stepped, k.q)
+			lp.rangedSteps(k.q, t, dom)
+		}
+	}
+
+	if lp.o.StepsUnranged {
+		for _, q := range ivs {
+			lp.rangedSteps(q, t, dom)
+		}
+	}
+}
+
+// rangedSteps drops the overflow checks of the steps of q, an induction
+// variable an entry range check covers, in the iterations the trip test
+// lets in. Such an iteration starts with q+dmin >= 0 and q+dmax below
+// the array's count, and a fast array's count is below 2^29 (its
+// JSValues fill at most the wasm32 address space), so q+step (|step| <
+// 2^7, |d| < 2^15) is an int32. Crypto's am3 steps two such variables
+// besides its trip variable (Tier 1.5 checks neither).
+func (lp *loopPlan) rangedSteps(q *iv, t *trip, dom func(a, b *mir.Block) bool) {
+	if q == t.p {
+		return // tripOverflow
+	}
+
+	for k, pred := range lp.h.Preds {
+		u := q.phi.Args[k]
+		if !lp.inL[pred] || u.Op != mir.OpI32Arith {
+			continue
+		}
+
+		if g := lp.overflowGuard(u); g != nil && dom(t.stay, g) {
+			removeSucc(g, 1)
+			g.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+
+			lp.o.Stats.Guards--
 		}
 	}
 }

@@ -135,7 +135,15 @@
 // version). int32
 // arithmetic is wrapping (OpI32Arith) behind a separate exactness check
 // (OpI32ArithOK: overflow, and -0 for a multiplication), elided where
-// value ranges of constants, masks, shifts and counts prove it; number
+// value ranges of constants, masks, shifts and counts prove it. A
+// product the ranges keep in int32 checks only -0 (OpI32MulZeroOK, one
+// sided when a factor is not negative), and at the entry instead when a
+// factor is loop-invariant (it must be positive, or not negative times a
+// non-negative factor; Crypto's am3 multiplies its digits by the halves
+// of its argument). The -0 check cannot be dropped for uses that cannot
+// tell -0 from 0 (bitwise ops, comparisons): a deopt resumes the
+// interpreter with the frame's 0, and the code it runs after (a pruned
+// call, an addend that turned out -0) may tell. Number
 // arithmetic and comparisons run inline on doubles (OpNumArith,
 // OpNumCmp), so NaN and -0 follow the double semantics exactly. Frame
 // states keep the int32s (a deopt boxes them).
@@ -149,7 +157,13 @@
 // it, a number load (OpLoadElemNum) behind the array's aot_num_elems bit
 // at the entry when arithmetic uses it, else a dup'd plain load; a store
 // clears aot_num_elems unless the value is a number, exactly as
-// baseline. A loop with number loads stores only numbers.
+// baseline. A loop with number loads stores only numbers. Once a load's
+// tag check has deopted (SlowPCs) on an array, a load of it that
+// arithmetic uses checks tolerantly (OpElemIsI32 with Aux 1): a float64
+// element holding an int32 other than -0 is rewritten in place as that
+// int32 and passes (Tier 1.5's loops store such doubles: Crypto's digit
+// arrays fill with them), and a load only bitwise ops use is a number
+// load instead.
 //
 // LICM moves pure values and loads whose categories the loop does not
 // write to the entry; a guard whose condition is loop-invariant and
@@ -158,11 +172,15 @@
 // bound, which alone leads into the loop body), the bounds checks of
 // accesses at the variable plus constants become one entry range check
 // per array (OpLoopRangeOK), the variable's overflow checks become entry
-// checks, and a countdown fill (stores at every index below the start,
+// checks, the steps of the other induction variables a range check
+// covers need none (in an iteration the trip test admits, the variable
+// indexes a fast array, whose count is below 2^29, and steps by less
+// than 2^7), and a countdown fill (stores at every index below the start,
 // as bnpDLShiftTo and arrays built backwards do) pre-extends its array
 // first (OpArrayPreExtend, the same 4096-element cap and append loop as
-// baseline's loopver_bce). LoopOptions.HoistClobbered and
-// NoOverflowCheck are the mutations the aot tests prove they catch.
+// baseline's loopver_bce). LoopOptions.HoistClobbered, NoOverflowCheck,
+// StepsUnranged and NoZeroCheck are the mutations the aot tests prove
+// they catch.
 //
 // Loops have no per-loop feedback yet (LoopOptions.Feedback is unset):
 // a loop whose entry checks keep failing runs its generic version

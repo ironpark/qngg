@@ -8,7 +8,12 @@ import (
 )
 
 // stateUsers maps each frame state to the values and terminator blocks
-// carrying it.
+// carrying it or a state of an inlined body it is an outer state of: an
+// inlined body's states share their callers' states (FrameState.Outer),
+// whose slots a deopt at any of them reads (a call of a function read
+// from a closure variable keeps the function, a heap borrow, in its
+// state; Web Tooling's source-map and uglify failed VerifyOwnership when
+// those carriers were left out).
 type stateUsers struct {
 	vals  map[*mir.FrameState][]*mir.Value
 	terms map[*mir.FrameState][]*mir.Block
@@ -19,13 +24,13 @@ func collectStateUsers(f *mir.Func) stateUsers {
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Insts {
-			if v.State != nil {
-				su.vals[v.State] = append(su.vals[v.State], v)
+			for s := v.State; s != nil; s = s.Outer {
+				su.vals[s] = append(su.vals[s], v)
 			}
 		}
 
-		if b.Term.State != nil {
-			su.terms[b.Term.State] = append(su.terms[b.Term.State], b)
+		for s := b.Term.State; s != nil; s = s.Outer {
+			su.terms[s] = append(su.terms[s], b)
 		}
 	}
 

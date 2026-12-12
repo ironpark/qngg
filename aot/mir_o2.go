@@ -762,7 +762,9 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 			// in O2 behind its Tier 1.5 callers ran 1.33x Tier 1.5),
 			// but with the entry (M4e) the policy taking such functions
 			// still ran Crypto 1.07-1.13x: the loop bodies are the
-			// rest (am3's ran 1.25x Tier 1.5's in O2 everywhere).
+			// rest (am3's ran 1.25x Tier 1.5's in O2 everywhere). With
+			// am3's loop at parity (mir-v9) taking them still ran
+			// Crypto 1.06-1.14x against 0.98-1.00x deferring them.
 			o2Counters.reject("deferred: direct call target with a versioned loop")
 
 			continue
