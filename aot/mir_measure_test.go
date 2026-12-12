@@ -462,12 +462,16 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 		t.Skip("set QNGG_MIR_MEASURE=1")
 	}
 
-	const rounds = 3
+	rounds := 3
+	if n, err := strconv.Atoi(os.Getenv("QNGG_MIR_MEASURE_ROUNDS")); err == nil && n > 0 {
+		rounds = n
+	}
 	type times struct {
-		goOnly, total [rounds]time.Duration
+		goOnly, total []time.Duration
 	}
 
-	var base, o0 times
+	newTimes := func() times { return times{make([]time.Duration, rounds), make([]time.Duration, rounds)} }
+	base, o0 := newTimes(), newTimes()
 	bundles := 0
 
 	for _, cf := range mirtest.LoadCorpus(t) {
@@ -477,7 +481,7 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 
 		bundles++
 		abi := rtabi.DefaultABI()
-		opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
+		opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: os.Getenv("QNGG_MIR_DEFAULT_MEASURE") != ""}
 		mopt := opt
 		mopt.Alt = mirAlt(&abi, opt)
 		engine := wasmengine.NewEngine()
