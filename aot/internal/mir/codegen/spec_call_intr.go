@@ -89,3 +89,92 @@ func (g *gen) arrayIntrinsic(v *mir.Value) {
 	default:
 	}
 }
+
+// methodIntrinsic lowers the receiver checks and the code unit load for
+// charCodeAt. The tag check must precede any read through the receiver.
+func (g *gen) methodIntrinsic(v *mir.Value) {
+	c, abi := g.c, g.abi
+	x := v.Args[0]
+
+	switch v.Op {
+	case mir.OpIsBytecodeFunc:
+		g.get(x)
+		c.U64Const(rtabi.ObjectTagThreshold)
+		g.op(wasmenc.OpI64GeU)
+		g.ifType(wasmenc.TypeI32)
+		g.objPtr(x)
+		g.mem(wasmenc.OpI32Load16U, 1, abi.OffObjClassID)
+		c.I32Const(int32(abi.ClassBytecodeFunction))
+		g.op(wasmenc.OpI32Eq)
+		c.Else()
+		c.I32Const(0)
+		g.end()
+	case mir.OpCharCodeAtOK:
+		g.get(x)
+		c.I64Const(32)
+		g.op(wasmenc.OpI64ShrU, wasmenc.OpI32WrapI64)
+		c.I32Const(rtabi.TagString)
+		g.op(wasmenc.OpI32Eq)
+		g.get(v.Args[1])
+		c.U64Const(1 << 32)
+		g.op(wasmenc.OpI64LtU, wasmenc.OpI32And)
+		g.ifType(wasmenc.TypeI32)
+		g.objPtr(x)
+		g.mem(wasmenc.OpI32Load8U, 0, abi.OffStrKindByte)
+		c.I32Const(int32(abi.MaskStrKind))
+		g.op(wasmenc.OpI32And, wasmenc.OpI32Eqz)
+		c.Else()
+		c.I32Const(0)
+		g.end()
+	case mir.OpCharCodeAt:
+		g.charCodeAt(x, v.Args[1])
+	default:
+	}
+
+	g.set(v)
+}
+
+// charCodeAt pushes a boxed code unit of a flat Latin-1 or UTF-16 string.
+func (g *gen) charCodeAt(str, idx *mir.Value) {
+	c, abi := g.c, g.abi
+
+	g.get(idx)
+	g.op(wasmenc.OpI32WrapI64)
+	c.LocalTee(g.tmpI0)
+	g.objPtr(str)
+	c.LocalTee(g.tmpPtr)
+	g.mem(wasmenc.OpI32Load, 2, abi.OffStrLen)
+
+	if abi.StrLenShift != 0 {
+		c.I32Const(int32(abi.StrLenShift))
+		g.op(wasmenc.OpI32ShrU)
+	}
+
+	if abi.StrLenMask != 0xffffffff {
+		c.I32Const(int32(abi.StrLenMask))
+		g.op(wasmenc.OpI32And)
+	}
+
+	g.op(wasmenc.OpI32GeU) // also catches negative indices
+	g.ifType(wasmenc.TypeI64)
+	c.U64Const(rtabi.JSNaN)
+	c.Else()
+	c.LocalGet(g.tmpPtr)
+	g.mem(wasmenc.OpI32Load8U, 0, abi.OffStrIsWideByte)
+	c.I32Const(int32(abi.MaskStrIsWide))
+	g.op(wasmenc.OpI32And)
+	g.ifType(wasmenc.TypeI32)
+	c.LocalGet(g.tmpPtr)
+	c.LocalGet(g.tmpI0)
+	c.I32Const(1)
+	g.op(wasmenc.OpI32Shl, wasmenc.OpI32Add)
+	g.mem(wasmenc.OpI32Load16U, 1, abi.OffStrBuf8)
+	c.Else()
+	c.LocalGet(g.tmpPtr)
+	c.LocalGet(g.tmpI0)
+	g.op(wasmenc.OpI32Add)
+	g.mem(wasmenc.OpI32Load8U, 0, abi.OffStrBuf8)
+	g.end()
+	g.op(wasmenc.OpI64ExtendI32U)
+	g.end()
+}

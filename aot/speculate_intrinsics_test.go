@@ -370,7 +370,7 @@ func TestSpeculateFunctionPrototypeCall(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "func_call.js", script)
 	assert.Equal(t, want, got)
-	pendingO2(t, o2CallIntrinsics).Positive(st.SpeculatedFunctions, "expected Function.prototype.call callers to upgrade to Tier 1.5")
+	assert.Positive(t, st.SpeculatedFunctions, "expected Function.prototype.call callers to be specialized")
 }
 
 func TestSpeculateInlinedInstanceof(t *testing.T) {

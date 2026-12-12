@@ -452,9 +452,43 @@ func TestMIRO2InlineRejects(t *testing.T) {
 	})
 }
 
-// o2IntrinsicCases call numeric builtins O2 makes intrinsic calls of,
+// o2IntrinsicCases call builtins O2 makes intrinsic calls of,
 // then break the speculation: a non-number operand, a replaced builtin.
 var o2IntrinsicCases = map[string]string{
+	"char-code-at": `
+function at(s, i) { return s.charCodeAt(i); }
+let sum = 0;
+for (let i = 0; i < 200; i++) sum += at(i & 1 ? "éA" : "😄", i & 1);
+let calls = 0;
+const r = [sum, at("é", 0), at("😄", 0), at("😄", 1), at("", 0), at("a", -1), at("a", 1)];
+r.push(at("ab", {valueOf() { calls++; return 1.5; }}), calls);
+const orig = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function(i) { return 900 + i; };
+r.push(at("x", 3));
+String.prototype.charCodeAt = orig;
+r.join()`,
+
+	"function-call": `
+function call(fn, self, x) {
+  try { return fn.call(self, x, 1, 2, 3); } catch (e) { return e.name; }
+}
+function add(x, a, b, c) { if (x < 0) throw new RangeError(); return this.n + x + a + b + c; }
+const self = {n: 8};
+let sum = 0;
+for (let k = 0; k < 200; k++) sum += call(add, self, k);
+const r = [sum, call(add, self, -1), call(Math.abs, self, -5)];
+r.push(call({call: Function.prototype.call}, self, 7));
+add.call = function(o, x) { return x; };
+r.push(call(add, self, 19));
+r.join()`,
+
+	"function-call-empty": `
+function invoke(fn) { return fn.call(); }
+function strict() { "use strict"; return this === undefined; }
+let n = 0;
+for (let k = 0; k < 200; k++) n += invoke(strict);
+String(n)`,
+
 	"math": `
 function t(a, b) {
   return Math.sqrt(a) + Math.abs(b) + Math.floor(a / 3) + Math.ceil(b / 7) + Math.trunc(-a / 5) +

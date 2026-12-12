@@ -124,6 +124,10 @@ func (lp *loopPlan) movable(v *mir.Value, writes mir.Effects) bool {
 	switch v.Op {
 	case mir.OpAssume, mir.OpStressCheck, mir.OpEpochOK, mir.OpLoadHolderSlot, mir.OpDeoptCount:
 		return false
+	case mir.OpCharCodeAt, mir.OpCFuncNe:
+		// The string or C function can only be dereferenced after its
+		// receiver or identity guard, even if its operands are invariant.
+		return false
 	case mir.OpLoadSlot:
 		// Valid only under its shape guard: hoisted with it.
 		return lp.proven[v.Block]
