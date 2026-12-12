@@ -283,7 +283,7 @@ func TestSpeculateArrayPushPopIntrinsics(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "array_push_pop.js", script)
 	assert.Equal(t, want, got)
-	pendingO2(t, o2CallIntrinsics).Positive(st.SpeculatedFunctions, "expected Array push/pop callers to upgrade to Tier 1.5")
+	assert.Positive(t, st.SpeculatedFunctions, "expected Array push/pop callers to upgrade to Tier 1.5 (or O2)")
 }
 
 func TestSpeculateFunctionPrototypeCall(t *testing.T) {

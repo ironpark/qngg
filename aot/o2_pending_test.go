@@ -14,9 +14,10 @@ const (
 	o2Escape     = "escape analysis (M4d)"
 	o2Unboxing   = "field unboxing"
 	o2DeoptFacts = "deopting guards (M3)"
-	// o2CallIntrinsics: O2 has no push/pop/charCodeAt/call intrinsics, so
-	// O2 everywhere's admission leaves their callers at Tier 1 (M4f).
-	o2CallIntrinsics = "push, pop, charCodeAt and call intrinsics"
+	// o2CallIntrinsics: O2 has no charCodeAt/call intrinsics, so O2
+	// everywhere's admission leaves their callers at Tier 1 (M4f; push
+	// and pop are intrinsic since M4g).
+	o2CallIntrinsics = "charCodeAt and call intrinsics"
 )
 
 // pendingO2 returns the assertions on a Tier 1.5 metric of feature: with
