@@ -531,7 +531,7 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 	case specDone:
 		return 0, nil
 	case specReady:
-		return m.installReadyEntry(ctxPtr, entry)
+		return m.installReadyEntry(ctxPtr, bcPtr, entry)
 	case specQueued:
 		m.bumpRePollBudget(bcPtr, entry)
 
@@ -541,7 +541,7 @@ func (m *specManager) handleSpeculate(ctxPtr, bcPtr uint32) (uint32, []uint32) {
 	}
 }
 
-func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32, []uint32) {
+func (m *specManager) installReadyEntry(ctxPtr, bcPtr uint32, entry *specEntry) (uint32, []uint32) {
 	entry.state = specDone
 	checks := entry.readyChecks
 	inlinedBCs := entry.readyInlinedBCs
@@ -551,6 +551,14 @@ func (m *specManager) installReadyEntry(ctxPtr uint32, entry *specEntry) (uint32
 	if (len(inlinedBCs) > 0 || len(checks) > 0) &&
 		!m.verifyLiveTargets(ctxPtr, entry.readyProtoEpoch, checks, inlinedBCs) {
 		m.o2Unverified(entry)
+
+		if entry.o2.retryInstall() {
+			// Back off to 32 times the threshold (8,192 calls by default).
+			budget := m.knobs.o2Policy.o2Rearm(m.threshold, o2MaxRecompiles+1)
+			if m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, budget) {
+				entry.state = specIdle
+			}
+		}
 
 		return 0, nil
 	}
@@ -884,8 +892,7 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
-	newSlot := slots[0]
-	entry.specSlot = newSlot
+	entry.specSlot = slots[0]
 	entry.o2.live = item.Alt
 	entry.o2.readyFast = 0
 
@@ -899,11 +906,12 @@ func (m *specManager) compileSync(
 		m.installedGen(entry, 0)
 	}
 
-	m.bySlot[newSlot] = entry
+	m.bySlot[entry.specSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)
-	entry.owner.recordSpecFunc(itemStats(item, preps))
+	entry.readyStats = itemStats(item, preps)
+	entry.owner.recordSpecFunc(entry.readyStats)
 
-	return newSlot, item.InlinedCalleeBCs
+	return entry.specSlot, item.InlinedCalleeBCs
 }
 
 func (m *specManager) newReadCtx(ctxPtr uint32, owner specOwner) (specReadCtx, bool) {

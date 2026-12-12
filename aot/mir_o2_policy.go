@@ -33,7 +33,7 @@ import (
 // a function whose deopts all come from megamorphic sites is compiled
 // once more with them slow (genOnce), then left generic (Tier 1); and a
 // function of recSize instructions or more is given up after one
-// recompile, one of noRecSize or more at the first invalidation.
+// recompile. Large functions without inlines stop at the first invalidation.
 //
 // An admitted caller can also call a fast-ABI companion directly.
 // The earlier Crypto slowdown came from countdown fills falling back
@@ -72,7 +72,7 @@ type o2Policy struct {
 	// many bytecode instructions or more up after one recompile
 	// (maxRecompiles; recsize=N, 0 off).
 	recSize int
-	// noRecSize caps large functions at the initial compile in O2
+	// noRecSize caps large functions without inlines at the initial compile in O2
 	// everywhere (norecsize=N, 0 off).
 	noRecSize int
 	// numberHints lets numeric fields change representation without
@@ -555,6 +555,12 @@ func (p o2Policy) maxRecompiles(entry *specEntry, all bool) int {
 	if all && (p.recSize > 0 || p.noRecSize > 0) {
 		if fn := entry.fn(); fn != nil {
 			if p.noRecSize > 0 && len(fn.Insts) >= p.noRecSize {
+				// A deopt in an inlinee is charged to the outer call.
+				// Give the caller one chance to keep its other sites.
+				if p.admit && entry.readyStats.inlined > 0 {
+					return 1
+				}
+
 				return 0
 			}
 
@@ -660,4 +666,18 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 	if entry.o2.only || m.knobs.o2All && m.knobs.o2Policy.admit && !m.knobs.o2Policy.t15GiveUp {
 		entry.state = specDone
 	}
+}
+
+// retryInstall gives a hot O2 replacement one more chance if the
+// asynchronous result failed live checks (e.g. the prototype epoch
+// changed during compilation). Never reuse its targets or generation.
+// The higher budget limits duplicate compilation of cold functions.
+func (e *o2EntryState) retryInstall() bool {
+	if !e.only || !e.ready || e.recompiles == 0 || e.retriedInstall {
+		return false
+	}
+
+	e.retriedInstall = true
+
+	return true
 }

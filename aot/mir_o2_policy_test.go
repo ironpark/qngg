@@ -619,3 +619,71 @@ func TestMIRO2OnlyMissingInput(t *testing.T) {
 	assert.Same(t, legacy, group[0].entry)
 	assert.Same(t, target, declined[0])
 }
+
+// Shape changes outside a dense loop should not invalidate its fast
+// entry. The local fallback must still observe getters and setters.
+func TestMIRO2ArrayFieldMiss(t *testing.T) {
+	const src = `
+function sum(o) {
+  const a = o.data;
+  let s = 0;
+  for (let i = 0; i < 4; i++) s += a[i];
+  o.total = s;
+  return s;
+}
+function t() {
+  const a = {data:[1,2,3,4],total:0};
+  const b = {extra:0,data:[2,3,4,5],total:0};
+  let calls = 0;
+  const c = {get data(){calls++;return b.data},set total(x){calls+=x}};
+  let s = 0;
+  for(let i=0;i<100;i++) s+=sum(a);
+  for(let i=0;i<100;i++) s+=sum(b);
+  s+=sum(c);
+  return [s,a.total,b.total,calls].join();
+}
+t()`
+	withO2Policy(parseO2Policy(""), func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+		require.Positive(t, after.Loops.Versioned-before.Loops.Versioned)
+		assert.Equal(t, before.Invalidations, after.Invalidations)
+	})
+}
+
+func TestMIRO2RetryInstall(t *testing.T) {
+	e := o2EntryState{only: true, ready: true}
+	assert.False(t, e.retryInstall(), "first speculative load")
+	e.recompiles = 1
+	e.only = false
+	assert.False(t, e.retryInstall(), "mixed mode")
+	e.only = true
+	e.ready = false
+	assert.False(t, e.retryInstall(), "non-O2 result")
+	e.ready = true
+	assert.True(t, e.retryInstall())
+	assert.False(t, e.retryInstall(), "at most once per function")
+}
+
+func TestMIRO2LargeInlineMiss(t *testing.T) {
+	const src = `
+function read(o) {return o.x + 1}
+function f(o, a) {return read(o) + a.p + a.q}
+function t() {
+ const a = {p:2,q:3}, b={x:3}, c={z:1,x:10};
+ let n=0;
+ for(let i=0;i<200;i++) n+=f(b,a);
+ for(let i=0;i<200;i++) n+=f(c,a);
+ return n;
+}
+t()`
+	withO2Policy(parseO2Policy("norecsize=5"), func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+		require.Positive(t, after.Inlined-before.Inlined)
+		assert.Equal(t, 1, after.Recompiles-before.Recompiles)
+		assert.Equal(t, 1, after.Invalidations-before.Invalidations)
+	})
+}
