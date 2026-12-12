@@ -24,6 +24,8 @@ The same defaults apply to eager `aot.EvalBaseline*` calls and automatic tier-up
 
 `QNGG_MIR_O2_ALL=1` makes O2 the only speculative compiler wherever O2 is active. Leave `QNGG_AOT_MIR` unset to pair it with MIR O0. Declines, unsupported functions, emission failures and exhausted recompile budgets leave the original Tier 1 code in place. O2 can admit callers even when it inlines only some sites. Set `QNGG_MIR_O2_ALL_INLINES=0` to require coverage of the sites Tier 1.5 would inline. Internal fast-call helpers can still use generic baseline bodies without speculative feedback. The `t15decl` and `t15giveup` switches are limited to measurement tests.
 
+Strict O2 remains opt-in. In functions with a loop poll and indexed accesses, some property guard misses use the local inline cache so the compiled loop can keep running. When an inlined call deopts, its replacement leaves that call uninlined. Even large callers with inlines can recompile once. If the replacement fails installation checks, a still-hot function can make one more attempt with fresh feedback. See the [M4l measurements](research/mir-m4l.md) for the runtime and compilation tradeoffs.
+
 `WithDisableSpeculate()` disables speculative recompilation. Automatic Tier 2, the explicit numeric API and the RegExp JIT keep their own selection rules.
 
 To restore the previous compilers for one controller, use `aot.WithAOT(aot.WithLegacyBaseline())`. For direct calls, set `LegacyBaseline: true` in `aot.TieredConfig` or `aot.BaselineConfig`. These deprecated settings override the environment for that controller or binding and will be removed after one release.
