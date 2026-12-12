@@ -14,17 +14,10 @@ import (
 func evalInlinePathParity(t *testing.T, script, filename string, p baseline.InlinePath) aot.BaselineStats {
 	t.Helper()
 
+	want, _ := evalDiffParity(t, script, filename)
 	before := baseline.InlinePathSites(p)
-	_, st := evalDiffParity(t, script, filename)
-
-	// O2 takes every function it inlines as much as Tier 1.5 in that mode
-	// (tail calls included since M4d): Tier 1.5's paths may not run.
-	if aot.MIRO2Enabled() && aot.MIRO2All() {
-		t.Logf("MIR O2 (all): Tier 1.5 inline path %v not checked", p)
-
-		return st
-	}
-
+	got, st := evalSpecString(t, filename, script, 8, true)
+	assert.Equal(t, want, got)
 	assert.Positive(t, baseline.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
 
 	return st
@@ -195,11 +188,8 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 	before := baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)
 	st := evalInlinePathParity(t, script, "inline_poly_field.js", baseline.InlinePathPolyOwnField)
 
-	// As in evalInlinePathParity: O2 inlines kind's call in that mode.
-	if !aot.MIRO2Enabled() || !aot.MIRO2All() {
-		assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
-			"type and flag sit at different slots in different shapes")
-	}
+	assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
+		"type and flag sit at different slots in different shapes")
 
 	assert.Positive(t, st.InlinedCallSites)
 }

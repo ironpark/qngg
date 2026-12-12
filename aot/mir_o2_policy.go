@@ -99,6 +99,18 @@ type o2Policy struct {
 	decline map[int]bool
 }
 
+// o2Only excludes the mixed-tier configurations used by the line bisect,
+// admission and legacy interop tests. None are environment options.
+func (k *specKnobs) o2Only() bool {
+	return k.o2All && k.o2Lines == nil && !k.o2Policy.t15Declined && !k.o2Policy.t15GiveUp
+}
+
+// stayTier1 also covers missing inputs and rejected builds, which have
+// no prepared function for admission to mark as declined.
+func (e *specEntry) stayTier1(in *o2Input) bool {
+	return e.o2.only || in != nil && in.declined
+}
+
 // o2AdmitHook, if set, sees every admission decision: why is "" for a
 // function declined (measurements).
 var o2AdmitHook func(p *o2Prepared, why string)
@@ -160,10 +172,6 @@ func parseO2Policy(s string) o2Policy {
 			p.prune = false
 		case "nogeneric":
 			p.generic = false
-		case "t15decl":
-			p.t15Declined = true
-		case "t15giveup":
-			p.t15GiveUp = true
 		case "nocompanions":
 			p.noCompanions = true
 		case "companions":
@@ -363,7 +371,7 @@ func (m *specManager) o2BatchItems(
 		var idx []int
 
 		for i, job := range group {
-			if job.o2 != nil && job.o2.declined && (i >= len(preps) || preps[i] == nil) {
+			if job.entry.stayTier1(job.o2) && (i >= len(preps) || preps[i] == nil) {
 				idx = append(idx, i)
 			}
 		}
@@ -649,7 +657,7 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 		o2GiveUpHook(entry)
 	}
 
-	if m.knobs.o2All && m.knobs.o2Policy.admit && !m.knobs.o2Policy.t15GiveUp {
+	if entry.o2.only || m.knobs.o2All && m.knobs.o2Policy.admit && !m.knobs.o2Policy.t15GiveUp {
 		entry.state = specDone
 	}
 }

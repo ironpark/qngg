@@ -242,7 +242,7 @@ func TestSpeculateInlineTypeofPredicate(t *testing.T) {
 	`
 
 	want := evalInterpString(t, script)
-	got, st := evalAOTSpecString(t, "inline_typeof.js", script)
+	got, st := evalLegacySpecString(t, "inline_typeof.js", script)
 	assert.Equal(t, want, got)
 	assert.Positive(t, st.InlinedCallSites, "expected typeof helper functions to inline")
 }

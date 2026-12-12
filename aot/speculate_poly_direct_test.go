@@ -385,6 +385,7 @@ func TestReadOnlyClosureVarsInliningAndNoAliasing(t *testing.T) {
 	defer rt.Close()
 
 	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		LegacyBaseline:     true,
 		Filename:           "closure_inline.js",
 		SpeculateThreshold: 8,
 	})
@@ -668,6 +669,7 @@ func TestReadOnlyClosureVarsGCInvalidation(t *testing.T) {
 	defer rt.Close()
 
 	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		LegacyBaseline:     true,
 		Filename:           "closure_gc.js",
 		SpeculateThreshold: 8,
 	})

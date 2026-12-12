@@ -511,6 +511,12 @@ func parseO2PolicyLines(s string) o2Policy {
 	p := parseO2Policy(s)
 
 	for f := range strings.SplitSeq(s, ",") {
+		switch strings.TrimSpace(f) {
+		case "t15decl":
+			p.t15Declined = true
+		case "t15giveup":
+			p.t15GiveUp = true
+		}
 		k, v, ok := strings.Cut(strings.TrimSpace(f), "=")
 		if !ok || k != "force" && k != "decline" {
 			continue

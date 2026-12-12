@@ -157,7 +157,7 @@ func TestMIRO2AdmitBisect(t *testing.T) {
 			}
 		}
 
-		o2PolicyKnob = parseO2Policy("t15decl")
+		o2PolicyKnob = parseO2PolicyLines("t15decl")
 		t15d := o2MeasureLoad(t, w, mirO2, true)
 		specBatchObserver = nil
 
@@ -193,7 +193,7 @@ func TestMIRO2AdmitBisect(t *testing.T) {
 		o2PolicyKnob = all
 		vs = append(vs, variant{"forced+gu", o2MeasureLoad(t, w, mirO2, true)})
 
-		o2PolicyKnob = parseO2Policy("t15giveup")
+		o2PolicyKnob = parseO2PolicyLines("t15giveup")
 		vs = append(vs, variant{"t15giveup", o2MeasureLoad(t, w, mirO2, true)})
 
 		o2PolicyKnob = parseO2Policy("nogeneric")

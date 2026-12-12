@@ -20,6 +20,7 @@ type specReadCtx struct {
 	globalObjPtr      uint32
 	globalVarObjPtr   uint32
 	collectCompanions bool
+	o2Only            bool
 	syncMode          bool
 	companions        []specDirectCompanion
 	directCallees     []directCalleeRef
@@ -82,6 +83,12 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	// Tier 1.5 slot with full intra-batch direct calls.
 	if !rc.syncMode && hasExternalDirect {
 		return
+	}
+
+	// A companion has no O2 deopt entry. Keep its fast calling convention,
+	// but compile a generic body without Tier 1.5 feedback or dependencies.
+	if rc.o2Only {
+		compFB, compChecks = nil, nil
 	}
 
 	hasIntr := compFB != nil && (len(compFB.Intrinsics) > 0 || len(compFB.Inlines) > 0)

@@ -470,7 +470,7 @@ func (m *specManager) register(
 			opt:       opt,
 			syncMode:  syncMode,
 			// Automatic and eager bindings can share one runtime manager.
-			o2: o2EntryState{off: legacy},
+			o2: o2EntryState{off: legacy, only: !legacy && m.o2 && m.knobs.o2Only()},
 		}
 	}
 }
@@ -595,6 +595,7 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 
 	rctx.rootScript = entry.script
 	rctx.rootBC = bcPtr
+	rctx.o2Only = entry.o2.only
 	rctx.collectCompanions = true
 	rctx.syncMode = entry.syncMode
 
@@ -726,6 +727,7 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 
 		rctx.rootScript = e.script
 		rctx.rootBC = cur.ref.bcPtr
+		rctx.o2Only = e.o2.only
 		rctx.collectCompanions = true
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
@@ -775,7 +777,7 @@ func (m *specManager) compileSync(
 	}
 
 	p := m.o2Prepare(fn, o2, fb, entry.opt)
-	if p == nil && o2 != nil && o2.declined {
+	if p == nil && entry.stayTier1(o2) {
 		// O2 everywhere leaves it in Tier 1 (mir_o2_policy.go).
 		return 0, nil
 	}
@@ -803,6 +805,7 @@ func (m *specManager) compileSync(
 		Opt:         entry.opt,
 		Feedback:    fb,
 		Alt:         alt,
+		AltOnly:     entry.o2.only,
 		AltGenCell:  genCell,
 		AltFast:     altFast,
 		AltFastCell: fastCell,

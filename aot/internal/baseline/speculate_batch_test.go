@@ -5,6 +5,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -175,11 +176,17 @@ func TestCompileSpeculativeBatchSkipsUnsupportedAndEmpty(t *testing.T) {
 	out, err := CompileSpeculativeBatch([]SpecBatchItem{
 		{BC: 0x100, Tier1Slot: 10, Func: nil},
 		{BC: 0x200, Tier1Slot: 11, Func: unsupportedFn},
+		// A late emission failure must drop the O2 member and rebuild
+		// indices, even though baseline could compile the same function.
+		{BC: 0x400, Tier1Slot: 13, Func: validFn, AltOnly: true,
+			Alt: func(*wasmmod.Module, string, *BatchCalls) (wasmmod.Func, bool) {
+				return wasmmod.Func{}, false
+			}},
 		{BC: 0x300, Tier1Slot: 12, Func: validFn},
 	}, rtabi.DefaultABI())
 	require.NoError(t, err)
 	require.Len(t, out.Items, 1)
-	assert.Equal(t, 2, out.Items[0].ItemIndex)
+	assert.Equal(t, 3, out.Items[0].ItemIndex)
 	assert.Equal(t, "f0", out.Items[0].ExportName)
 	assert.NotEmpty(t, out.Wasm)
 }
