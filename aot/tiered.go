@@ -518,6 +518,7 @@ func (c *TieredController) tryTierUpTier2(
 	}
 
 	t2, t2Hit := tryCompileTier2Shared(c.host, c.cache, c.abiOffsets, c.engineProfile, bcBytes, tier2AutoOptions{
+		mirKernels:        !c.cfg.LegacyBaseline && mirO0Enabled(),
 		detached:          true,
 		disableInterrupts: c.disableInts,
 		disableStackCheck: c.cfg.DisableStackCheck,

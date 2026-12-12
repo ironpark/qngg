@@ -479,6 +479,17 @@ const (
 	// OpIsBytecodeFunc tests the target of Function.prototype.call.
 	OpIsBytecodeFunc
 
+	// OpCheckNumElems and OpCheckFloat64Array produce
+	// views (pointer and length) borrowed for the duration of the call.
+	// Only the kernel lowerer handles these ops, before RC or JS codegen.
+	OpCheckNumElems
+	OpCheckFloat64Array
+	OpKernelLen
+	OpLoadElemF64
+	OpStoreElemF64
+	OpKernelScalar // Aux is the numeric IR opcode
+	OpKernelCall   // Aux is the direct callee index
+
 	NumOps
 )
 
@@ -650,6 +661,16 @@ const (
 // OpTable is indexed by Op.
 var OpTable = normalizeOps([NumOps]OpInfo{
 	OpInvalid: {Name: "invalid"},
+	OpCheckNumElems: {Name: "checknumelems", Args: 1, Aux: AuxInt, ArgRep: RepTagged, Result: RepPtr,
+		Reads: EElements | EElemValues},
+	OpCheckFloat64Array: {Name: "checkfloat64array", Args: 1, Aux: AuxInt,
+		ArgRep: RepTagged, Result: RepPtr, Reads: EElements},
+	OpKernelLen: {Name: "kernellen", Args: 1, ArgRep: RepPtr, Result: RepFloat64, Type: TNumber, Pure: true},
+	OpLoadElemF64: {Name: "loadelemf64", Args: 2, Aux: AuxInt,
+		Result: RepFloat64, Type: TNumber, Reads: EElemValues},
+	OpStoreElemF64: {Name: "storeelemf64", Args: 3, Writes: EElemValues},
+	OpKernelScalar: {Name: "kernelscalar", Args: Variadic, Aux: AuxInt, Pure: true},
+	OpKernelCall:   {Name: "kernelcall", Args: Variadic, Aux: AuxInt, Reads: EElemValues, Writes: EElemValues},
 
 	OpParam: {Name: "param", Result: RepTagged, Type: TJS, ResOwn: ResBorrowFrame, Aux: AuxInt, Pure: true},
 	OpThis:  {Name: "this", Result: RepTagged, Type: TJS, ResOwn: ResBorrowFrame, Pure: true},

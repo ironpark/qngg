@@ -1170,6 +1170,13 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, out.Wasm)
 
+	mirOut, err := wasmgen.EmitKernels(res.Module, plainIdx, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+		FastMath: true,
+		Funcs:    specs,
+	})
+	require.NoError(t, err)
+	require.Equal(t, out, mirOut, "MIR lowering must preserve the shared artifact, including ERGs and SIMD tails")
+
 	sum := sha256.Sum256(out.Wasm)
 	gotDigest := hex.EncodeToString(sum[:])
 
