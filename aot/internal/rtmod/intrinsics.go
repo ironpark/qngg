@@ -152,6 +152,3 @@ func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *rtabi.
 		}
 	}
 }
-
-// emitInlineIntrinsic lowers a verified Math.* or Array.{push,pop} builtin call
-// inside an inlined callee, branching to $inline_abort before any mutation on

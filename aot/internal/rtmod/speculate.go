@@ -330,5 +330,3 @@ func findPairedCallForSlot(cfg *funcCFG, b *cfgBlock, lookupIdx, fnSlot int) (in
 func traceGlobalReceiverChain(cfg *funcCFG, b *cfgBlock, gf2Idx int) []int {
 	return traceGlobalChainBackward(cfg, b, gf2Idx-1, cfg.insts[gf2Idx].depth-1, cfg.insts[gf2Idx].icIndex)
 }
-
-// SpecOutput extends Output with metrics for one speculatively compiled Tier

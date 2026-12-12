@@ -141,11 +141,6 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 	assert.False(t, ok, "post-mutation throwable op must be rejected")
 }
 
-// TestAnalyzePurePrefixRestartable checks which instructions
-// analyzePurePrefix lets run before an unboxed field load: f(o, w) runs
-// ops, then loads o.a (ic of the last get_field), which must be unboxed
-// only when ops are restartable.
-
 type inlineSummary struct {
 	InlinedSites     int
 	InlinedCalleeBCs []uint32

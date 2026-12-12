@@ -506,7 +506,3 @@ func isDirectCallOp(op qjsbc.Op) bool {
 	return op == qjsbc.OpCall || op == qjsbc.OpTailCall ||
 		op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
 }
-
-// getOrCreateBatchDirectCallHelper returns the module-internal extra helper
-// index for a guarded intra-batch direct Wasm `call` to dc.targetFuncIdx.
-// Helpers are deduplicated across all callers in the batch.

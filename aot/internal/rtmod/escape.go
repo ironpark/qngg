@@ -849,7 +849,3 @@ func hoistBlock0ArgGuards(prep *preparedInline) {
 		}
 	}
 }
-
-// ============================================================================
-// Virtual Object Escape Analysis & Scalar Replacement
-// ============================================================================
