@@ -174,6 +174,10 @@ func (p *o2Prepared) directCall(calls *baseline.BatchCalls) func(*mir.Value, int
 		return nil
 	}
 
+	if p.in != nil && p.in.policy.avoidCompanions(p.in) {
+		calls.AvoidCompanions()
+	}
+
 	// The export and the fast-ABI entry of p share the helpers.
 	if p.direct.calls != calls {
 		p.direct = o2DirectCalls{calls: calls, helpers: map[o2DirectKey]o2DirectHelper{}}

@@ -767,6 +767,11 @@ func (m *specManager) compileSync(
 		altFast           func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
 	)
 
+	if o2 != nil && o2.members == nil {
+		// (A synchronous compile's batch is the function and companions.)
+		o2.members = map[uint32]bool{bcPtr: true}
+	}
+
 	p := m.o2Prepare(fn, o2, fb, entry.opt)
 	if p == nil && o2 != nil && o2.declined {
 		// O2 everywhere leaves it in Tier 1 (mir_o2_policy.go).

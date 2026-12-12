@@ -435,7 +435,7 @@ func TestMIRO2PolicyMeasure(t *testing.T) {
 		loads := []*o2Load{t15}
 
 		for _, p := range policies {
-			o2PolicyKnob = parseO2Policy(p)
+			o2PolicyKnob = parseO2PolicyLines(p)
 			loads = append(loads, o2MeasureLoad(t, w, mirO2, true))
 		}
 
@@ -474,9 +474,9 @@ func TestMIRO2PolicyMeasure(t *testing.T) {
 			l := loads[j+1]
 			bytes[j] += int64(l.spec.WasmBytes)
 			cl[j] += int64(l.spec.Cranelift)
-			line += fmt.Sprintf(" [%s] %.3f %8d B %6v (%d O2, inval %d, recomp %d, generic %d) |", policyName(p), r,
-				l.spec.WasmBytes, l.spec.Cranelift.Round(time.Millisecond), l.spec.AltFuncs, l.o2.Invalidations,
-				l.o2.Recompiles, l.o2.Generic)
+			line += fmt.Sprintf(" [%s] %.3f (%.2f-%.2f) %8d B %6v (%d O2, inval %d, recomp %d, generic %d) |", policyName(p),
+				r, ratios[j][0], ratios[j][len(ratios[j])-1], l.spec.WasmBytes, l.spec.Cranelift.Round(time.Millisecond),
+				l.spec.AltFuncs, l.o2.Invalidations, l.o2.Recompiles, l.o2.Generic)
 		}
 
 		t.Log(line)
@@ -499,10 +499,111 @@ func TestMIRO2PolicyMeasure(t *testing.T) {
 	}
 }
 
+// parseO2PolicyLines is parseO2Policy with the measurement tokens
+// force=L:L... and decline=L:L... (source lines).
+func parseO2PolicyLines(s string) o2Policy {
+	p := parseO2Policy(s)
+
+	for f := range strings.SplitSeq(s, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(f), "=")
+		if !ok || k != "force" && k != "decline" {
+			continue
+		}
+
+		m := map[int]bool{}
+
+		for l := range strings.SplitSeq(v, ":") {
+			if n, err := strconv.Atoi(l); err == nil {
+				m[n] = true
+			}
+		}
+
+		if k == "force" {
+			p.force = m
+		} else {
+			p.decline = m
+		}
+	}
+
+	return p
+}
+
 func policyName(p string) string {
 	if p == "" {
 		return "default"
 	}
 
 	return p
+}
+
+// TestMIRO2PolicyCost compares the speculative modules' bytes and
+// Cranelift time (least of three compiles per module, loadCost) of O2
+// loads under the policies QNGG_MIR_POLICY_AB lists (as for
+// TestMIRO2PolicyMeasure) with a Tier 1.5 load's, per workload and summed.
+// It only runs with QNGG_MIR_O2_MEASURE=1; QNGG_MIR_MEASURE_ONLY selects
+// workloads (default: Web Tooling and RayTrace).
+func TestMIRO2PolicyCost(t *testing.T) {
+	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_O2_MEASURE=1")
+	}
+
+	only := map[string]bool{}
+
+	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
+		if w != "" {
+			only[w] = true
+		}
+	}
+
+	policies := []string{"old", ""}
+	if s, ok := os.LookupEnv("QNGG_MIR_POLICY_AB"); ok {
+		policies = strings.Split(s, ";")
+	}
+
+	defer mirOverride.Store(0)
+	defer func(p o2Policy) { o2PolicyKnob = p }(o2PolicyKnob)
+	defer func() { specBatchObserver = nil }()
+
+	sums := make([]loadCost, len(policies)+1)
+
+	for _, w := range mirMeasureWorkloads(t) {
+		switch {
+		case len(only) > 0 && !only[w.name]:
+			continue
+		case len(only) == 0 && !strings.HasPrefix(w.name, "wt/") && w.name != "raytrace":
+			continue
+		}
+
+		lc := make([]loadCost, len(policies)+1)
+
+		specBatchObserver = lc[0].observe
+		o2MeasureLoad(t, w, -1, true)
+
+		for i, p := range policies {
+			o2PolicyKnob = parseO2PolicyLines(p)
+			specBatchObserver = lc[i+1].observe
+			o2MeasureLoad(t, w, mirO2, true)
+		}
+
+		specBatchObserver = nil
+
+		for i := range lc {
+			name := "T1.5"
+			if i > 0 {
+				name = policyName(policies[i-1])
+			}
+
+			t.Logf("%-14s %-12s %s", w.name, name, lc[i].String(&lc[0]))
+			sums[i].add(&lc[i])
+		}
+	}
+
+	for i := range sums {
+		name := "T1.5"
+		if i > 0 {
+			name = policyName(policies[i-1])
+		}
+
+		t.Logf("%-14s %-12s %s", "total", name, sums[i].String(&sums[0]))
+	}
 }
