@@ -625,7 +625,8 @@ func (p *o2Prepared) buildInlinee(
 				// Every way deopts: a slow path would keep the generic
 				// op, which an inlined body may not hold.
 				Mode: opt.GuardDeopt, SlowWays: o2InlineeSlowWays, Prune: true, Stats: &st,
-				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
+				ArithmeticHints: in.numberHints(),
+				DeoptLimit:      o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
 		types,

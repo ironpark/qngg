@@ -301,7 +301,7 @@ func (c *causeCost) observe(b recordedBatch) {
 		withAlt.Alt = p.alt(&m.abi, job.opt)
 
 		o2Bytes, o2Cl, ok1 := soloCompile(m, withAlt)
-		t15Bytes, _, ok2 := soloCompile(m, base)
+		t15Bytes, t15Cl, ok2 := soloCompile(m, base)
 
 		t15Out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{base}, m.abi)
 		// A function Tier 1.5 does not compile alone counts as declined.
@@ -329,6 +329,10 @@ func (c *causeCost) observe(b recordedBatch) {
 
 		if c.tsv != nil {
 			st := &p.spec
+			poly := 0
+			if p.bfb != nil {
+				poly = len(p.bfb.PolyDirectCalls)
+			}
 
 			var t15 baseline.SpecBatchFuncOutput
 			if err == nil && len(t15Out.Items) > 0 {
@@ -343,14 +347,16 @@ func (c *causeCost) observe(b recordedBatch) {
 			// whether Tier 1.5 keeps it, its bytes, direct call
 			// feedback, recompiles, has direct targets; Tier 1.5's
 			// inlined, intrinsic, unboxed field and global constant
-			// sites; the bytecode's address.
+			// sites; the bytecode's address, source line, Tier 1.5 Cranelift us,
+			// inlined values, polymorphic direct call sites and gets.
 			fmt.Fprintf(c.tsv, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%t\t%d\t%d\t%d\t%t"+
-				"\t%d\t%d\t%d\t%d\t%#x\n",
+				"\t%d\t%d\t%d\t%d\t%#x\t%d\t%d\t%d\t%d\t%d\n",
 				c.workload, p.f.Name, len(job.fn.Insts), p.f.NumValues, guards,
 				st.Gets+st.Puts, p.shapeReuse+p.gvn.Values, st.GConsts, st.Unboxed, st.Pruned,
 				p.inl.Sites, p.topIntrinsics, p.loops.Versioned, p.esc.Virtual, rec, o2Bytes, o2Cl.Microseconds(),
 				!declines, t15Bytes, directCallCount(p.bfb), rec, hasDirectTargets(p.bfb),
-				t15.InlinedSites, t15.IntrinsicSites, t15.SpecUnboxedFields, t15.GlobalConstSites, job.bcPtr)
+				t15.InlinedSites, t15.IntrinsicSites, t15.SpecUnboxedFields, t15.GlobalConstSites, job.bcPtr,
+				p.fn.Line, t15Cl.Microseconds(), p.inl.Values, poly, st.PolyGets)
 		}
 
 		c.mu.Unlock()
