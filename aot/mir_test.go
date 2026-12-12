@@ -26,14 +26,14 @@ import (
 
 // TestMain checks each MIR function with rc.VerifyOwnership (unless
 // QNGG_MIR_NO_VERIFY is set, for measurements), reports what MIR O0
-// compiled when QNGG_AOT_MIR is set, and fails the run on unexpected MIR
+// compiled, and fails the run on unexpected MIR
 // errors.
 func TestMain(m *testing.M) {
 	mirVerifyOwnership = os.Getenv("QNGG_MIR_NO_VERIFY") == ""
 
 	code := m.Run()
 
-	if os.Getenv(mirEnv) != "" || os.Getenv("QNGG_MIR_REPORT") != "" {
+	if mirMode() == mirDefault || os.Getenv(mirEnv) != "" || os.Getenv("QNGG_MIR_REPORT") != "" {
 		s := mirCounters
 		s.mu.Lock()
 		fmt.Fprintf(os.Stderr, "MIR O0: %d/%d functions, %d/%d bytecode instructions; build %v, passes %v, codegen %v\n",
@@ -270,7 +270,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 }
 
 // TestMIRCacheKey checks that MIR O0 modules have their own cache keys and
-// that the default key does not change.
+// that the legacy key does not change.
 func TestMIRCacheKey(t *testing.T) {
 	p := baselineKeyParams{
 		abiVersion: 1, compilerVer: baseline.CompilerVersion, manifestHash: baseline.RuntimeManifestHash(),
@@ -282,7 +282,10 @@ func TestMIRCacheKey(t *testing.T) {
 	assert.Equal(t, base, baselineCacheKey(&p))
 
 	p.mirVersion = codegen.Version
-	assert.NotEqual(t, base, baselineCacheKey(&p))
+	current := baselineCacheKey(&p)
+	assert.NotEqual(t, base, current)
+	p.mirVersion += "-next"
+	assert.NotEqual(t, current, baselineCacheKey(&p))
 }
 
 // TestMIRFeedbackParity checks that MIR O0 code gives Tier 1.5 what
@@ -412,4 +415,61 @@ func o2Report() bool {
 	}
 
 	return o2Counters.report(os.Stderr)
+}
+
+// Exercise both entry points with the same cache across compiler changes.
+// The script needs ICs and speculation and cannot be promoted to Tier 2.
+func TestLegacyBaseline(t *testing.T) {
+	mirOverride.Store(mirDefault)
+	defer mirOverride.Store(0)
+
+	const src = `
+ function sum(o) { return o.x + o.y + o.x; }
+ const p = {x: 3, y: 4};
+ let s = 0;
+ for (let i = 0; i < 100; i++) s += sum(p);
+ s;`
+	for _, automatic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+			cache := newMemBaselineCache()
+			for i, legacy := range []bool{false, true, true, false} {
+				before := specCompiles.snapshot()
+				var options []qngg.Option
+				if automatic {
+					opts := []Option{WithThreshold(2), WithSpeculateThreshold(4), WithCache(cache)}
+					if legacy {
+						opts = append(opts, WithLegacyBaseline())
+					}
+					options = append(options, WithAOT(opts...))
+				}
+				rt, err := qngg.New(options...)
+				require.NoError(t, err)
+				if automatic {
+					got, err := rt.EvalAs[int64](context.Background(), src)
+					require.NoError(t, err)
+					require.EqualValues(t, 1000, got)
+				} else {
+					v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{LegacyBaseline: legacy, Cache: cache, SpeculateThreshold: 4})
+					require.NoError(t, err)
+					require.EqualValues(t, 1000, v.Int64())
+					v.Free()
+					require.Equal(t, i >= 2, b.Stats().CacheHit)
+					require.NoError(t, b.Close())
+				}
+				require.NoError(t, rt.Close())
+				require.Equal(t, min(i+1, 2), cache.len())
+				after := specCompiles.snapshot()
+				require.Greater(t, after.Funcs, before.Funcs)
+				require.Equal(t, !legacy, after.AltFuncs > before.AltFuncs)
+			}
+		})
+	}
+}
+
+func TestMIRMode(t *testing.T) {
+	assert.Equal(t, mirO0|mirO2, parseMIRMode(""))
+	assert.Equal(t, mirOff, parseMIRMode("off"))
+	assert.Equal(t, mirOff, parseMIRMode(" Baseline "))
+	assert.Equal(t, mirO0, parseMIRMode("o0"))
+	assert.Equal(t, mirO2, parseMIRMode("O2"))
 }

@@ -123,7 +123,6 @@ var regexpAnchorPatterns = []string{
 
 var regexpAnchorFlags = []string{"", "g", "y", "gy", "m", "gm", "i", "gi", "u", "gu", "v", "my", "s", "d", "gimsu"}
 
-
 func TestRegExpStartAnchoredParity(t *testing.T) {
 	rt, err := New()
 	require.NoError(t, err)

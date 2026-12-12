@@ -281,3 +281,45 @@ func (l *o2Load) deopts() uint64 {
 
 	return n
 }
+
+// TestMIRDefaultMeasure compares both tiers together after speculation settles.
+// Keep rounds in execution order for paired suite geomeans.
+func TestMIRDefaultMeasure(t *testing.T) {
+	if os.Getenv("QNGG_MIR_DEFAULT_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_DEFAULT_MEASURE=1")
+	}
+	require.Equal(t, int32(mirDefault), mirMode())
+	defer mirOverride.Store(0)
+	rounds, err := strconv.Atoi(os.Getenv("QNGG_MIR_MEASURE_ROUNDS"))
+	if err != nil || rounds < 1 {
+		rounds = 31
+	}
+	for _, w := range mirMeasureWorkloads(t) {
+		if only := os.Getenv("QNGG_MIR_MEASURE_ONLY"); only != "" && !slices.Contains(strings.Split(only, ","), w.name) {
+			continue
+		}
+		t.Run(w.name, func(t *testing.T) {
+			legacy := o2MeasureLoad(t, w, -1, true)
+			current := o2MeasureLoad(t, w, 0, true)
+			reps := max(1, int(150*time.Millisecond/max(min(legacy.once, current.once), time.Microsecond)))
+			measure := func(l *o2Load) time.Duration {
+				start := time.Now()
+				for range reps {
+					l.run()
+				}
+				return time.Since(start)
+			}
+			ratios := make([]float64, rounds)
+			for i := range rounds {
+				var a, b time.Duration
+				if i%2 == 0 {
+					a, b = measure(current), measure(legacy)
+				} else {
+					b, a = measure(legacy), measure(current)
+				}
+				ratios[i] = float64(a) / float64(b)
+			}
+			t.Logf("%s default/legacy %.5f", w.name, ratios)
+		})
+	}
+}

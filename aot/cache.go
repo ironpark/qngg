@@ -838,14 +838,16 @@ func loadOrCompileBaseline(
 	bcBytes []byte,
 	opt baseline.Options,
 	limits CompileLimits,
-	detached bool,
+	detached, legacy bool,
 ) (*wasmtime.Module, baselineCacheMeta, bool, error) {
 	var (
 		key        CacheKey
 		mirVersion string
 	)
 
-	useMIR := mirO0Enabled()
+	// The same decision selects both the cache namespace and the emitter.
+	// Speculative batches are runtime-specific and never cached.
+	useMIR := !legacy && mirO0Enabled()
 	if useMIR {
 		mirVersion = codegen.Version
 	}

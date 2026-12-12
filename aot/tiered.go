@@ -19,6 +19,11 @@ const DefaultTierUpThreshold uint16 = 50
 // TieredConfig configures automatic hot-function Baseline AOT tier-up via
 // EnableTierUp.
 type TieredConfig struct {
+	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
+	//
+	// Deprecated: This escape hatch will be removed after one release.
+	LegacyBaseline bool
+
 	// Threshold is the per-function call count at which QuickJS triggers
 	// automatic Baseline AOT compilation. Zero selects DefaultTierUpThreshold.
 	// Values above 0xFFFE are clamped to 0xFFFE by QuickJS.
@@ -389,7 +394,7 @@ func (c *TieredController) compileBaselineTierUp(
 	t2Bound, t2Hit bool,
 ) ([]uint32, []uint32) {
 	mod, meta, hit, err := loadOrCompileBaseline(
-		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true,
+		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true, c.cfg.LegacyBaseline,
 	)
 	if err != nil {
 		return outSlots, outIC
@@ -430,7 +435,7 @@ func (c *TieredController) compileBaselineTierUp(
 
 	if c.specMgr != nil {
 		syncSpec := shouldUseSyncSpeculate(c.cfg.SyncSpeculate, c.cfg.SpeculateThreshold)
-		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec)
+		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec, c.cfg.LegacyBaseline)
 	}
 
 	if outSlots == nil {

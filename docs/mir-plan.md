@@ -37,6 +37,7 @@
 | M5a (O0 루프 버전 분리, 직접 호출 borrow, 컴파일 시간) | 구현(브랜치, mir-v12). 진입 검사 실패 시 일반 루프로 가고, 반복 중 실패하면 현재 반복의 시작 값으로 일반 루프에서 다시 실행한다(deopt 없음). 역순 배열 채우기까지 처리해 Crypto 6.369 → 0.939. `a7308d0` 대비 `TestMIRMeasure` 방식(spec off, O0/Tier 1 시간비, 31라운드 교차 측정)으로 Octane geomean 1.220 → **0.978**(라운드별 0.745~1.652), WT 8개 0.970 → **0.953**(0.790~1.307). Splay 1.043은 501회씩 5번 재측정 시 1.000(0.996~1.017). NavierStokes는 자동 Tier 2가 97%를 처리해 1.021이고, Tier 2도 끈 별도 실험은 5.295로 미달. WT 18개 Go + Cranelift 0.577(0.569~0.652), Marked cold start 캐시 없이 0.816, 메모리 캐시 1.021. 코퍼스 80,904개 중 86개 함수가 baseline으로 돌아간다. opcode 전체 지원과 기본값 전환은 남아 있다. | `535d47a`, [워크로드별 수치와 프로파일](research/mir-m5a.md) |
 | M5b (O0의 Tier 1 커버리지) | 완료(`mir-v14`). 전체 80,991개 중 baseline Tier 1이 실제로 컴파일한 **80,819개 함수·3,815,641개 명령어를 O0가 모두 처리**한다. M5a에서 O0가 거절한 86개 중 baseline으로 돌아간 함수는 Prettier #3550 하나였다. O0에서 재개에만 쓰는 인자·지역 변수 슬롯을 생략해 크기 제한을 해소했다. baseline도 거절한 `for…of` 조기 반환 84개는 `nip_catch`가 이미 제거한 반복자 프레임을 다시 꺼내지 않도록 수정했다. 사전 선별 뒤 O0는 80,903/80,904개를 컴파일하고 Prettier #12893은 양쪽 모두 Wasm 크기 제한을 넘는다. 선별 단계에서 제외한 87개는 함수 종류 37개, 명령어 수 3개, 첫 미지원 opcode가 `with_get_var` 24개·`eval` 11개·`using_check` 11개·`with_make_ref` 1개다. 코퍼스 밖의 계산된 클래스 이름과 변수 참조, 반복자 opcode도 추가했다. 기본값은 그대로다. | `TestMIRO0Corpus`(함수별 Tier 1 대조·IC 수·MIR·Wasm 검증), `TestMIRO0Coverage`, `TestMIRO0HelperOpcodes` |
 | M5c (O0 NavierStokes, 자동 Tier 2 제외) | 완료(`mir-v16`, 병합 시 재번호). 캡처한 너비를 진입 시 검사하고 배열 인덱스와 반복 횟수를 별개로 처리한다. 숫자 계산과 누산값을 f64로 유지하고, 여러 배열에 쓸 때는 별칭과 범위를 먼저 검사한다. 실패 시 현재 반복부터 일반 루프에서 다시 실행한다(deopt 없음). `002870e` 대비 NavierStokes O0/Tier 1 시간비(spec off, 자동 Tier 2 off, 101라운드 교차 측정 중앙값)는 5.192(2.573~6.163) → **0.913**(0.241~2.300). 자동 Tier 2를 허용한 기본 측정 31라운드에서 Octane geomean 0.977 → 0.973, WT 8개 0.975 → 0.975. | `ab64f32`, `a875a80`, `TestMIRO0GridLoops`·`TestMIRO0LoopFallback`, [측정 스위치와 Wasm 비교](research/mir-m5c.md) |
+| M5d (MIR 기본값 전환) | 구현 완료(브랜치, `mir-v16`·`baseline-v2.17` 유지). O0 + O2 정책 모드로 전환하고 한 릴리스 동안 `aot.WithLegacyBaseline()`을 제공한다. 기본값/기존 경로 실행 시간비(31라운드 교차 측정, 라운드별 기하평균의 중앙값)는 Octane 0.994, WT 8개 0.968. DeltaBlue 1.037·Splay 1.054는 101라운드 재측정에서 1.018·1.011. WT 18개 Go + Cranelift 7라운드 0.691. Marked 시작 시간 15라운드 캐시 없이 0.919, 메모리 캐시 0.938. Tier 2 Compute·SIMDTypedArray·SIMDKernels 0.998·0.991·1.007. 기본값 전체 테스트와 off·o0·o2·o2 ALL의 aot 테스트 통과. | `c5f1a6b`, `a5de82c`, `TestLegacyBaseline`·`TestMIRDefaultMeasure`·`TestMIRMeasureWTCompile`, [범위와 재측정](research/mir-m5d.md) |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 
@@ -528,7 +529,11 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
   - escape analysis(M4d)는 측정 가능한 이득 없음: 대부분의 할당이 inline되지 않은 호출로 escape.
   - 정확성: 4개 모드(기본, o0, o2, o2-all), deopt stress(O0/O2), WebTooling 모두 통과. 과정에서 기존 Tier 1.5 버그(재시작 시 effect 중복, v0.3.0~v0.9.0)를 발견해 수정.
 
-### M5. O0가 Tier 1을 대체 (L)
+### M5. O0가 Tier 1을 대체 (L, 기본값 전환 구현)
+
+**M5d 결정(2026-12-12).** 일반 함수는 모두 O0로 먼저 컴파일하고, 재컴파일에는 **O2 정책 모드**를 쓴다. M5b에서 O0가 Tier 1 코퍼스 전체를 처리했고 M5c의 speculation 없는 실행과 M5a의 컴파일 시간이 전환 기준 안에 들었다. M4j에서 정책 모드의 16개 실행 시간비 기하평균은 0.981, ALL은 0.989~1.008이었다. ALL의 RayTrace 개선과 모듈 크기 감소에도 불구하고 [실제 배치](research/mir-m4j.md)에서는 가장 큰 두 함수까지 Tier 1.5가 맡았다. 따라서 이 측정으로 Tier 1.5를 제거했을 때의 성능을 보장할 수 없다. 정책이 넘긴 함수에는 Tier 1.5를 유지한다. M4의 완전 대체와 M7의 삭제는 별도 검증이 필요하다.
+
+한 릴리스 동안 `aot.WithLegacyBaseline()` 또는 두 설정 구조체의 `LegacyBaseline`으로 기존 컴파일러를 선택할 수 있다. 프로세스 전체는 `QNGG_AOT_MIR=off` 또는 `baseline`으로 되돌린다. `o0`과 `o2`는 해당 단계만 MIR로 바꾸는 기존 비교 모드다. 자동 Tier 2는 그대로다.
 
 - **전체 opcode 커버리지:** M2에서 남긴 미지원 op를 모두 채운다.
 - **O0 성능 동등성 확보:** 간이 표현 선택, unboxed 산술 fast path, borrow 추론, fast ABI/direct call, IC fast path.

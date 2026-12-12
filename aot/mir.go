@@ -20,38 +20,21 @@ import (
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
-// MIR O0 (docs/mir-plan.md, M2): an opt-in replacement of baseline's Tier 1
-// code generator. With
-//
-//	QNGG_AOT_MIR=o0
-//
-// every function the MIR builder accepts is compiled by mir/codegen, in
-// the same module as the functions baseline compiles (the rest). Tier 1.5
-// speculation keeps working on top: MIR code counts down the speculation
-// budget and records IC feedback in b->aot_ic as baseline does, and Tier
-// 1.5 recompiles from bytecode with baseline. In the deopt stress mode
-// (QNGG_AOT_DEOPT_STRESS) MIR puts a stress guard at every frame state it
-// can resume at (mir.DeoptStressPass), and the functions left to baseline
-// get baseline's stress sites. Modules compiled with MIR have their own
-// cache keys (codegen.Version).
-
-// mirEnv names the environment variable that turns MIR O0 on.
+// MIR O0 and policy-guided O2 are the default. The single-tier modes
+// retain their experimental meaning for comparisons with baseline.
 const mirEnv = "QNGG_AOT_MIR"
 
-// MIR modes (QNGG_AOT_MIR): off, o0 (MIR O0 compiles Tier 1 code) and o2
-// (baseline compiles Tier 1 code and MIR O2 the functions Tier 1.5 would
-// recompile, see mir_o2.go).
 const (
-	mirOff int32 = iota
-	mirO0
-	mirO2
+	mirOff     int32 = 0
+	mirO0      int32 = 1
+	mirO2      int32 = 2
+	mirDefault       = mirO0 | mirO2
 )
 
 var (
-	mirEnvOnce sync.Once
-	mirEnvMode int32
+	mirEnvMode = sync.OnceValue(func() int32 { return parseMIRMode(os.Getenv(mirEnv)) })
 	// mirOverride, if nonzero, overrides the environment (tests): 1 o0,
-	// 2 o2, -1 off.
+	// 2 o2, 3 both, -1 off.
 	mirOverride atomic.Int32
 	// mirNoTier2 suppresses automatic Tier 2 on both sides of TestMIRMeasure.
 	mirNoTier2 atomic.Bool
@@ -60,29 +43,33 @@ var (
 // mirMode returns the MIR mode.
 func mirMode() int32 {
 	switch o := mirOverride.Load(); o {
-	case mirO0, mirO2:
+	case mirO0, mirO2, mirDefault:
 		return o
 	case -1:
 		return mirOff
 	}
 
-	mirEnvOnce.Do(func() {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv(mirEnv))) {
-		case "o0":
-			mirEnvMode = mirO0
-		case "o2":
-			mirEnvMode = mirO2
-		}
-	})
+	return mirEnvMode()
+}
 
-	return mirEnvMode
+func parseMIRMode(value string) int32 {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off", "baseline":
+		return mirOff
+	case "o0":
+		return mirO0
+	case "o2":
+		return mirO2
+	default:
+		return mirDefault
+	}
 }
 
 // mirO0Enabled reports whether MIR O0 compiles Tier 1 code.
-func mirO0Enabled() bool { return mirMode() == mirO0 }
+func mirO0Enabled() bool { return mirMode()&mirO0 != 0 }
 
 // mirO2Enabled reports whether MIR O2 replaces Tier 1.5.
-func mirO2Enabled() bool { return mirMode() == mirO2 }
+func mirO2Enabled() bool { return mirMode()&mirO2 != 0 }
 
 // mirVerifyOwnership runs rc.VerifyOwnership on each function (tests, and
 // QNGG_MIR_VERIFY=all).
