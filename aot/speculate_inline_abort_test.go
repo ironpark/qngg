@@ -195,8 +195,11 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 	before := baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)
 	st := evalInlinePathParity(t, script, "inline_poly_field.js", baseline.InlinePathPolyOwnField)
 
-	assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
-		"type and flag sit at different slots in different shapes")
+	// As in evalInlinePathParity: O2 inlines kind's call in that mode.
+	if !aot.MIRO2Enabled() || !aot.MIRO2All() {
+		assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
+			"type and flag sit at different slots in different shapes")
+	}
 
 	assert.Positive(t, st.InlinedCallSites)
 }

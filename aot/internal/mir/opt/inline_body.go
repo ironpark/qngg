@@ -77,6 +77,7 @@ func InlineBodyOps(f *mir.Func, o BodyOptions) error {
 		switch v.Op {
 		case mir.OpGetLength:
 			bo.length(v)
+
 			st.Lengths++
 		case mir.OpGetElem:
 			if v.Args[1].Type&mir.TInt32 == 0 {
@@ -84,14 +85,17 @@ func InlineBodyOps(f *mir.Func, o BodyOptions) error {
 			}
 
 			bo.elem(v)
+
 			st.Elems++
 		case mir.OpCompare:
 			bo.eq(v, eqGuard(v))
+
 			st.Equalities++
 		default:
 			splitBefore(f, b, slices.Index(b.Insts, v))
 			clearTerm(b)
 			bo.endDeopt(b, v)
+
 			st.Pruned++
 		}
 
@@ -189,15 +193,16 @@ func (r *bodyRewriter) length(v *mir.Value) {
 func (r *bodyRewriter) elem(v *mir.Value) {
 	a, k := v.Args[0], v.Args[1]
 
-	rest := r.arrayGuard(v, a)
+	// Each guard splits v's block: v ends in the last one's.
+	r.arrayGuard(v, a)
 
 	if k.Type&^mir.TInt32 != 0 {
-		rest = r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpTagIn, int64(mir.TInt32), k) })
+		r.guard(v, func(b *mir.Block) *mir.Value { return r.val(b, v, mir.OpTagIn, int64(mir.TInt32), k) })
 	}
 
 	var k32 *mir.Value
 
-	rest = r.guard(v, func(b *mir.Block) *mir.Value {
+	rest := r.guard(v, func(b *mir.Block) *mir.Value {
 		k32 = r.val(b, v, mir.OpUnboxInt32, 0, k)
 		cnt := r.val(b, v, mir.OpArrayCount, 0, a)
 

@@ -634,7 +634,7 @@ func (p *o2Prepared) buildInlinee(
 				return nil
 			}
 
-			return opt.InlineBodyOps(f, opt.BodyOptions{ //nolint:wrapcheck // the pipeline names the pass
+			return opt.InlineBodyOps(f, opt.BodyOptions{
 				Feedback: c.fb, DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.body,
 				NoArrayCheck: o2BodyNoArrayCheck,
 			})

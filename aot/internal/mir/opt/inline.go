@@ -202,7 +202,8 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		ne := cur.NewValue(mir.OpBitsNe, int64(arm.Expected), fn)
 		ne.PC = v.PC
 
-		next := (*mir.Block)(nil)
+		var next *mir.Block
+
 		switch {
 		case k < len(arms)-1:
 			next = f.NewBlock()
@@ -218,12 +219,14 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 
 		if k == len(arms)-1 && k > 0 && o.PolyMissLastArm {
 			setJump(cur, cellBlk)
+
 			_ = f.RemoveValue(ne)
 		} else {
 			setBranch(cur, ne, next, cellBlk, v.PC)
 		}
 
 		f.EpochGuards = append(f.EpochGuards, mir.EpochGuard{Cell: arm.Cell, Expected: arm.Expected, CalleeBC: arm.CalleeBC})
+
 		ok := cellBlk.NewValue(mir.OpEpochOK, int64(len(f.EpochGuards)-1), fn)
 		ok.PC = v.PC
 
