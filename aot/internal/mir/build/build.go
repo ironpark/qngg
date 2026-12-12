@@ -158,11 +158,11 @@ func build(fn *qjsbc.Func, opts Options) (b *builder, rej *Reject) {
 		return nil, &Reject{Reason: ReasonEmpty, Detail: "nil function"}
 	}
 
-	if r := checkFunc(fn); r != nil {
+	if r := checkFunc(fn, opts.O0); r != nil {
 		return nil, r
 	}
 
-	c, err := buildCFG(fn)
+	c, err := buildCFG(fn, opts.O0)
 	if err != nil {
 		reason := ReasonCFG
 		if errors.Is(err, errGosub) {
@@ -204,10 +204,10 @@ func build(fn *qjsbc.Func, opts Options) (b *builder, rej *Reject) {
 }
 
 // checkFunc applies baseline's function-level limits (unsupportedReason).
-func checkFunc(fn *qjsbc.Func) *Reject {
+func checkFunc(fn *qjsbc.Func, o0 bool) *Reject {
 	msg, _ := unsupportedReason(fn)
 	if msg == "" {
-		if n := (fn.ArgCount + fn.VarCount) * len(fn.Insts); n > maxLivenessCells {
+		if n := (fn.ArgCount + fn.VarCount) * len(fn.Insts); !o0 && n > maxLivenessCells {
 			return &Reject{Reason: ReasonTooLarge, Detail: fmt.Sprintf("%d liveness cells", n)}
 		}
 
@@ -287,7 +287,10 @@ var builderOps = func() [qjsbc.OpCount]bool {
 		qjsbc.OpGetArrayEl, qjsbc.OpGetArrayEl2, qjsbc.OpPutArrayEl,
 		qjsbc.OpDefineField, qjsbc.OpSetName, qjsbc.OpSetNameComputed, qjsbc.OpSetProto, qjsbc.OpSetHomeObject,
 		qjsbc.OpDefineArrayEl, qjsbc.OpAppend, qjsbc.OpDefineMethod, qjsbc.OpDefineMethodComputed,
-		qjsbc.OpDefineClass,
+		qjsbc.OpDefineClass, qjsbc.OpDefineClassComputed,
+		qjsbc.OpMakeVarRef, qjsbc.OpMakeLocRef, qjsbc.OpMakeArgRef, qjsbc.OpMakeVarRefRef,
+		qjsbc.OpGetRefValue, qjsbc.OpPutRefValue,
+		qjsbc.OpIteratorGetValueDone, qjsbc.OpIteratorNext, qjsbc.OpIteratorCall,
 		qjsbc.OpGetLoc, qjsbc.OpPutLoc, qjsbc.OpSetLoc, qjsbc.OpGetArg, qjsbc.OpPutArg, qjsbc.OpSetArg,
 		qjsbc.OpGetVarRef, qjsbc.OpPutVarRef, qjsbc.OpSetVarRef, qjsbc.OpSetLocUninitialized,
 		qjsbc.OpGetLocCheck, qjsbc.OpPutLocCheck, qjsbc.OpPutLocCheckInit,

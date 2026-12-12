@@ -170,6 +170,9 @@ func TestO0NestedPhis(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range f.States {
+		if !s.StackOnly || mir.Guardable(s) || len(s.Args)+len(s.Vars) != 0 {
+			t.Fatalf("O0 state %d: expected a non-resumable stack-only state", s.ID)
+		}
 		for i := range s.NumSlots() {
 			if s.Slot(i).V != nil {
 				t.Fatalf("O0 state %d: slot %d retains a value", s.ID, i)

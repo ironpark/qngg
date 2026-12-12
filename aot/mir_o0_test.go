@@ -1,6 +1,8 @@
 package aot
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/qngg"
@@ -98,4 +100,117 @@ func TestMIRO0LoopFallback(t *testing.T) {
 			require.Positive(t, seen, "expected %v in O0", tc.op)
 		})
 	}
+}
+
+// TestMIRO0Coverage checks both execution and admission. Equal results
+// alone would also pass if both compilers skipped the affected function.
+func TestMIRO0Coverage(t *testing.T) {
+	defer mirOverride.Store(0)
+
+	for _, tc := range []struct {
+		name, src, baselineSkip, o0Skip string
+	}{
+		{"with-get", `
+function read(o) { let x=7; with(o) { return x } }
+[read({x:3}), read({x:4, [Symbol.unscopables]:{x:true}})].join()`,
+			"unsupported opcode with_get_var", "unsupported opcode with_get_var"},
+		{"with-ref", `
+function update(o) { with(o) { x++ } return o.x }
+String(update({x:41}))`, "unsupported opcode with_make_ref", "unsupported opcode with_make_ref"},
+		{"direct-eval", `
+function direct(s) { "use strict"; let n = 5; eval(s); return n }
+String(direct("n += 3"))`, "unsupported opcode eval", "unsupported opcode eval"},
+		{"using", `
+let log = [];
+function resource() {
+  using r = { [Symbol.dispose]() { log.push("disposed") } };
+  log.push("body"); throw "caught";
+}
+try { resource() } catch (e) { log.push(e) }
+log.join()`, "unsupported opcode using_check", "unsupported opcode using_check"},
+		{"iterator-return", `
+let log = [];
+function seq(tag, fail) {
+  return { [Symbol.iterator]() { return this }, next() { return {value:tag} },
+    return() { log.push(tag); if(fail) throw tag; return {} } };
+}
+function first(fail) {
+  try {
+    for (let x of seq("outer", false)) for (let y of seq("inner", fail)) return x + y;
+  } catch (e) { return "caught " + e }
+}
+log.push(first(false), first(true)); log.join()`, "cfg (iterator_close)", ""},
+		{"large-frame", largeO0Frame(), "", ""},
+		{"computed-class", `
+function define(key, Base) {
+  try {
+    const o = { [key]: class extends Base { value() { return key } } };
+    return o[key].name + ":" + String(new o[key]().value());
+  } catch (e) { return e.name }
+}
+[define("cls", Object), define(Symbol("sym"), Object), define("bad", 0)].join()`, "", ""},
+		{"scoped-refs", `
+function make(o) {
+  with (o) {
+    return function refs(arg) {
+      let local;
+      local ||= "one"; arg &&= "two";
+      return function() { local ??= "three"; arg ||= "four"; return local + arg }
+    }
+  }
+}
+const f = make({arg:9,local:8});
+[f(0)(), f(1)()].join()`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := runO0Case(t, tc.src, mirOff, "")
+			require.Equal(t, want, runO0Case(t, tc.src, -1, tc.baselineSkip))
+			require.Equal(t, want, runO0Case(t, tc.src, mirO0, tc.o0Skip))
+		})
+	}
+}
+
+// More than four million local slots across the throwing instructions.
+// The resumable builder limits this product. O0 needs only the stack.
+func largeO0Frame() string {
+	var src strings.Builder
+	src.WriteString("function wide(x) { var result")
+	for i := range 3000 {
+		fmt.Fprintf(&src, ", v%d", i)
+	}
+	src.WriteString("; v2999 = x;")
+	src.WriteString(strings.Repeat("result = {};", 1450))
+	src.WriteString("return v2999 + Object.keys(result).length } String(wide('41'))")
+	return src.String()
+}
+
+func runO0Case(t *testing.T, src string, mode int32, skip string) string {
+	t.Helper()
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+	if mode == mirOff {
+		v, err := rt.Eval(t.Context(), src, qngg.WithNonStrict())
+		require.NoError(t, err)
+		defer v.Free()
+		return v.String()
+	}
+
+	mirOverride.Store(mode)
+	before := mirCounters.MIRFuncs
+	v, b, err := EvalBaseline(t.Context(), rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, b.Close()) }()
+	defer v.Free()
+	if skip == "" {
+		require.Empty(t, b.Skipped())
+	} else {
+		require.Len(t, b.Skipped(), 1)
+		require.Equal(t, skip, baselineSkipClass(b.Skipped()[0].Reason))
+	}
+	if mode == mirO0 {
+		require.Positive(t, b.Stats().CompiledFunctions)
+		require.Equal(t, b.Stats().CompiledFunctions, mirCounters.MIRFuncs-before)
+	}
+	return v.String()
 }

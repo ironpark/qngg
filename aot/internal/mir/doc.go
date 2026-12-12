@@ -119,20 +119,14 @@
 // The table gained getsupervalue, putsupervalue (consuming, as their
 // helpers) and copydataproperties (borrowing).
 //
-// Rejections. As baseline: generators, async functions, with, eval and
-// the other opcodes baseline does not lower, its size limits, and the
-// stack uses its CFG analysis rejects (reason "cfg", for example an
-// iterator_close its catch-stack model does not match). Baseline's limit
-// on the size of its emitted Wasm (locals times control constructs,
-// maxBaselineSSACost) is a code generation limit: MIR builds those
-// functions (two in the corpus) and M2b must impose its own. Beyond
-// baseline:
-// sloppy-mode mapped arguments objects unless build.Options.MappedArguments
-// is set (the arguments object aliases the arguments, which the bytecode
-// then captures: O0 sets it, a pipeline that resumes frames in the
-// interpreter must not), the opcodes the builder does not translate yet
-// (make_*_ref, get/put_ref_value, define_class_computed,
-// iterator_next/call/get_value_done), irreducible control flow and
-// backward catch edges, and functions whose liveness or frame states
-// would be too large.
+// Rejections. Baseline and O0 both exclude generators, async functions,
+// with and eval opcodes, using and other opcodes unsupported by baseline.
+// O0 also handles QuickJS's early return from for-of, where nip_catch
+// already popped the iterator marker before iterator_close. Resumable
+// builds retain baseline's CFG restrictions and reject mapped arguments
+// unless build.Options.MappedArguments is set. O0 skips frame liveness
+// and omits arguments and locals from its stack-only states. All builds
+// bound state slots and reject irreducible flow and backward catch edges.
+// Code generation applies the Wasm locals and control construct budgets
+// independently of baseline, since the generated code differs.
 package mir

@@ -578,7 +578,7 @@ func (lp *loopPlan) entryState() *mir.FrameState {
 		}
 	}
 
-	if st == nil || !mir.Guardable(st) {
+	if !lp.canGuard(st) {
 		return nil
 	}
 

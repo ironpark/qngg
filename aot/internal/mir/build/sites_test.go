@@ -54,7 +54,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			reason, _ := unsupportedReason(fn)
 			if reason == "" {
 				var err error
-				if c, err = buildCFG(fn); err != nil {
+				if c, err = buildCFG(fn, false); err != nil {
 					reason = err.Error()
 				}
 			}
