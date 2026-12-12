@@ -287,9 +287,41 @@ t()`
 	}
 }
 
-// TestMIRO2RecompileSize checks recsize: a function of that many
-// instructions or more is given up (capped) at its second invalidation,
-// after one recompile; a shorter one is not.
+// TestMIRO2NumberHints checks that a guarded numeric field can switch
+// from int32 to double. A non-number must still deopt at the get.
+func TestMIRO2NumberHints(t *testing.T) {
+	const src = `
+function get(o) { return o.a + o.b + o.c; }
+function t(v) {
+  const o = {a: 1, b: 2, c: 3};
+  let s = 0;
+  for (let i = 0; i < 400; i++) s += get(o);
+  o.a = v;
+  for (let i = 0; i < 400; i++) s += get(o);
+  return s;
+}
+`
+	for _, tc := range []struct {
+		pol, call     string
+		invalidations int
+	}{
+		{"", "t(0.5)", 0},
+		{"narrowhints", "t(0.5)", 1},
+		{"", "t(null)", 1},
+	} {
+		withO2Policy(parseO2Policy(tc.pol), func() {
+			before := o2Snapshot()
+			assert.Equal(t, interpCase(t, src+tc.call), runO2Case(t, src+tc.call))
+			after := o2Snapshot()
+
+			require.Positive(t, after.Spec.Unboxed-before.Spec.Unboxed)
+			assert.Equal(t, tc.invalidations, after.Invalidations-before.Invalidations, "%s %s", tc.pol, tc.call)
+		})
+	}
+}
+
+// TestMIRO2RecompileSize checks the two size caps: recsize allows
+// one recompile and norecsize gives up at the first invalidation.
 func TestMIRO2RecompileSize(t *testing.T) {
 	src := `
 function A() { this.a = 1; this.b = 2; this.c = 3; }
@@ -307,7 +339,7 @@ function t() {
 }
 t()`
 
-	for _, pol := range []string{"recsize=0", "recsize=5"} {
+	for _, pol := range []string{"recsize=0", "recsize=5", "norecsize=5"} {
 		withO2Policy(parseO2Policy(pol), func() {
 			o2PolicyKnob.admit = false
 
@@ -316,6 +348,14 @@ t()`
 			after := o2Snapshot()
 
 			rec, capped := after.Recompiles-before.Recompiles, after.Capped-before.Capped
+			if pol == "norecsize=5" {
+				require.Equal(t, 1, after.Invalidations-before.Invalidations)
+				assert.Zero(t, rec)
+				assert.Equal(t, 1, capped)
+
+				return
+			}
+
 			require.Equal(t, 2, after.Invalidations-before.Invalidations, "%s: invalidations", pol)
 			assert.Equal(t, 1, rec, "%s: recompiles", pol)
 
@@ -330,7 +370,7 @@ t()`
 	}
 }
 
-// TestMIRO2PolicyAllOnly checks that the M4h rules apply to O2
+// TestMIRO2PolicyAllOnly checks that the M4h and M4i rules apply to O2
 // everywhere only: policy mode keeps companions and three recompiles, and
 // old turns them all off.
 func TestMIRO2PolicyAllOnly(t *testing.T) {
@@ -338,6 +378,8 @@ func TestMIRO2PolicyAllOnly(t *testing.T) {
 	assert.True(t, !p.noCompanions && p.memberDirect && p.genOnce)
 	assert.Equal(t, o2InstsPerCall, p.callDiv)
 	assert.Equal(t, o2RecompileSize, p.recSize)
+	assert.Equal(t, o2NoRecompileSize, p.noRecSize)
+	assert.True(t, p.numberHints)
 
 	assert.False(t, p.avoidCompanions(&o2Input{all: false}), "policy mode avoids companions")
 	p = parseO2Policy("nocompanions")
@@ -347,7 +389,8 @@ func TestMIRO2PolicyAllOnly(t *testing.T) {
 
 	old := parseO2Policy("old")
 	assert.False(t, old.noCompanions || old.memberDirect || old.genOnce)
-	assert.Zero(t, old.callDiv+old.recSize)
+	assert.Zero(t, old.callDiv+old.recSize+old.noRecSize)
+	assert.False(t, old.numberHints)
 }
 
 // TestMIRO2Companions checks O2 everywhere's direct calls to companions

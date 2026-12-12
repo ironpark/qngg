@@ -33,7 +33,7 @@ import (
 // a function whose deopts all come from megamorphic sites is compiled
 // once more with them slow (genOnce), then left generic (Tier 1); and a
 // function of recSize instructions or more is given up after one
-// recompile.
+// recompile, one of noRecSize or more at the first invalidation.
 //
 // An admitted caller can also call a fast-ABI companion directly.
 // The earlier Crypto slowdown came from countdown fills falling back
@@ -72,6 +72,12 @@ type o2Policy struct {
 	// many bytecode instructions or more up after one recompile
 	// (maxRecompiles; recsize=N, 0 off).
 	recSize int
+	// noRecSize caps large functions at the initial compile in O2
+	// everywhere (norecsize=N, 0 off).
+	noRecSize int
+	// numberHints lets numeric fields change representation without
+	// invalidating the function (O2 everywhere, narrowhints to disable).
+	numberHints bool
 	// genInlined: genOnce only for code that inlined calls (geninl).
 	genInlined bool
 	// t15Declined: a function admission declines goes to Tier 1.5 rather
@@ -108,6 +114,7 @@ func parseO2Policy(s string) o2Policy {
 	p := o2Policy{
 		admit: true, backoff: true, prune: true, generic: true, genOnce: true,
 		memberDirect: true, callDiv: o2InstsPerCall, recSize: o2RecompileSize,
+		noRecSize: o2NoRecompileSize, numberHints: true,
 		remMin: o2MinRemoved, remDiv: o2InstsPerRemoved,
 	}
 
@@ -129,6 +136,8 @@ func parseO2Policy(s string) o2Policy {
 				p.callDiv = n
 			case "maxrec":
 				p.maxRec = n
+			case "norecsize":
+				p.noRecSize = n
 			case "recsize":
 				p.recSize = n
 			}
@@ -139,6 +148,8 @@ func parseO2Policy(s string) o2Policy {
 		switch f {
 		case "old":
 			p = o2Policy{remMin: o2MinRemoved, remDiv: o2InstsPerRemoved}
+		case "narrowhints":
+			p.numberHints = false
 		case "noremoved":
 			p.remDiv = 0
 		case "noadmit":
@@ -197,6 +208,9 @@ const o2InstsPerRemoved = 20
 const (
 	o2InstsPerCall  = 25
 	o2RecompileSize = 50
+	// Large parser functions account for a disproportionate share of
+	// acorn's Cranelift time on recompiles.
+	o2NoRecompileSize = 120
 )
 
 // o2Benefit returns what makes p worth an O2 compile in O2 everywhere, or
@@ -530,9 +544,15 @@ func (p *o2Prepared) o2DirectSites(in *o2Input) int {
 // maxRecompiles is the number of recompiles after which O2 gives the
 // function of entry up; all: O2 everywhere (recSize applies there only).
 func (p o2Policy) maxRecompiles(entry *specEntry, all bool) int {
-	if all && p.recSize > 0 {
-		if fn := entry.fn(); fn != nil && len(fn.Insts) >= p.recSize {
-			return 1
+	if all && (p.recSize > 0 || p.noRecSize > 0) {
+		if fn := entry.fn(); fn != nil {
+			if p.noRecSize > 0 && len(fn.Insts) >= p.noRecSize {
+				return 0
+			}
+
+			if p.recSize > 0 && len(fn.Insts) >= p.recSize {
+				return 1
+			}
 		}
 	}
 
