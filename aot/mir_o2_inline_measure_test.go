@@ -79,6 +79,8 @@ func o2CallVariants() []o2Variant {
 		{name: "O2-all-inlines", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), knob(&o2AllOverInlines))},
 		{name: "O2-all-inlines-nopoly", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2PolyInline)))},
 		{name: "O2-all-inlines-nobody", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineBodyOps)))},
+		{name: "O2-all-inlines-noretry", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineRetry)))},
+		{name: "O2-all-inlines-nomisscall", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2InlineMissCalls)))},
 		{name: "O2-all-inlines-noarr", mode: mirO2, spec: true, setup: both(o2(true, opt.GuardDeopt), both(knob(&o2AllOverInlines), knobOff(&o2ArrayIntrinsics)))},
 		{name: "T1", mode: -1},
 		{name: "O0", mode: mirO0},

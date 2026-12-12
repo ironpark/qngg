@@ -295,8 +295,9 @@ func TestMIRO2Inline(t *testing.T) {
 				}
 
 				// A deopt in an inlined body marks the call slow: the
-				// recompile does not inline it (no recompile loop).
-				assert.LessOrEqual(t, after.Invalidations-before.Invalidations, 2, "invalidations")
+				// recompile inlines it once more, the next not (no
+				// recompile loop).
+				assert.LessOrEqual(t, after.Invalidations-before.Invalidations, 3, "invalidations")
 				t.Logf("inlined %d, invalidations %d, recompiles %d", after.Inlined-before.Inlined,
 					after.Invalidations-before.Invalidations, after.Recompiles-before.Recompiles)
 			})

@@ -1,6 +1,7 @@
 package aot
 
 import (
+	"fmt"
 	"github.com/ironpark/qngg/aot/internal/baseline"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
@@ -413,6 +414,10 @@ func (rc *specReadCtx) o2CalleeOf(t *baseline.SpecInlineTarget, depth int) (*o2C
 	}, ""
 }
 
+// o2InlineRetry inlines again once at a call where an inlined body
+// deopted (measurements switch it off).
+var o2InlineRetry = true
+
 // o2InlineMissCalls makes a call to the function of none of the callees
 // O2 inlines at a call a call, not a deopt (opt.InlineOptions.MissCalls;
 // tests and measurements switch it off).
@@ -486,8 +491,10 @@ func (p *o2Prepared) inlineInto(
 			seen[idx] = true
 
 			// A call where an inlined body deopted (counted at the
-			// outermost call): the interpreter's frames make it now.
-			if depth == 0 && in.slowPCs[v.PC] {
+			// outermost call) is inlined again, with the callees'
+			// feedback since (o2InlineRetry), once: the interpreter's
+			// frames make it after a second.
+			if depth == 0 && in.slowPCs[v.PC] && (!o2InlineRetry || in.againPCs[v.PC]) {
 				miss(idx, c.line(), "slow pc")
 
 				return nil
@@ -543,7 +550,7 @@ func (p *o2Prepared) inlineCallee(
 		cf, why := p.buildInlinee(a, in, t15Nested(t15, a.bc), depth+1)
 		if cf == nil {
 			if len(c.arms) > 0 {
-				why = "polymorphic arm: " + why
+				why = fmt.Sprintf("polymorphic arm L%d: %s", a.line(), why)
 			}
 
 			return nil, why
