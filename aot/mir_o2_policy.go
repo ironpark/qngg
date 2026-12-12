@@ -191,7 +191,8 @@ const o2InstsPerRemoved = 20
 // Cranelift least of three per module, against Tier 1.5): taking a
 // function for one call whatever its size and recompiling every function
 // three times cost +17% Cranelift; callDiv 25 +9.5-12%, with recSize 50
-// +2-3% (acorn +28%), at the same speed (DeltaBlue 1.01, RayTrace 1.01).
+// +2-10% (acorn +22-28%; runs vary with load), at the same speed
+// (DeltaBlue 1.01, RayTrace 1.00-1.01).
 // recSize 100: +7%; one recompile for every function (maxrec=1): +3%,
 // but RayTrace 1.07.
 const (
