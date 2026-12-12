@@ -654,9 +654,11 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 }
 
 // o2AllOverInlines makes QNGG_MIR_O2_ALL take even the functions Tier 1.5
-// inlines more calls of (QNGG_MIR_O2_ALL_INLINES=1; measurements of O2's
-// own code, the loops of such functions included).
-var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") == "1"
+// inlines more calls of. On: with O2's inlining (M4f) the deferral no
+// longer paid (16 workloads, 5 rounds: geomean 1.026 with it, 1.021
+// without); QNGG_MIR_O2_ALL_INLINES=0 restores it. The policy mode's
+// deferral (o2DeferInlines) is separate.
+var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") != "0"
 
 // o2LoopVersioning turns on O2's loop versioning (M4c; tests and
 // measurements switch it off with QNGG_MIR_O2_LOOPS=0).
