@@ -894,3 +894,24 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 		o2Counters.mu.Unlock()
 	}
 }
+
+// pairMinMax follows the SSA callee across branches before Speculate
+// replaces the lookup by a guarded slot load.
+func (in *o2Input) pairMinMax(f *mir.Func) {
+	for v, idx := range f.CallInst {
+		if v.Op != mir.OpCallMethod || len(v.Args) != 2+3 || v.Args[0].Op != mir.OpGetField {
+			continue
+		}
+
+		ic := in.fb.Site(v.Args[0].Site).MinMax
+		if ic == nil {
+			continue
+		}
+
+		if in.intr == nil {
+			in.intr = map[int]*opt.IntrinsicCall{}
+		}
+
+		in.intr[idx] = ic
+	}
+}

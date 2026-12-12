@@ -687,3 +687,27 @@ t()`
 		assert.Equal(t, 1, after.Invalidations-before.Invalidations)
 	})
 }
+
+func TestMIRO2LengthLoopMiss(t *testing.T) {
+	const src = `
+function scan(o) {
+  let sum = 0;
+  for (let i=0; i<o.text.length; i++) sum += o.text.charCodeAt(i);
+  o.total = sum;
+  return sum;
+}
+const a = {text:"ab",total:0}, b = {extra:0,text:"xyz",total:0};
+let n = 0;
+for (let i=0;i<100;i++) n += scan(a);
+for (let i=0;i<100;i++) n += scan(b);
+let calls = 0;
+const c = {get text(){calls++;return "x"},set total(x){calls+=x}};
+[n,scan(c),calls,a.total,b.total].join()`
+	withO2Policy(parseO2Policy("norecsize=10"), func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+		require.Positive(t, after.Intrinsics-before.Intrinsics)
+		assert.Equal(t, before.Invalidations, after.Invalidations)
+	})
+}

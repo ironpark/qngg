@@ -362,3 +362,25 @@ var a = new A(), total = 0, j = 0;
 		got.Free()
 	})
 }
+
+// The third argument follows the IC parameter. Rebinding the recursive
+// name mid-call must dispatch to the new function.
+func TestMIRO2RecursiveRebind(t *testing.T) {
+	const src = `
+function f(n, o, z) {
+  if (n === 0) return o.x + z;
+  if (o.change && n === 2) f = other;
+  return f(n-1,o,z+1) + 1;
+}
+function other(n,o,z) {return 1000 + z}
+const a = {x:3,change:false};
+let total = 0;
+for(let i=0;i<200;i++) total += f(6,a,i);
+a.change = true;
+[total,f(6,a,1)].join()`
+	withO2(func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		require.Positive(t, o2Snapshot().FastEntries-before.FastEntries)
+	})
+}

@@ -30,10 +30,12 @@ import (
 // stack on entry unless Leaf, and links a JSStackFrame (made by the
 // LazyFrameEnter helper) before anything that observes frames.
 type AltFastEntry struct {
-	ArgParams []uint32 // the Wasm parameter of each formal argument
-	ICParam   int32    // the Wasm parameter holding icData, or -1 (load it from BC)
-	Sig       rtabi.FuncSig
-	BC        uint32 // the function's JSFunctionBytecode*
+	// The batch-local entry and guards for a recursive call.
+	ExtraIdx, Tier1Slot, GenCell uint32
+	ArgParams                    []uint32 // the Wasm parameter of each formal argument
+	ICParam                      int32    // the Wasm parameter holding icData, or -1 (load it from BC)
+	Sig                          rtabi.FuncSig
+	BC                           uint32 // the function's JSFunctionBytecode*
 	// Leaf: the function makes no JS call, so it cannot recurse.
 	Leaf bool
 	// LazyFrameEnter is the module's $lazy_frame_enter extra helper
@@ -47,6 +49,8 @@ type AltFastEntry struct {
 // altFastEntry returns the AltFastEntry of spec.
 func (bc *BatchCalls) altFastEntry(spec fastABISpec) AltFastEntry {
 	e := AltFastEntry{
+		ExtraIdx:  spec.extraIdx,
+		Tier1Slot: bc.fc.batchCtx.bcToTier1Slot[spec.bcPtr], GenCell: bc.fc.batchCtx.bcToGenCell[spec.bcPtr],
 		ICParam: -1, Sig: spec.wasmSig(), BC: spec.bcPtr, Leaf: spec.isLeaf,
 		LazyFrameEnter: bc.fc.getOrCreateLazyFrameHelper(), StackStep: wasmmod.FastABIStackStepSize(bc.fc.abi),
 	}

@@ -42,11 +42,14 @@ import (
 
 // FastEntry is the layout of a fast-ABI entry (baseline.AltFastEntry).
 type FastEntry struct {
-	ArgParams []uint32 // the Wasm parameter of each formal argument
-	ICParam   int32    // the Wasm parameter holding icData, or -1
-	Sig       rtabi.FuncSig
-	BC        uint32 // the function's JSFunctionBytecode*
-	Leaf      bool
+	// Self identifies monomorphic recursive calls to this entry.
+	Self                         func(*mir.Value) bool
+	ExtraIdx, Tier1Slot, GenCell uint32
+	ArgParams                    []uint32 // the Wasm parameter of each formal argument
+	ICParam                      int32    // the Wasm parameter holding icData, or -1
+	Sig                          rtabi.FuncSig
+	BC                           uint32 // the function's JSFunctionBytecode*
+	Leaf                         bool
 	// LazyFrameEnter is the module's $lazy_frame_enter extra helper.
 	LazyFrameEnter uint32
 	// StackStep is the stack reserved for the frame.
@@ -464,4 +467,52 @@ func (g *gen) toThis(v *mir.Value) {
 	c.Else()
 	g.valueCall(v, rtabi.PushThis, consNone, func() { g.get(x) })
 	g.end()
+}
+
+// selfCall opens a result-producing if for a recursive call, leaving
+// its else arm to callN's usual dispatch. Equality with our own function
+// proves the class, bytecode and realm even across prototype mutations.
+// A nested call may have unbound us or invalidated this generation.
+func (g *gen) selfCall(v, fn, this *mir.Value, args []*mir.Value) bool {
+	if g.entry == nil || v == nil || this != nil {
+		return false
+	}
+
+	e := g.entry.e
+	if e.Leaf || e.GenCell == 0 || e.Tier1Slot == 0 || len(args) != len(e.ArgParams) || e.Self == nil || !e.Self(v) {
+		return false
+	}
+
+	c := g.c
+	g.get(fn)
+	c.LocalGet(paramFuncObj)
+	g.op(wasmenc.OpI64Eq)
+	c.I32Const(int32(e.BC))
+	g.mem(wasmenc.OpI32Load, 2, g.abi.OffFuncBCAOTSlot)
+	c.LocalTee(g.tmpI0)
+	c.I32Const(0)
+	g.op(wasmenc.OpI32Ne, wasmenc.OpI32And)
+	c.LocalGet(g.tmpI0)
+	c.I32Const(int32(e.Tier1Slot))
+	g.op(wasmenc.OpI32Ne, wasmenc.OpI32And)
+	c.I32Const(int32(e.GenCell))
+	g.mem(wasmenc.OpI32Load, 2, 0)
+	g.op(wasmenc.OpI32And)
+	g.ifType(wasmenc.TypeI64)
+	c.LocalGet(paramCtx)
+	c.LocalGet(paramFuncObj)
+	c.U64Const(rtabi.JSUndefined)
+
+	for i, arg := range args {
+		g.get(arg)
+
+		if i == 1 && e.ICParam >= 0 {
+			c.LocalGet(g.pIC)
+		}
+	}
+
+	c.CallExtraHelper(e.ExtraIdx)
+	c.Else()
+
+	return true
 }
