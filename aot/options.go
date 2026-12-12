@@ -6,7 +6,7 @@ import "github.com/ironpark/qngg"
 type Option func(*TieredConfig)
 
 // WithAOT returns a qngg.Option that enables automatic hot-function AOT
-// compilation (Tier 1 -> Tier 1.5 speculation + RegExp Wasm JIT) on a Runtime.
+// compilation (MIR O0 -> O2 speculation + RegExp Wasm JIT) on a Runtime.
 //
 // The runtime automatically manages the AOT controller's lifecycle: it cleans
 // up on Runtime.Close, re-attaches after Runtime.Restore (including in a Pool
@@ -35,6 +35,14 @@ func WithAOT(opts ...Option) qngg.Option {
 
 		return ctrl.Close, nil
 	})
+}
+
+// WithLegacyBaseline restores baseline Tier 1 and Tier 1.5 speculation,
+// overriding QNGG_AOT_MIR for this controller.
+//
+// Deprecated: This escape hatch will be removed after one release.
+func WithLegacyBaseline() Option {
+	return func(c *TieredConfig) { c.LegacyBaseline = true }
 }
 
 // WithThreshold sets the per-function call count at which QuickJS triggers

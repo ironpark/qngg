@@ -310,7 +310,7 @@ type specJob struct {
 	checks     []liveTargetCheck
 	companions []specDirectCompanion
 	protoEpoch uint32
-	o2         *o2Input // MIR O2's input, nil unless QNGG_AOT_MIR=o2
+	o2         *o2Input // MIR O2's input, nil without MIR O2
 }
 
 type specBatchItemResult struct {
@@ -353,7 +353,7 @@ type specManager struct {
 	builtins       map[uint64]baseline.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
-	o2             bool                      // MIR O2 compiles (QNGG_AOT_MIR=o2 when the manager was made)
+	o2             bool                      // MIR O2 available to non-legacy bindings
 	knobs          specKnobs                 // settings captured when the manager was made
 	genCells       uint64                    // generation cells allocated (genCell keys)
 
@@ -441,7 +441,7 @@ func (m *specManager) register(
 	opt baseline.Options,
 	funcs []baseline.CompiledFunc,
 	slots []uint32,
-	syncMode bool,
+	syncMode, legacy bool,
 ) {
 	if m == nil || len(funcs) == 0 || len(funcs) != len(slots) {
 		return
@@ -469,6 +469,8 @@ func (m *specManager) register(
 			icCount:   cf.ICCount,
 			opt:       opt,
 			syncMode:  syncMode,
+			// Automatic and eager bindings can share one runtime manager.
+			o2: o2EntryState{off: legacy},
 		}
 	}
 }

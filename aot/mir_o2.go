@@ -26,7 +26,7 @@ import (
 //
 //	QNGG_AOT_MIR=o2
 //
-// Tier 1 stays baseline's, and the speculation manager compiles the
+// Tier 1 stays baseline's (O0 by default). The speculation manager compiles the
 // functions whose Tier 1 budget runs out with MIR O2 instead of baseline's
 // Tier 1.5: the function is built from bytecode, its IC ops are lowered
 // into guards and concrete ops from the feedback in b->aot_ic
@@ -34,7 +34,7 @@ import (
 // dominating one makes redundant, and the RC pass and mir/codegen finish
 // it inside the speculation batch's module (baseline.SpecBatchItem.Alt).
 // A function MIR does not build, or whose site numbering differs from
-// baseline's (the feedback is baseline's), is compiled by baseline's Tier
+// baseline's (both tiers share IC numbering), is compiled by baseline's Tier
 // 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
 
 // o2Mode is the guard mode O2 compiles with (tests switch it; a
@@ -58,7 +58,7 @@ type o2EntryState struct {
 	live       bool // the installed speculative code is O2's
 	ready      bool // the compiled, not yet installed code is O2's
 	recompiles int  // invalidations so far
-	off        bool // O2 gave the function up (o2MaxRecompiles): Tier 1.5 compiles it
+	off        bool // Tier 1.5 only (legacy binding or O2 gave up)
 	// genCell and readyGen are the generation cells of the live and of
 	// the compiled, not yet installed O2 code (baseline.SpecBatchItem.
 	// AltGenCell), 0 if none.

@@ -17,9 +17,9 @@
 // Hot functions progress transparently through shared-memory tiers inside the
 // runtime's Wasmtime store:
 //
-//   - Tier 1 (Baseline): general ES2023 bytecode lowering with inline property
+//   - Tier 1 (MIR O0): general ES2023 bytecode lowering with inline property
 //     caches, dense/TypedArray fast paths, and loop versioning.
-//   - Tier 1.5 (Speculative): background feedback-guided recompilation adding
+//   - Tier 1.5 (MIR O2 with baseline fallback): background feedback-guided recompilation adding
 //     guarded method inlining, escape analysis / scalar replacement, builtin
 //     intrinsics, and direct AOT-to-AOT calls.
 //   - Tier 2 (Numeric/SIMD): automatic shared-memory promotion for hot numeric

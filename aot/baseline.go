@@ -23,6 +23,11 @@ const (
 // BaselineConfig configures general-purpose shared-memory Baseline AOT
 // compilation and evaluation (Tier 1).
 type BaselineConfig struct {
+	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
+	//
+	// Deprecated: This escape hatch will be removed after one release.
+	LegacyBaseline bool
+
 	// Filename sets the source filename used for stack traces and relative
 	// imports in EvalBaseline. When empty, scripts default to "<eval>" and
 	// modules default to "<module>".
@@ -496,7 +501,7 @@ func compileAndBindBaseline(
 	regexpMgr := initBaselineRegExp(host, cfg, cache)
 
 	mod, meta, hit, err := loadOrCompileBaseline(
-		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false,
+		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false, cfg.LegacyBaseline,
 	)
 	if err != nil {
 		closeBaselineCompileMods(nil, t2)
@@ -588,7 +593,7 @@ func compileAndBindBaseline(
 		}
 
 		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
-		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, specFuncs, specSlots, syncSpec)
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, specFuncs, specSlots, syncSpec, cfg.LegacyBaseline)
 	}
 
 	return binding, nil
