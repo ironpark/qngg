@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // o2HeapCalleeCases inline calls (M4b) of functions read from closure
@@ -57,7 +56,9 @@ t()`,
 // with every function verified (rc.VerifyOwnership, on in tests): O2
 // compiles them with no error, inlines the callee and deopts in its body.
 func TestMIRO2InlinedHeapCallee(t *testing.T) {
-	require.True(t, mirVerifyOwnership, "the test needs rc.VerifyOwnership on (QNGG_MIR_NO_VERIFY unset)")
+	if !mirVerifyOwnership {
+		t.Skip("needs rc.VerifyOwnership (QNGG_MIR_NO_VERIFY is set)")
+	}
 
 	withO2(func() {
 		for _, name := range []string{"vlq", "reassign"} {

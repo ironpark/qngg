@@ -142,13 +142,17 @@ t()`,
 	"double-ints": `
 function H(a, k) { this.a = a; this.k = k; }
 function f(h, n) { const a = h.a; let s = 0; for (let i = 0; i < n; i++) s = (s + a[i] * 3 + (a[i] >> 1)) | 0; return s; }
+function g(h, n) { const a = h.a; let r = 1; for (let i = 0; i < n; i++) r = a[i] * 1; return 1 / r; }
 function mk(n, d) { const a = []; for (let i = 0; i < n; i++) a.push((i * 2.5 + d) * 2 - d * 2); return a; }
 function t() {
   const r = []; const ints = [];
   for (let i = 0; i < 16; i++) ints.push(i * 5);
   for (let i = 0; i < 40; i++) r.push(f(new H(ints, 0), 16));
-  for (let i = 0; i < 40; i++) r.push(f(new H(mk(16, 0.5), 0), 16));
-  r.push(f(new H([1, -0, 2], 0), 3), f(new H([1, NaN, 2], 0), 3), f(new H([1, 2.5, 2], 0), 3));
+  for (let i = 0; i < 40; i++) r.push(f(new H(mk(16, 0.5), 0), 16), g(new H(ints, 0), 16));
+  for (let i = 0; i < 40; i++) r.push(g(new H(mk(16, 0.5), 0), 16));
+  const z = [1, -0, 2], zg = [3, -0];
+  r.push(f(new H(z, 0), 3), Object.is(z[1], -0), g(new H(zg, 0), 2), Object.is(zg[1], -0));
+  r.push(f(new H([1, NaN, 2], 0), 3), f(new H([1, 2.5, 2], 0), 3));
   r.push(f(new H([2147483648, 1], 0), 2), f(new H([-2147483649, 1], 0), 2), f(new H(mk(4, 0.25), 0), 4));
   const m = mk(8, 0.5); r.push(f(new H(m, 0), 8), m.join());
   return r.join();
