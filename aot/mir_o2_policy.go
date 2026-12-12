@@ -100,7 +100,12 @@ func parseO2Policy(s string) o2Policy {
 // everywhere wants a value removed (a guard or load GVN made redundant):
 // a function is worth an O2 compile for its removed values alone when it
 // has at least max(o2MinRemoved, instructions/o2InstsPerRemoved).
-const o2InstsPerRemoved = 50
+//
+// At 50, chai's long assertion helpers (130-238 instructions, 3-4 values
+// removed each) were taken and chai's Cranelift time was 1.5x Tier 1.5's;
+// at 20 it is 0.6x, and the 7-round A/B (Octane and Web Tooling) ran
+// 1.014 geomean against Tier 1.5 for both (1.012 taking every function).
+const o2InstsPerRemoved = 20
 
 // o2Benefit returns what makes p worth an O2 compile in O2 everywhere, or
 // "" if nothing does: calls it inlines, makes intrinsic or calls directly
