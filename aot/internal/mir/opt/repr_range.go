@@ -136,20 +136,35 @@ func arithRange(op mir.BinaryOp, a, b i32Range) i32Range {
 	}
 }
 
-// exact reports whether op on int32s x and y always gives an int32
-// (never overflowing, and for *, never -0).
-func (r *rewriter) exact(op mir.BinaryOp, x, y *mir.Value) bool {
+// exactness returns the check on int32s x and y that x op y needs: none
+// when their ranges keep the exact result an int32 that is not -0;
+// OpI32MulZeroOK (Aux mulZeroOne when the first operand, which the
+// rewriter swaps in, is known not negative) when only -0 is possible;
+// else OpI32ArithOK (overflow, and -0 for a multiplication).
+func (r *rewriter) exactness(op mir.BinaryOp, x, y *mir.Value) (chk mir.Op, aux int64, swap, ok bool) {
 	a, b := r.rangeOf(x), r.rangeOf(y)
 	if !arithRange(op, a, b).fits() {
-		return false
-	}
-
-	if op != mir.BinMul {
-		return true
+		return mir.OpI32ArithOK, int64(op), false, true
 	}
 
 	// -0: a zero product with a negative operand.
 	zero := func(g i32Range) bool { return g.lo <= 0 && g.hi >= 0 }
 
-	return (!zero(a) || b.lo >= 0) && (!zero(b) || a.lo >= 0)
+	if op != mir.BinMul || (!zero(a) || b.lo >= 0) && (!zero(b) || a.lo >= 0) {
+		return 0, 0, false, false
+	}
+
+	switch {
+	case a.lo >= 0:
+		return mir.OpI32MulZeroOK, mulZeroOne, false, true
+	case b.lo >= 0:
+		return mir.OpI32MulZeroOK, mulZeroOne, true, true
+	default:
+		return mir.OpI32MulZeroOK, 0, false, true
+	}
 }
+
+// mulZeroOne is OpI32MulZeroOK's Aux when Args[0] is not negative: the
+// product is -0 when it is 0 and Args[1] is negative (baseline's
+// i32ProofMulANonNeg; Crypto's am3 multiplies by masked digits).
+const mulZeroOne = 1

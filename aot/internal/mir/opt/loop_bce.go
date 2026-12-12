@@ -126,6 +126,48 @@ func (lp *loopPlan) ranges() {
 			lp.o.Stats.Ranges++
 		}
 	}
+
+	var stepped []*iv
+
+	for _, k := range order {
+		if !slices.Contains(stepped, k.q) {
+			stepped = append(stepped, k.q)
+			lp.rangedSteps(k.q, t, dom)
+		}
+	}
+
+	if lp.o.StepsUnranged {
+		for _, q := range ivs {
+			lp.rangedSteps(q, t, dom)
+		}
+	}
+}
+
+// rangedSteps drops the overflow checks of the steps of q, an induction
+// variable an entry range check covers, in the iterations the trip test
+// lets in. Such an iteration starts with q+dmin >= 0 and q+dmax below
+// the array's count, and a fast array's count is below 2^29 (its
+// JSValues fill at most the wasm32 address space), so q+step (|step| <
+// 2^7, |d| < 2^15) is an int32. Crypto's am3 steps two such variables
+// besides its trip variable (Tier 1.5 checks neither).
+func (lp *loopPlan) rangedSteps(q *iv, t *trip, dom func(a, b *mir.Block) bool) {
+	if q == t.p {
+		return // tripOverflow
+	}
+
+	for k, pred := range lp.h.Preds {
+		u := q.phi.Args[k]
+		if !lp.inL[pred] || u.Op != mir.OpI32Arith {
+			continue
+		}
+
+		if g := lp.overflowGuard(u); g != nil && dom(t.stay, g) {
+			removeSucc(g, 1)
+			g.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
+
+			lp.o.Stats.Guards--
+		}
+	}
 }
 
 // tripOverflow replaces the in-loop overflow checks of the trip

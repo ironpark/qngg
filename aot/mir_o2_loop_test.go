@@ -71,6 +71,70 @@ function t() {
   return r.join();
 }
 t()`,
+	// Crypto's am3 (28-bit digits): its products are exact, so the -0
+	// checks go to the entry (x's halves) and its steps need no overflow
+	// check; odd x (negative, low half 0, 0, a double) fails the entry
+	// and runs the generic version, short and long trip counts, and w
+	// grows by appending.
+	"digits": `
+function B(a) { this.a = a; }
+function am3(d, i, x, w, j, c, n) {
+  const a = d.a; const xl = x & 0x3fff, xh = x >> 14;
+  while (--n >= 0) {
+    let l = a[i] & 0x3fff; const h = a[i++] >> 14; const m = xh * l + h * xl;
+    l = xl * l + ((m & 0x3fff) << 14) + w[j] + c;
+    c = (l >> 28) + (m >> 14) + xh * h;
+    w[j++] = l & 0xfffffff;
+  }
+  return c;
+}
+function run(x, n, neg) {
+  const a = [], w = [];
+  for (let k = 0; k < n; k++) { a.push(neg && k % 3 == 0 ? -((k * 7919) & 0xfffffff) : (k * 104729) & 0xfffffff); w.push(k & 0xfffff); }
+  const c = am3(new B(a), 0, x, w, 0, 0, n);
+  const c2 = am3(new B(a), 1, x, w, w.length - 2, 5, n - 1); // w grows
+  return [c, c2, w.length, w[0], w[n >> 1], w[w.length - 1]].join(":");
+}
+function t() {
+  const r = [];
+  for (let k = 0; k < 40; k++) r.push(run(0x5a5a5a5 + k, 16, false));
+  r.push(run(0xfffffff, 1000, false), run(1 << 14, 8, false), run(0, 8, false), run(-0x123456, 8, false));
+  r.push(run(0x1234567, 8, true), run(-(1 << 14), 8, true), run(-1, 8, true), run(1 << 14, 8, true), run(2.5, 4, false));
+  r.push(run(0x7ffffff, 0, false), run(0x7ffffff, 1, false), run(0x7ffffff, 2, false), run(0x7ffffff, 3000, true));
+  return r.join();
+}
+t()`,
+	// Products whose -0 shows: an invariant factor checked at the entry
+	// (k > 0, or k >= 0 times a non-negative), both factors in the loop.
+	"product-zero": `
+function H(a, k) { this.a = a; this.k = k; }
+function pz(h, n) { const a = h.a, k = h.k & 0xff; let p = 1, s = 0; for (let i = 0; i < n; i++) { p = (a[i] >> 4) * k; s = (s + p) | 0; } return 1 / p + "/" + s; }
+function pv(h, n) { const a = h.a; let p = 1; for (let i = 0; i < n; i++) p = (a[i] & 0xff) * (a[i] >> 8); return 1 / p; }
+function pw(h, n) { const a = h.a, k = h.k >> 4; let p = 1; for (let i = 0; i < n; i++) p = k * (a[i] & 0xff); return Object.is(p, -0) + "/" + p; }
+function t() {
+  const r = []; const pos = [17, 300, 4096, 255, 1023];
+  for (let i = 0; i < 40; i++) r.push(pz(new H(pos, 3 + i), 5), pv(new H(pos, 0), 5), pw(new H(pos, 100 + i), 5));
+  const neg = [17, -300, -4096, -256, -16];
+  r.push(pz(new H(neg, 0), 5), pz(new H(neg, 256), 4), pz(new H(neg, 7), 5), pv(new H(neg, 0), 4), pv(new H(neg, 0), 5));
+  r.push(pw(new H([1, 2, 256], -100), 3), pw(new H([1, 2, 256], 0), 3), pw(new H([1, 2, 255], -100), 3));
+  for (let i = 0; i < 20; i++) r.push(pv(new H(neg, 0), 4));
+  return r.join();
+}
+t()`,
+	// A second induction variable: one an entry range check covers (its
+	// step needs no check) and one nothing bounds, near INT32_MAX.
+	"second-iv": `
+function H(a, k) { this.a = a; this.k = k; }
+function two(h, n) { const a = h.a; let j = h.k, s = 0; for (let i = 0; i < n; i++) { s = (s + a[i]) | 0; j++; } return s + "/" + j; }
+function cp(h, b, n) { const a = h.a; let j = h.k; for (let i = 0; i < n; i++) b[j++] = a[i]; return j + "/" + b.length; }
+function t() {
+  const r = []; const a = [1, 2, 3, 4, 5, 6, 7, 8];
+  for (let i = 0; i < 40; i++) r.push(two(new H(a, i), 8), cp(new H(a, i & 3), new Array(16).fill(0), 8));
+  r.push(two(new H(a, 0x7ffffffd), 8), two(new H(a, -0x80000000), 4), two(new H(a, 0x7fffffff), 1));
+  const b = [0, 0]; r.push(cp(new H(a, 2), b, 8), cp(new H(a, 0x7ffffffe), [], 3), cp(new H(a, -1), [0], 2));
+  return r.join();
+}
+t()`,
 	"nan-and-floats": `
 function H(a, k) { this.a = a; this.k = k; }
 function f(h, n) { const a = h.a; let s = 0; for (let i = 0; i < n; i++) s = (s + (a[i] | 0)) | 0; return s; }
@@ -233,6 +297,31 @@ func TestMIRO2LoopOverflowMutation(t *testing.T) {
 		defer func() { o2Loops.NoOverflowCheck = false }()
 
 		src := o2LoopCases["int-overflow"]
+		assert.NotEqual(t, interpCase(t, src), runO2Case(t, src), "the mutation must change a result")
+	})
+}
+
+// TestMIRO2LoopZeroMutation checks that the cases catch an exact int32
+// product without its -0 check.
+func TestMIRO2LoopZeroMutation(t *testing.T) {
+	withO2(func() {
+		o2Loops.NoZeroCheck = true
+		defer func() { o2Loops.NoZeroCheck = false }()
+
+		src := o2LoopCases["product-zero"]
+		assert.NotEqual(t, interpCase(t, src), runO2Case(t, src), "the mutation must change a result")
+	})
+}
+
+// TestMIRO2LoopStepMutation checks that the cases catch the step of an
+// induction variable no entry range check covers without its overflow
+// check.
+func TestMIRO2LoopStepMutation(t *testing.T) {
+	withO2(func() {
+		o2Loops.StepsUnranged = true
+		defer func() { o2Loops.StepsUnranged = false }()
+
+		src := o2LoopCases["second-iv"]
 		assert.NotEqual(t, interpCase(t, src), runO2Case(t, src), "the mutation must change a result")
 	})
 }

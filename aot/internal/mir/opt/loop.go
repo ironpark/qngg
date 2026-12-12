@@ -43,8 +43,10 @@ type LoopOptions struct {
 
 	// Mutations for tests, each unsound: HoistClobbered hoists a guard
 	// out of a loop that writes what the guard reads; NoOverflowCheck
-	// drops the overflow checks of int32 arithmetic.
-	HoistClobbered, NoOverflowCheck bool
+	// drops the overflow checks of int32 arithmetic; StepsUnranged drops
+	// the step overflow checks of every induction variable, ranged or
+	// not; NoZeroCheck drops the -0 checks of exact int32 products.
+	HoistClobbered, NoOverflowCheck, StepsUnranged, NoZeroCheck bool
 }
 
 // LoopStats counts what Loops did.

@@ -351,13 +351,60 @@ func (r *rewriter) tconst(k int64) *mir.Value {
 func (r *rewriter) arith(v *mir.Value, op mir.BinaryOp, x, y *mir.Value) *mir.Value {
 	switch op {
 	case mir.BinAdd, mir.BinSub, mir.BinMul:
-		if !r.lp.o.NoOverflowCheck && !r.exact(op, x, y) {
-			r.guard(v, r.ins(v, mir.OpI32ArithOK, int64(op), x, y), v.State)
+		if r.lp.o.NoOverflowCheck {
+			break
+		}
+
+		chk, aux, swap, ok := r.exactness(op, x, y)
+		if swap {
+			x, y = y, x
+		}
+
+		switch {
+		case !ok, chk == mir.OpI32MulZeroOK && (r.lp.o.NoZeroCheck || r.zeroAtEntry(x, y, aux)):
+		default:
+			r.guard(v, r.ins(v, chk, aux, x, y), v.State)
+		}
+
+		if swap {
+			x, y = y, x
 		}
 	default:
 	}
 
 	return r.ins(v, mir.OpI32Arith, int64(op), x, y)
+}
+
+// zeroAtEntry checks at the loop's entry that int32 product x*y, exact
+// but for -0 (OpI32MulZeroOK with Aux aux), is never -0, when x or y is
+// loop-invariant: x > 0 when x is (nonzero and not negative), y >= 0 when
+// y is and Aux says x is not negative, y > 0 otherwise. Failing it runs
+// the generic version. Crypto's am3 multiplies its digits by x's halves:
+// its products need no in-loop check (Tier 1.5 checks them in the loop).
+func (r *rewriter) zeroAtEntry(x, y *mir.Value, aux int64) bool {
+	lp := r.lp
+
+	c, cmp := x, mir.CmpGt
+
+	switch {
+	case lp.invariant(x):
+	case lp.invariant(y) && aux == mulZeroOne:
+		c, cmp = y, mir.CmpGte
+	case lp.invariant(y):
+		c = y
+	default:
+		return false
+	}
+
+	if g := r.rangeOf(c); g.hi < 0 || g.hi == 0 && cmp == mir.CmpGt {
+		return false // the check would always fail
+	}
+
+	e := lp.entry
+	e.guard(e.val(mir.OpI32Cmp, int64(cmp), c, r.c32(0)))
+	lp.o.Stats.Hoisted++
+
+	return true
 }
 
 // remove drops v, whose uses were all replaced.
