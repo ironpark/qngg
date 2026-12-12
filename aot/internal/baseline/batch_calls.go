@@ -27,6 +27,10 @@ type BatchCalls struct {
 	bcSet map[uint32]bool
 	// sites counts the call sites given a helper.
 	sites int
+	// noCompanions: DirectCall calls only functions compiled in the batch,
+	// not companions (CompanionOnly fast-ABI copies of callees compiled
+	// elsewhere), see AvoidCompanions.
+	noCompanions bool
 	// inlined and intrinsics count the call sites the Alt code inlined
 	// and made intrinsic (its SpecBatchFuncOutput's InlinedSites and
 	// IntrinsicSites).
@@ -47,6 +51,14 @@ func newBatchCalls(mod *wasmModule, abi *rtabi.ABI, bctx *batchCompileCtx, self 
 		self:  self,
 		bcSet: map[uint32]bool{},
 	}
+}
+
+// AvoidCompanions makes DirectCall leave out the targets the batch has
+// only as companions: the callee's own (O2) code, called through its slot,
+// may be faster than the companion's Tier 1.5 copy compiled from its
+// feedback when the caller was compiled.
+func (bc *BatchCalls) AvoidCompanions() {
+	bc.noCompanions = true
 }
 
 // Pin pins bc for the compiled function (an inlined or directly called
@@ -111,7 +123,7 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 		}
 
 		arm, ok := fc.resolveBatchDirectArm(dt)
-		if !ok {
+		if !ok || arm.isCompanion && bc.noCompanions {
 			continue
 		}
 

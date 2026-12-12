@@ -78,6 +78,9 @@ type o2EntryState struct {
 	// cumulative per-site counts at the last invalidation.
 	slow, again map[int32]bool
 	counts      map[int32]uint32
+	// unstable: an invalidation came from megamorphic sites only, and O2
+	// compiled the function again with them slow (o2KeepUnstable).
+	unstable bool
 }
 
 // o2GVN configures GVN (tests set the mutation).
@@ -253,10 +256,15 @@ var (
 // admitted for one removed value or for pruned calls alone were about a
 // third of O2's bytes.
 func (p *o2Prepared) o2Profitable(in *o2Input) bool {
+	if p.o2Declined(in) {
+		return false
+	}
+
 	// As Tier 1.5's isBatchItemProfitable, when O2 does at the call
 	// sites what Tier 1.5 would. Not by policy: a function taken for its
 	// calls alone was 2-7% slower than Tier 1.5's (chai, babylon).
-	if in.all && p.coversCalls() && (hasDirectTargets(p.bfb) || p.inl.Sites > 0 || p.topIntrinsics > 0) {
+	if in.all && p.coversCalls() && (p.o2DirectCalls(in) || p.inl.Sites > 0 || p.topIntrinsics > 0) &&
+		p.o2CallsWorth(in.policy) {
 		return true
 	}
 
@@ -590,6 +598,9 @@ type o2Input struct {
 	// admission declined (o2Prepare returns it if forceAdmit is set).
 	prepared   bool
 	prep, held *o2Prepared
+	// members are the bytecodes of the functions of the batch O2 first
+	// prepared the function in (o2MemberDirect).
+	members map[uint32]bool
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -770,6 +781,10 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 			continue
 		}
 
+		if job.o2 != nil && job.o2.members == nil {
+			job.o2.members = groupBCs(group)
+		}
+
 		if p := m.o2Prepare(job.fn, job.o2, job.fb, job.opt); p != nil {
 			if preps == nil {
 				preps = make([]*o2Prepared, len(items))
@@ -898,7 +913,7 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 	s.Invalidations++
 	s.mu.Unlock()
 
-	if entry.o2.recompiles >= o2MaxRecompiles {
+	if entry.o2.recompiles >= m.knobs.o2Policy.maxRecompiles(entry, m.knobs.o2All) {
 		s.mu.Lock()
 		s.Capped++
 		s.mu.Unlock()
@@ -949,7 +964,7 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 		slow[pc] = true
 	}
 
-	if m.knobs.o2Policy.generic && m.o2Unstable(bcPtr, entry, deopted) {
+	if m.knobs.o2Policy.generic && m.o2Unstable(bcPtr, entry, deopted) && !m.o2KeepUnstable(entry) {
 		s.mu.Lock()
 		s.Generic++
 		s.mu.Unlock()

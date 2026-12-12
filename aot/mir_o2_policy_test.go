@@ -156,6 +156,214 @@ t()`
 	})
 }
 
+// TestMIRO2GenericOnce checks O2 everywhere with admission on a function
+// that gains from an inlined call and deopts at a site gone megamorphic:
+// with genonce it is compiled again (the site slow) rather than given up
+// to Tier 1, without it it is given up (DeltaBlue's Planner functions).
+func TestMIRO2GenericOnce(t *testing.T) {
+	src := `
+function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
+function C() { this.z = 0; this.x = 3; } function D() { this.w = 0; this.v = 0; this.x = 4; }
+function sq(n) { return n * n; }
+function get(o, n) { return o.x + sq(n); }
+function t() {
+  const r = []; let s = 0; const os = [new A(), new B(), new C(), new D()];
+  for (let i = 0; i < 40; i++) s += get(os[0], i);
+  r.push(s);
+  for (let i = 0; i < 400; i++) s += get(os[i & 3], i);
+  r.push(s);
+  return r.join();
+}
+t()`
+
+	for _, pol := range []string{"genonce", "nogenonce"} {
+		withO2Policy(parseO2Policy(pol), func() {
+			before := o2Snapshot()
+			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+			after := o2Snapshot()
+
+			// (get is taken for its inlined call: o2Profitable.)
+			require.Positive(t, after.Inlined-before.Inlined, "%s: nothing inlined", pol)
+			assert.Equal(t, 1, after.Invalidations-before.Invalidations, "%s: invalidations", pol)
+
+			if pol == "genonce" {
+				assert.Zero(t, after.Generic-before.Generic, "genonce: given up")
+				assert.Equal(t, 1, after.Recompiles-before.Recompiles, "genonce: recompiles")
+				assert.Equal(t, 2, after.Compiled-before.Compiled, "genonce: compiles")
+			} else {
+				assert.Equal(t, 1, after.Generic-before.Generic, "nogenonce: given up as megamorphic")
+				assert.Zero(t, after.Recompiles-before.Recompiles, "nogenonce: recompiles")
+			}
+		})
+	}
+}
+
+// TestMIRO2GenericInlined checks geninl: the first invalidation from a
+// megamorphic site gives up a function whose code inlined no call (taken
+// for its removed values here), as without genonce.
+func TestMIRO2GenericInlined(t *testing.T) {
+	src := `
+function A() { this.x = "a"; } function B() { this.y = 0; this.x = "b"; }
+function C() { this.z = 0; this.x = "c"; } function D() { this.w = 0; this.v = 0; this.x = "d"; }
+function get(o) { return o.x + o.x + o.x + o.x; }
+function t() {
+  const r = []; let s = 0; const os = [new A(), new B(), new C(), new D()];
+  for (let i = 0; i < 40; i++) s += get(os[0]).length;
+  r.push(s);
+  for (let i = 0; i < 400; i++) s += get(os[i & 3]).length;
+  r.push(s);
+  return r.join();
+}
+t()`
+
+	for _, pol := range []string{"genonce", "geninl"} {
+		withO2Policy(parseO2Policy(pol), func() {
+			before := o2Snapshot()
+			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+			after := o2Snapshot()
+
+			require.Equal(t, 1, after.Invalidations-before.Invalidations, "%s: invalidations", pol)
+
+			if pol == "genonce" {
+				assert.Equal(t, 1, after.Recompiles-before.Recompiles, "genonce: recompiles")
+			} else {
+				assert.Equal(t, 1, after.Generic-before.Generic, "geninl: given up")
+			}
+		})
+	}
+}
+
+// TestMIRO2CallDiv checks the size scaling of call benefits: a long
+// function without loops whose only benefit is one inlined call is taken
+// with calldiv 0 and declined with calldiv=20; a short one is taken.
+func TestMIRO2CallDiv(t *testing.T) {
+	long := `
+function sq(n) { return n * n; }
+function big(o, i) {
+  let s = i;
+  s = (s * 3 + i) & 1023; s = (s * 4 + i) & 1023; s = (s * 5 + i) & 1023; s = (s * 6 + i) & 1023;
+  s = (s * 7 + i) & 1023; s = (s * 8 + i) & 1023; s = (s * 9 + i) & 1023; s = (s * 10 + i) & 1023;
+  s = (s * 11 + i) & 1023; s = (s * 12 + i) & 1023; s = (s * 13 + i) & 1023; s = (s * 14 + i) & 1023;
+  return s + sq(i);
+}
+function t() { let s = 0; for (let i = 0; i < 300; i++) s += big(null, i); return s; }
+t()`
+	short := `
+function sq(n) { return n * n; }
+function small(i) { return i + sq(i); }
+function t() { let s = 0; for (let i = 0; i < 300; i++) s += small(i); return s; }
+t()`
+
+	for _, tc := range []struct {
+		src, pol string
+		taken    bool
+	}{{long, "calldiv=0", true}, {long, "calldiv=20", false}, {short, "calldiv=20", true}} {
+		withO2Policy(parseO2Policy(tc.pol), func() {
+			before, r0 := o2Snapshot(), o2Rejects()
+			assert.Equal(t, interpCase(t, tc.src), runO2Case(t, tc.src))
+			after, r1 := o2Snapshot(), o2Rejects()
+
+			inlined := after.Inlined - before.Inlined
+			if tc.taken {
+				assert.Positive(t, inlined, "%s: the call is not inlined", tc.pol)
+			} else {
+				assert.Zero(t, inlined, "%s: the call is inlined", tc.pol)
+				assert.Positive(t, r1["admission: declined"]-r0["admission: declined"], "%s: not declined", tc.pol)
+			}
+		})
+	}
+}
+
+// TestMIRO2RecompileSize checks recsize: a function of that many
+// instructions or more is given up (capped) at its second invalidation,
+// after one recompile; a shorter one is not.
+func TestMIRO2RecompileSize(t *testing.T) {
+	src := `
+function A() { this.a = 1; this.b = 2; this.c = 3; }
+function B() { this.z = 0; this.a = 1; this.b = 2; this.c = 3; }
+function C() { this.y = 0; this.z = 0; this.a = 1; this.b = 2; this.c = 3; }
+function D() { this.x = 0; this.y = 0; this.z = 0; this.a = 1; this.b = 2; this.c = 3; }
+function get(o) { return o.a + o.b + o.c + o.a * o.b; }
+function t() {
+  const r = []; let s = 0;
+  for (const o of [new A(), new B(), new C(), new D()]) {
+    for (let i = 0; i < 400; i++) s += get(o);
+    r.push(s);
+  }
+  return r.join();
+}
+t()`
+
+	for _, pol := range []string{"recsize=0", "recsize=5"} {
+		withO2Policy(parseO2Policy(pol), func() {
+			o2PolicyKnob.admit = false
+
+			before := o2Snapshot()
+			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+			after := o2Snapshot()
+
+			rec, capped := after.Recompiles-before.Recompiles, after.Capped-before.Capped
+			require.Equal(t, 2, after.Invalidations-before.Invalidations, "%s: invalidations", pol)
+			assert.Equal(t, 1, rec, "%s: recompiles", pol)
+
+			// (Without recsize the second invalidation, from four shapes,
+			// gives get up as megamorphic, not for the cap.)
+			if pol == "recsize=5" {
+				assert.Equal(t, 1, capped, "%s: given up after one recompile", pol)
+			} else {
+				assert.Zero(t, capped, "%s: given up after one recompile", pol)
+			}
+		})
+	}
+}
+
+// TestMIRO2Companions checks O2 everywhere's direct calls to companions
+// (a callee compiled in another batch, of which the caller's batch has a
+// Tier 1.5 copy): by default O2 code calls the copy; with nocompanions it
+// calls the callee through its slot (Crypto's bnpMultiplyTo calling am3:
+// 1.57-1.97x Tier 1.5 calling the copies, 1.04-1.11x without), and with
+// memberdirect a direct call to a function outside the batch is no
+// benefit, so a caller with nothing else is declined. A synchronous
+// compile's batch is the function and its companions.
+func TestMIRO2Companions(t *testing.T) {
+	src := `
+function C(x) { this.x = x; }
+function leaf(o, i) {
+  let s = i;
+  s = (s * 3 + i) & 1023; s = (s * 4 + i) & 1023; s = (s * 5 + i) & 1023; s = (s * 6 + i) & 1023;
+  s = (s * 7 + i) & 1023; s = (s * 8 + i) & 1023; s = (s * 9 + i) & 1023; s = (s * 10 + i) & 1023;
+  s = (s * 11 + i) & 1023; s = (s * 12 + i) & 1023; s = (s * 13 + i) & 1023; s = (s * 14 + i) & 1023;
+  s = (s * 15 + i) & 1023; s = (s * 16 + i) & 1023; s = (s * 17 + i) & 1023; s = (s * 18 + i) & 1023;
+  return s + o.x + o.x;
+}
+function caller(o) { let s = 0; for (let i = 0; i < 4; i++) s += leaf(o, i); return s; }
+function t() { const c = new C(2); let s = 0; for (let i = 0; i < 300; i++) s += caller(c); return s; }
+t()`
+
+	for _, pol := range []string{"companions,anydirect", "nocompanions,anydirect", "nocompanions,memberdirect"} {
+		withO2Policy(parseO2Policy(pol), func() {
+			before, r0 := o2Snapshot(), o2Rejects()
+			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+			after, r1 := o2Snapshot(), o2Rejects()
+
+			direct := after.DirectCalls - before.DirectCalls
+			declined := r1["admission: declined"] - r0["admission: declined"]
+
+			switch pol {
+			case "companions,anydirect":
+				assert.Positive(t, direct, "%s: no direct call to the companion", pol)
+				assert.Zero(t, declined, "%s: declined", pol)
+			case "nocompanions,anydirect":
+				assert.Zero(t, direct, "%s: a direct call to the companion", pol)
+				assert.Zero(t, declined, "%s: declined", pol)
+			default:
+				assert.Zero(t, direct, "%s: a direct call to the companion", pol)
+				assert.Positive(t, declined, "%s: the caller is not declined", pol)
+			}
+		})
+	}
+}
+
 // TestMIRO2RecompilePrunes checks that a recompile prunes the calls that
 // never ran (and only those: the deopting get gets a slow guard).
 func TestMIRO2RecompilePrunes(t *testing.T) {

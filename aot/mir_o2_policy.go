@@ -11,7 +11,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
-// O2 admission and recompile policy (docs/mir-plan.md M4f).
+// O2 admission and recompile policy (docs/mir-plan.md M4f, M4h).
 //
 // With O2 everywhere (QNGG_MIR_O2_ALL=1) O2 used to take every function
 // it could speculate on. Its modules then cost Web Tooling 1.45 times
@@ -23,17 +23,23 @@ import (
 // Admission: in O2 everywhere O2 takes a function only for a gain that
 // scales with its size (o2Benefit), and leaves the others in Tier 1 (after
 // baseline's deletion, MIR O0): it does not hand them to Tier 1.5, which
-// would not exist. The rule is O2's own, not Tier 1.5's.
+// would not exist. The rule is O2's own, not Tier 1.5's. Calls (inlined,
+// intrinsic, direct) count once per callDiv instructions in a function
+// without loops, and a direct call only to a function of the batch.
 //
 // Recompiles: the budget an invalidation re-arms doubles with each
 // recompile, so only functions that stay hot are compiled again; a
 // recompile prunes the calls that did not deopt (it used to prune none);
-// and a function whose deopts all come from megamorphic sites is left
-// generic (Tier 1) rather than compiled again.
+// a function whose deopts all come from megamorphic sites is compiled
+// once more with them slow (genOnce), then left generic (Tier 1); and a
+// function of recSize instructions or more is given up after one
+// recompile.
+//
+// Direct calls of O2 code in O2 everywhere go to the functions compiled in
+// its batch, not to companions (Tier 1.5 copies, which would not exist
+// either, and ran Crypto 1.6-2x Tier 1.5 from bnpMultiplyTo's calls of
+// am3).
 
-// o2Policy is the admission and recompile policy (QNGG_MIR_O2_POLICY: a
-// comma-separated list of noadmit, nobackoff, noprune, nogeneric, or old
-// for none of it).
 type o2Policy struct {
 	// admit: O2 everywhere takes a function only for its benefit.
 	admit bool
@@ -48,15 +54,44 @@ type o2Policy struct {
 	// admitted for that alone: max(remMin, instructions/remDiv); remDiv 0
 	// admits none for it (measurements: remmin=N, remdiv=N, noremoved).
 	remMin, remDiv int
+	// noCompanions: O2 code calls directly only the functions compiled
+	// in its batch, not companions (baseline.BatchCalls.AvoidCompanions);
+	// O2 everywhere only (companions turns it off).
+	noCompanions bool
+	// memberDirect: a direct call is a benefit only to a function of the
+	// batch (o2DirectCalls; anydirect turns it off).
+	memberDirect bool
+	// callDiv scales the call benefits with size: a function without
+	// loops is worth an O2 compile for its inlined, intrinsic and direct
+	// calls only with at least max(1, instructions/callDiv) of them; 0
+	// takes one (o2CallsWorth; calldiv=N).
+	callDiv int
+	// maxRec, if positive, replaces o2MaxRecompiles (measurements:
+	// maxrec=N).
+	maxRec int
+	// recSize, if positive, makes O2 everywhere give a function of that
+	// many bytecode instructions or more up after one recompile
+	// (maxRecompiles; recsize=N, 0 off).
+	recSize int
+	// genInlined: genOnce only for code that inlined calls (geninl).
+	genInlined bool
 	// t15Declined: a function admission declines goes to Tier 1.5 rather
 	// than staying in Tier 1 (measurements: t15decl).
 	t15Declined bool
 	// t15GiveUp: a function O2 gives up (o2GiveUp) goes to Tier 1.5
 	// rather than staying in Tier 1 (measurements: t15giveup).
 	t15GiveUp bool
+	// genOnce: in O2 everywhere with admission, the first invalidation
+	// from megamorphic sites compiles the function again with them slow
+	// (admission then judges what is left) instead of leaving it in
+	// Tier 1 (o2KeepUnstable; nogenonce turns it off).
+	genOnce bool
 	// force admits the functions starting at these source lines whatever
 	// their benefit (measurements, set by tests).
 	force map[int]bool
+	// decline: O2 everywhere leaves the functions starting at these
+	// source lines in Tier 1 (measurements, set by tests).
+	decline map[int]bool
 }
 
 // o2AdmitHook, if set, sees every admission decision: why is "" for a
@@ -71,7 +106,11 @@ var o2GiveUpHook func(entry *specEntry)
 var o2PolicyKnob = parseO2Policy(os.Getenv("QNGG_MIR_O2_POLICY"))
 
 func parseO2Policy(s string) o2Policy {
-	p := o2Policy{admit: true, backoff: true, prune: true, generic: true, remMin: o2MinRemoved, remDiv: o2InstsPerRemoved}
+	p := o2Policy{
+		admit: true, backoff: true, prune: true, generic: true, genOnce: true,
+		noCompanions: true, memberDirect: true, callDiv: o2InstsPerCall, recSize: o2RecompileSize,
+		remMin: o2MinRemoved, remDiv: o2InstsPerRemoved,
+	}
 
 	for f := range strings.SplitSeq(s, ",") {
 		f = strings.TrimSpace(f)
@@ -87,6 +126,12 @@ func parseO2Policy(s string) o2Policy {
 				p.remMin = n
 			case "remdiv":
 				p.remDiv = n
+			case "calldiv":
+				p.callDiv = n
+			case "maxrec":
+				p.maxRec = n
+			case "recsize":
+				p.recSize = n
 			}
 
 			continue
@@ -109,6 +154,20 @@ func parseO2Policy(s string) o2Policy {
 			p.t15Declined = true
 		case "t15giveup":
 			p.t15GiveUp = true
+		case "nocompanions":
+			p.noCompanions = true
+		case "companions":
+			p.noCompanions = false
+		case "memberdirect":
+			p.memberDirect = true
+		case "anydirect":
+			p.memberDirect = false
+		case "geninl":
+			p.genOnce, p.genInlined = true, true
+		case "genonce":
+			p.genOnce = true
+		case "nogenonce":
+			p.genOnce = false
 		default:
 		}
 	}
@@ -127,6 +186,19 @@ func parseO2Policy(s string) o2Policy {
 // 1.014 geomean against Tier 1.5 for both (1.012 taking every function).
 const o2InstsPerRemoved = 20
 
+// o2InstsPerCall is the default callDiv and o2RecompileSize the default
+// recSize (M4h, 16 workloads x 7-11 rounds, Web Tooling + RayTrace
+// Cranelift least of three per module, against Tier 1.5): taking a
+// function for one call whatever its size and recompiling every function
+// three times cost +17% Cranelift; callDiv 25 +9.5-12%, with recSize 50
+// +2-3% (acorn +28%), at the same speed (DeltaBlue 1.01, RayTrace 1.01).
+// recSize 100: +7%; one recompile for every function (maxrec=1): +3%,
+// but RayTrace 1.07.
+const (
+	o2InstsPerCall  = 25
+	o2RecompileSize = 50
+)
+
 // o2Benefit returns what makes p worth an O2 compile in O2 everywhere, or
 // "" if nothing does: calls it inlines, makes intrinsic or calls directly
 // in its batch, objects it scalar-replaces, loops it versions, numeric gets
@@ -137,12 +209,14 @@ func (p *o2Prepared) o2Benefit(pol o2Policy) string {
 	st := &p.spec
 	removed := max(p.shapeReuse, p.gvn.Values)
 
+	calls := p.o2CallsWorth(pol)
+
 	switch {
-	case p.inl.Sites > 0:
+	case calls && p.inl.Sites > 0:
 		return "inlined calls"
-	case p.intrinsicSites > 0:
+	case calls && p.intrinsicSites > 0:
 		return "intrinsic calls"
-	case hasDirectTargets(p.bfb):
+	case calls && p.o2DirectCalls(p.in):
 		return "direct calls"
 	case p.esc.Virtual > 0:
 		return "virtual objects"
@@ -157,6 +231,20 @@ func (p *o2Prepared) o2Benefit(pol o2Policy) string {
 	}
 
 	return ""
+}
+
+// o2Declined reports whether the policy's decline lines leave p in Tier
+// 1 (measurements), marking in as declined.
+func (p *o2Prepared) o2Declined(in *o2Input) bool {
+	if !in.admit || !in.policy.decline[p.fn.Line] {
+		return false
+	}
+
+	in.declined, in.held = true, p
+
+	o2Counters.reject("admission: declined by line")
+
+	return true
 }
 
 // o2Admit reports whether O2 everywhere takes p (o2Profitable). A
@@ -384,6 +472,126 @@ func (m *specManager) o2Unstable(bcPtr uint32, entry *specEntry, pcs []int32) bo
 			return false
 		}
 	}
+
+	return true
+}
+
+// o2CallsWorth reports whether p's calls (inlined, intrinsic, direct) are
+// enough for its size by pol.callDiv: one in a function with a loop (the
+// loop runs them many times per call) or with callDiv 0, else one per
+// callDiv instructions.
+func (p *o2Prepared) o2CallsWorth(pol o2Policy) bool {
+	if pol.callDiv <= 0 || p.loops.Loops > 0 {
+		return true
+	}
+
+	n := p.inl.Sites + p.intrinsicSites + p.o2DirectSites(p.in)
+
+	return n >= max(1, len(p.fn.Insts)/pol.callDiv)
+}
+
+// o2DirectSites counts p's call instructions with a direct call target
+// that counts as a benefit (o2DirectCalls).
+func (p *o2Prepared) o2DirectSites(in *o2Input) int {
+	fb := p.bfb
+	if fb == nil {
+		return 0
+	}
+
+	counts := func(bc uint32) bool {
+		return in == nil || !in.policy.memberDirect || in.members == nil || in.members[bc]
+	}
+
+	n := 0
+
+	for idx, dt := range fb.DirectCalls {
+		if !p.topInlinedAt[idx] && counts(dt.CalleeBC) {
+			n++
+		}
+	}
+
+	for idx, arms := range fb.PolyDirectCalls {
+		if p.topInlinedAt[idx] {
+			continue
+		}
+
+		for _, dt := range arms {
+			if counts(dt.CalleeBC) {
+				n++
+
+				break
+			}
+		}
+	}
+
+	return n
+}
+
+// maxRecompiles is the number of recompiles after which O2 gives the
+// function of entry up; all: O2 everywhere (recSize applies there only).
+func (p o2Policy) maxRecompiles(entry *specEntry, all bool) int {
+	if all && p.recSize > 0 {
+		if fn := entry.fn(); fn != nil && len(fn.Insts) >= p.recSize {
+			return 1
+		}
+	}
+
+	if p.maxRec > 0 {
+		return p.maxRec
+	}
+
+	return o2MaxRecompiles
+}
+
+// o2DirectCalls reports whether p calls a function directly that counts
+// as a benefit: with memberDirect one of the batch O2 prepared it in
+// (with noCompanions the others are not called directly), else any
+// direct call target of its feedback.
+func (p *o2Prepared) o2DirectCalls(in *o2Input) bool {
+	if in == nil || !in.policy.memberDirect || in.members == nil {
+		return hasDirectTargets(p.bfb)
+	}
+
+	for _, bc := range directCalleeBCs(p.bfb) {
+		if in.members[bc] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// groupBCs returns the bytecodes of group's functions.
+func groupBCs(group []specJob) map[uint32]bool {
+	bcs := make(map[uint32]bool, len(group))
+	for _, job := range group {
+		bcs[job.bcPtr] = true
+	}
+
+	return bcs
+}
+
+// avoidCompanions reports whether O2 code compiled from in leaves out
+// the companion targets of its direct calls (noCompanions).
+func (p o2Policy) avoidCompanions(in *o2Input) bool {
+	return p.noCompanions && in.all
+}
+
+// o2KeepUnstable reports whether O2 compiles the function of entry again
+// although its deopts all came from megamorphic sites (o2Unstable), with
+// those sites slow: in O2 everywhere with admission once, since giving it
+// up leaves it in Tier 1 with all it gained elsewhere (inlined calls,
+// direct calls) lost (DeltaBlue's Planner.incrementalAdd and
+// addConstraintsConsumingTo: 1.09x Tier 1.5 given up, 1.00x compiled
+// again). Admission judges the new compile; a second such invalidation
+// gives the function up.
+func (m *specManager) o2KeepUnstable(entry *specEntry) bool {
+	pol := &m.knobs.o2Policy
+	if !m.knobs.o2All || !pol.admit || !pol.genOnce || entry.o2.unstable || pol.genInlined && entry.readyStats.inlined == 0 {
+		return false
+	}
+
+	entry.o2.unstable = true
 
 	return true
 }
