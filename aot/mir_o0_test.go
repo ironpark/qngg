@@ -251,6 +251,7 @@ func runO0Case(t *testing.T, src string, mode int32, skip string) string {
 	}
 	return v.String()
 }
+
 // TestMIRO0GridLoops checks the plain-array kernels with both automatic
 // tiers disabled, including the intermediate arrays, NaN, -0, aliases,
 // resize and exceptional exits. The checksum alone also passes if the
