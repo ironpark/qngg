@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
@@ -51,25 +52,41 @@ var MeasureDeoptExits struct {
 // exits that share stubs. It runs once the locals are laid out: the spill
 // code depends on them.
 func (g *gen) planDeoptExits() {
-	d := &g.dx
-	if d.guards == 0 {
+	if g.dx.guards == 0 {
 		return
 	}
 
-	// The function's deopt count: the most frequent of its deopt blocks'.
+	g.planDeoptCount()
+
+	if !MeasureStripDeoptExits.Load() {
+		g.planDeoptStubs()
+	}
+}
+
+// blockDeoptCount returns the deopt count of b, a deopt block, or nil.
+func blockDeoptCount(b *mir.Block) *mir.Value {
+	if b.Term.Kind != mir.TermDeopt {
+		return nil
+	}
+
+	for _, v := range b.Insts {
+		if v.Op == mir.OpDeoptCount {
+			return v
+		}
+	}
+
+	return nil
+}
+
+// planDeoptCount moves the function's deopt count, the most frequent of
+// its deopt blocks', to the shared exit: those blocks set a flag.
+func (g *gen) planDeoptCount() {
+	d := &g.dx
 	freq := map[int64]int{}
 
 	for _, b := range g.f.Blocks {
-		if b.Term.Kind != mir.TermDeopt {
-			continue
-		}
-
-		for _, v := range b.Insts {
-			if v.Op == mir.OpDeoptCount {
-				freq[v.Aux]++
-
-				break
-			}
+		if v := blockDeoptCount(b); v != nil {
+			freq[v.Aux]++
 		}
 	}
 
@@ -81,43 +98,29 @@ func (g *gen) planDeoptExits() {
 		}
 	}
 
-	if best > 0 {
-		d.counted = map[*mir.Value]bool{}
-
-		for _, b := range g.f.Blocks {
-			if b.Term.Kind != mir.TermDeopt {
-				continue
-			}
-
-			for _, v := range b.Insts {
-				if v.Op == mir.OpDeoptCount {
-					if v.Aux == d.countAux {
-						d.counted[v] = true
-					}
-
-					break
-				}
-			}
-		}
-
-		d.count = g.allocLocal(wasmenc.TypeI32)
-	}
-
-	if MeasureStripDeoptExits.Load() {
+	if best == 0 {
 		return
 	}
 
-	// The spill code of each exit, generated aside with the shared exit
-	// as the only enclosing frame (the branch to it is then the same).
-	var (
-		refs  []exitRef
-		keys  []string
-		first = map[string]int{}
-		uses  = map[string]int{}
-	)
+	d.counted = map[*mir.Value]bool{}
 
-	saved, savedCtx := g.c, g.ctx
-	g.ctx = []frame{{kind: frameDeopt}}
+	for _, b := range g.f.Blocks {
+		if v := blockDeoptCount(b); v != nil && v.Aux == d.countAux {
+			d.counted[v] = true
+		}
+	}
+
+	d.count = g.allocLocal(wasmenc.TypeI32)
+	MeasureDeoptExits.Counts.Add(int64(len(d.counted)))
+}
+
+// planDeoptStubs generates the spill code of each exit aside, with the
+// shared exit as the only enclosing frame (the branch to it is then the
+// same), and makes a stub of each spill two or more exits have.
+func (g *gen) planDeoptStubs() {
+	d := &g.dx
+
+	var refs []exitRef
 
 	for _, b := range g.f.Blocks {
 		for _, v := range b.Insts {
@@ -131,21 +134,19 @@ func (g *gen) planDeoptExits() {
 		}
 	}
 
+	keys := make([]string, len(refs))
+	uses := map[string]int{}
+	saved, savedCtx := g.c, g.ctx
+	g.ctx = []frame{{kind: frameDeopt}}
+
 	for i, r := range refs {
 		g.c = &wasmmod.Code{}
 		g.deoptSpillCode(r.b, r.v)
-		k := string(g.c.Bytes())
-		keys = append(keys, k)
-
-		if _, ok := first[k]; !ok {
-			first[k] = i
-		}
-
-		uses[k]++
+		keys[i] = string(g.c.Bytes())
+		uses[keys[i]]++
 	}
 
 	g.c, g.ctx = saved, savedCtx
-
 	stubOf := map[string]int{}
 
 	for i, r := range refs {
@@ -156,9 +157,8 @@ func (g *gen) planDeoptExits() {
 
 		s, ok := stubOf[k]
 		if !ok {
-			s = len(d.stubs)
-			stubOf[k] = s
-			d.stubs = append(d.stubs, refs[first[k]])
+			s, stubOf[k] = len(d.stubs), len(d.stubs)
+			d.stubs = append(d.stubs, r)
 		}
 
 		if d.stubOf == nil {
@@ -171,13 +171,12 @@ func (g *gen) planDeoptExits() {
 	MeasureDeoptExits.Exits.Add(int64(len(refs)))
 	MeasureDeoptExits.Shared.Add(int64(len(d.stubOf)))
 	MeasureDeoptExits.Stubs.Add(int64(len(d.stubs)))
-	MeasureDeoptExits.Counts.Add(int64(len(d.counted)))
 }
 
 // openDeoptStubs opens the blocks of the shared stubs (the first
 // innermost), inside the shared exit's.
 func (g *gen) openDeoptStubs() {
-	for k := len(g.dx.stubs) - 1; k >= 0; k-- {
+	for k := range slices.Backward(g.dx.stubs) {
 		g.c.Block(wasmenc.TypeVoid)
 		g.push(frameDeoptStub, k)
 	}

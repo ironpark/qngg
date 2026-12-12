@@ -121,7 +121,7 @@ func (p *o2Prepared) o2Benefit(pol o2Policy) string {
 	case p.inl.Sites > 0:
 		return "inlined calls"
 	case p.intrinsicSites > 0:
-		return "intrinsics"
+		return "intrinsic calls"
 	case hasDirectTargets(p.bfb):
 		return "direct calls"
 	case p.esc.Virtual > 0:
@@ -155,6 +155,37 @@ func (p *o2Prepared) o2Admit(in *o2Input) bool {
 	o2Counters.reject("admission: " + why)
 
 	return true
+}
+
+// o2ForceCallees admits the declined direct call targets of group's
+// admitted members, to a fixed point, and reports whether it admitted any.
+func o2ForceCallees(group []specJob, preps []*o2Prepared) bool {
+	byBC := make(map[uint32]int, len(group))
+	for i, job := range group {
+		byBC[job.bcPtr] = i
+	}
+
+	admitted := func(i int) bool { return i < len(preps) && preps[i] != nil || group[i].o2.forceAdmit }
+	forced := false
+
+	for changed := true; changed; {
+		changed = false
+
+		for i, job := range group {
+			if job.o2 == nil || !admitted(i) || job.fb == nil {
+				continue
+			}
+
+			for _, bc := range directCalleeBCs(job.fb) {
+				if j, ok := byBC[bc]; ok && group[j].o2 != nil && group[j].o2.declined && !group[j].o2.forceAdmit {
+					group[j].o2.forceAdmit, group[j].o2.declined = true, false
+					changed, forced = true, true
+				}
+			}
+		}
+	}
+
+	return forced
 }
 
 // o2Prepare is o2PrepareFresh, once per input: a batch attaches O2 to its
@@ -209,34 +240,7 @@ func (m *specManager) o2BatchItems(
 		return group, items, preps, nil
 	}
 
-	// Admit the declined direct call targets of admitted members, to a
-	// fixed point.
-	byBC := make(map[uint32]int, len(group))
-	for i, job := range group {
-		byBC[job.bcPtr] = i
-	}
-
-	admitted := func(i int) bool { return i < len(preps) && preps[i] != nil || group[i].o2.forceAdmit }
-	again := false
-
-	for changed := true; changed; {
-		changed = false
-
-		for i, job := range group {
-			if job.o2 == nil || !admitted(i) || job.fb == nil {
-				continue
-			}
-
-			for _, bc := range directCalleeBCs(job.fb) {
-				if j, ok := byBC[bc]; ok && group[j].o2 != nil && group[j].o2.declined && !group[j].o2.forceAdmit {
-					group[j].o2.forceAdmit, group[j].o2.declined = true, false
-					changed, again = true, true
-				}
-			}
-		}
-	}
-
-	if again {
+	if o2ForceCallees(group, preps) {
 		items = m.buildBatchItems(group)
 		preps = m.attachO2(items, group)
 		idx = declined()
@@ -294,9 +298,9 @@ func directCalleeBCs(fb *baseline.SpecFeedback) []uint32 {
 // is at most the threshold times 1<<o2MaxRearmShift.
 const o2MaxRearmShift = 6
 
-// o2Rearm returns the budget the invalidation of code compiled after
-// recompiles recompiles re-arms: the threshold, doubled for each compile
-// with the backoff.
+// o2Rearm returns the budget an invalidation re-arms when the code was
+// compiled after the given number of recompiles: the threshold, doubled
+// for each compile with the backoff.
 func (p o2Policy) o2Rearm(threshold uint32, recompiles int) uint32 {
 	if !p.backoff {
 		return threshold

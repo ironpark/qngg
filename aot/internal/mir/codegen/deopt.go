@@ -130,6 +130,7 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 				}
 
 				d.redundant[v] = true
+
 				MeasureDeoptExits.Redundant.Add(1)
 
 				continue
