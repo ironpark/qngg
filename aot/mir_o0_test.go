@@ -14,6 +14,8 @@ import (
 // after committed iterations and post-increments within the current one.
 // No path may leave O0 through a deopt exit.
 func TestMIRO0LoopFallback(t *testing.T) {
+	mirNoTier2.Store(true)
+	defer mirNoTier2.Store(false)
 	mirOverride.Store(mirO0)
 	defer mirOverride.Store(0)
 
@@ -61,6 +63,41 @@ func TestMIRO0LoopFallback(t *testing.T) {
   return a.join();
  }
  var a=[];lengths(a,a,4)`, mir.OpStoreElem},
+		{"aliased-compound", `
+ function accumulate(a,b,n){
+  var k=0;
+  for(var i=0;i<n;i++){
+   a[k]+=1.5;
+   b[k]+=a.length+b[k];
+   ++k;
+  }
+  return a.join()+":"+b.join();
+ }
+ var a=[1,2,3];
+ [accumulate(a,[4,5,6],3),accumulate(a,a,3)].join("|")`, mir.OpArrayDistinct},
+		{"second-store-miss", `
+ function update(a,b,n){
+  var k=0;
+  for(var i=0;i<n;i++){
+   a[k]+=0.25;
+   b[i*i]=i;
+   ++k;
+  }
+  return a.join()+":"+b.join();
+ }
+ update([1,2,3],[4,5,6],3)`, mir.OpStoreElem},
+		{"capture-on-retry", `
+ function outer(width){
+  function sum(a) {
+   var s=0.5;
+   for(var i=0;i<width;i++) s+=a[i*i];
+   return s;
+  }
+  var a=[1,2,3];
+  Object.defineProperty(Array.prototype,4,{configurable:true,get:function(){width=3;return 5;}});
+  try {return String(sum(a));} finally {delete Array.prototype[4];}
+ }
+ outer(5)`, mir.OpF64Arith},
 		{"effects", `
  function effects(a,b,n) {
   var i=0,s=0;
@@ -213,4 +250,55 @@ func runO0Case(t *testing.T, src string, mode int32, skip string) string {
 		require.Equal(t, b.Stats().CompiledFunctions, mirCounters.MIRFuncs-before)
 	}
 	return v.String()
+}
+// TestMIRO0GridLoops checks the plain-array kernels with both automatic
+// tiers disabled, including the intermediate arrays, NaN, -0, aliases,
+// resize and exceptional exits. The checksum alone also passes if the
+// generic loop runs every time, so check the fast versions explicitly.
+func TestMIRO0GridLoops(t *testing.T) {
+	mirNoTier2.Store(true)
+	defer mirNoTier2.Store(false)
+	mirOverride.Store(mirO0)
+	defer mirOverride.Store(0)
+
+	for _, tc := range tier2PlainCases {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := map[string]*mir.Func{}
+			var last *mir.Func
+			mirTrace = func(_ string, f *mir.Func) { last = f }
+			mirCompiled = func(label string) {
+				name, _, _ := strings.Cut(label, " ")
+				compiled[name] = last
+			}
+			defer func() { mirTrace = nil; mirCompiled = nil }()
+
+			_, st, _, _ := runTier2PlainParity(t, tier2PlainPrelude+tc.body, "grid.js", BaselineConfig{DisableSpeculate: true})
+			require.Zero(t, st.Tier2Functions)
+			for _, name := range []string{"lin_solve", "advect", "project", "set_bnd"} {
+				f := compiled[name]
+				require.NotNil(t, f, name)
+				require.NoError(t, mir.Verify(f))
+				for _, b := range f.Blocks {
+					require.NotEqual(t, mir.TermDeopt, b.Term.Kind)
+				}
+				require.Zero(t, countOp(f, mir.OpDeoptIf))
+			}
+			solve := compiled["lin_solve"]
+			require.Positive(t, countOp(solve, mir.OpF64Arith))
+			require.Positive(t, countOp(solve, mir.OpLoopRangeOK))
+			require.Zero(t, countOp(solve, mir.OpIndexOK))
+			require.Zero(t, countOp(solve, mir.OpNumArith))
+			var accumulator bool
+			for _, b := range solve.Blocks {
+				for _, p := range b.Phis {
+					accumulator = accumulator || p.Rep == mir.RepFloat64
+				}
+			}
+			require.True(t, accumulator)
+			require.Positive(t, countOp(compiled["advect"], mir.OpF64Cmp))
+			require.Zero(t, countOp(compiled["advect"], mir.OpElemIsI32))
+			require.Positive(t, countOp(compiled["project"], mir.OpArrayDistinct))
+			require.Zero(t, countOp(compiled["set_bnd"], mir.OpStoreElem))
+		})
+	}
 }

@@ -124,7 +124,12 @@
 // precede every observable write of the iteration. A failed in-loop
 // check branches to the generic header with this iteration's original
 // phi values. The generic version repeats the iteration and runs the
-// remaining ones. No interpreter state or feedback is needed.
+// remaining ones. No interpreter state or feedback is needed. The fast
+// version hoists closure loads and moves stores to the end of a latch,
+// guarding against aliases with intervening loads. It keeps floating
+// point arithmetic and accumulators unboxed (OpF64Arith, OpF64Cmp),
+// boxing with OpBoxDouble for tagged uses including the generic retry.
+// Numeric array stores skip releasing a known numeric old value.
 //
 // In O2, speculation that fails inside the fast version deopts through
 // a counting deopt block (OpDeoptCount) like Speculate's guards, and the

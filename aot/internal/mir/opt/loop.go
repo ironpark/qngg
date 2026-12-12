@@ -246,6 +246,9 @@ type loopPlan struct {
 	numLoads bool
 	// arrays are the loop-invariant receivers of element accesses.
 	arrays []*mir.Value
+	// distinct guards the pairs of receivers whose stores and loads
+	// change order in an O0 latch (restartable).
+	distinct [][2]*mir.Value
 
 	// proven holds the fast version's blocks whose guard moved to the
 	// entry (loop_licm.go): the loads it protected may move too.
@@ -336,6 +339,8 @@ func (lp *loopPlan) canI32(x *mir.Value) bool {
 		return true
 	case x.Rep != mir.RepTagged:
 		return false
+	case lp.hoistClosure(x):
+		return lp.intOK[x]
 	case lp.invariant(x):
 		// One whose type allows more is checked at the entry, if integer
 		// code uses it (a check that fails sends every entry to the
@@ -358,6 +363,8 @@ func (lp *loopPlan) isNum(x *mir.Value) bool {
 		return true
 	case x.Rep != mir.RepTagged || x.Type == 0:
 		return false
+	case lp.hoistClosure(x):
+		return true
 	case lp.invariant(x):
 		return x.Type&mir.TNumber != 0 && x.Type&^mir.TJS == 0
 	default:
@@ -537,6 +544,8 @@ func (lp *loopPlan) wantNum(v *mir.Value) bool {
 		p := a[0]
 
 		return p.Op == mir.OpPostIncDec && lp.isNum(p.Args[0])
+	case mir.OpToPropKey2:
+		return lp.o.RestartOnMiss && lp.isNum(a[1])
 	case mir.OpGetElem:
 		// Typed as a number only where arithmetic uses it.
 		return (lp.numUse[v] || lp.intUse[v]) && lp.arrayRecv(a[0]) && lp.isNum(a[1]) && lp.guardable(v)
@@ -588,6 +597,8 @@ func (lp *loopPlan) wantI32(v *mir.Value) bool {
 		// accept a float64 holding an int32 (getElem).
 		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.guardable(v) &&
 			(!lp.elemSlow(v) || !lp.bitsOnly(v))
+	case mir.OpToPropKey2:
+		return lp.o.RestartOnMiss && lp.arrayRecv(a[0]) && lp.canI32(a[1])
 	case mir.OpGetLength:
 		return lp.arrayRecv(a[0]) && lp.speculable(v)
 	default:
@@ -658,7 +669,7 @@ func (lp *loopPlan) intUses() (use, ok map[*mir.Value]bool) {
 
 	mark := func(x *mir.Value) {
 		switch {
-		case !lp.inL[x.Block]:
+		case !lp.inL[x.Block] || lp.hoistClosure(x):
 			ok[x] = true
 		case !use[x]:
 			use[x] = true
@@ -681,6 +692,12 @@ func (lp *loopPlan) intUses() (use, ok map[*mir.Value]bool) {
 			case mir.OpGetElem, mir.OpPutElem:
 				mark(v.Args[1])
 			case mir.OpCompare, mir.OpStrictEq:
+				// In O0 only the trip test suggests an integer comparison.
+				// Body comparisons often clamp floating point coordinates.
+				if lp.o.RestartOnMiss && b != lp.h {
+					continue
+				}
+
 				mark(v.Args[0])
 				mark(v.Args[1])
 			default:
@@ -692,22 +709,40 @@ func (lp *loopPlan) intUses() (use, ok map[*mir.Value]bool) {
 		v := work[len(work)-1]
 		work = work[:len(work)-1]
 
-		switch v.Op {
-		case mir.OpPhi, mir.OpUnary, mir.OpPostIncDec, mir.OpProj, mir.OpDup:
-		case mir.OpBinary:
-			if mir.BinaryOp(v.Aux) > mir.BinMul {
-				continue
-			}
-		default:
-			continue
-		}
-
-		for _, a := range v.Args {
-			mark(a)
-		}
+		lp.markIntInputs(v, mark)
 	}
 
 	return use, ok
+}
+
+// markIntInputs propagates an integer use to the operands that need
+// to be int32 for v to have an integer representation.
+func (lp *loopPlan) markIntInputs(v *mir.Value, mark func(*mir.Value)) {
+	switch v.Op {
+	case mir.OpToPropKey2:
+		if lp.o.RestartOnMiss {
+			mark(v.Args[1])
+		}
+
+		return
+	case mir.OpUnary, mir.OpPostIncDec, mir.OpProj, mir.OpDup:
+	case mir.OpPhi:
+		// A bitwise use (e.g. x | 0) accepts any number. Don't
+		// speculate on the inputs of an already floating point phi.
+		if lp.o.RestartOnMiss && slices.ContainsFunc(v.Args, func(x *mir.Value) bool { return x.Type == mir.TDouble }) {
+			return
+		}
+	case mir.OpBinary:
+		if mir.BinaryOp(v.Aux) > mir.BinMul {
+			return
+		}
+	default:
+		return
+	}
+
+	for _, a := range v.Args {
+		mark(a)
+	}
 }
 
 // numUses returns the loop's values arithmetic uses: operands of
@@ -795,21 +830,11 @@ func (lp *loopPlan) fastForm(v *mir.Value) string {
 
 		return "compare"
 	case mir.OpGetElem, mir.OpPutElem:
-		switch {
-		case !lp.arrayRecv(a[0]):
-			return "element receiver"
-		case !lp.canI32(a[1]):
-			return "element key"
-		case !lp.guardable(v):
-			return "element state"
-		case lp.o.AgainPCs[v.PC] || v.Op == mir.OpPutElem && lp.slow(v):
-			// A store's one in-loop check is its bounds check.
-			return "element deopted"
+		return lp.elementForm(v)
+	case mir.OpToPropKey2:
+		if lp.i32[v] && indexUsesOnly(v) {
+			return ""
 		}
-
-		lp.addArray(a[0])
-
-		return ""
 	case mir.OpGetLength:
 		if !lp.arrayRecv(a[0]) || lp.slow(v) || !lp.guardable(v) {
 			return "length"
@@ -825,6 +850,26 @@ func (lp *loopPlan) fastForm(v *mir.Value) string {
 	if in.Flags&mir.FMayRunJS != 0 || in.Writes&(mir.EElements|mir.EArrayLen) != 0 {
 		return "op " + in.Name
 	}
+
+	return ""
+}
+
+func (lp *loopPlan) elementForm(v *mir.Value) string {
+	a := v.Args
+
+	switch {
+	case !lp.arrayRecv(a[0]):
+		return "element receiver"
+	case !lp.canI32(a[1]):
+		return "element key"
+	case !lp.guardable(v):
+		return "element state"
+	case lp.o.AgainPCs[v.PC] || v.Op == mir.OpPutElem && lp.slow(v):
+		// A store's one in-loop check is its bounds check.
+		return "element deopted"
+	}
+
+	lp.addArray(a[0])
 
 	return ""
 }
@@ -863,6 +908,11 @@ func (lp *loopPlan) version() {
 
 	lp.rw = newRewriter(lp)
 	lp.rw.run()
+
+	if retry != nil {
+		lp.rw.floatArithmetic()
+	}
+
 	lp.hoist()
 	lp.ranges()
 
