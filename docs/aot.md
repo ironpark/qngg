@@ -22,7 +22,9 @@ The same defaults apply to eager `aot.EvalBaseline*` calls and automatic tier-up
 | `o0` | MIR O0 | Tier 1.5 |
 | `o2` | Baseline | MIR O2 policy with Tier 1.5 fallback |
 
-`QNGG_MIR_O2_ALL=1` selects the broader experimental admission policy wherever O2 is active. Even this mode can defer functions to Tier 1.5. `WithDisableSpeculate()` disables speculative recompilation. Automatic Tier 2, the explicit numeric API and the RegExp JIT keep their own selection rules.
+`QNGG_MIR_O2_ALL=1` makes O2 the only speculative compiler wherever O2 is active. Leave `QNGG_AOT_MIR` unset to pair it with MIR O0. Declines, unsupported functions, emission failures and exhausted recompile budgets leave the original Tier 1 code in place. O2 can admit callers even when it inlines only some sites. Set `QNGG_MIR_O2_ALL_INLINES=0` to require coverage of the sites Tier 1.5 would inline. Internal fast-call helpers can still use generic baseline bodies without speculative feedback. The `t15decl` and `t15giveup` switches are limited to measurement tests.
+
+`WithDisableSpeculate()` disables speculative recompilation. Automatic Tier 2, the explicit numeric API and the RegExp JIT keep their own selection rules.
 
 To restore the previous compilers for one controller, use `aot.WithAOT(aot.WithLegacyBaseline())`. For direct calls, set `LegacyBaseline: true` in `aot.TieredConfig` or `aot.BaselineConfig`. These deprecated settings override the environment for that controller or binding and will be removed after one release.
 
