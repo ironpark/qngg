@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v8"
+const Version = "mir-v9"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -476,6 +476,7 @@ func (g *gen) emit() error {
 	if g.dx.guards > 0 {
 		g.c.Block(wasmenc.TypeVoid)
 		g.push(frameDeopt, 0)
+		g.openDeoptStubs()
 	}
 
 	// The exit blocks enclose the body: an exception exit branches to the
@@ -513,6 +514,7 @@ func (g *gen) emit() error {
 	}
 
 	if g.dx.guards > 0 {
+		g.closeDeoptStubs()
 		g.pop()
 		g.c.End()
 		g.deoptSharedExit()

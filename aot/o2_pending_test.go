@@ -15,6 +15,9 @@ const (
 	o2Escape     = "escape analysis (M4d)"
 	o2Unboxing   = "field unboxing"
 	o2DeoptFacts = "deopting guards (M3)"
+	// o2CallIntrinsics: O2 has no push/pop/charCodeAt/call intrinsics, so
+	// O2 everywhere's admission leaves their callers at Tier 1 (M4f).
+	o2CallIntrinsics = "push, pop, charCodeAt and call intrinsics"
 )
 
 // pendingO2 returns the assertions on a Tier 1.5 metric of feature: with
@@ -24,7 +27,13 @@ func pendingO2(t *testing.T, feature string) *assert.Assertions {
 	t.Helper()
 
 	needsDeopts := feature == o2DeoptFacts || feature == o2Unboxing || feature == o2Escape
-	if aot.MIRO2Enabled() && (!needsDeopts || !aot.MIRO2DeoptGuards()) {
+	pending := !needsDeopts || !aot.MIRO2DeoptGuards()
+
+	if feature == o2CallIntrinsics {
+		pending = aot.MIRO2Admits()
+	}
+
+	if aot.MIRO2Enabled() && pending {
 		t.Logf("MIR O2: %s pending", feature)
 
 		return assert.New(nopT{})

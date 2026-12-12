@@ -112,7 +112,7 @@ func (g *gen) specInst(v *mir.Value) {
 		g.op(wasmenc.OpI32Eqz, wasmenc.OpI32Eqz)
 		g.set(v)
 	case mir.OpDeoptCount:
-		g.deoptCount(uint32(v.Aux), uint32(v.Aux>>32))
+		g.deoptCountOp(v)
 	case mir.OpBitsNe:
 		g.get(a[0])
 		c.U64Const(uint64(v.Aux))
@@ -121,35 +121,6 @@ func (g *gen) specInst(v *mir.Value) {
 	default:
 		g.callSpecInst(v)
 	}
-}
-
-// deoptCount lowers OpDeoptCount: b->aot_spec_budget counts the deopts
-// (the speculated code runs no budget countdown, and installing it zeroed
-// the budget); the limit-th calls qjs_rt_deopt, which reverts b->aot_slot
-// to the fallback code, and re-arms the budget of that code's countdown.
-func (g *gen) deoptCount(rearm, limit uint32) {
-	c := g.c
-	off := g.abi.OffFuncBCAOTSpecBudget
-
-	c.LocalGet(g.fnBytecode)
-	c.LocalGet(g.fnBytecode)
-	g.mem(wasmenc.OpI32Load, 2, off)
-	c.I32Const(1)
-	g.op(wasmenc.OpI32Add)
-	c.LocalTee(g.tmpI0)
-	g.mem(wasmenc.OpI32Store, 2, off)
-
-	c.LocalGet(g.tmpI0)
-	c.I32Const(int32(limit))
-	g.op(wasmenc.OpI32GeU)
-	c.If(wasmenc.TypeVoid)
-	c.LocalGet(paramCtx)
-	c.LocalGet(paramFuncObj)
-	g.call(rtabi.Deopt)
-	c.LocalGet(g.fnBytecode)
-	c.I32Const(int32(rearm))
-	g.mem(wasmenc.OpI32Store, 2, off)
-	c.End()
 }
 
 // epochOK lowers OpEpochOK as baseline's emitEpochGuardCode does with a

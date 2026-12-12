@@ -167,10 +167,10 @@ func withO2(f func()) {
 	defer mirOverride.Store(0)
 
 	// The tests are about O2's code: it takes every function it can.
-	old := o2DeferToTier15
-	o2DeferToTier15 = false
+	old, oldPolicy := o2DeferToTier15, o2PolicyKnob
+	o2DeferToTier15, o2PolicyKnob.admit = false, false
 
-	defer func() { o2DeferToTier15 = old }()
+	defer func() { o2DeferToTier15, o2PolicyKnob = old, oldPolicy }()
 
 	f()
 }
@@ -308,7 +308,7 @@ func o2Snapshot() o2Stats {
 
 	return o2Stats{
 		Funcs: s.Funcs, Compiled: s.Compiled, Spec: s.Spec,
-		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped,
+		Invalidations: s.Invalidations, Recompiles: s.Recompiles, NoSpec: s.NoSpec, Capped: s.Capped, Generic: s.Generic,
 		DirectCalls: s.DirectCalls, Installed: s.Installed, Unverified: s.Unverified,
 		Inlined: s.Inlined, InlinedValues: s.InlinedValues, Intrinsics: s.Intrinsics, M4aCallDefers: s.M4aCallDefers,
 		FastEntries: s.FastEntries, Build: s.Build, Passes: s.Passes, Codegen: s.Codegen, WasmBytes: s.WasmBytes,

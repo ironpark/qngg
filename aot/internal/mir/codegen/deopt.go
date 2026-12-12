@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
@@ -59,6 +60,11 @@ import (
 // measured +16% and +19%; stubs were not built (docs/research/mir-m0.md
 // E7).
 
+// MeasureStripDeoptExits, when set, makes every deopt exit (and its
+// deopt count) a trap: what the exits cost is the difference
+// (measurements only; the code is not runnable).
+var MeasureStripDeoptExits atomic.Bool
+
 // DeoptExits gives the exits of a function's guards: the RC pass's result
 // (*rc.Result) implements it. Compile needs it when the function has
 // guards.
@@ -87,6 +93,19 @@ type deoptGen struct {
 	inHandler []bool
 	// Locals of the shared exit.
 	pc, nstack, flags uint32
+	// redundant are the guards that cannot fail (no exit).
+	redundant map[*mir.Value]bool
+	// The deopt count the shared exit takes over (deopt_stub.go): its
+	// aux, the counts it replaces, and the local they set.
+	countAux int64
+	counted  map[*mir.Value]bool
+	count    uint32
+	// stubs are the shared stubs (an exit each), stubOf the stub of each
+	// exit that branches to one.
+	stubs  []exitRef
+	stubOf map[exitRef]int
+	// inStub: the spill being emitted is a shared stub's.
+	inStub bool
 }
 
 // scanDeopts finds the guards and checks they can be lowered.
@@ -103,6 +122,18 @@ func (g *gen) scanDeopts(dom *mir.DomTree) error {
 			case mir.OpCheckTag, mir.OpDeoptIf, mir.OpAllocObj:
 			default:
 				return fmt.Errorf("%w: guard %v", ErrUnsupported, v.Op)
+			}
+
+			if redundantGuard(v) {
+				if d.redundant == nil {
+					d.redundant = map[*mir.Value]bool{}
+				}
+
+				d.redundant[v] = true
+
+				MeasureDeoptExits.Redundant.Add(1)
+
+				continue
 			}
 
 			if err := checkDeoptState(v.State, v.String()); err != nil {
@@ -226,7 +257,7 @@ func (g *gen) deoptUses(m map[usePos][]*mir.Value) {
 
 	for _, b := range g.f.Blocks {
 		for i, v := range b.Insts {
-			if v.Info().Flags&mir.FMayDeopt != 0 {
+			if v.Info().Flags&mir.FMayDeopt != 0 && !g.dx.redundant[v] {
 				add(usePos{b, i}, g.deoptExit(b, v))
 			}
 		}
@@ -246,6 +277,8 @@ func (g *gen) layoutDeopt() {
 	i32 := wasmenc.TypeI32
 	g.dx.pc, g.dx.nstack, g.dx.flags = g.allocLocal(i32), g.allocLocal(i32), g.allocLocal(i32)
 	g.needs.rt = true
+
+	g.planDeoptExits()
 }
 
 // deoptInst lowers a guard op or a stress check.
@@ -260,9 +293,7 @@ func (g *gen) deoptInst(b *mir.Block, v *mir.Value) {
 		g.set(v)
 	case mir.OpDeoptIf:
 		g.get(v.Args[0])
-		g.ifVoid()
-		g.deoptSpill(b, v)
-		g.end()
+		g.guardExit(b, v)
 	case mir.OpCheckTag:
 		x := v.Args[0]
 		if l := g.loc[v.ID]; l != noLocal {
@@ -270,12 +301,28 @@ func (g *gen) deoptInst(b *mir.Block, v *mir.Value) {
 			c.LocalSet(l)
 		}
 
+		if g.dx.redundant[v] {
+			return
+		}
+
 		g.tagIn(x, mir.TypeSet(v.Aux))
 		g.op(wasmenc.OpI32Eqz)
-		g.ifVoid()
-		g.deoptSpill(b, v)
-		g.end()
+		g.guardExit(b, v)
 	}
+}
+
+// guardExit emits guard v's exit, taken when the i32 on the stack is not
+// 0: a branch to its shared stub, or its spill in an if.
+func (g *gen) guardExit(b *mir.Block, v *mir.Value) {
+	if d, ok := g.stubDepth(exitRef{b, v}); ok {
+		g.c.BrIf(d)
+
+		return
+	}
+
+	g.ifVoid()
+	g.deoptSpillCode(b, v)
+	g.end()
 }
 
 // termDeopt lowers TermDeopt.
@@ -321,10 +368,29 @@ func (g *gen) tagIn(x *mir.Value, ts mir.TypeSet) {
 	g.op(wasmenc.OpI32And)
 }
 
-// deoptSpill emits the exit of the guard v (or of b's TermDeopt): the
-// packed spill into a new buffer and the branch to the shared exit.
+// deoptSpill emits the exit of the guard v (or of b's TermDeopt): a
+// branch to its shared stub, or its spill.
 func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
+	if d, ok := g.stubDepth(exitRef{b, v}); ok {
+		g.c.Br(d)
+
+		return
+	}
+
+	g.deoptSpillCode(b, v)
+}
+
+// deoptSpillCode emits the spill of the guard v (or of b's TermDeopt):
+// the packed spill into a new buffer and the branch to the shared exit.
+func (g *gen) deoptSpillCode(b *mir.Block, v *mir.Value) {
 	c := g.c
+
+	if MeasureStripDeoptExits.Load() {
+		g.op(wasmenc.OpUnreachable)
+
+		return
+	}
+
 	d := g.deoptExit(b, v)
 
 	if d.State.Outer != nil {
@@ -348,11 +414,13 @@ func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 		c.U32(0)
 	}
 
+	at := g.mutatedSlots(d, n)
+
 	for k := range n {
 		if sl := s.Slot(k); spilled(sl) {
 			c.LocalGet(g.tmpPtr)
 			g.slotValue(sl)
-			g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
+			g.mem(wasmenc.OpI64Store, 3, uint32(at(k))*8)
 		}
 	}
 
@@ -486,6 +554,8 @@ func (g *gen) boxed(v *mir.Value) {
 // the call in the interpreter and return the result.
 func (g *gen) deoptSharedExit() {
 	c := g.c
+
+	g.sharedDeoptCount()
 
 	if g.entry != nil {
 		g.entryDeoptExit()

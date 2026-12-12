@@ -90,7 +90,7 @@ func TestSpeculateStringCharCodeAtIntrinsic(t *testing.T) {
 	want := evalInterpString(t, script)
 	got, st := evalAOTSpecString(t, "string_charcodeat.js", script)
 	assert.Equal(t, want, got)
-	assert.Positive(t, st.SpeculatedFunctions, "expected charCodeAt callers to upgrade to Tier 1.5")
+	pendingO2(t, o2CallIntrinsics).Positive(st.SpeculatedFunctions, "expected charCodeAt callers to upgrade to Tier 1.5")
 }
 
 func TestSpeculateStandaloneCallSiteIC(t *testing.T) {

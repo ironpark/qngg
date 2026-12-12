@@ -153,8 +153,9 @@ type o2Stats struct {
 	// because a callee it pinned failed its live check.
 	Installed, Unverified int
 	// Capped counts functions O2 gave up to Tier 1.5 after
-	// o2MaxRecompiles invalidations.
-	Capped int
+	// o2MaxRecompiles invalidations; Generic those it gave up because
+	// their deopts came from megamorphic sites (mir_o2_policy.go).
+	Capped, Generic int
 	// FastEntries counts the fast-ABI entries of O2 code compiled
 	// (mir_o2_fastabi.go).
 	FastEntries int
@@ -260,6 +261,10 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 			o2Counters.reject("all: tier 1.5 inlines more")
 
 			return false
+		}
+
+		if in.admit {
+			return p.o2Admit(in)
 		}
 
 		return p.spec.Sites() > 0
@@ -554,6 +559,15 @@ type o2Input struct {
 	mode     opt.GuardMode              // the guard mode (o2Mode when the manager was made)
 	all      bool                       // O2 takes every function it can (o2DeferToTier15 was off)
 	calls    o2CallPolicy               // the deferrals for calls (mir_o2_fastabi.go)
+	// admit: O2 everywhere takes the function only for its benefit
+	// (mir_o2_policy.go); declined: it did not, and the function stays in
+	// Tier 1; forceAdmit: its batch calls it directly, take it anyway.
+	admit, declined, forceAdmit bool
+	policy                      o2Policy
+	// prepared: o2Prepare ran, with result prep; held is the function
+	// admission declined (o2Prepare returns it if forceAdmit is set).
+	prepared   bool
+	prep, held *o2Prepared
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -576,7 +590,9 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 
 	return &o2Input{
 		fb: fb, siteMap: entry.siteMap, slowPCs: entry.o2.slow, againPCs: entry.o2.again,
-		noPrune: entry.o2.recompiles > 0, rearm: rc.m.threshold,
+		noPrune: entry.o2.recompiles > 0 && !rc.m.knobs.o2Policy.prune,
+		rearm:   rc.m.knobs.o2Policy.o2Rearm(rc.m.threshold, entry.o2.recompiles),
+		admit:   rc.m.knobs.o2All && rc.m.knobs.o2Policy.admit, policy: rc.m.knobs.o2Policy,
 		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
 		fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
 		callees: rc.o2Callees(tfb, 0),
@@ -654,10 +670,10 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 	return fb
 }
 
-// o2Prepare prepares fn for O2, or returns nil when MIR does not take it
-// or it has nothing to speculate on (baseline's Tier 1.5 then compiles
-// it).
-func (m *specManager) o2Prepare(
+// o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
+// take it or it has nothing to speculate on (baseline's Tier 1.5 then
+// compiles it). o2Prepare caches it.
+func (m *specManager) o2PrepareFresh(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
 	if in == nil || fn == nil ||
@@ -824,8 +840,8 @@ func (s *o2Stats) report(w io.Writer) bool {
 	}
 
 	fmt.Fprintf(w, "  allocations %d, escape %+v, throw deopts %d\n", s.Ctors, s.Escape, s.ThrowDeopts)
-	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up to Tier 1.5 %d, instructions with slow guards %d\n",
-		s.Invalidations, s.Recompiles, s.Capped, s.NoSpec)
+	fmt.Fprintf(w, "  invalidations %d, recompiles %d, given up %d (megamorphic %d), instructions with slow guards %d\n",
+		s.Invalidations, s.Recompiles, s.Capped, s.Generic, s.NoSpec)
 	fmt.Fprintf(w, "  fast-ABI entries %d\n", s.FastEntries)
 
 	for _, k := range slices.Sorted(maps.Keys(s.Rejects)) {
@@ -862,8 +878,7 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 		s.Capped++
 		s.mu.Unlock()
 
-		entry.o2.off = true
-		entry.state = specIdle
+		m.o2GiveUp(entry)
 
 		return
 	}
@@ -884,6 +899,8 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 
 	again, seen := maps.Clone(entry.o2.again), map[int32]uint32{}
 
+	var deopted []int32
+
 	for _, c := range counts {
 		if c.Bytecode != bcPtr || c.Count == 0 {
 			continue
@@ -891,6 +908,10 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 
 		pc := int32(c.PC)
 		seen[pc] = c.Count
+
+		if c.Count > entry.o2.counts[pc] {
+			deopted = append(deopted, pc)
+		}
 
 		if slow[pc] && c.Count > entry.o2.counts[pc] {
 			if again == nil {
@@ -901,6 +922,16 @@ func (m *specManager) o2Invalidated(bcPtr uint32, entry *specEntry) {
 		}
 
 		slow[pc] = true
+	}
+
+	if m.knobs.o2Policy.generic && m.o2Unstable(bcPtr, entry, deopted) {
+		s.mu.Lock()
+		s.Generic++
+		s.mu.Unlock()
+
+		m.o2GiveUp(entry)
+
+		return
 	}
 
 	s.mu.Lock()

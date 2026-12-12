@@ -225,7 +225,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, mode int32, spec bool) *o2Load {
 	l.o2 = o2Stats{
 		Build: oAfter.Build - oBefore.Build, Passes: oAfter.Passes - oBefore.Passes, Codegen: oAfter.Codegen - oBefore.Codegen,
 		Invalidations: oAfter.Invalidations - oBefore.Invalidations, Recompiles: oAfter.Recompiles - oBefore.Recompiles,
-		Capped: oAfter.Capped - oBefore.Capped, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
+		Capped: oAfter.Capped - oBefore.Capped, Generic: oAfter.Generic - oBefore.Generic, DirectCalls: oAfter.DirectCalls - oBefore.DirectCalls,
 		Inlined: oAfter.Inlined - oBefore.Inlined, Intrinsics: oAfter.Intrinsics - oBefore.Intrinsics,
 		Compiled: oAfter.Compiled - oBefore.Compiled, M4aCallDefers: oAfter.M4aCallDefers - oBefore.M4aCallDefers,
 		NoSpec: oAfter.NoSpec - oBefore.NoSpec, Funcs: oAfter.Funcs - oBefore.Funcs,

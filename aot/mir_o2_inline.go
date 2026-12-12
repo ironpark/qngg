@@ -33,6 +33,8 @@ type specKnobs struct {
 	o2FastCells bool
 	// o2Calls: the deferrals for calls (o2CallDeferrals).
 	o2Calls o2CallPolicy
+	// o2Policy: admission and recompiles (o2PolicyKnob).
+	o2Policy o2Policy
 }
 
 // Measurement knobs (tests), captured by captureSpecKnobs.
@@ -42,7 +44,7 @@ func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
 		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
-		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(),
+		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(), o2Policy: o2PolicyKnob,
 	}
 }
 

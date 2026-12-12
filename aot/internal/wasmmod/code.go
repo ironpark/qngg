@@ -42,6 +42,10 @@ func (c *Code) Op(o ...byte) { c.b = append(c.b, o...) }
 // Len returns the number of bytes emitted so far.
 func (c *Code) Len() int { return len(c.b) }
 
+// Bytes returns the bytes emitted so far, call indices unresolved (for
+// comparing code sequences).
+func (c *Code) Bytes() []byte { return c.b }
+
 // CtrlCount returns the number of structured control constructs (block, loop,
 // if) opened so far.
 func (c *Code) CtrlCount() int { return c.ctrl }

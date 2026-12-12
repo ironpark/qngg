@@ -199,23 +199,36 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 
 	owner := group[0].owner
 
-	items := m.buildBatchItems(group)
-	preps := m.attachO2(items, group)
+	// (O2 everywhere leaves in Tier 1 the functions it declines.)
+	group, items, preps, o2Declined := m.o2BatchItems(group)
+	if len(group) == 0 {
+		return &specBatchResult{owner: owner, declined: o2Declined}
+	}
 
 	batchOut, err := baseline.CompileSpeculativeBatch(items, m.abi)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
-		return declineAllJobs(owner, group)
+		res := declineAllJobs(owner, group)
+		res.declined = append(res.declined, o2Declined...)
+
+		return res
 	}
 
 	keptJobs, declined := selectProfitableBatchJobs(group, batchOut, preps)
+	declined = append(declined, o2Declined...)
+
 	if len(keptJobs) == 0 {
 		return &specBatchResult{owner: owner, declined: declined}
 	}
 
 	if len(keptJobs) < len(group) {
-		group = keptJobs
-		items = m.buildBatchItems(group)
-		preps = m.attachO2(items, group)
+		var o2More []*specEntry
+
+		group, items, preps, o2More = m.o2BatchItems(keptJobs)
+		declined = append(declined, o2More...)
+
+		if len(group) == 0 {
+			return &specBatchResult{owner: owner, declined: declined}
+		}
 
 		batchOut, err = baseline.CompileSpeculativeBatch(items, m.abi)
 		if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
