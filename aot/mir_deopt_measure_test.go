@@ -153,7 +153,7 @@ func mirDeoptMeasureCompile(
 
 	abi := rtabi.DefaultABI()
 	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true}
-	opt.Alt = mirAlt(&abi, opt)
+	opt.EmitO0 = o0Emitter(&abi, opt)
 
 	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)

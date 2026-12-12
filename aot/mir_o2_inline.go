@@ -842,6 +842,7 @@ func (p *o2Prepared) coversInlines() bool {
 			return false
 		}
 	}
+
 	return true
 }
 

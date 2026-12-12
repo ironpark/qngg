@@ -68,15 +68,15 @@ func (s *mirStats) reject(fn *qjsbc.Func, key string) {
 }
 
 func enableMIRO0(abi *rtabi.ABI, opt *rtmod.Options) {
-	opt.Alt = mirAlt(abi, *opt)
+	opt.EmitO0 = o0Emitter(abi, *opt)
 	// Test hooks observe export names and compilation order.
-	opt.ParallelAlt = mirTrace == nil && mirCompiled == nil && !opt.DeoptStress && mirGuards.Load() == nil
+	opt.Parallel = mirTrace == nil && mirCompiled == nil && !opt.DeoptStress && mirGuards.Load() == nil
 }
 
-// mirAlt returns the rtmod.Options.Alt hook compiling with MIR O0.
-func mirAlt(
+// o0Emitter returns the rtmod.Options.EmitO0 hook compiling with MIR O0.
+func o0Emitter(
 	abi *rtabi.ABI, opt rtmod.Options,
-) func(*wasmmod.Module, *qjsbc.File, *qjsbc.Func, string, string) (wasmmod.Func, uint32, bool) {
+) func(*wasmmod.Module, *qjsbc.File, *qjsbc.Func, string, string) (wasmmod.Func, uint32, string) {
 	cgOpt := codegen.Options{
 		DisableInterrupts: opt.DisableInterrupts,
 		DisableStackCheck: opt.DisableStackCheck,
@@ -88,7 +88,7 @@ func mirAlt(
 
 	return func(
 		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
-	) (wasmmod.Func, uint32, bool) {
+	) (wasmmod.Func, uint32, string) {
 		s := mirCounters
 
 		var t0, t1, t2 time.Time
@@ -106,7 +106,7 @@ func mirAlt(
 				s.reject(fn, "build: "+rej.Key())
 			}
 
-			return wasmmod.Func{}, 0, false
+			return wasmmod.Func{}, 0, rej.Key()
 		}
 
 		if s != nil {
@@ -122,7 +122,7 @@ func mirAlt(
 				s.mu.Unlock()
 			}
 
-			return wasmmod.Func{}, 0, false
+			return wasmmod.Func{}, 0, err.Error()
 		}
 
 		if s != nil {
@@ -137,44 +137,49 @@ func mirAlt(
 			Module: m, ABI: abi, Fn: fn, F: f, Unwind: res, Options: cgOpt, Name: exportName,
 		})
 
-		if s == nil {
-			return wf, uint32(f.ICCount), err == nil
+		if s != nil {
+			s.recordCodegen(file, fn, name, t0, t1, t2, err)
 		}
-
-		t3 := time.Now()
-
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		s.Build += t1.Sub(t0)
-		s.Passes += t2.Sub(t1)
-		s.Codegen += t3.Sub(t2)
-		s.Funcs++
-		s.Insts += len(fn.Insts)
-
 		if err != nil {
-			switch {
-			case errors.Is(err, codegen.ErrTooLarge):
-				s.Rejects["codegen: too-large"]++
-			case errors.Is(err, codegen.ErrUnsupported):
-				s.Rejects["codegen: unsupported"]++
-			default:
-				s.Rejects["codegen: error"]++
-				s.Errors = append(s.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
-			}
-
-			return wasmmod.Func{}, 0, false
+			return wasmmod.Func{}, 0, err.Error()
 		}
-
-		s.MIRFuncs++
-		s.MIRInsts += len(fn.Insts)
-
-		if mirCompiled != nil {
-			mirCompiled(jsFuncLabel(file, fn, name))
-		}
-
-		return wf, uint32(f.ICCount), true
+		return wf, uint32(f.ICCount), ""
 	}
+}
+
+func (s *mirStats) recordCodegen(file *qjsbc.File, fn *qjsbc.Func, name string, t0, t1, t2 time.Time, err error) {
+	t3 := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.Build += t1.Sub(t0)
+	s.Passes += t2.Sub(t1)
+	s.Codegen += t3.Sub(t2)
+	s.Funcs++
+	s.Insts += len(fn.Insts)
+
+	if err != nil {
+		switch {
+		case errors.Is(err, codegen.ErrTooLarge):
+			s.Rejects["codegen: too-large"]++
+		case errors.Is(err, codegen.ErrUnsupported):
+			s.Rejects["codegen: unsupported"]++
+		default:
+			s.Rejects["codegen: error"]++
+			s.Errors = append(s.Errors, fmt.Sprintf("%s: %v", jsFuncLabel(file, fn, name), err))
+		}
+
+		return
+	}
+
+	s.MIRFuncs++
+	s.MIRInsts += len(fn.Insts)
+
+	if mirCompiled != nil {
+		mirCompiled(jsFuncLabel(file, fn, name))
+	}
+
 }
 
 // mirPasses runs DCE and type propagation, versions restartable loops

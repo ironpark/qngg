@@ -33,7 +33,7 @@ func TestMIRO0Corpus(t *testing.T) {
 	mirTrace = func(_ string, f *mir.Func) { require.NoError(t, mir.Verify(f)) }
 	defer func() { mirTrace = nil }()
 
-	opt.Alt = mirAlt(&abi, opt)
+	opt.EmitO0 = o0Emitter(&abi, opt)
 	total := 0
 	for _, cf := range corpus {
 		out, err := rtmod.Compile(cf.File, abi, opt)
@@ -53,6 +53,7 @@ func TestMIRO0Corpus(t *testing.T) {
 	}
 	t.Logf("compiled %d/%d offered", total, mirCounters.Funcs)
 }
+
 func baselineSkipClass(reason string) string {
 	switch {
 	case strings.HasPrefix(reason, "non-normal function kind"):
@@ -70,7 +71,7 @@ func baselineSkipClass(reason string) string {
 
 // TestMIRO0HelperOpcodes checks lowering for canonical instructions that
 // QuickJS normally emits only in functions excluded by the prefilter
-// (with, generators, async). Feed the decoded ops to both compilers in a
+// (with, generators, async). Feed the decoded ops to MIR in a
 // normal function and validate the module without executing synthetic code.
 func TestMIRO0HelperOpcodes(t *testing.T) {
 	file := mirtest.CompileSource(t, "1")
@@ -90,7 +91,7 @@ func TestMIRO0HelperOpcodes(t *testing.T) {
 	abi := rtabi.DefaultABI()
 	opt := rtmod.Options{}
 	before := mirCounters.MIRFuncs
-	opt.Alt = mirAlt(&abi, opt)
+	opt.EmitO0 = o0Emitter(&abi, opt)
 	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Equal(t, before+1, mirCounters.MIRFuncs)
@@ -101,17 +102,17 @@ func TestMIRO0HelperOpcodes(t *testing.T) {
 }
 
 // TestMIRO0Parallel compares all module metadata as well as the binary.
-// Mix a skipped child, a generator, a baseline fallback and fixed helpers
+// Mix a skipped child, a generator, a forced rejection and fixed helpers
 // whose discovery order can vary between workers.
 func TestMIRO0Parallel(t *testing.T) {
 	file := mirtest.CompileSource(t, "function* gen(){} function fallback(x){return x+1}"+
 		strings.Repeat("(function(a,i,f){a[i]=f(a.length);return a[i]}) ;", 96))
 	abi := rtabi.DefaultABI()
 	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true, SkipPreorder: map[int]bool{5: true}}
-	alt := mirAlt(&abi, opt)
-	opt.Alt = func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
+	alt := o0Emitter(&abi, opt)
+	opt.EmitO0 = func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, string) {
 		if name == "fallback" {
-			return wasmmod.Func{}, 0, false
+			return wasmmod.Func{}, 0, "forced rejection"
 		}
 		return alt(m, file, fn, exportName, name)
 	}
@@ -119,7 +120,7 @@ func TestMIRO0Parallel(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, len(serial.Funcs), 64)
 	require.Len(t, serial.Skipped, 2)
-	opt.ParallelAlt = true
+	opt.Parallel = true
 	parallel, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Equal(t, serial, parallel)

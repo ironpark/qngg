@@ -656,7 +656,6 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 	targets := directCallTargets(group)
 
 	for i, job := range group {
-
 		if job.o2 != nil && job.o2.members == nil {
 			job.o2.members = groupBCs(group)
 		}

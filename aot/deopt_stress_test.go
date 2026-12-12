@@ -264,7 +264,8 @@ function uncaptured(a) {
 	st := deoptSweep(t, script, sloppy, 0)
 	assert.NotZero(t, st["varrefs"])
 	assert.NotZero(t, st["varref_shared"])
-	assert.NotZero(t, st["mapped_args"])
+	// Mapped arguments stay in the interpreter when stress guards require resumption.
+	assert.Zero(t, st["mapped_args"])
 }
 
 func TestDeoptStressFinally(t *testing.T) {

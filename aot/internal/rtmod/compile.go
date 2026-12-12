@@ -48,14 +48,14 @@ type Options struct {
 	// targets a fast-ABI entry (measurements: their callers make
 	// standard-ABI direct calls).
 	DisableFastABI bool
-	// ParallelAlt allows concurrent Alt calls with worker-local modules
+	// Parallel allows concurrent EmitO0 calls with worker-local modules
 	// and an empty export name. Only fixed helpers and imports may be
 	// requested. Compile assigns final names in preorder after compilation.
-	ParallelAlt bool
-	// Alt compiles one function with MIR O0. Declines stay on the interpreter.
-	Alt func(
+	Parallel bool
+	// EmitO0 compiles one function with MIR O0. Declines stay on the interpreter.
+	EmitO0 func(
 		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
-	) (wf wasmmod.Func, icCount uint32, ok bool)
+	) (wf wasmmod.Func, icCount uint32, reason string)
 }
 
 // CompiledFunc describes one function compiled into the output Wasm module.
@@ -95,7 +95,7 @@ type Output struct {
 // WebAssembly module linked against "qjs". Unsupported functions (generators,
 // async, direct eval, with, using, etc.) are reported in Output.Skipped and
 // stay on QuickJS's bytecode interpreter.
-func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) {
+func Compile(file *qjsbc.File, abi rtabi.ABI, opt Options) (*Output, error) {
 	if file == nil {
 		return nil, errors.New("baseline: nil bytecode file")
 	}
@@ -104,17 +104,7 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
 
-	var opt Options
-
-	if len(opts) > 1 {
-		return nil, errors.New("baseline: at most one Options value allowed")
-	}
-
-	if len(opts) == 1 {
-		opt = opts[0]
-	}
-
-	if opt.Alt == nil {
+	if opt.EmitO0 == nil {
 		return nil, errors.New("rtmod: missing O0 emitter")
 	}
 
@@ -127,19 +117,19 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 
 	funcs := file.Funcs()
 
-	prepared := opt.prepareAlt(&mod.Module, file, funcs)
+	prepared := opt.compileParallel(&mod.Module, file, funcs)
 	for preIdx, fn := range funcs {
 		if opt.SkipPreorder[preIdx] {
 			continue
 		}
 
-		var r altResult
+		var r functionResult
 		if prepared != nil {
 			r = prepared[preIdx]
 		}
 
 		if !r.done {
-			r = opt.tryAlt(&mod.Module, file, fn, preIdx)
+			r = opt.compileOne(&mod.Module, file, fn, preIdx)
 		}
 
 		name := r.name
@@ -149,18 +139,11 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 			continue
 		}
 
-		if r.ok {
-			r.wf.Name = fmt.Sprintf("f%d", len(mod.Funcs))
-			mod.Funcs = append(mod.Funcs, r.wf)
-			out.Funcs = append(out.Funcs, CompiledFunc{
-				PreorderIndex: preIdx, ExportName: r.wf.Name, Name: name, ICCount: r.ic, Reducible: true,
-			})
-
-			continue
-		}
-
-		out.Skipped = append(out.Skipped, SkippedFunc{PreorderIndex: preIdx, Name: name,
-			PC: -1, Reason: "MIR declined function"})
+		r.wf.Name = fmt.Sprintf("f%d", len(mod.Funcs))
+		mod.Funcs = append(mod.Funcs, r.wf)
+		out.Funcs = append(out.Funcs, CompiledFunc{
+			PreorderIndex: preIdx, ExportName: r.wf.Name, Name: name, ICCount: r.ic, Reducible: true,
+		})
 	}
 
 	if len(mod.Funcs) > 0 {
@@ -173,36 +156,37 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 	return out, nil
 }
 
-type altResult struct {
-	name     string
-	wf       wasmmod.Func
-	ic       uint32
-	ok, done bool
-	reason   string
-	pc       int
+type functionResult struct {
+	name   string
+	wf     wasmmod.Func
+	ic     uint32
+	done   bool
+	reason string
+	pc     int
 }
 
-func (opt Options) tryAlt(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, i int) altResult {
-	r := altResult{name: funcDebugName(file, fn, i), done: true}
+func (opt Options) compileOne(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, i int) functionResult {
+	r := functionResult{name: funcDebugName(file, fn, i), done: true}
 
 	r.reason, r.pc = unsupportedReason(fn)
 	if r.reason == "" {
 		exportName := ""
-		if !opt.ParallelAlt {
+		if !opt.Parallel {
 			exportName = fmt.Sprintf("f%d", len(m.Funcs))
 		}
 
-		r.wf, r.ic, r.ok = opt.Alt(m, file, fn, exportName, r.name)
+		r.pc = -1
+		r.wf, r.ic, r.reason = opt.EmitO0(m, file, fn, exportName, r.name)
 	}
 
 	return r
 }
 
-// prepareAlt keeps small modules serial and caps concurrent compiler
+// compileParallel keeps small modules serial and caps concurrent compiler
 // scratch space. Leave large functions on the serial path too, since
 // their liveness and frame storage can grow quadratically.
-func (opt Options) prepareAlt(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsbc.Func) []altResult {
-	if !opt.ParallelAlt || len(funcs) < 64 {
+func (opt Options) compileParallel(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsbc.Func) []functionResult {
+	if !opt.Parallel || len(funcs) < 64 {
 		return nil
 	}
 
@@ -211,7 +195,7 @@ func (opt Options) prepareAlt(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsb
 		return nil
 	}
 
-	results := make([]altResult, len(funcs))
+	results := make([]functionResult, len(funcs))
 	modules := make([]wasmmod.Module, n)
 
 	var (
@@ -231,7 +215,7 @@ func (opt Options) prepareAlt(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsb
 					continue
 				}
 
-				results[i] = opt.tryAlt(&modules[w], file, fn, i)
+				results[i] = opt.compileOne(&modules[w], file, fn, i)
 			}
 		})
 	}

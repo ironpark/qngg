@@ -296,7 +296,16 @@ function tearDown() {
 			stats := binding.Stats()
 			t.Logf("%s: compiled=%d skipped=%d", suite.name, stats.CompiledFunctions, stats.SkippedFunctions)
 			assert.Positive(t, stats.CompiledFunctions)
-			assert.LessOrEqual(t, stats.SkippedFunctions, suite.maxSkipped, "skipped: %+v", binding.Skipped())
+			// A mapped arguments object cannot be reconstructed on a forced deopt.
+			skipped := stats.SkippedFunctions
+			for _, s := range binding.Skipped() {
+				if s.Reason == "mapped-arguments" {
+					_, _, stress := aot.ActiveDeoptStress()
+					assert.True(t, stress)
+					skipped--
+				}
+			}
+			assert.LessOrEqual(t, skipped, suite.maxSkipped, "skipped: %+v", binding.Skipped())
 
 			runFn, err := rt.Get("run")
 			require.NoError(t, err)

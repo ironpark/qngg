@@ -46,7 +46,7 @@ var deoptStressMIRCategories = []string{
 	"mir_nested", "mir_direct", "mir_entry_state",
 }
 
-// TestDeoptStressCorpus runs deoptStressCorpusTests in deopt stress mode, in
+// TestDeoptStressCorpus runs deoptStressCorpusTests in child processes with forced MIR exits.
 func TestDeoptStressCorpus(t *testing.T) {
 	if _, _, ok := aot.ActiveDeoptStress(); ok {
 		t.Skip("already in deopt stress mode")
