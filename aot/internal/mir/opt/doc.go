@@ -1,8 +1,9 @@
 // Package opt holds the MIR passes between the builder and the RC pass
 // (docs/mir-plan.md §5): for O0, the type propagation of step 4
 // (InferTypes), which narrows the TypeSets the RC pass and the lowering
-// rely on; for O2 (M4a), speculation from inline cache feedback
-// (Speculate), global value numbering with guard elimination (GVN) and
+// rely on, and loop versioning with generic retries. For O2
+// (M4a), speculation from inline cache feedback (Speculate), global
+// value numbering with guard elimination (GVN) and
 // DCE; and loop versioning (Loops, M4c).
 //
 // # Speculation
@@ -117,7 +118,15 @@
 // array): the preheader runs entry checks and enters either the fast
 // version or a copy of the loop as it was (the generic version). A
 // failing entry check runs the generic version for that entry; it never
-// deopts. Inside the fast version, speculation that fails deopts through
+// deopts.
+//
+// O0 (LoopOptions.RestartOnMiss) versions only loops whose checks
+// precede every observable write of the iteration. A failed in-loop
+// check branches to the generic header with this iteration's original
+// phi values. The generic version repeats the iteration and runs the
+// remaining ones. No interpreter state or feedback is needed.
+//
+// In O2, speculation that fails inside the fast version deopts through
 // a counting deopt block (OpDeoptCount) like Speculate's guards, and the
 // recompile that follows the limit treats the instruction as slow
 // (LoopOptions.SlowPCs); an element access that deopts again after that

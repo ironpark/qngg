@@ -42,7 +42,11 @@ func (b *builder) pushOp(in qjsbc.Inst) bool {
 			b.push(b.constant(mir.OpConstInt32, int64(in.A)))
 		}
 	case qjsbc.OpPushConst:
-		b.push(b.constant(mir.OpConstPool, int64(in.A)))
+		if b.o0 {
+			b.push(b.cur.NewValue(mir.OpConstPool, int64(in.A)))
+		} else {
+			b.push(b.constant(mir.OpConstPool, int64(in.A)))
+		}
 	case qjsbc.OpUndefined:
 		b.push(b.constant(mir.OpConstUndef, 0))
 	case qjsbc.OpNull:

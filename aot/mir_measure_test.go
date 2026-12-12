@@ -14,11 +14,14 @@ import (
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
+	"github.com/ironpark/qngg/internal/wasmengine"
 	"github.com/ironpark/qngg/profile"
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -267,6 +270,9 @@ func mirCoverage(t *testing.T, w mirWorkload, spec bool) (cov, covAll float64, k
 	var aot int
 
 	for _, f := range rep.JSFuncs {
+		if !spec && f.Self > rep.Samples/25 {
+			t.Logf("%s hot %s %.1f%%", w.name, f.Name, 100*float64(f.Self)/float64(rep.Samples))
+		}
 		switch {
 		case f.Kind == "":
 			kinds["none"] += f.Self // no AOT frame
@@ -323,13 +329,15 @@ func mirAB(t *testing.T, w mirWorkload, rounds int) (ratio float64, evalMIR, eva
 		ratios = append(ratios, float64(dm)/float64(db))
 	}
 
+	t.Logf("%s rounds %.3f", w.name, ratios)
 	slices.Sort(ratios)
 
 	return ratios[len(ratios)/2], evalMIR, evalBase
 }
 
 // mirSize compiles w's bytecode with and without MIR and returns the Wasm
-// sizes and the Go-side compile times (best of 3).
+// sizes and the Go-side compile times (median of 5). Also measure Cranelift
+// on those same modules so the sum excludes runtime setup and JS execution.
 func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBase time.Duration, funcsMIR, funcsAll, instsMIR, instsAll int) {
 	t.Helper()
 
@@ -359,6 +367,7 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 	abi := rtabi.DefaultABI()
 	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
 
+	var clBase, clMIR []time.Duration
 	compile := func(o baseline.Options) (int, time.Duration) {
 		t0 := time.Now()
 		out, err := baseline.Compile(file, abi, o)
@@ -366,6 +375,16 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 
 		require.NoError(t, err)
 
+		t0 = time.Now()
+		mod, err := wasmtime.NewModule(host.Engine(), out.Wasm)
+		cl := time.Since(t0)
+		require.NoError(t, err)
+		mod.Close()
+		if o.Alt == nil {
+			clBase = append(clBase, cl)
+		} else {
+			clMIR = append(clMIR, cl)
+		}
 		return len(out.Wasm), el
 	}
 
@@ -405,10 +424,76 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 		}
 	}
 
+	ratios := make([]float64, n)
+	for i := range n {
+		ratios[i] = float64(dMIR[i]+clMIR[i]) / float64(dBase[i]+clBase[i])
+	}
+	slices.Sort(clBase)
+	slices.Sort(clMIR)
+	t.Logf("%s Cranelift %v/%v Go+CL rounds %.3f", w.name, clMIR[n/2], clBase[n/2], ratios)
 	slices.Sort(dBase)
 	slices.Sort(dMIR)
 	goBase, goMIR = dBase[n/2], dMIR[n/2]
 	funcsAll, funcsMIR, instsAll, instsMIR = funcsAll/n, funcsMIR/n, instsAll/n, instsMIR/n
 
 	return bytesMIR, bytesBase, goMIR, goBase, funcsMIR, funcsAll, instsMIR, instsAll
+}
+
+// TestMIRMeasureWTCompile measures the M5 compile gate on all 18 raw
+// Web Tooling bundles. Each round sums the times for all bundles.
+// Alternate the two compilers on each bundle before moving to the next.
+func TestMIRMeasureWTCompile(t *testing.T) {
+	if os.Getenv("QNGG_MIR_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_MEASURE=1")
+	}
+
+	const rounds = 3
+	type times struct {
+		goOnly, total [rounds]time.Duration
+	}
+
+	var base, o0 times
+	bundles := 0
+
+	for _, cf := range mirtest.LoadCorpus(t) {
+		if cf.Group != "webtooling" {
+			continue
+		}
+
+		bundles++
+		abi := rtabi.DefaultABI()
+		opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
+		mopt := opt
+		mopt.Alt = mirAlt(&abi, opt)
+		engine := wasmengine.NewEngine()
+
+		for i := range rounds {
+			for j := range 2 {
+				opts, dst := opt, &base
+				if j != i%2 {
+					opts, dst = mopt, &o0
+				}
+
+				start := time.Now()
+				out, err := baseline.Compile(cf.File, abi, opts)
+				dst.goOnly[i] += time.Since(start)
+				require.NoError(t, err)
+				module, err := wasmtime.NewModule(engine, out.Wasm)
+				dst.total[i] += time.Since(start)
+				require.NoError(t, err)
+				module.Close()
+			}
+		}
+
+		engine.Close()
+	}
+
+	if bundles == 0 {
+		t.Skip("no Web Tooling bundles in benchmarks/webtooling/dist")
+	}
+
+	for i := range rounds {
+		t.Logf("%d bundles, round %d, Go %v/%v, Go+Cranelift %v/%v (%.3fx)", bundles, i+1,
+			o0.goOnly[i], base.goOnly[i], o0.total[i], base.total[i], float64(o0.total[i])/float64(base.total[i]))
+	}
 }

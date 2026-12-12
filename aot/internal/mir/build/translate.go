@@ -76,12 +76,15 @@ func (b *builder) buildEntry() {
 	s.Args = make([]mir.Slot, b.nargs)
 	s.Vars = make([]mir.Slot, b.nslots-b.nargs)
 
-	for a := range b.nargs {
-		s.Args[a] = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamArg0+a]}
+	if !b.o0 {
+		for a := range b.nargs {
+			s.Args[a] = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamArg0+a]}
+		}
+
+		s.This = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamThis]}
+		s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamNewTarget]}
 	}
 
-	s.This = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamThis]}
-	s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamNewTarget]}
 	s = f.NewState(s)
 
 	pc := int32(first.inst.PC)

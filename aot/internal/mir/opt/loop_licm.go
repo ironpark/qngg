@@ -127,7 +127,7 @@ func (lp *loopPlan) movable(v *mir.Value, writes mir.Effects) bool {
 	case mir.OpLoadSlot:
 		// Valid only under its shape guard: hoisted with it.
 		return lp.proven[v.Block]
-	case mir.OpLoadElem, mir.OpLoadElemI32, mir.OpElemIsI32:
+	case mir.OpLoadElem, mir.OpLoadElemI32, mir.OpLoadElemNum, mir.OpElemIsI32:
 		// The index is in bounds only under its (in-loop) check.
 		return false
 	}

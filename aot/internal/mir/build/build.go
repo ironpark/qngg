@@ -24,6 +24,10 @@ import (
 
 // Options configures Build.
 type Options struct {
+	// O0 builds non-resumable states directly, without SSA uses for
+	// dead slots. Load pool constants at their bytecode instruction to
+	// avoid making them all live at entry in large initialization code.
+	O0 bool
 	// File, if set, names atoms for mir.Format.
 	File *qjsbc.File
 	// Name names the function; by default its name atom or "anonymous".

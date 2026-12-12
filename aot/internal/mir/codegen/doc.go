@@ -127,11 +127,12 @@
 // qjs_rt_call* a loop that calls never reaches its own poll and its Tier
 // 1.5 acceleration (baseline's tier15_loop_spec_acceleration test).
 //
-// Not in O0: baseline's loop versioning (hoisted array guards, unboxed
-// loop variables, bounds check elimination) and its speculative unboxing.
-// Values stay NaN-boxed between ops, so array loops (Crypto's am3, for
-// one) run several times slower than baseline Tier 1; that is O2's work
-// (LICM, guard hoisting, representation selection, M4).
+// A frame operand duplicated just for a direct call can stay borrowed
+// until the helper declines. Only the slow path takes a new reference.
+//
+// O0 and O2 share the fast loop operations, including array range checks,
+// int32 arithmetic and exactness tests. O0's misses branch to the generic
+// version in the same function (opt.LoopOptions.RestartOnMiss).
 //
 // # Deopt exits
 //

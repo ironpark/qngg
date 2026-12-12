@@ -954,7 +954,12 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 	case mir.OpDup:
 		g.get(a[0])
 		g.set(v)
-		g.dupVal(v)
+
+		if g.abi.HasDirectCall() && borrowCallArg(b, i, v) {
+			g.fx.fused[v] = true
+		} else {
+			g.dupVal(v)
+		}
 	case mir.OpFree:
 		g.freeVal(a[0])
 	case mir.OpStressCheck, mir.OpDeoptIf, mir.OpCheckTag:
@@ -1105,11 +1110,20 @@ func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 	c.U64Const(rtabi.JSUninitialized)
 	g.op(wasmenc.OpI64Eq)
 	g.ifType(wasmenc.TypeI64)
+
+	if v != nil {
+		for _, a := range v.Args {
+			if a.Op == mir.OpDup && g.fx.fused[a] {
+				g.dupVal(a)
+			}
+		}
+	}
+
 	g.slowCallN(fn, this, args)
 	c.Else()
 
 	for _, x := range append([]*mir.Value{fn, this}, args...) {
-		if x != nil {
+		if x != nil && (x.Op != mir.OpDup || !g.fx.fused[x]) {
 			g.freeVal(x)
 		}
 	}
@@ -1503,4 +1517,27 @@ func (g *gen) tailCall(b *mir.Block) {
 	g.releaseVarRefSpill()
 	g.entryLeave(false)
 	g.op(wasmenc.OpReturn)
+}
+
+// borrowCallArg recognizes an RC copy made just for a call. A frame
+// reference is stable across the direct helper, which borrows everything.
+// Only the consuming slow path needs the copy. Require adjacency (apart
+// from other copies) so no exception exit has to unwind the deferred Dup.
+func borrowCallArg(b *mir.Block, i int, v *mir.Value) bool {
+	if v.Args[0].Info().ResOwn != mir.ResBorrowFrame || v.NumUses() != 1 {
+		return false
+	}
+
+	u := v.Uses()[0].User
+	if u == nil || (u.Op != mir.OpCall && u.Op != mir.OpCallMethod) || u.Block != b {
+		return false
+	}
+	// Bound the scan for large argument lists.
+	for _, w := range b.Insts[i+1 : min(i+9, len(b.Insts))] {
+		if w.Op != mir.OpDup {
+			return u == w
+		}
+	}
+
+	return false
 }

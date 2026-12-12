@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v11"
+const Version = "mir-v12"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -506,7 +506,11 @@ func (g *gen) emit() error {
 			break
 		}
 
-		g.freeIfRC(nd.local)
+		// Exception cleanup is cold. Let the runtime check the tag and
+		// release the value to keep each shared cleanup node a single call.
+		g.c.LocalGet(paramCtx)
+		g.c.LocalGet(nd.local)
+		g.call(rtabi.FreeValue)
 
 		if nd.parent != i-1 {
 			g.c.Br(uint32(i - 1 - nd.parent))
