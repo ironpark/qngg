@@ -715,3 +715,22 @@ func TestMIRO2SpeculateThreshold(t *testing.T) {
 		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, false, false))
 	})
 }
+
+// TestO2DeferDefault pins how QNGG_MIR_O2_ALL and QNGG_AOT_MIR select
+// strict O2 (no Tier 1.5) or the policy mode.
+func TestO2DeferDefault(t *testing.T) {
+	for _, tc := range []struct {
+		all, mode string
+		deferT15  bool
+	}{
+		{"", "", false},
+		{"1", "", false},
+		{"0", "", true},
+		{"", "o2", true},
+		{"1", "o2", false},
+		{"", "o0", true},
+		{"", "off", true},
+	} {
+		assert.Equal(t, tc.deferT15, o2DeferDefault(tc.all, tc.mode), "QNGG_MIR_O2_ALL=%q QNGG_AOT_MIR=%q", tc.all, tc.mode)
+	}
+}

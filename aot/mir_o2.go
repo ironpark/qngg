@@ -648,8 +648,23 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 // o2DeferToTier15 makes O2 leave to Tier 1.5 the functions where Tier
 // 1.5 has what O2 lacks (o2Defer) and the functions where O2 gains too
 // little (o2Profitable); off, O2 takes every function it can speculate on
-// (tests, measurements).
-var o2DeferToTier15 = os.Getenv("QNGG_MIR_O2_ALL") != "1"
+// and Tier 1.5 is not used (strict O2, the default since M4o).
+var o2DeferToTier15 = o2DeferDefault(os.Getenv("QNGG_MIR_O2_ALL"), os.Getenv("QNGG_AOT_MIR"))
+
+// o2DeferDefault resolves o2DeferToTier15 from QNGG_MIR_O2_ALL and
+// QNGG_AOT_MIR: "1" selects strict O2 and "0" the policy mode with Tier
+// 1.5 fallback; unset, the default compilers (QNGG_AOT_MIR unset) use
+// strict O2 and an explicit QNGG_AOT_MIR mode keeps the policy mode.
+func o2DeferDefault(all, mode string) bool {
+	switch all {
+	case "1":
+		return false
+	case "0":
+		return true
+	}
+
+	return mode != ""
+}
 
 // o2Defer returns why baseline should compile fn instead of O2, or "":
 // Tier 1.5 inlines or uses intrinsics at its sites (O2 calls the functions
