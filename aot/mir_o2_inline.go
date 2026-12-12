@@ -247,37 +247,74 @@ type o2Callee struct {
 	fb       *opt.Feedback
 	siteMap  *baseline.FuncSiteMap
 	callees  map[int]*o2Callee // its own, by call instruction
+	misses   map[int]string    // its Tier 1.5 inline targets not offered, by call instruction: why
 	intr     map[int]*opt.IntrinsicCall
+}
+
+// o2InlineMisses, if set, receives each Tier 1.5 inline target O2 does not
+// inline (measurements): the caller's and callee's source lines, the
+// depth of the call (0: the compiled function's own) and why.
+var o2InlineMisses func(callerLine, calleeLine, depth int, why string)
+
+// o2CompiledHook, if set, receives the source line of each function O2
+// compiles (measurements).
+var o2CompiledHook func(line int)
+
+// inlineMiss reports a Tier 1.5 inline target of the function at
+// callerLine that O2 does not inline.
+func inlineMiss(callerLine, calleeLine, depth int, why string) {
+	if o2InlineMisses != nil {
+		o2InlineMisses(callerLine, calleeLine, depth, why)
+	}
 }
 
 // o2Callees returns the callees of Tier 1.5's inline targets of tfb, by
 // call instruction, with their O2 feedback.
-func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]*o2Callee {
+func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) (map[int]*o2Callee, map[int]string) {
 	if tfb == nil || len(tfb.Inlines) == 0 || depth >= o2InlineDepth || rc.m.knobs.noInline ||
 		rc.m.knobs.o2Mode != opt.GuardDeopt {
-		return nil
+		return nil, nil
 	}
 
-	var out map[int]*o2Callee
+	var (
+		out    map[int]*o2Callee
+		misses map[int]string
+	)
+
+	miss := func(idx int, why string) {
+		if misses == nil {
+			misses = map[int]string{}
+		}
+
+		misses[idx] = why
+	}
 
 	for idx, arms := range tfb.Inlines {
 		// Monomorphic sites (polymorphic dispatch is not built).
 		if len(arms) != 1 {
+			miss(idx, "polymorphic")
+
 			continue
 		}
 
 		t := arms[0]
 		if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
+			miss(idx, "target")
+
 			continue
 		}
 
 		slot, ok := rc.m.readU32(t.CalleeBC + rc.m.abi.OffFuncBCAOTSlot)
 		if !ok {
+			miss(idx, "no slot")
+
 			continue
 		}
 
 		entry := rc.m.bySlot[slot]
 		if entry == nil || entry.owner.isClosed() {
+			miss(idx, "no entry")
+
 			continue
 		}
 
@@ -287,10 +324,13 @@ func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]
 		}
 
 		if cfb == nil {
+			miss(idx, "no feedback")
+
 			continue
 		}
 
 		cfb.Ctors = rc.o2Ctors(t.CalleeFeedback)
+		callees, cmisses := rc.o2Callees(t.CalleeFeedback, depth+1)
 
 		if out == nil {
 			out = map[int]*o2Callee{}
@@ -298,25 +338,57 @@ func (rc *specReadCtx) o2Callees(tfb *baseline.SpecFeedback, depth int) map[int]
 
 		out[idx] = &o2Callee{
 			fn: t.Callee, bc: t.CalleeBC, expected: t.ExpectedFunc, cell: t.EpochCell,
-			fb: cfb, siteMap: entry.siteMap, callees: rc.o2Callees(t.CalleeFeedback, depth+1),
+			fb: cfb, siteMap: entry.siteMap, callees: callees, misses: cmisses,
 			intr: o2Intrinsics(t.CalleeFeedback, &rc.m.abi),
 		}
 	}
 
-	return out
+	return out, misses
 }
 
 // inline is the O2 pipeline's inlining pass.
 func (p *o2Prepared) inline(f *mir.Func, in *o2Input) error {
-	if len(in.callees) == 0 || in.mode != opt.GuardDeopt {
+	if in.mode != opt.GuardDeopt || len(in.callees) == 0 && (o2InlineMisses == nil || len(in.calleeMisses) == 0) {
 		return nil
 	}
 
-	return p.inlineInto(f, in.callees, in, 0)
+	return p.inlineInto(f, p.fn, in.callees, in.calleeMisses, p.t15, in, 0)
 }
 
-// inlineInto inlines callees (by call instruction) into f.
-func (p *o2Prepared) inlineInto(f *mir.Func, callees map[int]*o2Callee, in *o2Input, depth int) error {
+// inlineInto inlines callees (by call instruction) into f; misses are
+// the Tier 1.5 inline targets of f not offered (measurements).
+func (p *o2Prepared) inlineInto(
+	f *mir.Func, fn *qjsbc.Func, callees map[int]*o2Callee, misses map[int]string,
+	t15 map[int]baseline.InlinedCall, in *o2Input, depth int,
+) error {
+	line := fn.Line
+	seen := map[int]bool{}
+
+	// The misses, marked by whether Tier 1.5 inlines the call.
+	miss := func(idx, callee int, why string) {
+		if _, ok := t15[idx]; ok {
+			why = "T1.5 " + why
+		} else {
+			why = "cand " + why
+		}
+
+		inlineMiss(line, callee, depth, why)
+	}
+
+	if o2InlineMisses != nil {
+		for idx, why := range misses {
+			miss(idx, 0, why)
+		}
+
+		defer func() {
+			for idx, c := range callees {
+				if !seen[idx] {
+					miss(idx, c.fn.Line, "call not in the graph")
+				}
+			}
+		}()
+	}
+
 	return opt.Inline(f, opt.InlineOptions{ //nolint:wrapcheck // the pipeline names the pass
 		Callee: func(v *mir.Value) *opt.InlineCallee {
 			idx, ok := f.CallInst[v]
@@ -325,14 +397,24 @@ func (p *o2Prepared) inlineInto(f *mir.Func, callees map[int]*o2Callee, in *o2In
 			}
 
 			c := callees[idx]
-			// A call where an inlined body deopted (counted at the
-			// outermost call): the interpreter's frames make it now.
-			if c == nil || depth == 0 && in.slowPCs[v.PC] {
+			if c == nil {
 				return nil
 			}
 
-			cf := p.buildInlinee(c, in, depth+1)
+			seen[idx] = true
+
+			// A call where an inlined body deopted (counted at the
+			// outermost call): the interpreter's frames make it now.
+			if depth == 0 && in.slowPCs[v.PC] {
+				miss(idx, c.fn.Line, "slow pc")
+
+				return nil
+			}
+
+			cf, why := p.buildInlinee(c, in, t15Nested(t15[idx], c.bc), depth+1)
 			if cf == nil {
+				miss(idx, c.fn.Line, why)
+
 				return nil
 			}
 
@@ -348,19 +430,34 @@ func (p *o2Prepared) inlineInto(f *mir.Func, callees map[int]*o2Callee, in *o2In
 	})
 }
 
-// buildInlinee returns the MIR of callee c ready to inline, or nil.
-func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func {
+// t15Nested returns the calls Tier 1.5 inlines in the arm of c that
+// inlines the callee at bc.
+func t15Nested(c baseline.InlinedCall, bc uint32) map[int]baseline.InlinedCall {
+	for _, a := range c.Arms {
+		if a.CalleeBC == bc {
+			return a.Nested
+		}
+	}
+
+	return nil
+}
+
+// buildInlinee returns the MIR of callee c ready to inline, or nil and
+// why not.
+func (p *o2Prepared) buildInlinee(
+	c *o2Callee, in *o2Input, t15 map[int]baseline.InlinedCall, depth int,
+) (*mir.Func, string) {
 	cf, rej := build.Build(c.fn, build.Options{})
 	if rej != nil {
 		o2Counters.reject("inline build: " + rej.Key())
 
-		return nil
+		return nil, "build: " + rej.Key()
 	}
 
 	if !sitesMatch(cf, c.siteMap) {
 		o2Counters.reject("inline: site numbering")
 
-		return nil
+		return nil, "site numbering"
 	}
 
 	var st opt.SpecStats
@@ -391,11 +488,11 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 			return p.intrinsicsIn(f, c.intr, in, depth)
 		}},
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error {
-			if len(c.callees) == 0 {
+			if len(c.callees) == 0 && (o2InlineMisses == nil || len(c.misses) == 0) {
 				return nil
 			}
 
-			return p.inlineInto(f, c.callees, in, depth)
+			return p.inlineInto(f, c.fn, c.callees, c.misses, t15, in, depth)
 		}},
 		mir.Pass{Name: "throws", Run: func(f *mir.Func) error {
 			if !o2DeoptThrows {
@@ -417,16 +514,16 @@ func (p *o2Prepared) buildInlinee(c *o2Callee, in *o2Input, depth int) *mir.Func
 	if err != nil {
 		o2Counters.reject("inline: passes")
 
-		return nil
+		return nil, "passes"
 	}
 
 	if why := opt.Inlinable(cf); why != "" {
 		o2Counters.reject("inline: " + why)
 
-		return nil
+		return nil, why
 	}
 
-	return cf
+	return cf, ""
 }
 
 // o2DeoptThrows makes the throws of inlined bodies deopts
