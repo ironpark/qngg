@@ -3,6 +3,7 @@ package mir
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -27,7 +28,7 @@ type Pipeline struct {
 	Verify bool
 	// Trace, if set, is called with the function after every pass.
 	Trace func(pass string, f *Func)
-	// Stats collects the duration of each pass of the last Run.
+	// Stats, if non-nil, collects the duration of each pass of the last Run.
 	Stats []PassStat
 }
 
@@ -55,10 +56,16 @@ func (p *Pipeline) Run(f *Func) error {
 	}
 
 	for _, pass := range p.Passes {
-		start := time.Now()
+		var start time.Time
+		if p.Stats != nil {
+			start = time.Now()
+		}
+
 		err := pass.Run(f)
 
-		p.Stats = append(p.Stats, PassStat{Name: pass.Name, Duration: time.Since(start)})
+		if p.Stats != nil {
+			p.Stats = append(p.Stats, PassStat{Name: pass.Name, Duration: time.Since(start)})
+		}
 
 		if err != nil {
 			return fmt.Errorf("mir: pass %s: %w", pass.Name, err)
@@ -84,21 +91,27 @@ var FinalizePass = Pass{Name: "finalize", Run: Finalize}
 // DCEPass removes pure values without uses (ops with OpInfo.Pure and no
 // state), repeating until nothing changes. Parameters stay.
 var DCEPass = Pass{Name: "dce", Run: func(f *Func) error {
-	for changed := true; changed; {
+	changed := true
+	// Compact in place. Calling RemoveValue for each dead instruction
+	// would repeatedly scan and shift the same block.
+	dead := func(v *Value) bool {
+		if len(v.uses) > 0 || !v.Info().Pure || v.State != nil || isParam(v.Op) {
+			return false
+		}
+
+		v.dropArgs()
+		v.Block = nil
+		changed = true
+
+		return true
+	}
+
+	for changed {
 		changed = false
 
 		for _, b := range f.Blocks {
-			for _, v := range append(append([]*Value(nil), b.Phis...), b.Insts...) {
-				if len(v.uses) > 0 || !v.Info().Pure || v.State != nil || isParam(v.Op) {
-					continue
-				}
-
-				if err := f.RemoveValue(v); err != nil {
-					return err
-				}
-
-				changed = true
-			}
+			b.Phis = slices.DeleteFunc(b.Phis, dead)
+			b.Insts = slices.DeleteFunc(b.Insts, dead)
 		}
 	}
 

@@ -36,6 +36,9 @@ type Code struct {
 	ctrl int
 }
 
+// NewCode reserves the estimated instruction bytes for a function.
+func NewCode(size int) *Code { return &Code{b: make([]byte, 0, size)} }
+
 // Op appends raw instruction bytes.
 func (c *Code) Op(o ...byte) { c.b = append(c.b, o...) }
 

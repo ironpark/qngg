@@ -104,7 +104,7 @@ type DeoptExit struct {
 
 // DeoptExitAt returns the deopt exit of op v at its frame state, as if v
 // deopted before executing (O0 has no guards; the deopt stress mode and
-// O2's guards use this). ok is false for an op without a state.
+// O2's guards use this). ok is false without a state or after InsertO0.
 func (r *Result) DeoptExitAt(v *mir.Value) (DeoptExit, bool) {
 	held, ok := r.held[v]
 	if !ok || v.State == nil {

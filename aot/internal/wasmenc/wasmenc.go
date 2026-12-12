@@ -376,7 +376,9 @@ func CompressLocals(types []byte) []LocalRun {
 // AppendFuncBody appends a single size-prefixed code section function entry
 // (local runs, instruction bytes, and trailing OpEnd) to dst.
 func AppendFuncBody(dst []byte, locals []LocalRun, body []byte) []byte {
-	var fb []byte
+	var header [32]byte
+
+	fb := header[:0]
 
 	fb = AppendULEB(fb, uint64(len(locals)))
 	for _, r := range locals {
@@ -384,10 +386,9 @@ func AppendFuncBody(dst []byte, locals []LocalRun, body []byte) []byte {
 		fb = append(fb, r.Type)
 	}
 
-	fb = append(fb, body...)
-	fb = append(fb, OpEnd)
+	dst = AppendULEB(dst, uint64(len(fb)+len(body)+1))
+	dst = append(dst, fb...)
+	dst = append(dst, body...)
 
-	dst = AppendULEB(dst, uint64(len(fb)))
-
-	return append(dst, fb...)
+	return append(dst, OpEnd)
 }

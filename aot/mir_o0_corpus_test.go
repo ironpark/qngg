@@ -151,3 +151,28 @@ func TestMIRO0HelperOpcodes(t *testing.T) {
 	defer engine.Close()
 	require.NoError(t, wasmtime.ModuleValidate(engine, out.Wasm))
 }
+
+// TestMIRO0Parallel compares all module metadata as well as the binary.
+// Mix a skipped child, a generator, a baseline fallback and fixed helpers
+// whose discovery order can vary between workers.
+func TestMIRO0Parallel(t *testing.T) {
+	file := mirtest.CompileSource(t, "function* gen(){} function fallback(x){return x+1}"+
+		strings.Repeat("(function(a,i,f){a[i]=f(a.length);return a[i]}) ;", 96))
+	abi := rtabi.DefaultABI()
+	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true, SkipPreorder: map[int]bool{5: true}}
+	alt := mirAlt(&abi, opt)
+	opt.Alt = func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
+		if name == "fallback" {
+			return wasmmod.Func{}, 0, false
+		}
+		return alt(m, file, fn, exportName, name)
+	}
+	serial, err := baseline.Compile(file, abi, opt)
+	require.NoError(t, err)
+	require.Greater(t, len(serial.Funcs), 64)
+	require.Len(t, serial.Skipped, 1)
+	opt.ParallelAlt = true
+	parallel, err := baseline.Compile(file, abi, opt)
+	require.NoError(t, err)
+	require.Equal(t, serial, parallel)
+}

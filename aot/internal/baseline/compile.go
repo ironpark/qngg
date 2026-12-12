@@ -3,7 +3,10 @@ package baseline
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -45,6 +48,10 @@ type Options struct {
 	// targets a fast-ABI entry (measurements: their callers make
 	// standard-ABI direct calls).
 	DisableFastABI bool
+	// ParallelAlt allows concurrent Alt calls with worker-local modules
+	// and an empty export name. Only fixed helpers and imports may be
+	// requested. Compile assigns final names in preorder after fallback.
+	ParallelAlt bool
 	// Alt, if non-nil, is offered each function baseline supports (fn of
 	// file, with debug name name) before baseline compiles it. When it
 	// reports ok, it has compiled the function into m with export name
@@ -125,34 +132,38 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 
 	lazyCache := &lazyFrameHelperCache{}
 
-	for preIdx, fn := range file.Funcs() {
+	funcs := file.Funcs()
+
+	prepared := opt.prepareAlt(&mod.Module, file, funcs)
+	for preIdx, fn := range funcs {
 		if opt.SkipPreorder[preIdx] {
 			continue
 		}
 
-		name := funcDebugName(file, fn, preIdx)
+		var r altResult
+		if prepared != nil {
+			r = prepared[preIdx]
+		}
 
-		if reason, pc := unsupportedReason(fn); reason != "" {
-			out.Skipped = append(out.Skipped, SkippedFunc{
-				PreorderIndex: preIdx,
-				Name:          name,
-				PC:            pc,
-				Reason:        reason,
-			})
+		if !r.done {
+			r = opt.tryAlt(&mod.Module, file, fn, preIdx)
+		}
+
+		name := r.name
+		if r.reason != "" {
+			out.Skipped = append(out.Skipped, SkippedFunc{PreorderIndex: preIdx, Name: name, PC: r.pc, Reason: r.reason})
 
 			continue
 		}
 
-		if opt.Alt != nil {
-			exportName := fmt.Sprintf("f%d", len(mod.Funcs))
-			if wf, icCount, ok := opt.Alt(&mod.Module, file, fn, exportName, name); ok {
-				mod.Funcs = append(mod.Funcs, wf)
-				out.Funcs = append(out.Funcs, CompiledFunc{
-					PreorderIndex: preIdx, ExportName: exportName, Name: name, ICCount: icCount, Reducible: true,
-				})
+		if r.ok {
+			r.wf.Name = fmt.Sprintf("f%d", len(mod.Funcs))
+			mod.Funcs = append(mod.Funcs, r.wf)
+			out.Funcs = append(out.Funcs, CompiledFunc{
+				PreorderIndex: preIdx, ExportName: r.wf.Name, Name: name, ICCount: r.ic, Reducible: true,
+			})
 
-				continue
-			}
+			continue
 		}
 
 		cfg, err := buildCFGOpts(fn, opt.DeoptStress)
@@ -207,6 +218,78 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 	}
 
 	return out, nil
+}
+
+type altResult struct {
+	name     string
+	wf       wasmmod.Func
+	ic       uint32
+	ok, done bool
+	reason   string
+	pc       int
+}
+
+func (opt Options) tryAlt(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, i int) altResult {
+	r := altResult{name: funcDebugName(file, fn, i), done: true}
+
+	r.reason, r.pc = unsupportedReason(fn)
+	if r.reason == "" && opt.Alt != nil {
+		exportName := ""
+		if !opt.ParallelAlt {
+			exportName = fmt.Sprintf("f%d", len(m.Funcs))
+		}
+
+		r.wf, r.ic, r.ok = opt.Alt(m, file, fn, exportName, r.name)
+	}
+
+	return r
+}
+
+// prepareAlt keeps small modules serial and caps concurrent compiler
+// scratch space. Leave large functions on the serial path too, since
+// their liveness and frame storage can grow quadratically.
+func (opt Options) prepareAlt(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsbc.Func) []altResult {
+	if !opt.ParallelAlt || opt.Alt == nil || len(funcs) < 64 {
+		return nil
+	}
+
+	n := min(runtime.GOMAXPROCS(0), 8)
+	if n < 2 {
+		return nil
+	}
+
+	results := make([]altResult, len(funcs))
+	modules := make([]wasmmod.Module, n)
+
+	var (
+		next atomic.Uint64
+		wg   sync.WaitGroup
+	)
+	for w := range modules {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(funcs) {
+					return
+				}
+
+				fn := funcs[i]
+				if opt.SkipPreorder[i] || len(fn.Insts) > 2048 || fn.ArgCount+fn.VarCount+fn.StackSize > 512 {
+					continue
+				}
+
+				results[i] = opt.tryAlt(&modules[w], file, fn, i)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	for i := range modules {
+		m.MergeRequirements(&modules[i])
+	}
+
+	return results
 }
 
 func funcDebugName(file *qjsbc.File, fn *qjsbc.Func, idx int) string {

@@ -910,7 +910,7 @@ func loadOrCompileBaseline(
 	}
 
 	if useMIR {
-		opt.Alt = mirAlt(&abi, opt)
+		enableMIRO0(&abi, &opt)
 	}
 
 	out, err := baseline.Compile(file, abi, opt)

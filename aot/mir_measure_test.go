@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -404,12 +405,16 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 	}
 
 	mopt := opt
-	alt := mirAlt(&abi, opt)
+	enableMIRO0(&abi, &mopt)
+	alt := mopt.Alt
+	var mu sync.Mutex
 	mopt.Alt = func(m *wasmmod.Module, f *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
+		wf, ic, ok := alt(m, f, fn, exportName, name)
+		mu.Lock()
+		defer mu.Unlock()
 		funcsAll++
 		instsAll += len(fn.Insts)
 
-		wf, ic, ok := alt(m, f, fn, exportName, name)
 		if ok {
 			funcsMIR++
 			instsMIR += len(fn.Insts)
@@ -483,7 +488,7 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 		abi := rtabi.DefaultABI()
 		opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: os.Getenv("QNGG_MIR_DEFAULT_MEASURE") != ""}
 		mopt := opt
-		mopt.Alt = mirAlt(&abi, opt)
+		enableMIRO0(&abi, &mopt)
 		engine := wasmengine.NewEngine()
 
 		for i := range rounds {
@@ -514,5 +519,35 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 	for i := range rounds {
 		t.Logf("%d bundles, round %d, Go %v/%v, Go+Cranelift %v/%v (%.3fx)", bundles, i+1,
 			o0.goOnly[i], base.goOnly[i], o0.total[i], base.total[i], float64(o0.total[i])/float64(base.total[i]))
+	}
+}
+
+// BenchmarkMIRO0Compile measures Tier 1 module generation from decoded
+// bytecode. Set QNGG_MIR_NO_VERIFY=1 to skip test-only verification.
+func BenchmarkMIRO0Compile(b *testing.B) {
+	corpus := mirtest.LoadCorpus(b)
+	abi := rtabi.DefaultABI()
+	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
+	enableMIRO0(&abi, &opt)
+	for _, group := range []string{"webtooling", "octane"} {
+		var files []*qjsbc.File
+		for _, cf := range corpus {
+			if cf.Group == group {
+				files = append(files, cf.File)
+			}
+		}
+		b.Run(group, func(b *testing.B) {
+			if len(files) == 0 {
+				b.Skip("no corpus files for " + group)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, file := range files {
+					if _, err := baseline.Compile(file, abi, opt); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
 	}
 }
