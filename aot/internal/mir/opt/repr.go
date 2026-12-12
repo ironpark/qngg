@@ -641,7 +641,14 @@ func (r *rewriter) getElem(v *mir.Value) {
 	r.lp.o.Stats.Elems++
 
 	if r.lp.i32[v] {
-		r.guard(v, r.ins(v, mir.OpElemIsI32, 0, a, vals, k), v.State)
+		// After a deopt on the array, a float64 element holding an int32
+		// is made one in place (Aux 1) rather than deopting again.
+		tolerant := int64(0)
+		if r.lp.elemSlow(v) {
+			tolerant = 1
+		}
+
+		r.guard(v, r.ins(v, mir.OpElemIsI32, tolerant, a, vals, k), v.State)
 		r.replace(v, r.ins(v, mir.OpLoadElemI32, 0, a, vals, k))
 		r.remove(v)
 

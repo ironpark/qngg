@@ -836,7 +836,9 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpArrayValues: {Name: "arrayvalues", Args: 1, ArgRep: RepTagged, Result: RepPtr, Type: TNone, Reads: EElements},
 	OpArrayLength: {Name: "arraylength", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TNumber,
 		ResOwn: ResOwned, Reads: EArrayLen},
-	OpElemIsI32: {Name: "elemisi32", Args: 3, Result: RepBool, Type: TBool, Reads: EElemValues},
+	// With Aux 1 a float64 element holding an int32 (not -0) is made
+	// that int32 in place (the same JavaScript value) and passes.
+	OpElemIsI32: {Name: "elemisi32", Args: 3, Result: RepBool, Type: TBool, Aux: AuxInt, Reads: EElemValues},
 	// The element is dup'd: a borrow would end when the array is
 	// released, which Clobbers does not see (as OpLoadSlot).
 	OpLoadElem:    {Name: "loadelem", Args: 3, Result: RepTagged, Type: TJS, ResOwn: ResOwned, Reads: EElemValues},

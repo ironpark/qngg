@@ -157,7 +157,13 @@
 // it, a number load (OpLoadElemNum) behind the array's aot_num_elems bit
 // at the entry when arithmetic uses it, else a dup'd plain load; a store
 // clears aot_num_elems unless the value is a number, exactly as
-// baseline. A loop with number loads stores only numbers.
+// baseline. A loop with number loads stores only numbers. Once a load's
+// tag check has deopted (SlowPCs) on an array, a load of it that
+// arithmetic uses checks tolerantly (OpElemIsI32 with Aux 1): a float64
+// element holding an int32 other than -0 is rewritten in place as that
+// int32 and passes (Tier 1.5's loops store such doubles: Crypto's digit
+// arrays fill with them), and a load only bitwise ops use is a number
+// load instead.
 //
 // LICM moves pure values and loads whose categories the loop does not
 // write to the entry; a guard whose condition is loop-invariant and

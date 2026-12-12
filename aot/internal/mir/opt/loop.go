@@ -231,6 +231,8 @@ type loopPlan struct {
 	// intUse holds the values integer code uses, intOK the values
 	// entering the loop it uses (intUses).
 	intUse, intOK map[*mir.Value]bool
+	// slowArr holds the arrays an element load deopted on (slowArrays).
+	slowArr map[*mir.Value]bool
 	// num holds the values of the loop that are numbers in the fast
 	// version but not int32s; numUse those arithmetic uses (numUses).
 	num, numUse map[*mir.Value]bool
@@ -386,6 +388,7 @@ func (lp *loopPlan) analyze() string {
 	// one.
 	lp.intUse, lp.intOK = lp.intUses()
 	lp.numUse = lp.numUses()
+	lp.slowArrays()
 
 	optimistic(lp.blocks, lp.num, lp.wantNum)
 	optimistic(lp.blocks, lp.i32, lp.wantI32)
@@ -560,13 +563,54 @@ func (lp *loopPlan) wantI32(v *mir.Value) bool {
 		return lp.canI32(a[0])
 	case mir.OpGetElem:
 		// Elements have no type feedback: one is speculated to be an
-		// int32 only when integer code uses it.
-		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.speculable(v)
+		// int32 only when integer code uses it. Once an element of the
+		// array failed that (elemSlow), one only bitwise ops use is
+		// loaded as a number instead (ToInt32 takes any), and others
+		// accept a float64 holding an int32 (getElem).
+		return lp.intUse[v] && lp.arrayRecv(a[0]) && lp.canI32(a[1]) && lp.guardable(v) &&
+			!(lp.elemSlow(v) && lp.bitsOnly(v))
 	case mir.OpGetLength:
 		return lp.arrayRecv(a[0]) && lp.speculable(v)
 	default:
 		return false
 	}
+}
+
+// slowArrays collects the arrays the loop reads an element of at an
+// instruction that deopted (slowArr): their elements were not all int32s
+// (Crypto's am3 reads this_array[i] twice; Tier 1.5's loop versions
+// store integers as float64s).
+func (lp *loopPlan) slowArrays() {
+	lp.slowArr = map[*mir.Value]bool{}
+
+	for _, b := range lp.blocks {
+		for _, v := range b.Insts {
+			if v.Op == mir.OpGetElem && lp.slow(v) {
+				lp.slowArr[v.Args[0]] = true
+			}
+		}
+	}
+}
+
+// elemSlow reports whether element load v reads an array an element
+// load of the loop deopted on.
+func (lp *loopPlan) elemSlow(v *mir.Value) bool { return lp.slow(v) || lp.slowArr[v.Args[0]] }
+
+// bitsOnly reports whether only bitwise ops use v (frame states aside).
+func (lp *loopPlan) bitsOnly(v *mir.Value) bool {
+	for _, u := range v.Uses() {
+		switch w := u.User; {
+		case u.State != nil:
+		case w == nil:
+			return false
+		case w.Op == mir.OpBinary && mir.BinaryOp(w.Aux) >= mir.BinShl:
+		case w.Op == mir.OpUnary && mir.UnaryOp(w.Aux) == mir.UnBitNot:
+		default:
+			return false
+		}
+	}
+
+	return true
 }
 
 // speculable reports whether v may get an in-loop guard: it did not

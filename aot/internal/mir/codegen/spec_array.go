@@ -68,11 +68,17 @@ func (g *gen) arrayInst(v *mir.Value) {
 		g.mem(wasmenc.OpI64Load, 3, abi.OffPropValue)
 		g.set(v)
 	case mir.OpElemIsI32:
-		g.elemAddr(a[1], a[2])
-		g.mem(wasmenc.OpI64Load, 3, 0)
-		c.U64Const(1 << 32)
-		g.op(wasmenc.OpI64LtU)
-		g.set(v)
+		if v.Aux == 0 {
+			g.elemAddr(a[1], a[2])
+			g.mem(wasmenc.OpI64Load, 3, 0)
+			c.U64Const(1 << 32)
+			g.op(wasmenc.OpI64LtU)
+			g.set(v)
+
+			break
+		}
+
+		g.elemIsI32(v)
 	case mir.OpLoadElem:
 		g.elemAddr(a[1], a[2])
 		g.mem(wasmenc.OpI64Load, 3, 0)
@@ -84,6 +90,8 @@ func (g *gen) arrayInst(v *mir.Value) {
 		g.mem(wasmenc.OpI64Load, 3, 0)
 		g.set(v)
 	case mir.OpLoadElemI32:
+		// The int32 of the element OpElemIsI32 loaded (the same load,
+		// which Cranelift merges with it).
 		g.elemAddr(a[1], a[2])
 		g.mem(wasmenc.OpI32Load, 2, 0)
 		g.set(v)
@@ -93,6 +101,60 @@ func (g *gen) arrayInst(v *mir.Value) {
 		g.preExtend(v)
 	default:
 	}
+}
+
+// elemIsI32 lowers OpElemIsI32: whether the element is an int32. A
+// float64 element that holds an int32 other than -0 (Tier 1.5's loop
+// versions store the integers of their unboxed float64 values as
+// float64s, as QuickJS's own mixed int32/float64 arithmetic does) is made
+// that int32 in place first: the same JavaScript value, which the int32
+// load after the check reads.
+func (g *gen) elemIsI32(v *mir.Value) {
+	c := g.c
+
+	g.elemAddr(v.Args[1], v.Args[2])
+	c.LocalTee(g.fx.i1)
+	g.mem(wasmenc.OpI64Load, 3, 0)
+	c.LocalTee(g.fx.l0)
+	c.U64Const(1 << 32)
+	g.op(wasmenc.OpI64LtU)
+	g.ifType(wasmenc.TypeI32)
+	c.I32Const(1)
+	c.Else()
+	c.LocalGet(g.fx.l0)
+	c.U64Const(rtabi.Float64AddShift)
+	g.op(wasmenc.OpI64Add)
+	c.U64Const(rtabi.Float64Threshold)
+	g.op(wasmenc.OpI64GeU)
+	g.ifType(wasmenc.TypeI32)
+	// f0 = the float64; i0 = its int32 truncation, exact unless the
+	// conversion back differs (NaN, a fraction, out of range) or it is -0.
+	c.LocalGet(g.fx.l0)
+	c.U64Const(rtabi.Float64TagAddend << 32)
+	g.op(wasmenc.OpI64Add, wasmenc.OpF64ReinterpretI64)
+	c.LocalTee(g.fx.f0)
+	c.FC(wasmenc.FCI32TruncSatF64S)
+	c.LocalTee(g.fx.i0)
+	g.op(wasmenc.OpF64ConvertI32S)
+	c.LocalGet(g.fx.f0)
+	g.op(wasmenc.OpF64Eq)
+	c.LocalGet(g.fx.l0)
+	c.U64Const(rtabi.JSNegZero)
+	g.op(wasmenc.OpI64Ne, wasmenc.OpI32And)
+	g.ifType(wasmenc.TypeI32)
+	c.LocalGet(g.fx.i1)
+	c.LocalGet(g.fx.i0)
+	g.op(wasmenc.OpI64ExtendI32U)
+	g.mem(wasmenc.OpI64Store, 3, 0)
+	c.I32Const(1)
+	c.Else()
+	c.I32Const(0)
+	g.end()
+	c.Else()
+	c.I32Const(0)
+	g.end()
+	g.end()
+	g.set(v)
 }
 
 // arrayFastOK pushes whether x is a fast JS_CLASS_ARRAY.
