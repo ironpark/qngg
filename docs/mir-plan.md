@@ -38,6 +38,7 @@
 | M5b (O0의 Tier 1 커버리지) | 완료(`mir-v14`). 전체 80,991개 중 baseline Tier 1이 실제로 컴파일한 **80,819개 함수·3,815,641개 명령어를 O0가 모두 처리**한다. M5a에서 O0가 거절한 86개 중 baseline으로 돌아간 함수는 Prettier #3550 하나였다. O0에서 재개에만 쓰는 인자·지역 변수 슬롯을 생략해 크기 제한을 해소했다. baseline도 거절한 `for…of` 조기 반환 84개는 `nip_catch`가 이미 제거한 반복자 프레임을 다시 꺼내지 않도록 수정했다. 사전 선별 뒤 O0는 80,903/80,904개를 컴파일하고 Prettier #12893은 양쪽 모두 Wasm 크기 제한을 넘는다. 선별 단계에서 제외한 87개는 함수 종류 37개, 명령어 수 3개, 첫 미지원 opcode가 `with_get_var` 24개·`eval` 11개·`using_check` 11개·`with_make_ref` 1개다. 코퍼스 밖의 계산된 클래스 이름과 변수 참조, 반복자 opcode도 추가했다. 기본값은 그대로다. | `TestMIRO0Corpus`(함수별 Tier 1 대조·IC 수·MIR·Wasm 검증), `TestMIRO0Coverage`, `TestMIRO0HelperOpcodes` |
 | M5c (O0 NavierStokes, 자동 Tier 2 제외) | 완료(`mir-v16`, 병합 시 재번호). 캡처한 너비를 진입 시 검사하고 배열 인덱스와 반복 횟수를 별개로 처리한다. 숫자 계산과 누산값을 f64로 유지하고, 여러 배열에 쓸 때는 별칭과 범위를 먼저 검사한다. 실패 시 현재 반복부터 일반 루프에서 다시 실행한다(deopt 없음). `002870e` 대비 NavierStokes O0/Tier 1 시간비(spec off, 자동 Tier 2 off, 101라운드 교차 측정 중앙값)는 5.192(2.573~6.163) → **0.913**(0.241~2.300). 자동 Tier 2를 허용한 기본 측정 31라운드에서 Octane geomean 0.977 → 0.973, WT 8개 0.975 → 0.975. | `ab64f32`, `a875a80`, `TestMIRO0GridLoops`·`TestMIRO0LoopFallback`, [측정 스위치와 Wasm 비교](research/mir-m5c.md) |
 | M5d (MIR 기본값 전환) | 구현 완료(브랜치, `mir-v16`·`baseline-v2.17` 유지). O0 + O2 정책 모드로 전환하고 한 릴리스 동안 `aot.WithLegacyBaseline()`을 제공한다. 기본값/기존 경로 실행 시간비(31라운드 교차 측정, 라운드별 기하평균의 중앙값)는 Octane 0.994, WT 8개 0.968. DeltaBlue 1.037·Splay 1.054는 101라운드 재측정에서 1.018·1.011. WT 18개 Go + Cranelift 7라운드 0.691. Marked 시작 시간 15라운드 캐시 없이 0.919, 메모리 캐시 0.938. Tier 2 Compute·SIMDTypedArray·SIMDKernels 0.998·0.991·1.007. 기본값 전체 테스트와 off·o0·o2·o2 ALL의 aot 테스트 통과. | `c5f1a6b`, `a5de82c`, `TestLegacyBaseline`·`TestMIRDefaultMeasure`·`TestMIRMeasureWTCompile`, [범위와 재측정](research/mir-m5d.md) |
+| M6 (자동 Tier 2 배열 커널) | 구현 완료(브랜치). 기본값과 o0에서 plain Array·Float64Array의 진입 검사와 루프 분석을 MIR로 옮기고 SIMD·4배 unroll은 `ir`로 하강한다. NavierStokes 7개 진입점과 Wasm 바이트 동일. 9라운드 시간비 중앙값은 Compute 0.994, SIMDTypedArray 0.982, SIMDKernels 1.007, NavierStokes 0.997. `mir-v16`·`baseline-v2.17`·`tier2-shared-v3` 유지. | `0f3792f`, `TestArrayVersions`·`TestTier2KernelTransitions`·[승격 범위와 측정](research/mir-m6.md) |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 
@@ -427,7 +428,7 @@ O0는 1, 4(간이), 9~12만 돈다. 컴파일 시간 예산은 §10에 둔다.
 | gconst, `proto_epoch` | `CheckGConst`/`CheckProtoEpoch` + GVN/LICM | M4a |
 | 객체 리터럴 fused 할당 | `NewObjectFromShape` + store 합치기 | M4d |
 | interrupt countdown, stack check, `cur_pc` | 동일 정책의 op | M2 |
-| 자동 Tier 2 (plain Array, Float64Array, SIMD, unroll, ERG) | O2 루프 pass. 공개 Tier 2 API는 `ir` 유지 | M6 |
+| 자동 Tier 2 (plain Array, Float64Array, SIMD, unroll, ERG) | MIR 커널 루프 pass. 공개 Tier 2 API는 `ir` 유지 | M6 |
 | 캐시 키, `CompilerVersion` 지문 테스트 | `mir-vN` + `QMR1` artifact + 같은 지문 테스트 방식 | M2 |
 
 ---
@@ -546,11 +547,9 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
 
 ### M6. 자동 Tier 2 통합 (L)
 
-- plain Array와 Float64Array 커널을 O2 루프 pass로 옮긴다.
-  - `ElemValue`는 `CheckNumElems` + `LoadElem`으로 바뀐다.
-  - ERG는 범위 분석 + 진입 guard로 바뀐다.
-  - SIMD와 unroll은 MIR 루프 pass로 옮기거나, MIR 루프를 `ir`로 하강해서 `wasmgen`을 재사용한다(Q7).
-- 공개 Tier 2 API는 `ir`에 그대로 둔다.
+- `unit`이 추론한 숫자 SSA에서 배열 매개변수가 있는 커널을 `mir/kernel`로 가져온다. 일반 함수의 IC 피드백이나 O2 재컴파일을 기다리지 않는다.
+- `OpCheckNumElems`·`OpCheckFloat64Array`가 확인한 저장소를 `OpLoadElemF64`·`OpStoreElemF64`가 사용한다. plain Array의 인덱스 범위는 MIR의 지배 관계와 자연 루프에서 구해 호출 트리 전체의 진입 검사로 내린다.
+- **Q7 결정.** MIR 루프를 `ir`로 하강한다. 블록과 phi 순서를 보존해 MIR 루프 정보를 넘기면 `wasmgen`의 SIMD128과 4배 unroll이 공개 API와 같은 별칭 검사, 정수 정밀도 검사, 나머지 반복 처리를 쓴다. 두 경로의 0-ULP 조건을 한 곳에서 관리하며 공개 API는 그대로 둔다.
 - **종료 조건:** `BenchmarkCompute`, `BenchmarkSIMDTypedArray`, `BenchmarkSIMDKernels`, NavierStokes가 −2% 이내.
 
 ### M7. baseline 삭제 (S)
@@ -625,7 +624,7 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
 - **Q4.** 산술 feedback 비용. slow path 기록만으로 충분한지 E1과 함께 본다.
 - **Q5.** O2에서 catch를 기본으로 컴파일할지 deopt로 둘지. E5 결과로 정한다.
 - **Q6.** (답 후보 있음, D10) epoch이 보호하는 것을 prototype 변이와 해제 후 주소 재사용으로 나누고, 후자는 anchor keepalive로 막는다. M4a에서 테스트로 확정한다.
-- **Q7.** M6에서 SIMD와 unroll을 MIR로 포팅할지, MIR 루프를 `ir`로 하강해서 `wasmgen`을 재사용할지.
+- **Q7.** M6에서 결정했다. MIR 루프를 `ir`로 하강해 `wasmgen`의 SIMD와 unroll을 재사용한다(§10 M6).
 
 ## 부록 A. 조사 근거
 
