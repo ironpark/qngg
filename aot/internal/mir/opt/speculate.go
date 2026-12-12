@@ -47,6 +47,9 @@ type SpecOptions struct {
 	// SlowArrayFields keeps a local fallback for writes and non-numeric own
 	// reads in array loops. A shape change need not invalidate the loop.
 	SlowArrayFields bool
+	// SlowLengthFields keeps a local miss path in loops with a length
+	// read when a large function has no recompile budget.
+	SlowLengthFields bool
 	// Prune turns calls that never ran in Tier 1 code into deopts
 	// (GuardDeopt only).
 	Prune bool
@@ -97,13 +100,15 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 	}
 
 	var (
-		cands         []*mir.Value
-		poll, element bool
+		cands                 []*mir.Value
+		poll, element, length bool
 	)
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Insts {
 			switch v.Op {
+			case mir.OpGetLength:
+				length = true
 			case mir.OpInterruptPoll:
 				poll = true
 			case mir.OpGetElem, mir.OpPutElem:
@@ -120,6 +125,10 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 	// Use the existing scan as a cheap proxy for an array loop. The
 	// loop pass runs later, after speculation and inlining.
 	o.SlowArrayFields = o.SlowArrayFields && poll && element
+	if o.SlowLengthFields && poll && length && !element {
+		o.SlowWays = 1
+	}
+
 	s := &speculator{f: f, o: o}
 
 	for _, v := range cands {

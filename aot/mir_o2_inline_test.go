@@ -627,3 +627,28 @@ func TestMIRO2IntrinsicTailDeoptStress(t *testing.T) {
 		}
 	})
 }
+
+// The conditional separates the lookup from its call. The function is
+// evaluated before all three operands, including any side effects.
+func TestMIRO2MinMaxThree(t *testing.T) {
+	for _, name := range []string{"min", "max"} {
+		t.Run(name, func(t *testing.T) {
+			src := strings.ReplaceAll(`
+function f(a,b,c) { const x = Math.OP(a,b,c ? c : -0); return x; }
+let sum = 0;
+for (let i=0;i<200;i++) sum += f(i, 3, 5);
+const results = [sum, 1/f(0,0,0), f(1,NaN,2), f(-Infinity,3,Infinity)];
+let order = "";
+function value(x) {return {valueOf(){order += x; return x}}}
+results.push(f(value(1),value(2),value(3)),order);
+Math.OP = (a,b,c) => a+b+c;
+results.push(f(2,3,4));
+results.join()`, "OP", name)
+			withO2(func() {
+				before := o2Snapshot()
+				assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+				require.Positive(t, o2Snapshot().Intrinsics-before.Intrinsics)
+			})
+		})
+	}
+}

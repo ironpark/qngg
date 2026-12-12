@@ -84,7 +84,8 @@ func Intrinsics(f *mir.Func, o IntrinsicOptions) error {
 			args = v.Args[2:]
 		}
 
-		if ic.Kind != IntrinsicFuncCall && len(args) != ic.Arity ||
+		reduce := ic.Kind == IntrinsicMath && (ic.Op == mir.MathMin || ic.Op == mir.MathMax) && len(args) == 3
+		if ic.Kind != IntrinsicFuncCall && !reduce && len(args) != ic.Arity ||
 			ic.Kind != IntrinsicMath && v.Op != mir.OpCallMethod {
 			continue
 		}
@@ -270,6 +271,14 @@ func mathIntrinsic(
 		u := cur.NewValue(mir.OpUnboxFloat64, 0, a)
 		u.PC = v.PC
 		nums[i] = u
+	}
+
+	// Fold only after guarding all operands. A non-number must resume
+	// the original call for ordered conversions, even after a NaN.
+	if len(nums) == 3 {
+		first := cur.NewValue(mir.OpMathF64, int64(ic.Op), nums[:2]...)
+		first.PC = v.PC
+		nums = []*mir.Value{first, nums[2]}
 	}
 
 	m := cur.NewValue(mir.OpMathF64, int64(ic.Op), nums...)

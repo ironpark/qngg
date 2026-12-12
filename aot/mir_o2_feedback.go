@@ -34,7 +34,7 @@ func (rc *specReadCtx) o2Feedback(bcPtr uint32, entry *specEntry) *opt.Feedback 
 
 	fb := &opt.Feedback{Sites: make([]opt.SiteFeedback, sm.ICCount)}
 
-	for _, site := range sm.Sites {
+	for i, site := range sm.Sites {
 		if site.ICIndex < 0 || site.ICIndex >= sm.ICCount {
 			continue
 		}
@@ -44,6 +44,10 @@ func (rc *specReadCtx) o2Feedback(bcPtr uint32, entry *specEntry) *opt.Feedback 
 
 		switch site.Kind {
 		case rtabi.SiteGetField, rtabi.SiteGetField2, rtabi.SitePutField:
+			if site.Kind == rtabi.SiteGetField2 && site.CallInstIdx < 0 && i > 0 {
+				sf.MinMax = rc.unpairedMinMax(icBytes, sm.Sites[i-1], site)
+			}
+
 			rc.o2PropSite(sf, icBytes[off:off+int(rtabi.PropICSize)], site.Kind == rtabi.SitePutField)
 
 			// The property's runtime atom, for escape analysis (M4d).
@@ -164,4 +168,26 @@ func o2Speculative(fb *opt.Feedback) bool {
 	}
 
 	return false
+}
+
+// unpairedMinMax recognizes a global lookup immediately followed by
+// get_field2. The baseline matcher stops at a block boundary in the
+// arguments. Save only a hint here. The call still guards the actual
+// function value and C signature, even if evaluating an argument ran JS.
+func (rc *specReadCtx) unpairedMinMax(ic []byte, prev, site baseline.FuncSite) *opt.IntrinsicCall {
+	if prev.Kind != rtabi.SiteGetVar || prev.InstIdx+1 != site.InstIdx || !rc.m.abi.HasIntrinsicGuards() {
+		return nil
+	}
+
+	val, _, ok := rc.walkGlobalChain(ic, []int{prev.ICIndex, site.ICIndex})
+	if !ok {
+		return nil
+	}
+
+	kind, sig, ok := rc.matchBuiltinIntrinsic(val, 0)
+	if !ok || kind != baseline.IntrinsicMathMin && kind != baseline.IntrinsicMathMax {
+		return nil
+	}
+
+	return o2Intrinsic(&baseline.SpecIntrinsicTarget{Kind: kind, ExpectedFunc: val, ExpectedCFunc: sig})
 }

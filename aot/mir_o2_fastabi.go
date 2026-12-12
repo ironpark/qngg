@@ -57,6 +57,12 @@ func (p *o2Prepared) altFast(
 			Module: m, ABI: abi, Fn: p.fn, F: p.f, Unwind: p.res, Options: cgOpt,
 			DirectCall: p.directCall(calls),
 			Fast: &codegen.FastEntry{
+				ExtraIdx: e.ExtraIdx, Tier1Slot: e.Tier1Slot, GenCell: e.GenCell,
+				Self: func(v *mir.Value) bool {
+					idx, ok := p.f.CallInst[v]
+
+					return ok && p.bfb != nil && p.bfb.DirectCalls[idx].CalleeBC == e.BC
+				},
 				ArgParams: e.ArgParams, ICParam: e.ICParam, Sig: e.Sig, BC: e.BC, Leaf: e.Leaf,
 				LazyFrameEnter: e.LazyFrameEnter, StackStep: e.StackStep,
 			},

@@ -74,8 +74,9 @@ type GConst struct {
 
 // SiteFeedback is the decoded entry of one IC site.
 type SiteFeedback struct {
-	State SiteState
-	Ways  []Way
+	MinMax *IntrinsicCall // unpaired Math.min/max method lookup
+	State  SiteState
+	Ways   []Way
 	// GConst, for a get_var site, is the constant the variable holds.
 	GConst *GConst
 	// Atom, for a property site, is the runtime atom of its property (0

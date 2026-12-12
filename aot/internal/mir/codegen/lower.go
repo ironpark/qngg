@@ -1123,6 +1123,8 @@ func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 	}
 
 	if n <= 3 {
+		self := g.selfCall(v, fn, this, args)
+
 		pushHead()
 
 		for _, x := range args {
@@ -1130,6 +1132,11 @@ func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 		}
 
 		invoke()
+
+		if self {
+			g.end()
+		}
+
 		c.LocalSet(g.tmpL1)
 	} else {
 		g.tempSP(n)
