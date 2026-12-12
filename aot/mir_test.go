@@ -251,7 +251,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	sum := sha256.Sum256(out.Wasm)
 
 	const (
-		wantVersion = "mir-v9"
+		wantVersion = "mir-v10"
 		wantDigest  = "aa70e0c3c645fc8e244367c0dbd8a290995123db9df6e2cb902d7829ff01a38e"
 	)
 
