@@ -275,7 +275,16 @@ function tearDown() {
 
 			src := string(baseBytes) + "\n" + string(suiteBytes) + "\n" + driverJS
 
-			rt, err := qngg.New()
+			var opts []qngg.Option
+			if _, _, stress := aot.ActiveDeoptStress(); stress && suite.name == "EarleyBoyer" {
+				// Resuming in the interpreter takes more stack than a compiled
+				// call. EarleyBoyer's recursion under forced deopts exceeds the
+				// 48 KiB QuickJS default on 2 MiB threads (including Windows).
+				// Give it the same 96 KiB as on hosts with larger stacks.
+				opts = append(opts, qngg.WithMaxStackSize(96<<10))
+			}
+
+			rt, err := qngg.New(opts...)
 			require.NoError(t, err)
 			defer rt.Close()
 
