@@ -316,8 +316,8 @@ func (rc *specReadCtx) o2Callees(tfb *rtmod.SpecFeedback, depth int) (map[int]*o
 	return out, misses
 }
 
-// o2PolyCallee returns the callee of a polymorphic inline site (arms t, at most maxPolyArms functions: arms of the same function
-// for different receivers are one), or nil and why not.
+// o2PolyCallee groups receivers that share a function into one inline arm.
+// It returns nil with a reason when the call cannot be inlined.
 func (rc *specReadCtx) o2PolyCallee(t []rtmod.SpecInlineTarget, depth int) (*o2Callee, string) {
 	if !o2PolyInline {
 		return nil, "polymorphic"
