@@ -49,7 +49,7 @@ and resume checks. The separate benchmarks module only uses public APIs.
 * A/C `aot/deopt_stress_e3_test.go` Compile, DeoptStressReport, Options
 * A/C `aot/internal/mir/build/sites_test.go` InspectFuncSites
 * A/C `aot/internal/mir/build/states_test.go` Compile, Options, Output
-* A `aot/internal/mir/func.go` 
+* A `aot/internal/mir/func.go`
 * A/B `aot/mir.go` Options
 * A/C `aot/mir_deopt_measure_test.go` Compile, Options
 * A/C `aot/mir_measure_test.go` Compile, Options
@@ -140,3 +140,43 @@ and resume checks. The separate benchmarks module only uses public APIs.
 * A `benchmarks/webtooling_test.go`
 * A `options.go`
 * A `profile/integration_test.go`
+
+## M7 result
+
+The old package had 36,414 production lines and 6,889 test lines.
+`aot/internal/rtmod` retains 24,500 production lines and 1,540 test lines.
+The repository has 19,979 fewer Go lines overall. The generic fast entry
+remains necessary when an O2 batch calls a companion or declines to
+specialize an internal entry. Only MIR supplies installable functions.
+The existing `EvalBaseline`, `BaselineBinding`, `BaselineConfig` and
+`BaselineStats` names are candidates for a separate API review.
+
+The array, IC, feature, Octane and loop parity checks moved to
+`aot/mir_o0_*_test.go`. The effect and guard tests now check actual MIR
+deopt counts on the running function. Shared tests still validate fast
+entry layout, call-site planning, constructor templates and verification.
+The previous emitter digest, spill parser, prefix classifier and mixed
+compiler comparisons retired with their respective implementations.
+
+### Wasm comparison against eacf0e0
+
+A temporary Go test ran on both revisions with the same pinned QuickJS
+suite and Web Tooling bundles. It hashed each complete O0 module and the
+ordered concatenation of O2 batch modules for each input. All 16 measurement
+inputs and 60 corpus entries matched, covering 96,876 O0 functions and
+87,509 O2 batch members across the two sets, counting repeats.
+
+The O2 comparison fixes feedback before code generation. It takes functions
+in preorder with at most 512 instructions and 1–96 IC sites, supplies a
+single way per site (shape 7, slot offset 16, value hint 1), and compiles
+accepted functions in groups of 32 with deopting guards. Bytecode IDs and
+Tier 1 slots use the preorder index plus 1 and 2 respectively. Generation
+and fast cells use 1234 and 5678. The SHA-256 of the 76 newline-terminated
+`HASH <name> <O0 count> <O0 hex digest> <O2 count> <O2 hex digest>` records,
+measurement workloads first, was
+`bcfbc41122bcc72845999165f3622969c08195b5173efe16b2c037450a457c3c`.
+
+Uncontrolled live O2 streams vary even between two runs of eacf0e0.
+For example, Go map iteration can swap the epoch cell addresses embedded
+in Richards. Acorn can produce different numbers of speculative batches.
+The fixed-input check isolates the compiler from that runtime variation.

@@ -1,8 +1,8 @@
 # MIR: baseline을 대체하는 최적화 IR — 설계와 단계별 이전 계획
 
-- 상태: 제안 (M0 측정 전). fable 검토(차단 이슈 B1~B6과 개선 제안) 반영.
+- 상태: M0~M7 구현 완료(브랜치, v0.12.0 대상). 아래 설계와 전환 기준은 단계별 기록이다.
 - 기준 커밋: `f0453ec` (v0.9.0 + Tier 2 plain-Array 커널)
-- 범위: `aot/internal/baseline`(Tier 1 / Tier 1.5)을 최종적으로 삭제하고, 바이트코드 → MIR → Wasm 단일 파이프라인으로 옮긴다.
+- 범위: 일반 함수는 MIR O0, 투기 재컴파일은 MIR O2를 쓴다. 자동 Tier 2 배열 커널은 MIR에서 `ir`로 하강한다.
 
 ## 진행 상황
 
@@ -45,6 +45,7 @@
 | M5d (MIR 기본값 전환) | 구현 완료(브랜치, `mir-v16`·`baseline-v2.17` 유지). O0 + O2 정책 모드로 전환하고 한 릴리스 동안 `aot.WithLegacyBaseline()`을 제공한다. 기본값/기존 경로 실행 시간비(31라운드 교차 측정, 라운드별 기하평균의 중앙값)는 Octane 0.994, WT 8개 0.968. DeltaBlue 1.037·Splay 1.054는 101라운드 재측정에서 1.018·1.011. WT 18개 Go + Cranelift 7라운드 0.691. Marked 시작 시간 15라운드 캐시 없이 0.919, 메모리 캐시 0.938. Tier 2 Compute·SIMDTypedArray·SIMDKernels 0.998·0.991·1.007. 기본값 전체 테스트와 off·o0·o2·o2 ALL의 aot 테스트 통과. | `c5f1a6b`, `a5de82c`, `TestLegacyBaseline`·`TestMIRDefaultMeasure`·`TestMIRMeasureWTCompile`, [범위와 재측정](research/mir-m5d.md) |
 | M5e (O0 Go 컴파일 시간) | 구현 완료(`mir-v18`·`baseline-v2.17` 유지). O0 함수를 최대 8개씩 병렬 컴파일하고 순서대로 모듈을 조립한다. RC 삽입 계획·예외 출구를 ID로 찾고 중복 순회와 Wasm 버퍼 복사를 줄였다. `9b1e8a6` 대비 WT 18개 O0/legacy 시간비(5쌍 중앙값)는 Go 2.229 → **0.723**, Go + Cranelift 0.692 → **0.545**. 캐시 없는 Marked 시작 시간(7쌍)은 873 → 819 ms. 코퍼스 60개와 측정 입력 16개의 O0 Wasm 해시가 모두 일치했다. | `5c61c3d`, `BenchmarkMIRO0Compile`·`TestMIRO0Parallel`, [프로파일과 교차 측정](research/mir-m5e.md) |
 | M6 (자동 Tier 2 배열 커널) | 구현 완료(브랜치). 기본값과 o0에서 plain Array·Float64Array의 진입 검사와 루프 분석을 MIR로 옮기고 SIMD·4배 unroll은 `ir`로 하강한다. NavierStokes 7개 진입점과 Wasm 바이트 동일. 9라운드 시간비 중앙값은 Compute 0.994, SIMDTypedArray 0.982, SIMDKernels 1.007, NavierStokes 0.997. `mir-v16`·`baseline-v2.17`·`tier2-shared-v3` 유지. | `0f3792f`, `TestArrayVersions`·`TestTier2KernelTransitions`·[승격 범위와 측정](research/mir-m6.md) |
+| M7 (baseline 삭제) | 구현 완료(브랜치). 기존 Tier 1·1.5 컴파일러와 정책 모드, `WithLegacyBaseline`·`LegacyBaseline`을 제거했다. `QNGG_AOT_MIR`·`QNGG_MIR_O2_ALL`은 무시한다. O2 거절 시 O0를 유지한다. 모듈 조립·IC·피드백·직접 호출과 투기 없는 내부 fast 진입점은 `rtmod`로 옮겼다. `eacf0e0` 대비 측정 입력 16개와 코퍼스 60개의 O0·O2(고정 피드백) Wasm 해시가 모두 일치한다. `mir-v19` 유지, 캐시 키 변경. | [의존성 분류와 검증](research/mir-m7.md), `TestMIRO0Corpus` 80,903/80,904 |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 
@@ -558,7 +559,7 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
 - **Q7 결정.** MIR 루프를 `ir`로 하강한다. 블록과 phi 순서를 보존해 MIR 루프 정보를 넘기면 `wasmgen`의 SIMD128과 4배 unroll이 공개 API와 같은 별칭 검사, 정수 정밀도 검사, 나머지 반복 처리를 쓴다. 두 경로의 0-ULP 조건을 한 곳에서 관리하며 공개 API는 그대로 둔다.
 - **종료 조건:** `BenchmarkCompute`, `BenchmarkSIMDTypedArray`, `BenchmarkSIMDKernels`, NavierStokes가 −2% 이내.
 
-### M7. baseline 삭제 (S)
+### M7. baseline 삭제 (완료)
 
 **조건:**
 1. MIR가 기본값인 채로 한 릴리스가 지났다.
@@ -574,7 +575,7 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
 - O2에서 catch 컴파일 자동 전환
 - feedback 정교화(인자 타입, 반환 타입)
 
-### 전환 기간 운영 규칙
+### 전환 기간 운영 규칙 (M7에서 종료)
 
 - **M2 착수부터 baseline은 기능 동결한다.** 버그 수정만 받고, 새 성능 작업은 MIR에 한다.
 - 두 컴파일러가 같은 테스트 코퍼스를 쓰도록, 테스트는 백엔드를 매개변수로 받게 바꾼다(M2에서 한 번에 한다).

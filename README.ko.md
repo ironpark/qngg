@@ -302,7 +302,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift 네이티브 코드로 직접 컴파일하며 QuickJS와 비트 일치하는 결과를 보장합니다:
 
-- **Tier 1 / 1.5 — 범용 동적 JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~5.9배(Octane 2.0 기준 `goja` 대비 **19.1배**) 가속하며(기본 컴파일러는 MIR, `aot.WithLegacyBaseline()`으로 한 릴리스 동안 이전 컴파일러 사용 가능) 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
+- **MIR O0 + O2 — 범용 동적 JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~5.9배(Octane 2.0 기준 `goja` 대비 **19.1배**) 가속하며 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
 - **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go

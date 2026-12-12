@@ -2,6 +2,12 @@
 
 This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#aot-compilation). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` (`factorial`, `normalize`, `label`) and runtime `rt` from the README's AOT overview.
 
+## General JavaScript in v0.12.0
+
+`WithAOT` and `EnableTierUp` compile hot functions with MIR O0. `EvalBaseline` and its file and bytecode variants compile eligible functions eagerly. MIR O2 uses inline cache feedback to specialize hot functions. A declined specialization leaves O0 installed.
+
+Remove `WithLegacyBaseline()` from option lists and `LegacyBaseline` from `TieredConfig` and `BaselineConfig` literals. The compiler ignores `QNGG_AOT_MIR` and `QNGG_MIR_O2_ALL`. Use `aot.WithAOT(aot.WithDisableSpeculate())` or set `DisableSpeculate: true` in either config for O0 without O2. Automatic Tier 2 remains independent. Existing `BaselineBinding` and `BaselineStats` callers keep their API. The first run populates a new native-code cache namespace.
+
 ## Calling Compiled Functions from Go
 
 - **Arguments and results**: `Func.Call` takes one `Arg` per formal parameter: `aot.Num(x)` for a number, `aot.Float64s(slice)` for a `Float64Array`. It returns a `Result` (`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`). A wrong count or kind fails with `ErrSignatureMismatch`. `aot.CompileBytecode` compiles bytecode from `Runtime.Compile` without a runtime.
