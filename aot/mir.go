@@ -53,6 +53,8 @@ var (
 	// mirOverride, if nonzero, overrides the environment (tests): 1 o0,
 	// 2 o2, -1 off.
 	mirOverride atomic.Int32
+	// mirNoTier2 suppresses automatic Tier 2 on both sides of TestMIRMeasure.
+	mirNoTier2 atomic.Bool
 )
 
 // mirMode returns the MIR mode.

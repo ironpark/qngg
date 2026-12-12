@@ -31,9 +31,17 @@ import (
 // ratios, Wasm bytes and compile times. It only runs with
 // QNGG_MIR_MEASURE=1 (QNGG_MIR_MEASURE_ROUNDS sets the rounds of the A/B,
 // QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads).
+// QNGG_MIR_MEASURE_NO_TIER2=1 disables automatic Tier 2 for both runtimes
+// and the profiles, so the timed runs compare O0 directly with Tier 1.
 func TestMIRMeasure(t *testing.T) {
 	if os.Getenv("QNGG_MIR_MEASURE") == "" {
 		t.Skip("set QNGG_MIR_MEASURE=1")
+	}
+
+	if os.Getenv("QNGG_MIR_MEASURE_NO_TIER2") == "1" {
+		mirNoTier2.Store(true)
+		defer mirNoTier2.Store(false)
+		t.Log("automatic Tier 2 disabled")
 	}
 
 	rounds := 15
@@ -45,6 +53,9 @@ func TestMIRMeasure(t *testing.T) {
 
 	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
 		if w != "" {
+			if w == "NavierStokes" {
+				w = "navier-stokes"
+			}
 			only[w] = true
 		}
 	}
@@ -215,6 +226,10 @@ func mirLoad(
 	require.NoError(t, err)
 	v.Free()
 	t.Cleanup(func() { _ = b.Close() })
+
+	if mirNoTier2.Load() {
+		require.Zero(t, b.Stats().Tier2Functions)
+	}
 
 	run, err := rt.Get("run")
 	require.NoError(t, err)

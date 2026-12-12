@@ -488,7 +488,7 @@ func compileAndBindBaseline(
 		t2Hit  bool
 	)
 
-	if !stress { // the deopt stress mode covers Tier 1 only
+	if !stress && !mirNoTier2.Load() { // the deopt stress mode covers Tier 1 only
 		t2, t2Bind, t2Hit = prepareBaselineTier2(host, cache, abiOffsets, engineProfile, bcBytes, cfg, &opt)
 	}
 
