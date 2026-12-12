@@ -103,6 +103,9 @@ type loadCost struct {
 	mu                          sync.Mutex
 	mods, funcs, altFuncs, size int
 	clMin                       time.Duration
+	// live is the Cranelift time of the load's own compiles (set by the
+	// caller), 0 if not known.
+	live time.Duration
 }
 
 func (l *loadCost) observe(m *specManager, _ []specJob, _ []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, _ time.Duration) {
@@ -132,6 +135,7 @@ func (l *loadCost) add(o *loadCost) {
 	l.altFuncs += o.altFuncs
 	l.size += o.size
 	l.clMin += o.clMin
+	l.live += o.live
 }
 
 func (l *loadCost) String(base *loadCost) string {

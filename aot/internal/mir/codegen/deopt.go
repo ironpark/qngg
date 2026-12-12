@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
@@ -58,6 +59,11 @@ import (
 // return_call (the guard would still pass the live values to the stub),
 // measured +16% and +19%; stubs were not built (docs/research/mir-m0.md
 // E7).
+
+// MeasureStripDeoptExits, when set, makes every deopt exit (and its
+// deopt count) a trap: what the exits cost is the difference
+// (measurements only; the code is not runnable).
+var MeasureStripDeoptExits atomic.Bool
 
 // DeoptExits gives the exits of a function's guards: the RC pass's result
 // (*rc.Result) implements it. Compile needs it when the function has
@@ -325,6 +331,13 @@ func (g *gen) tagIn(x *mir.Value, ts mir.TypeSet) {
 // packed spill into a new buffer and the branch to the shared exit.
 func (g *gen) deoptSpill(b *mir.Block, v *mir.Value) {
 	c := g.c
+
+	if MeasureStripDeoptExits.Load() {
+		g.op(wasmenc.OpUnreachable)
+
+		return
+	}
+
 	d := g.deoptExit(b, v)
 
 	if d.State.Outer != nil {

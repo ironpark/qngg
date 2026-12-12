@@ -1,0 +1,351 @@
+package aot
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/codegen"
+)
+
+// TestMIRO2CostCauses breaks the speculative modules' bytes and Cranelift
+// time of an O2 load (run it with QNGG_MIR_O2_ALL=1 for O2 everywhere)
+// down by cause, against a Tier 1.5 load of the same workload. Every
+// Cranelift time is the least of three compiles of the module after the
+// fact. Per batch of the O2 load:
+//
+//   - exits: the batch compiled again with every deopt exit a trap
+//     (codegen.MeasureStripDeoptExits): the difference is what the exits
+//     and their deopt counts cost;
+//   - fast: the batch compiled again without O2 fast-ABI entries;
+//   - per O2 function, compiled alone by O2 (without its fast entry):
+//     recompiles after invalidation, and functions Tier 1.5 (compiled
+//     alone too) would decline.
+//
+// It only runs with QNGG_MIR_O2_MEASURE=1; QNGG_MIR_MEASURE_ONLY selects
+// workloads (default: Web Tooling and RayTrace); QNGG_MIR_O2_COST_TSV
+// names a file to which it appends a row per O2 function.
+func TestMIRO2CostCauses(t *testing.T) {
+	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_O2_MEASURE=1")
+	}
+
+	only := map[string]bool{}
+
+	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
+		if w != "" {
+			only[w] = true
+		}
+	}
+
+	var tsv *os.File
+
+	if p := os.Getenv("QNGG_MIR_O2_COST_TSV"); p != "" {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		defer f.Close()
+
+		tsv = f
+	}
+
+	defer mirOverride.Store(0)
+	defer func() { specBatchObserver = nil }()
+
+	var tot causeCost
+
+	var t15tot loadCost
+
+	for _, w := range mirMeasureWorkloads(t) {
+		switch {
+		case len(only) > 0 && !only[w.name]:
+			continue
+		case len(only) == 0 && !strings.HasPrefix(w.name, "wt/") && w.name != "raytrace":
+			continue
+		}
+
+		// The batches are recorded during the loads and measured after
+		// them, so that the measurement does not hold up the worker.
+		var t15Rec, o2Rec batchRecorder
+
+		specBatchObserver = t15Rec.observe
+		t15Load := o2MeasureLoad(t, w, -1, true)
+
+		specBatchObserver = o2Rec.observe
+		o2 := o2MeasureLoad(t, w, mirO2, true)
+		specBatchObserver = nil
+
+		var t15 loadCost
+		for _, b := range t15Rec.batches {
+			t15.observe(b.m, b.group, b.items, b.out, b.d)
+		}
+
+		t15.live = t15Load.spec.Cranelift
+
+		c := causeCost{workload: w.name, tsv: tsv}
+		for _, b := range o2Rec.batches {
+			c.observe(b)
+		}
+
+		c.full.live = o2.spec.Cranelift
+		c.inval, c.recomp, c.deopts = o2.o2.Invalidations, o2.o2.Recompiles, int(o2.deopts())
+		c.log(t, w.name, &t15)
+		tot.add(&c)
+
+		t15tot.add(&t15)
+	}
+
+	tot.log(t, "total", &t15tot)
+}
+
+// causeCost sums an O2 load's modules and their breakdown.
+type causeCost struct {
+	mu       sync.Mutex
+	workload string
+	tsv      *os.File
+
+	full, noExits, noFast loadCost
+
+	// The O2 functions compiled alone: all, recompiles, those Tier 1.5
+	// declines; their guards.
+	solo, rec, decl          soloSum
+	funcs, recFuncs, declFns int
+	guards                   int
+
+	inval, recomp, deopts int
+}
+
+type soloSum struct {
+	bytes int
+	cl    time.Duration
+}
+
+func (s *soloSum) add(b int, cl time.Duration) {
+	s.bytes += b
+	s.cl += cl
+}
+
+func (c *causeCost) add(o *causeCost) {
+	c.full.add(&o.full)
+	c.noExits.add(&o.noExits)
+	c.noFast.add(&o.noFast)
+	c.solo.add(o.solo.bytes, o.solo.cl)
+	c.rec.add(o.rec.bytes, o.rec.cl)
+	c.decl.add(o.decl.bytes, o.decl.cl)
+	c.funcs += o.funcs
+	c.recFuncs += o.recFuncs
+	c.declFns += o.declFns
+	c.guards += o.guards
+	c.inval += o.inval
+	c.recomp += o.recomp
+	c.deopts += o.deopts
+}
+
+func (c *causeCost) log(t *testing.T, name string, t15 *loadCost) {
+	t.Helper()
+
+	ms := func(d time.Duration) string { return d.Round(100 * time.Microsecond).String() }
+	pct := func(a, b float64) string {
+		if b == 0 {
+			return "-"
+		}
+
+		return fmt.Sprintf("%+.0f%%", 100*(a/b-1))
+	}
+	share := func(a, b float64) string {
+		if b == 0 {
+			return "-"
+		}
+
+		return fmt.Sprintf("%.0f%%", 100*a/b)
+	}
+
+	t.Logf("%-14s T1.5 %d mods %d funcs %d B %s (live %s) | O2 %d mods %d funcs (%d O2) %d B %s (live %s) "+
+		"(%s B, %s Cranelift, %s live)",
+		name, t15.mods, t15.funcs, t15.size, ms(t15.clMin), ms(t15.live), c.full.mods, c.full.funcs, c.full.altFuncs,
+		c.full.size, ms(c.full.clMin), ms(c.full.live),
+		pct(float64(c.full.size), float64(t15.size)), pct(float64(c.full.clMin), float64(t15.clMin)),
+		pct(float64(c.full.live), float64(t15.live)))
+
+	exB, exCl := c.full.size-c.noExits.size, c.full.clMin-c.noExits.clMin
+	fB, fCl := c.full.size-c.noFast.size, c.full.clMin-c.noFast.clMin
+
+	t.Logf("%-14s   exits (%d guards) %d B (%s) %s (%s); fast entries %d B (%s) %s (%s)",
+		"", c.guards, exB, share(float64(exB), float64(c.full.size)), ms(exCl), share(float64(exCl), float64(c.full.clMin)),
+		fB, share(float64(fB), float64(c.full.size)), ms(fCl), share(float64(fCl), float64(c.full.clMin)))
+	t.Logf("%-14s   alone: %d O2 funcs %d B %s; recompiles %d: %d B (%s) %s (%s); Tier 1.5 declines %d: %d B (%s) %s (%s)",
+		"", c.funcs, c.solo.bytes, ms(c.solo.cl),
+		c.recFuncs, c.rec.bytes, share(float64(c.rec.bytes), float64(c.solo.bytes)), ms(c.rec.cl),
+		share(float64(c.rec.cl), float64(c.solo.cl)),
+		c.declFns, c.decl.bytes, share(float64(c.decl.bytes), float64(c.solo.bytes)), ms(c.decl.cl),
+		share(float64(c.decl.cl), float64(c.solo.cl)))
+	t.Logf("%-14s   deopts %d, invalidations %d, recompiles %d", "", c.deopts, c.inval, c.recomp)
+}
+
+// recordedBatch is a batch module compiled during a load.
+type recordedBatch struct {
+	m     *specManager
+	group []specJob
+	// recompiles are the jobs' entries' recompiles when compiled.
+	recompiles []int
+	items      []baseline.SpecBatchItem
+	out        *baseline.SpecBatchOutput
+	d          time.Duration
+}
+
+type batchRecorder struct {
+	mu      sync.Mutex
+	batches []recordedBatch
+}
+
+func (r *batchRecorder) observe(
+	m *specManager, group []specJob, items []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, d time.Duration,
+) {
+	rec := make([]int, len(group))
+	for i, job := range group {
+		if job.entry != nil {
+			rec[i] = job.entry.o2.recompiles
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.batches = append(r.batches, recordedBatch{
+		m: m, group: slices.Clone(group), recompiles: rec, items: slices.Clone(items), out: out, d: d,
+	})
+}
+
+// observe measures batch b of the O2 load.
+func (c *causeCost) observe(b recordedBatch) {
+	m, group, items, out, d := b.m, b.group, b.items, b.out, b.d
+	c.full.observe(m, group, items, out, d)
+
+	codegen.MeasureStripDeoptExits.Store(true)
+	stripped, err := baseline.CompileSpeculativeBatch(items, m.abi)
+	codegen.MeasureStripDeoptExits.Store(false)
+
+	if err == nil {
+		c.noExits.observe(m, group, items, stripped, d)
+	}
+
+	noFast := make([]baseline.SpecBatchItem, len(items))
+	copy(noFast, items)
+
+	for i := range noFast {
+		noFast[i].AltFast, noFast[i].AltFastCell = nil, 0
+	}
+
+	if out2, err := baseline.CompileSpeculativeBatch(noFast, m.abi); err == nil {
+		c.noFast.observe(m, group, noFast, out2, d)
+	}
+
+	for _, it := range out.Items {
+		if !it.Alt {
+			continue
+		}
+
+		job := group[it.ItemIndex]
+		base := items[it.ItemIndex]
+		base.Alt, base.AltFast, base.AltFastCell = nil, nil, 0
+
+		p := m.o2Prepare(job.fn, job.o2, job.fb, job.opt)
+		if p == nil {
+			continue
+		}
+
+		guards := countGuards(p.f)
+
+		withAlt := base
+		withAlt.Alt = p.alt(&m.abi, job.opt)
+
+		o2Bytes, o2Cl, ok1 := soloCompile(m, withAlt)
+		t15Bytes, _, ok2 := soloCompile(m, base)
+
+		t15Out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{base}, m.abi)
+		declines := err == nil && len(t15Out.Items) > 0 && !isBatchItemProfitable(t15Out.Items[0])
+
+		if !ok1 || !ok2 {
+			continue
+		}
+
+		c.mu.Lock()
+		c.funcs++
+		c.guards += guards
+		c.solo.add(o2Bytes, o2Cl)
+
+		rec := b.recompiles[it.ItemIndex]
+		if rec > 0 {
+			c.recFuncs++
+			c.rec.add(o2Bytes, o2Cl)
+		}
+
+		if declines {
+			c.declFns++
+			c.decl.add(o2Bytes, o2Cl)
+		}
+
+		if c.tsv != nil {
+			st := &p.spec
+
+			var t15 baseline.SpecBatchFuncOutput
+			if err == nil && len(t15Out.Items) > 0 {
+				t15 = t15Out.Items[0]
+			}
+
+			// Columns: workload, function, bytecode instructions, MIR
+			// values, guards, speculated property sites, values GVN
+			// removed, constant globals, unboxed gets, pruned calls,
+			// inlined calls, intrinsic calls, versioned loops, virtual
+			// objects, recompiles, O2 bytes and Cranelift us alone,
+			// whether Tier 1.5 keeps it, its bytes, direct call
+			// feedback, recompiles, has direct targets; Tier 1.5's
+			// inlined, intrinsic, unboxed field and global constant
+			// sites.
+			fmt.Fprintf(c.tsv, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%t\t%d\t%d\t%d\t%t"+
+				"\t%d\t%d\t%d\t%d\n",
+				c.workload, p.f.Name, len(job.fn.Insts), p.f.NumValues, guards,
+				st.Gets+st.Puts, p.shapeReuse+p.gvn.Values, st.GConsts, st.Unboxed, st.Pruned,
+				p.inl.Sites, p.topIntrinsics, p.loops.Versioned, p.esc.Virtual, rec, o2Bytes, o2Cl.Microseconds(),
+				!declines, t15Bytes, directCallCount(p.bfb), rec, hasDirectTargets(p.bfb),
+				t15.InlinedSites, t15.IntrinsicSites, t15.SpecUnboxedFields, t15.GlobalConstSites)
+		}
+
+		c.mu.Unlock()
+	}
+}
+
+// countGuards counts f's deopt exits.
+func countGuards(f *mir.Func) int {
+	n := 0
+
+	for _, b := range f.Blocks {
+		if b.Term.Kind == mir.TermDeopt {
+			n++
+		}
+
+		for _, v := range b.Insts {
+			if v.Info().Flags&mir.FMayDeopt != 0 {
+				n++
+			}
+		}
+	}
+
+	return n
+}
+
+func directCallCount(fb *baseline.SpecFeedback) int {
+	if fb == nil {
+		return 0
+	}
+
+	return len(fb.DirectCalls) + len(fb.PolyDirectCalls)
+}

@@ -129,6 +129,10 @@ func (g *gen) specInst(v *mir.Value) {
 // to the fallback code, and re-arms the budget of that code's countdown.
 func (g *gen) deoptCount(rearm, limit uint32) {
 	c := g.c
+
+	if MeasureStripDeoptExits.Load() {
+		return
+	}
 	off := g.abi.OffFuncBCAOTSpecBudget
 
 	c.LocalGet(g.fnBytecode)
