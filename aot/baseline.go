@@ -677,6 +677,7 @@ func prepareBaselineTier2(
 	}
 
 	t2, t2Hit := tryCompileTier2Shared(host, cache, abiOffsets, engineProfile, bcBytes, tier2AutoOptions{
+		mirKernels:        !cfg.LegacyBaseline && mirO0Enabled(),
 		detached:          false,
 		disableInterrupts: cfg.DisableInterrupts || host.Loader().DisableInterruption(),
 		disableStackCheck: cfg.DisableStackCheck,

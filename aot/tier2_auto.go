@@ -25,6 +25,7 @@ const (
 )
 
 type tier2AutoOptions struct {
+	mirKernels        bool
 	detached          bool
 	disableInterrupts bool
 	disableStackCheck bool
@@ -121,8 +122,13 @@ func tryCompileTier2Shared(
 	module := res.Module
 
 	var plainIdx []int
+
 	if opt.plainArrays {
-		module, plainIdx = addPlainArrayVariants(res.Module)
+		if opt.mirKernels {
+			plainIdx = wasmgen.PlainArrayIndices(module)
+		} else {
+			module, plainIdx = addPlainArrayVariants(res.Module)
+		}
 	}
 
 	specs, candByIdx := selectTier2Specs(res, byBindName, tier2SelectOptions{
@@ -134,12 +140,21 @@ func tryCompileTier2Shared(
 		return nil, false
 	}
 
-	out, err := wasmgen.EmitShared(module, sharedABIFromOffsets(abiOffsets), wasmgen.SharedConfig{
+	cfg := wasmgen.SharedConfig{
 		DisableInterrupts: opt.disableInterrupts,
 		DisableStackCheck: opt.disableStackCheck,
 		FastMath:          opt.fastMath,
 		Funcs:             specs,
-	})
+	}
+	abi := sharedABIFromOffsets(abiOffsets)
+
+	var out *wasmgen.SharedOutput
+	if opt.mirKernels {
+		out, err = wasmgen.EmitKernels(module, plainIdx, abi, cfg)
+	} else {
+		out, err = wasmgen.EmitShared(module, abi, cfg)
+	}
+
 	if err != nil || out == nil || len(out.Wasm) == 0 || len(out.Funcs) == 0 {
 		return nil, false
 	}
@@ -525,38 +540,8 @@ func selectTier2Specs(
 // and its calls redirected to the copies. plainIdx maps a function index
 // to its variant's index, or -1.
 func addPlainArrayVariants(mod *ir.Module) (*ir.Module, []int) {
-	n := len(mod.Funcs)
-	ok := make([]bool, n)
-
-	for i, f := range mod.Funcs {
-		ok[i] = !slices.ContainsFunc(f.Blocks, func(b *ir.Block) bool {
-			return slices.ContainsFunc(b.Insts, func(v *ir.Value) bool { return v.Op == ir.OpNewArray })
-		})
-	}
-
-	for changed := true; changed; {
-		changed = false
-
-		for i, f := range mod.Funcs {
-			if ok[i] && slices.ContainsFunc(irCallees(f), func(c int) bool { return !ok[c] }) {
-				ok[i] = false
-				changed = true
-			}
-		}
-	}
-
-	plainIdx := make([]int, n)
+	plainIdx := wasmgen.PlainArrayIndices(mod)
 	out := &ir.Module{Funcs: slices.Clone(mod.Funcs)}
-
-	for i := range mod.Funcs {
-		plainIdx[i] = -1
-
-		if ok[i] {
-			plainIdx[i] = len(out.Funcs)
-			out.Funcs = append(out.Funcs, nil)
-		}
-	}
-
 	retype := func(t ir.Type) ir.Type {
 		if t.Kind == ir.KindArray && t.Elem == ir.ElemFloat64 {
 			t.Elem = ir.ElemValue
@@ -566,7 +551,7 @@ func addPlainArrayVariants(mod *ir.Module) (*ir.Module, []int) {
 	}
 
 	for i, f := range mod.Funcs {
-		if !ok[i] {
+		if plainIdx[i] < 0 {
 			continue
 		}
 
@@ -585,29 +570,10 @@ func addPlainArrayVariants(mod *ir.Module) (*ir.Module, []int) {
 			}
 		}
 
-		out.Funcs[g.Index] = g
+		out.Funcs = append(out.Funcs, g)
 	}
 
 	return out, plainIdx
-}
-
-// irCallees lists the functions f calls.
-func irCallees(f *ir.Func) []int {
-	var out []int
-
-	for _, b := range f.Blocks {
-		for _, v := range b.Insts {
-			if v.Op == ir.OpCall {
-				out = append(out, int(v.Aux))
-			}
-		}
-
-		if b.Term.Kind == ir.TermTailCall {
-			out = append(out, b.Term.Callee)
-		}
-	}
-
-	return out
 }
 
 func isTier2Worthy(fm *unit.FuncMeta, irf *ir.Func, fastMath bool) bool {

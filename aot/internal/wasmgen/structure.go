@@ -55,9 +55,20 @@ type structure struct {
 }
 
 func analyze(m *moduleEmitter, f *ir.Func, live []bool) (*structure, error) {
-	dom := ir.ComputeDominators(f)
+	var (
+		children [][]int
+		dom      *ir.DomTree
+		forest   *ir.LoopForest
+		err      error
+	)
+	if g := m.kernels[f.Index]; g != nil {
+		children, forest, err = g.Loops()
+	} else {
+		dom = ir.ComputeDominators(f)
+		children = dom.Children
+		forest, err = ir.FindLoops(f, dom)
+	}
 
-	forest, err := ir.FindLoops(f, dom)
 	if err != nil {
 		return nil, fmt.Errorf("cannot structure control flow: %w", err)
 	}
@@ -92,7 +103,7 @@ func analyze(m *moduleEmitter, f *ir.Func, live []bool) (*structure, error) {
 	}
 
 	for x := range n {
-		for _, y := range slices.Backward(dom.Children[x]) {
+		for _, y := range slices.Backward(children[x]) {
 			if s.fwdPreds[y] >= 2 {
 				s.kids[x] = append(s.kids[x], y)
 			}

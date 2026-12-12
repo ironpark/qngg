@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/mir/kernel"
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
 )
 
@@ -191,6 +192,60 @@ var (
 //
 // EmitShared leaves wasmgen's frozen Emit contract untouched.
 func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput, error) {
+	return emitShared(mod, abi, cfg, nil)
+}
+
+// PlainArrayIndices reserves a variant for each allocation-free call tree,
+// including scalar callees. Both versions must have identical call topology.
+func PlainArrayIndices(src *ir.Module) []int {
+	next := len(src.Funcs)
+
+	idx := make([]int, next)
+	for i, alloc := range allocatingFuncs(src) {
+		idx[i] = -1
+		if !alloc {
+			idx[i] = next
+			next++
+		}
+	}
+
+	return idx
+}
+
+// EmitKernels specializes verified unit output for automatic promotion.
+// plainIdx maps each allocation-free function to its plain variant, or
+// is nil for detached compilation. Keep proof inputs paired with the
+// module they describe; callers cannot supply proofs for arbitrary IR.
+func EmitKernels(src *ir.Module, plainIdx []int, abi SharedABI, cfg SharedConfig) (*SharedOutput, error) {
+	mod := &ir.Module{Funcs: slices.Clone(src.Funcs)}
+	graphs := make(map[int]*kernel.Graph)
+
+	eligible := plainIdx
+	if eligible == nil {
+		eligible = PlainArrayIndices(src)
+	}
+
+	for i, f := range src.Funcs {
+		if eligible[i] < 0 {
+			continue
+		}
+
+		if slices.ContainsFunc(f.Params, func(t ir.Type) bool { return t.Kind == ir.KindArray }) {
+			graphs[i] = kernel.Build(f, nil)
+			mod.Funcs[i] = graphs[i].Lower()
+		}
+
+		if plainIdx != nil {
+			g := kernel.Build(f, plainIdx)
+			graphs[plainIdx[i]] = g
+			mod.Funcs = append(mod.Funcs, g.Lower())
+		}
+	}
+
+	return emitShared(mod, abi, cfg, graphs)
+}
+
+func emitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig, graphs map[int]*kernel.Graph) (*SharedOutput, error) {
 	if mod == nil {
 		return nil, errors.New("wasmgen: nil module")
 	}
@@ -199,7 +254,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 		return nil, err
 	}
 
-	an := analyzeSharedModule(mod, cfg)
+	an := analyzeSharedModule(mod, cfg, graphs)
 
 	out := &SharedOutput{}
 
@@ -221,6 +276,7 @@ func EmitShared(mod *ir.Module, abi SharedABI, cfg SharedConfig) (*SharedOutput,
 	m := &moduleEmitter{
 		mod:               mod,
 		allocs:            an.allocs,
+		kernels:           graphs,
 		hostUsed:          make([]bool, len(Hosts)),
 		fastMath:          cfg.FastMath,
 		shared:            true,
@@ -674,11 +730,11 @@ type sharedAnalysis struct {
 	funcCanDeopt []bool // recoverable JS deopt (must not follow an OpArrayStore)
 	funcCanBail  []bool // funcCanDeopt || fast interrupt check (sets $bail != 0)
 	eligible     []bool
-	needsERG     []bool     // accesses plain Arrays, directly or through callees
-	ergs         []*ergFunc // for needsERG functions
+	needsERG     []bool          // accesses plain Arrays, directly or through callees
+	ergs         []*kernel.Guard // for needsERG functions
 }
 
-func analyzeSharedModule(mod *ir.Module, cfg SharedConfig) *sharedAnalysis {
+func analyzeSharedModule(mod *ir.Module, cfg SharedConfig, graphs map[int]*kernel.Graph) *sharedAnalysis {
 	n := len(mod.Funcs)
 	an := &sharedAnalysis{
 		allocs:       allocatingFuncs(mod),
@@ -718,11 +774,11 @@ func analyzeSharedModule(mod *ir.Module, cfg SharedConfig) *sharedAnalysis {
 
 	propagateFlag(facts, canDeoptAfterStore)
 
-	an.analyzeERGs(mod, facts)
+	an.analyzeERGs(mod, facts, graphs)
 
 	for i := range mod.Funcs {
 		an.eligible[i] = !an.allocs[i] && !canDeoptAfterStore[i] &&
-			(!an.needsERG[i] || (an.ergs[i] != nil && an.ergs[i].ok))
+			(!an.needsERG[i] || (an.ergs[i] != nil && an.ergs[i].OK))
 	}
 
 	return an
@@ -779,10 +835,10 @@ func appendERGFuncs(
 // analyzeERGs computes the entry range guards of the functions that access
 // plain Arrays (directly or through callees), callees first. Recursive ones
 // have none.
-func (an *sharedAnalysis) analyzeERGs(mod *ir.Module, facts []*funcSafetyFacts) {
+func (an *sharedAnalysis) analyzeERGs(mod *ir.Module, facts []*funcSafetyFacts, graphs map[int]*kernel.Graph) {
 	n := len(mod.Funcs)
 	an.needsERG = make([]bool, n)
-	an.ergs = make([]*ergFunc, n)
+	an.ergs = make([]*kernel.Guard, n)
 
 	for i, f := range mod.Funcs {
 		an.needsERG[i] = usesValueElems(f)
@@ -806,7 +862,13 @@ func (an *sharedAnalysis) analyzeERGs(mod *ir.Module, facts []*funcSafetyFacts) 
 		}
 
 		if an.needsERG[i] && !an.recursive[i] {
-			an.ergs[i] = analyzeERG(mod.Funcs[i], an.ergs, an.needsERG)
+			g := graphs[i]
+			if g == nil {
+				// Legacy callers supplied already-specialized IR.
+				g = kernel.Build(mod.Funcs[i], nil)
+			}
+
+			an.ergs[i] = kernel.Analyze(g, an.ergs, an.needsERG)
 		}
 
 		state[i] = 2
@@ -835,8 +897,8 @@ func collectERGFuncs(an *sharedAnalysis, root int, add func(int)) {
 
 		add(i)
 
-		for _, c := range an.ergs[i].calls {
-			walk(c.callee)
+		for _, c := range an.ergs[i].Calls {
+			walk(c.Callee)
 		}
 	}
 

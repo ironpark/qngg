@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ironpark/qngg/aot/internal/ir"
+	"github.com/ironpark/qngg/aot/internal/mir/kernel"
 )
 
 // EmitOptions configures EmitWithOptions.
@@ -24,8 +25,9 @@ func EmitWithOptions(mod *ir.Module, opt EmitOptions) (*Output, error) {
 // rest of the module, and records which module-level helpers the lowered
 // code uses.
 type moduleEmitter struct {
-	mod    *ir.Module
-	allocs []bool // allocs[i]: Funcs[i] may allocate, directly or through calls
+	kernels map[int]*kernel.Graph // automatic array kernels, by lowered function index
+	mod     *ir.Module
+	allocs  []bool // allocs[i]: Funcs[i] may allocate, directly or through calls
 
 	hostUsed     []bool // by Hosts index
 	allocUsed    bool

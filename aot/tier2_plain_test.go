@@ -586,3 +586,41 @@ func TestTier2PlainEntryRangeGuard(t *testing.T) {
 		})
 	}
 }
+
+// TestTier2KernelTransitions alternates both versions of one function.
+// A stale entry proof, or restarting a partially executed loop, changes the
+// visible writes before the getter throws.
+func TestTier2KernelTransitions(t *testing.T) {
+	t.Parallel()
+
+	const src = `
+ function scale(x,k) {
+   for (let i=0; i<x.length; i++) x[i] *= k;
+   return x.length;
+ }
+ const log = [];
+ function save(x) {
+   log.push(Array.from(x, v => Object.is(v,-0) ? "-0" : String(v)).join(","));
+ }
+ const a = [0, -0, NaN, Infinity, 2];
+ const b = Float64Array.from(a);
+ scale(a,-1); save(a);
+ scale(b,-1); save(b);
+ delete a[2];
+ scale(a,2); save(a);
+ let reads = 0;
+ Object.defineProperty(a,3,{get(){ reads++; throw "stop"; }});
+ try { scale(a,3); } catch(e) { log.push(e, reads, a[4]); }
+ const buf = new ArrayBuffer(40,{maxByteLength:80});
+ const view = new Float64Array(buf);
+ view.set([1,2,3,4,5]);
+ scale(view,2); buf.resize(16); scale(view,3); save(view);
+ scale(b,2); save(b);
+ log.join("|");
+ `
+	for _, legacy := range []bool{false, true} {
+		_, _, native, declines := runTier2PlainParity(t, src, "transitions.js", BaselineConfig{LegacyBaseline: legacy})
+		assert.Equal(t, uint64(3), native)
+		assert.Equal(t, uint64(4), declines)
+	}
+}
