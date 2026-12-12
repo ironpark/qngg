@@ -413,6 +413,11 @@ func (rc *specReadCtx) o2CalleeOf(t *baseline.SpecInlineTarget, depth int) (*o2C
 	}, ""
 }
 
+// o2InlineMissCalls makes a call to the function of none of the callees
+// O2 inlines at a call a call, not a deopt (opt.InlineOptions.MissCalls;
+// tests and measurements switch it off).
+var o2InlineMissCalls = true
+
 // Mutations for tests (opt.InlineOptions.PolyMissLastArm,
 // opt.BodyOptions.NoArrayCheck).
 var o2PolyMissLastArm, o2BodyNoArrayCheck bool
@@ -508,6 +513,7 @@ func (p *o2Prepared) inlineInto(
 			return ic
 		},
 		DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.inl, PolyMissLastArm: o2PolyMissLastArm,
+		MissCalls: depth == 0 && o2InlineMissCalls,
 	})
 }
 

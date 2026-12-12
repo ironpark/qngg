@@ -64,6 +64,12 @@ type InlineOptions struct {
 	DeoptLimit, Rearm uint32
 	// Stats, if set, receives what was inlined.
 	Stats *InlineStats
+	// MissCalls makes a polymorphic call of none of its callees a call
+	// (f may call: it is not a body to inline) rather than a deopt, as
+	// Tier 1.5's do: a deopt would mark the call slow, and the recompile
+	// not inline it. (A monomorphic call deopts: a call there would let
+	// the receiver and arguments escape.)
+	MissCalls bool
 	// PolyMissLastArm is a mutation for tests: a polymorphic call of none
 	// of its arms runs the last arm's body instead of deopting.
 	PolyMissLastArm bool
@@ -144,7 +150,9 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		this, args = v.Args[1], v.Args[2:]
 	}
 
-	// A call ending a try block: the body does not throw.
+	// A call ending a try block: the body does not throw (and a call of
+	// none of the callees deopts).
+	missCall := o.MissCalls && len(ic.Poly) > 0 && !isTryOp(v) && !o.PolyMissLastArm
 	if isTryOp(v) {
 		removeSucc(b, 1)
 		b.SetTerm(mir.Term{Kind: mir.TermJump, PC: -1, Site: -1})
@@ -176,10 +184,18 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		return d
 	}
 
-	var rets []inlineReturn
+	var (
+		rets []inlineReturn
+		miss *mir.Block // the call, when it calls none of the callees
+	)
+
+	if missCall {
+		miss = f.NewBlock()
+		miss.PC = v.PC
+	}
 
 	// The guards, from b: each arm's function bits, then its identity
-	// cell; a call of none of them deopts.
+	// cell; a call of none of them deopts, or calls (miss).
 	cur := b
 
 	for k, arm := range arms {
@@ -187,10 +203,13 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		ne.PC = v.PC
 
 		next := (*mir.Block)(nil)
-		if k < len(arms)-1 {
+		switch {
+		case k < len(arms)-1:
 			next = f.NewBlock()
 			next.PC = v.PC
-		} else {
+		case miss != nil:
+			next = miss
+		default:
 			next = deopt()
 		}
 
@@ -220,6 +239,14 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 		cur = next
 	}
 
+	if miss != nil {
+		// v moves to miss, which joins the returns.
+		b.Insts = slices.DeleteFunc(b.Insts, func(x *mir.Value) bool { return x == v })
+		miss.Insts = append(miss.Insts, v)
+		v.Block = miss
+		rets = append(rets, inlineReturn{b: miss, val: v})
+	}
+
 	// The returns join in post.
 	var result *mir.Value
 
@@ -237,14 +264,27 @@ func inlineAt(f *mir.Func, v *mir.Value, ic *InlineCallee, o *InlineOptions) err
 			setJump(r.b, post)
 		}
 
+		if miss != nil {
+			// v is the phi's last operand, set once v's uses are
+			// the phi's.
+			vals[len(vals)-1] = vals[0]
+		}
+
 		result = post.NewPhi(mir.RepTagged, vals...)
 		result.Type = mir.TAny
 	}
 
-	v.ReplaceAllUsesWith(result)
+	if result != v {
+		v.ReplaceAllUsesWith(result)
+	}
 
-	if err := f.RemoveValue(v); err != nil {
-		return fmt.Errorf("inline: %w", err)
+	switch {
+	case miss == nil:
+		if err := f.RemoveValue(v); err != nil {
+			return fmt.Errorf("inline: %w", err)
+		}
+	case result != v:
+		result.SetArg(len(result.Args)-1, v)
 	}
 
 	o.Stats.Sites++
