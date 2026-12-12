@@ -300,6 +300,10 @@ const (
 	OpCheckDefineGlobalVar
 	OpDefineGlobalFunc
 	OpDeleteGlobal
+	OpMakeGlobalRef // reference object or undefined; Proj 1 is the property key
+	OpMakeLocalRef  // Aux atom | index<<32 | kind<<48 (local, argument, closure)
+	OpGetRefValue
+	OpPutRefValue
 	OpCall       // Args[0](...Args[1:]); Aux argc
 	OpCallMethod // Args[0].call(Args[1], ...Args[2:]); Aux argc
 	OpConstruct  // new Args[0](...Args[2:]) with new.target Args[1]; Aux argc
@@ -310,7 +314,8 @@ const (
 	OpSpecialObject // Aux kind (arguments, mapped arguments, home object, ...)
 	OpRest          // rest parameter from argument Aux on
 	OpRegexp
-	OpDefineClass // Proj 1 is the prototype
+	OpDefineClass         // Proj 1 is the prototype
+	OpDefineClassComputed // borrows the computed name before parent and constructor
 	OpInitCtor
 	OpCheckCtor
 	OpCheckCtorReturn
@@ -319,6 +324,9 @@ const (
 	OpForInNext // Proj 1 is done
 	OpForOfStart
 	OpForOfNext // Proj 1 is done, Proj 2 the iterator slot's new value
+	OpIteratorGetValueDone
+	OpIteratorNext
+	OpIteratorCall
 	OpIteratorClose
 	OpIteratorCloseThrow // close an iterator while an exception unwinds
 
@@ -739,11 +747,15 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpCheckDefineGlobalVar: {Name: "checkdefineglobalvar", Aux: AuxAtomFlags, Reads: EGlobals | EShapesProto, Flags: thr},
 	OpDefineGlobalFunc: {Name: "defineglobalfunc", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Aux: AuxAtomFlags,
 		Reads: EGlobals, Writes: EGlobals | EShapesProto | EAlloc, Flags: thr},
-	OpDeleteGlobal: generic("deleteglobal", 0, TBool, AuxAtom),
-	OpCall:         consuming(withSite(variadic(generic("call", Variadic, TJS, AuxInt), 1), SiteOptional)),
-	OpCallMethod:   consuming(variadic(generic("callmethod", Variadic, TJS, AuxInt), 2)),
-	OpConstruct:    consuming(variadic(generic("construct", Variadic, TObject, AuxInt), 2)),
-	OpApply:        consuming(generic("apply", 3, TJS, AuxInt)),
+	OpDeleteGlobal:  generic("deleteglobal", 0, TBool, AuxAtom),
+	OpMakeGlobalRef: withExtra(generic("makeglobalref", 0, TJS, AuxAtom), TJS),
+	OpMakeLocalRef:  withExtra(generic("makelocalref", 0, TObject, AuxAtomFlags), TJS),
+	OpGetRefValue:   generic("getrefvalue", 2, TJS, AuxNone),
+	OpPutRefValue:   effect("putrefvalue", 3, []Own{cons}, AuxNone),
+	OpCall:          consuming(withSite(variadic(generic("call", Variadic, TJS, AuxInt), 1), SiteOptional)),
+	OpCallMethod:    consuming(variadic(generic("callmethod", Variadic, TJS, AuxInt), 2)),
+	OpConstruct:     consuming(variadic(generic("construct", Variadic, TObject, AuxInt), 2)),
+	OpApply:         consuming(generic("apply", 3, TJS, AuxInt)),
 	OpNewObject: {Name: "newobject", Result: RepTagged, Type: TObject, ResOwn: ResOwned, Site: SiteOptional,
 		Writes: EAlloc, Flags: thr},
 	OpNewArray: {Name: "newarray", Args: Variadic, ArgRep: RepTagged, Result: RepTagged, Type: TObject,
@@ -757,17 +769,22 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 	OpRegexp: {Name: "regexp", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TObject, ResOwn: ResOwned,
 		Own: []Own{cons}, Writes: EAlloc, Flags: thr},
 	OpDefineClass: withExtra(consuming(generic("defineclass", 2, TObject, AuxAtomFlags)), TObject),
-	OpInitCtor:    generic("initctor", 0, TObject, AuxNone),
-	OpCheckCtor:   {Name: "checkctor", Args: 1, ArgRep: RepTagged, Flags: thr},
+	OpDefineClassComputed: withExtra(withOwn(generic("defineclasscomputed", 3, TObject, AuxAtomFlags),
+		[]Own{borr, cons, cons}), TObject),
+	OpInitCtor:  generic("initctor", 0, TObject, AuxNone),
+	OpCheckCtor: {Name: "checkctor", Args: 1, ArgRep: RepTagged, Flags: thr},
 	OpCheckCtorReturn: {Name: "checkctorreturn", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TBool,
 		ResOwn: ResOwned, Flags: thr},
-	OpCheckObject:        {Name: "checkobject", Args: 1, ArgRep: RepTagged, Flags: thr},
-	OpForInStart:         consuming(generic("forinstart", 1, TObject, AuxNone)),
-	OpForInNext:          withExtra(generic("forinnext", 1, TJS, AuxNone), TBool),
-	OpForOfStart:         withExtra(consuming(generic("forofstart", 1, TJS, AuxNone)), TJS),
-	OpForOfNext:          withExtra(withOwn(generic("forofnext", 2, TJS, AuxNone), []Own{cons, borr}), TBool, TJS),
-	OpIteratorClose:      withOwn(effect("iteratorclose", 1, nil, AuxNone), []Own{cons}),
-	OpIteratorCloseThrow: {Name: "iteratorclosethrow", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRunJS},
+	OpCheckObject:          {Name: "checkobject", Args: 1, ArgRep: RepTagged, Flags: thr},
+	OpForInStart:           consuming(generic("forinstart", 1, TObject, AuxNone)),
+	OpForInNext:            withExtra(generic("forinnext", 1, TJS, AuxNone), TBool),
+	OpForOfStart:           withExtra(consuming(generic("forofstart", 1, TJS, AuxNone)), TJS),
+	OpForOfNext:            withExtra(withOwn(generic("forofnext", 2, TJS, AuxNone), []Own{cons, borr}), TBool, TJS),
+	OpIteratorGetValueDone: withExtra(consuming(generic("iteratorgetvaluedone", 1, TJS, AuxNone)), TBool),
+	OpIteratorNext:         consuming(generic("iteratornext", 3, TJS, AuxNone)),
+	OpIteratorCall:         withExtra(withOwn(generic("iteratorcall", 2, TJS, AuxInt), []Own{borr, cons}), TBool),
+	OpIteratorClose:        withOwn(effect("iteratorclose", 1, nil, AuxNone), []Own{cons}),
+	OpIteratorCloseThrow:   {Name: "iteratorclosethrow", Args: 1, ArgRep: RepTagged, Own: []Own{cons}, Flags: FMayRunJS},
 
 	// The shape of a held object only changes through ops that write
 	// EShapesProto (MayRunJS ones included); a release never does.

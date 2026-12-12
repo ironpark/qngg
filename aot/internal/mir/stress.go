@@ -308,6 +308,13 @@ func (f *Func) CopyState(s *FrameState) *FrameState { return f.NewState(cloneSta
 
 // guardable reports whether a guard can resume at s.
 func guardable(s *FrameState) bool {
+	return !s.StackOnly && s.CanRestart()
+}
+
+// CanRestart reports whether the state is at a top-level instruction
+// boundary. O0 guards can restart the generic loop even with no slots
+// to resume the interpreter.
+func (s *FrameState) CanRestart() bool {
 	return s.Mode == ResumeAt && s.Outer == nil && s.Callee == nil
 }
 

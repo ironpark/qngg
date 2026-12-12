@@ -17,7 +17,7 @@ import (
 // modules compiled with MIR (and only those); bump it whenever the
 // generated code changes, including through mir/build or mir/rc (the
 // aot package's TestMIRVersionMatchesCodegenFingerprint pins it).
-const Version = "mir-v13"
+const Version = "mir-v14"
 
 // Size limits, the same as baseline's: Wasmtime rejects functions with
 // more than 50,000 locals, and Cranelift's translation cost grows with
@@ -244,7 +244,10 @@ func newGen(in Input) (*gen, error) {
 	g.layout(alloc)
 	g.scanNeeds()
 	g.layoutDeopt()
-	g.buildExits()
+
+	if err := g.buildExits(); err != nil {
+		return nil, err
+	}
 
 	return g, nil
 }
@@ -640,7 +643,7 @@ func (g *gen) releaseVarRefSpill() {
 }
 
 // buildExits collects the exception exits and builds the exit trie.
-func (g *gen) buildExits() {
+func (g *gen) buildExits() error {
 	type exit struct {
 		key  exitKey
 		vals []*mir.Value
@@ -687,6 +690,12 @@ func (g *gen) buildExits() {
 
 	for k, e := range exits {
 		g.exitOf[e.key] = g.exits.insert(sets[k])
+		// Every node needs a Wasm block. Stop as soon as these blocks
+		// alone exceed Compile's size budget, before ordering the trie
+		// or searching the control stack for each branch.
+		if nloc*len(g.exits.nodes) > maxSSACost {
+			return fmt.Errorf("%w: %d locals x at least %d exit blocks", ErrTooLarge, nloc, len(g.exits.nodes))
+		}
 	}
 
 	g.exits.order()
@@ -694,6 +703,8 @@ func (g *gen) buildExits() {
 	for k, n := range g.exitOf {
 		g.exitOf[k] = g.exits.pos[n]
 	}
+
+	return nil
 }
 
 // orderExitSets sorts each set of locals (below nloc) most shared first:

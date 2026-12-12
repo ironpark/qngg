@@ -447,28 +447,21 @@ func (b *builder) stateAt(i int) *mir.FrameState {
 func (b *builder) makeState(i int, pc int32, mode mir.ResumeMode, depth int, catches []catchFrame,
 	rets []gosubRet,
 ) *mir.FrameState {
-	s := &mir.FrameState{PC: pc, Mode: mode, CopyID: b.copyID(rets)}
+	s := &mir.FrameState{PC: pc, Mode: mode, CopyID: b.copyID(rets), StackOnly: b.o0}
 
-	b.slotCount += b.nslots + depth + 2
+	b.slotCount += depth + 2
+	if !b.o0 {
+		b.slotCount += b.nslots
+	}
+
 	if b.slotCount > maxStateSlots {
 		bailf(ReasonTooLarge, "frame states exceed %d slots", maxStateSlots)
 	}
 
-	live := b.liveAt(i)
-	slots := make([]mir.Slot, b.nslots)
-
-	for k := range slots {
-		switch {
-		case b.captured[k]:
-			slots[k] = mir.Slot{Kind: mir.SlotInVarRef}
-		case b.o0 || live != nil && !live[k]:
-			slots[k] = mir.Slot{Kind: mir.SlotDead}
-		default:
-			slots[k] = b.valueSlot(b.readVar(k, b.cur))
-		}
+	if !b.o0 {
+		b.resumeSlots(s, i)
 	}
 
-	s.Args, s.Vars = slots[:b.nargs:b.nargs], slots[b.nargs:]
 	s.Stack = make([]mir.Slot, depth)
 
 	for k := range depth {
@@ -513,12 +506,29 @@ func (b *builder) makeState(i int, pc int32, mode mir.ResumeMode, depth int, cat
 		}
 	}
 
-	if !b.o0 {
-		s.This = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamThis]}
-		s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamNewTarget]}
+	return b.f.NewState(s)
+}
+
+// resumeSlots records the frame bindings needed to resume in the interpreter.
+// O0 skips both this allocation and the corresponding liveness analysis.
+func (b *builder) resumeSlots(s *mir.FrameState, i int) {
+	live := b.liveAt(i)
+
+	slots := make([]mir.Slot, b.nslots)
+	for k := range slots {
+		switch {
+		case b.captured[k]:
+			slots[k] = mir.Slot{Kind: mir.SlotInVarRef}
+		case live != nil && !live[k]:
+			slots[k] = mir.Slot{Kind: mir.SlotDead}
+		default:
+			slots[k] = b.valueSlot(b.readVar(k, b.cur))
+		}
 	}
 
-	return b.f.NewState(s)
+	s.Args, s.Vars = slots[:b.nargs:b.nargs], slots[b.nargs:]
+	s.This = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamThis]}
+	s.NewTarget = mir.Slot{Kind: mir.SlotValue, V: b.f.Params[mir.ParamNewTarget]}
 }
 
 func (b *builder) valueSlot(v *mir.Value) mir.Slot {

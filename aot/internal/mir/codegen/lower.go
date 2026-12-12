@@ -806,6 +806,26 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.statusCall(v, rtabi.DefineFunc, consAll, func() { atom(); g.get(a[0]); c.I32Const(int32(v.Aux >> 32)) })
 	case mir.OpDeleteGlobal:
 		g.valueCall(v, rtabi.DeleteVar, consNone, atom)
+	case mir.OpMakeGlobalRef, mir.OpMakeLocalRef:
+		imp, args := rtabi.MakeVarRef, atom
+		if v.Op == mir.OpMakeLocalRef {
+			imp = rtabi.MakeLocalRef
+			args = func() {
+				c.I32Const(int32(v.Aux >> 48))
+				atom()
+				c.I32Const(int32(uint16(v.Aux >> 32)))
+			}
+		}
+
+		g.outCall(v, imp, consNone, 1, args, func() {
+			g.mem(wasmenc.OpI64Load, 3, 0)
+			c.LocalSet(g.tmpL1)
+		})
+		g.setProj(v, 1, g.tmpL1)
+	case mir.OpGetRefValue:
+		g.valueCall(v, rtabi.GetRefValue, consNone, func() { g.get(a[0]); g.get(a[1]) })
+	case mir.OpPutRefValue:
+		g.statusCall(v, rtabi.PutRefValue, consAll, func() { g.get(a[0]); g.get(a[1]); g.get(a[2]) })
 
 	case mir.OpCall:
 		if g.recordsCallIC(v.Site) {
@@ -876,7 +896,7 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		})
 	case mir.OpRegexp:
 		g.valueCall(v, rtabi.Regexp, consAll, func() { g.get(a[0]); g.get(a[1]) })
-	case mir.OpDefineClass:
+	case mir.OpDefineClass, mir.OpDefineClassComputed:
 		g.defineClass(v)
 	case mir.OpInitCtor:
 		g.valueCall(v, rtabi.InitCtor, consNone, func() {
@@ -929,6 +949,20 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.setProj(v, 1, g.tmpL1)
 	case mir.OpForOfNext:
 		g.forOfNext(v)
+	case mir.OpIteratorNext:
+		g.valueCall(v, rtabi.Call1, consAll, func() { g.get(a[0]); g.get(a[1]); g.get(a[2]) })
+	case mir.OpIteratorGetValueDone, mir.OpIteratorCall:
+		imp, mask, args := rtabi.IteratorGetValueDone, consAll, get(0)
+		if v.Op == mir.OpIteratorCall {
+			imp, mask = rtabi.IteratorCall, cons1
+			args = func() { g.get(a[0]); g.get(a[1]); c.I32Const(int32(v.Aux)) }
+		}
+
+		g.outCall(v, imp, mask, 1, args, func() {
+			g.mem(wasmenc.OpI64Load, 3, 0)
+			c.LocalSet(g.tmpL1)
+		})
+		g.setProj(v, 1, g.tmpL1)
 	case mir.OpIteratorClose:
 		g.statusCall(v, rtabi.IteratorClose, consAll, func() { g.get(a[0]); c.I32Const(0) })
 	case mir.OpIteratorCloseThrow:
@@ -1243,26 +1277,29 @@ func (g *gen) appendOp(v *mir.Value) {
 	c.BrIf(g.excDepth(v))
 }
 
-// defineClass: sp_buf = [parent, bfunc] becomes [ctor, proto]; parent and
+// defineClass: sp_buf = [key?, parent, bfunc] becomes [key?, ctor, proto].
+// The optional computed name is borrowed; parent and
 // bfunc are consumed either way.
 func (g *gen) defineClass(v *mir.Value) {
 	c := g.c
 
-	g.prep(v, consAll)
-	g.tempSP(2)
+	computed := len(v.Args) - 2
+	base := uint32(computed) * 8
+	g.prep(v, consAll<<computed)
+	g.tempSP(len(v.Args))
 	g.storeSlots(v.Args)
 	c.LocalGet(paramCtx)
 	c.LocalGet(g.tmpPtr)
 	g.atom(uint32(v.Aux), v.PC)
 	c.I32Const(int32(v.Aux >> 32))
-	c.I32Const(0)
+	c.I32Const(int32(computed))
 	g.call(rtabi.DefineClass)
 	c.LocalSet(g.tmpI0)
 	c.LocalGet(g.tmpPtr)
-	g.mem(wasmenc.OpI64Load, 3, 0)
+	g.mem(wasmenc.OpI64Load, 3, base)
 	c.LocalSet(g.tmpL0)
 	c.LocalGet(g.tmpPtr)
-	g.mem(wasmenc.OpI64Load, 3, 8)
+	g.mem(wasmenc.OpI64Load, 3, base+8)
 	c.LocalSet(g.tmpL1)
 	g.restoreSP()
 	c.LocalGet(g.tmpI0)

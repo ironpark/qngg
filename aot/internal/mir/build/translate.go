@@ -73,10 +73,12 @@ func (b *builder) buildEntry() {
 
 	first := &b.c.insts[0]
 	s := &mir.FrameState{PC: int32(first.inst.PC), Entry: true, CopyID: b.copyID(b.retsAt(0))}
-	s.Args = make([]mir.Slot, b.nargs)
-	s.Vars = make([]mir.Slot, b.nslots-b.nargs)
 
+	s.StackOnly = b.o0
 	if !b.o0 {
+		s.Args = make([]mir.Slot, b.nargs)
+		s.Vars = make([]mir.Slot, b.nslots-b.nargs)
+
 		for a := range b.nargs {
 			s.Args[a] = mir.Slot{Kind: mir.SlotValue, V: f.Params[mir.ParamArg0+a]}
 		}
@@ -264,7 +266,7 @@ func (b *builder) emitState(st *mir.FrameState, skipIter int, op mir.Op, aux int
 // instruction unwinds through, innermost last.
 func (b *builder) excFrames() []catchFrame {
 	ci := &b.c.insts[b.idx]
-	if ci.inst.Op == qjsbc.OpIteratorClose && len(ci.catches) > 0 {
+	if ci.inst.Op == qjsbc.OpIteratorClose && !ci.dummyClose && len(ci.catches) > 0 {
 		return ci.catches[:len(ci.catches)-1] // it pops its own frame first
 	}
 

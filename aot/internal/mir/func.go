@@ -511,7 +511,11 @@ type FrameState struct {
 	// Entry marks the state at function entry, before the frame's var_refs
 	// exist: captured slots hold their initial values instead of
 	// SlotInVarRef.
-	Entry     bool
+	Entry bool
+	// StackOnly marks an O0 state. No interpreter resume is possible, so
+	// Args and Vars are omitted. Only the operand stack's shape and
+	// markers are needed for exception handling and loop versioning.
+	StackOnly bool
 	Args      []Slot
 	Vars      []Slot
 	Stack     []Slot

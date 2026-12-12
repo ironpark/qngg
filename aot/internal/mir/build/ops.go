@@ -416,9 +416,19 @@ func (b *builder) propertyOp(in qjsbc.Inst) bool {
 		vs := b.popN(3)
 		b.emit(mir.OpDefineMethodComputed, int64(in.A), vs...)
 		b.push(vs[0])
-	case qjsbc.OpDefineClass: // parent ctor -> ctor proto
-		vs := b.popN(2)
-		c := b.emit(mir.OpDefineClass, atomFlags(in), vs...)
+	case qjsbc.OpDefineClass, qjsbc.OpDefineClassComputed: // [key] parent ctor -> [key] ctor proto
+		op := mir.OpDefineClass
+		if in.Op == qjsbc.OpDefineClassComputed {
+			op = mir.OpDefineClassComputed
+		}
+
+		vs := b.popN(op.Info().Args)
+
+		c := b.emit(op, atomFlags(in), vs...)
+		if op == mir.OpDefineClassComputed {
+			b.push(vs[0])
+		}
+
 		b.push(c)
 		b.push(b.proj(c, 1))
 	case qjsbc.OpGetPrivateField: // obj key -> v
@@ -445,11 +455,23 @@ func (b *builder) propertyOp(in qjsbc.Inst) bool {
 	return true
 }
 
-// globalOp translates the global variable instructions.
+// globalOp translates global variables and variable references.
 func (b *builder) globalOp(in qjsbc.Inst) bool {
 	atom := int64(in.Atom)
 
 	switch in.Op {
+	case qjsbc.OpMakeVarRef, qjsbc.OpMakeLocRef, qjsbc.OpMakeArgRef, qjsbc.OpMakeVarRefRef:
+		ref := b.makeRef(in)
+		b.push(ref)
+		b.push(b.proj(ref, 1))
+	case qjsbc.OpGetRefValue:
+		key, obj := b.pop(), b.pop()
+		v := b.emit(mir.OpGetRefValue, 0, obj, key)
+		b.push(obj)
+		b.push(key)
+		b.push(v)
+	case qjsbc.OpPutRefValue:
+		b.emit(mir.OpPutRefValue, 0, b.popN(3)...)
 	case qjsbc.OpGetVar:
 		b.push(b.emit(mir.OpGetGlobal, atom))
 	case qjsbc.OpGetVarUndef:
@@ -471,6 +493,32 @@ func (b *builder) globalOp(in qjsbc.Inst) bool {
 	}
 
 	return true
+}
+
+// makeRef returns the base and key used by get/put_ref_value. For a
+// frame binding the helper must find the existing captured var_ref.
+func (b *builder) makeRef(in qjsbc.Inst) *mir.Value {
+	var kind int64
+
+	switch in.Op {
+	case qjsbc.OpMakeVarRef:
+		return b.emit(mir.OpMakeGlobalRef, int64(in.Atom))
+	case qjsbc.OpMakeVarRefRef:
+		b.closure(in.B)
+
+		kind = 2
+	default:
+		slot := b.nargs + int(in.B)
+		if in.Op == qjsbc.OpMakeArgRef {
+			slot, kind = int(in.B), 1
+		}
+
+		if !b.captured[b.slotOf(slot)] {
+			bailf(ReasonBadBytecode, "reference to uncaptured slot %d at inst %d", slot, b.idx)
+		}
+	}
+
+	return b.emit(mir.OpMakeLocalRef, atomFlags(in)|kind<<48)
 }
 
 // callOp translates calls and constructor checks.
@@ -520,6 +568,26 @@ func (b *builder) callOp(in qjsbc.Inst) bool {
 		b.pushAny(b.marker)
 	case qjsbc.OpForOfNext:
 		b.forOfNext(in)
+	case qjsbc.OpIteratorGetValueDone:
+		v := b.emit(mir.OpIteratorGetValueDone, 0, b.pop())
+		b.push(v)
+		b.push(b.proj(v, 1))
+	case qjsbc.OpIteratorNext, qjsbc.OpIteratorCall: // iter next offset val -> iter next offset result [flag]
+		val := b.pop()
+		it := b.readVar(b.nslots+b.sp-3, b.cur)
+
+		next := b.readVar(b.nslots+b.sp-2, b.cur)
+		if b.isSentinel(it) || b.isSentinel(next) {
+			bailf(ReasonMarkerAsValue, "iterator slot holds a marker at inst %d", b.idx)
+		}
+
+		if in.Op == qjsbc.OpIteratorNext {
+			b.push(b.emit(mir.OpIteratorNext, 0, next, it, val))
+		} else {
+			v := b.emit(mir.OpIteratorCall, int64(in.A), it, val)
+			b.push(v)
+			b.push(b.proj(v, 1))
+		}
 	case qjsbc.OpIteratorClose:
 		b.iteratorClose()
 	default:
@@ -557,7 +625,15 @@ func (b *builder) forOfNext(in qjsbc.Inst) {
 // state is the one after the instruction (ResumeAfter), and an exception
 // it raises is not caught by its own frame.
 func (b *builder) iteratorClose() {
-	if b.popAny() != b.marker {
+	ci := &b.c.insts[b.idx]
+
+	offset := b.popAny()
+	if ci.dummyClose {
+		// emit_return already popped this frame with nip_catch.
+		if offset.Op != mir.OpConstUndef {
+			bailf(ReasonBadBytecode, "iterator_close without a dummy offset at inst %d", b.idx)
+		}
+	} else if offset != b.marker {
 		bailf(ReasonMarkerAsValue, "iterator_close without a catch offset at inst %d", b.idx)
 	}
 

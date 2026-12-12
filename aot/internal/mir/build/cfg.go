@@ -2,7 +2,8 @@ package build
 
 // The bytecode control-flow analysis of baseline's cfg.go (finally
 // specialization, static stack depths and catch stacks, basic blocks in
-// reverse postorder, IC site numbering), ported unchanged in behaviour:
+// reverse postorder, IC site numbering), extended in O0 for early returns
+// from for-of loops that baseline rejects. On all shared functions,
 // MIR's IC site numbers must equal the aot_ic indices baseline's Tier 1
 // code records feedback under (docs/mir-plan.md §10 M4, "hidden
 // coupling"), and those depend on the finally clone order, the block order
@@ -66,6 +67,7 @@ type cfgInst struct {
 	icIndex    int          // for IC ops: 0-based index, -1 otherwise
 	litFields  []int        // for fused OpObject: indices of its K OpDefineField insts
 	litSlotIdx int          // for fused OpDefineField: property slot index 0..K-1, -1 otherwise
+	dummyClose bool         // iterator_close after nip_catch has already removed its marker
 	icKind     mir.SiteKind // kind of the IC site (icIndex >= 0)
 }
 
@@ -178,7 +180,7 @@ func isSupportedOp(op qjsbc.Op) bool {
 // sites as baseline does (with its object literal fusion, which MIR does
 // not perform but whose aot_ic slot it must leave in place) and finds the
 // retreating edges.
-func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
+func buildCFG(fn *qjsbc.Func, o0 bool) (*funcCFG, error) {
 	rawInsts, rets, err := eliminateGosub(fn.Insts)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errGosub, err)
@@ -191,8 +193,14 @@ func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
 	}
 
 	for i, in := range rawInsts {
+		// QuickJS emit_return pops the iterator's marker with nip_catch,
+		// rotates the return value below iter/next, then pushes a dummy
+		// undefined. Resumable builds retain baseline's CFG restrictions.
+		dummy := o0 && in.Op == qjsbc.OpIteratorClose && i >= 3 &&
+			rawInsts[i-3].Op == qjsbc.OpNipCatch && rawInsts[i-2].Op == qjsbc.OpRot3r && rawInsts[i-1].Op == qjsbc.OpUndefined
 		cfg.insts[i] = cfgInst{
 			inst:       in,
+			dummyClose: dummy,
 			depth:      -1,
 			afterDepth: -1,
 			nipSlot:    -1,
@@ -581,7 +589,7 @@ func (c *funcCFG) propagateOne(
 	ci := &c.insts[idx]
 	in := ci.inst
 
-	afterDepth, afterCatches, nipSlot, err := stepStackState(in, depth, catches)
+	afterDepth, afterCatches, nipSlot, err := stepStackState(in, depth, catches, ci.dummyClose)
 	if err != nil {
 		return fmt.Errorf("at pc %d (%s): %w", in.PC, in.Op, err)
 	}
@@ -667,7 +675,7 @@ func siteKindOf(op qjsbc.Op) mir.SiteKind {
 }
 
 // stepStackState advances (depth, catches) across one instruction.
-func stepStackState(in qjsbc.Inst, depth int, catches []catchFrame) (int, []catchFrame, int, error) {
+func stepStackState(in qjsbc.Inst, depth int, catches []catchFrame, dummy bool) (int, []catchFrame, int, error) {
 	pop, push, err := opStackDelta(in, depth, catches)
 	if err != nil {
 		return 0, nil, -1, err
@@ -705,6 +713,14 @@ func stepStackState(in qjsbc.Inst, depth int, catches []catchFrame) (int, []catc
 		nextDepth = top.slot + 1
 		nextCatches = slices.Clone(catches[:len(catches)-1])
 	case qjsbc.OpIteratorClose:
+		if dummy {
+			if len(catches) > 0 && catches[len(catches)-1].slot >= depth-3 {
+				return 0, nil, -1, errors.New("iterator_close pops across an outer catch marker")
+			}
+
+			break
+		}
+
 		if len(catches) == 0 || !catches[len(catches)-1].isIter || catches[len(catches)-1].slot != depth-1 {
 			return 0, nil, -1, errors.New("iterator_close without matching iterator catch marker")
 		}

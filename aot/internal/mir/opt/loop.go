@@ -308,11 +308,16 @@ func (lp *loopPlan) invariant(x *mir.Value) bool { return !lp.inL[x.Block] }
 // slow reports whether the instruction of v deopted before.
 func (lp *loopPlan) slow(v *mir.Value) bool { return lp.o.SlowPCs[v.PC] }
 
-// guardable reports whether a guard at v (deopting at v's state) can
-// resume the interpreter.
+// canGuard accepts stack-only states only for guards that transfer to
+// the generic loop instead of resuming the interpreter.
+func (lp *loopPlan) canGuard(st *mir.FrameState) bool {
+	return st != nil && (mir.Guardable(st) || lp.o.RestartOnMiss && st.CanRestart())
+}
+
+// guardable also checks for observable effects before the guard.
 func (lp *loopPlan) guardable(v *mir.Value) bool {
 	st := v.State
-	if st == nil || !mir.Guardable(st) {
+	if !lp.canGuard(st) {
 		return false
 	}
 

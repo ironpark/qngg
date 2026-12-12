@@ -578,7 +578,11 @@ func (vf *verifier) checkState(s *FrameState) {
 		return
 	}
 
-	if len(s.Args) != fr.NumArgs || len(s.Vars) != fr.NumVars {
+	if s.StackOnly {
+		if len(s.Args) != 0 || len(s.Vars) != 0 {
+			vf.errorf("s%d: stack-only state has frame slots", s.ID)
+		}
+	} else if len(s.Args) != fr.NumArgs || len(s.Vars) != fr.NumVars {
 		vf.errorf("s%d: %d args and %d vars, frame has %d and %d", s.ID, len(s.Args), len(s.Vars), fr.NumArgs, fr.NumVars)
 
 		return
@@ -1052,6 +1056,10 @@ func (vf *verifier) verifyCheckpoints() {
 func (vf *verifier) checkCheckpoint(b *Block, i int, s *FrameState, what string) {
 	if s == nil || s.Mode != ResumeAt || s.Outer != nil {
 		return
+	}
+
+	if s.StackOnly {
+		vf.errorf("%s: cannot deopt with stack-only state s%d", what, s.ID)
 	}
 
 	if w := vf.writeBefore(b, i, s.PC); w != nil {

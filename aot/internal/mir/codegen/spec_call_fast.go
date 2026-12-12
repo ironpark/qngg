@@ -110,7 +110,7 @@ func (g *gen) checkEntry(e *FastEntry) error {
 			switch v.Op {
 			case mir.OpSpecialObject, mir.OpRest, mir.OpInitCtor, mir.OpCheckCtor, mir.OpCheckCtorReturn,
 				mir.OpNewClosure, mir.OpInitLocalRef, mir.OpLoadLocalRef,
-				mir.OpStoreLocalRef, mir.OpCloseLocalRef, mir.OpDefineClass:
+				mir.OpStoreLocalRef, mir.OpCloseLocalRef, mir.OpDefineClass, mir.OpDefineClassComputed, mir.OpMakeLocalRef:
 				return fmt.Errorf("%w: fast-ABI entry: op %v", ErrUnsupported, v.Op)
 			case mir.OpArgCount, mir.OpNewTarget:
 				// argc is the formal count, new_target undefined: uses
