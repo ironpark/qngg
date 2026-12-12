@@ -585,6 +585,7 @@ type o2Input struct {
 	fastCell uint32            // the function's fast cell, 0 if none
 	fastUsed bool              // modules may call the function through its fast cell
 	callees  map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
+	external map[uint32]baseline.FastTarget
 	// calleeMisses are Tier 1.5's inline targets not in callees, by call
 	// instruction: why (measurements).
 	calleeMisses map[int]string
@@ -638,7 +639,7 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.Spe
 		rearm:   rc.m.knobs.o2Policy.o2Rearm(rc.m.threshold, entry.o2.recompiles),
 		admit:   rc.m.knobs.o2All && rc.m.knobs.o2Policy.admit, policy: rc.m.knobs.o2Policy,
 		mode: rc.m.knobs.o2Mode, all: rc.m.knobs.o2All, genCell: rc.genCell(bcPtr), fastCell: rc.fastCell(bcPtr, entry),
-		fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
+		external: rc.external, fastUsed: entry.o2.fastUsed, calls: rc.m.knobs.o2Calls,
 		callees: callees, calleeMisses: misses,
 		intr: o2Intrinsics(tfb, &rc.m.abi),
 	}

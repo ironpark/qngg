@@ -91,25 +91,17 @@ function leaf(o, i) {
   s = (s * 15 + i) & 1023; s = (s * 16 + i) & 1023; s = (s * 17 + i) & 1023; s = (s * 18 + i) & 1023;
   return s + o.x;
 }
-function caller(o) { let s = 0; for (let i = 0; i < 4; i++) s += leaf(o, i); return s; }
-function t() { const c = new C(2); let s = 0; for (let i = 0; i < 3000; i++) s += caller(c); return s; }
+function caller(o, i) { return (i & 1) ? leaf(o, i) : 0; }
+function t() { const c = new C(2); let s = 0; for (let i = 0; i < 3000; i++) s += caller(c, i); return s; }
 function run() { return t(); }`
 
 	w := mirWorkload{name: "direct-target", file: "direct.js", src: src}
 
-	// leaf is only forced in when a background batch holds it together
-	// with caller, which depends on compile timing: slow CI runners can
-	// compile leaf alone first. Try a few fresh loads.
+	// The caller reaches its budget before leaf, so promotion collects
+	// leaf in the same callback even on slow runners.
 	withO2Policy(parseO2Policy(""), func() {
-		var rejects map[string]int
-		for range 4 {
-			rejects = o2MeasureLoad(t, w, mirO2, true).rejects
-			if rejects["admission: direct call target"] > 0 {
-				return
-			}
-		}
-
-		t.Errorf("leaf not taken in 4 loads: %v", rejects)
+		rejects := o2MeasureLoad(t, w, mirO2, true).rejects
+		assert.Positive(t, rejects["admission: direct call target"], "%v", rejects)
 	})
 }
 
@@ -709,5 +701,17 @@ const c = {get text(){calls++;return "x"},set total(x){calls+=x}};
 		after := o2Snapshot()
 		require.Positive(t, after.Intrinsics-before.Intrinsics)
 		assert.Equal(t, before.Invalidations, after.Invalidations)
+	})
+}
+
+func TestMIRO2SpeculateThreshold(t *testing.T) {
+	withO2Policy(parseO2Policy(""), func() {
+		assert.Equal(t, uint32(1024), speculateThreshold(0, false, false))
+		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, true, false))
+		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, false, true))
+		assert.Equal(t, uint32(256), speculateThreshold(256, false, false))
+
+		o2DeferToTier15 = true
+		assert.Equal(t, DefaultSpeculateThreshold, speculateThreshold(0, false, false))
 	})
 }

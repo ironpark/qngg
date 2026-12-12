@@ -576,28 +576,38 @@ func TestMIRO2DirectCallRecompile(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		lines map[int]bool
-	}{{"O2 caller", nil}, {"Tier 1.5 caller", map[int]bool{3: true}}} {
+		split bool
+	}{{"O2 caller", nil, false}, {"Tier 1.5 caller", map[int]bool{3: true}, false}, {"later O2 caller", nil, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := o2OnlyLines
 			o2OnlyLines = tc.lines
 
 			defer func() { o2OnlyLines = old }()
 
-			testMIRO2DirectCallRecompile(t, tc.lines == nil)
+			testMIRO2DirectCallRecompile(t, tc.lines == nil, tc.split)
 		})
 	}
 }
 
-func testMIRO2DirectCallRecompile(t *testing.T, o2Caller bool) {
+func testMIRO2DirectCallRecompile(t *testing.T, o2Caller, split bool) {
 	t.Helper()
 
-	const src = `
+	src := `
 function A() { this.x = 1; } function B() { this.y = 0; this.x = 2; }
 function get(o, n, p, q, r) { return o.x * o.x + o.x * n + p + q + r; }
 function drive(o, j) { return get(o, 3, j, 1, 2) + j; }
 var a = new A(), b = new B(), total = 0, j = 0;
 `
 
+	if split {
+		// Calling another function excludes get from companion copies. Prime
+		// gets hot first and promotes get. Start drive only after installation
+		// to force a different module regardless of worker timing.
+		src = strings.Replace(src, " + p + q + r;", " + sum(p,q,r);", 1) + `
+function sum(p,q,r) { return p+q+r; }
+function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
+`
+	}
 	// O2 installs get (and drive, when O2 compiles it) once, then get again.
 	first, direct := 1, 0
 	if o2Caller {
@@ -626,6 +636,9 @@ var a = new A(), b = new B(), total = 0, j = 0;
 
 		run := func(k int) {
 			call := fmt.Sprintf("total += drive(%s, j++);\n", map[bool]string{true: "a", false: "j & 1 ? a : b"}[k == 0])
+			if k < 0 {
+				call = "total += prime(a, j++);\n"
+			}
 			calls.WriteString(call)
 
 			v, err := rt.Eval(ctx, call, qngg.WithNonStrict())
@@ -635,7 +648,7 @@ var a = new A(), b = new B(), total = 0, j = 0;
 
 		before := o2Snapshot()
 		until := func(what string, k int, done func(d *o2Stats) bool) {
-			for range 400 {
+			for range 1000 {
 				run(k)
 
 				s := o2Snapshot()
@@ -652,6 +665,13 @@ var a = new A(), b = new B(), total = 0, j = 0;
 			t.Fatalf("timed out waiting for %s", what)
 		}
 
+		if split {
+			until("prime and get", -1, func(d *o2Stats) bool { return d.Installed >= 2 && d.DirectCalls >= 1 })
+			_, fast, _ := o2FastCellAt(t, rt, 3)
+			require.NotZero(t, fast)
+			before = o2Snapshot()
+			first = 1
+		}
 		until("get (and drive) in O2, drive calling get directly", 0, func(d *o2Stats) bool {
 			return d.DirectCalls >= direct && d.Installed >= first
 		})

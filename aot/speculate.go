@@ -372,15 +372,29 @@ var (
 	specManagers   = map[aotbridge.Table]*specManager{}
 )
 
+// Let direct-call feedback mature before the first asynchronous strict
+// batch. Promoted callees still join their caller immediately. A runtime
+// shared by several bindings keeps the lowest requested budget.
+func speculateThreshold(n uint32, syncMode, legacy bool) uint32 {
+	if n != 0 {
+		return n
+	}
+
+	if !syncMode && !legacy && mirO2Enabled() {
+		k := captureSpecKnobs()
+		if k.o2Only() {
+			return 4 * DefaultSpeculateThreshold
+		}
+	}
+
+	return DefaultSpeculateThreshold
+}
+
 func getOrCreateSpecManager(
 	host aotbridge.Host,
 	abi rtabi.ABI,
 	threshold uint32,
 ) (*specManager, error) {
-	if threshold == 0 {
-		threshold = DefaultSpeculateThreshold
-	}
-
 	tbl := host.Table()
 	gen := tbl.Generation()
 
