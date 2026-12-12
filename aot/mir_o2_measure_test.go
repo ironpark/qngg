@@ -23,7 +23,8 @@ import (
 // compile time, and the deopts and invalidations of O2 code. It only runs
 // with QNGG_MIR_O2_MEASURE=1 (QNGG_MIR_MEASURE_ROUNDS sets the rounds,
 // QNGG_MIR_MEASURE_ONLY a comma-separated list of workloads;
-// QNGG_MIR_MEASURE_REPORT=1 prints O2's statistics per workload).
+// QNGG_MIR_MEASURE_REPORT=1 prints O2's statistics per workload and the
+// O2/T1.5 ratio of every round, sorted).
 func TestMIRO2Measure(t *testing.T) {
 	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
 		t.Skip("set QNGG_MIR_O2_MEASURE=1")
@@ -93,6 +94,7 @@ func TestMIRO2Measure(t *testing.T) {
 
 		if os.Getenv("QNGG_MIR_MEASURE_REPORT") != "" {
 			o2.o2.report(os.Stderr)
+			t.Logf("%-14s rounds O2/T1.5 %.3f", w.name, ratiosO2)
 		}
 
 		t.Logf("%-14s %8.3f %8.3f | %9d %9d %7v %7v | %4d/%-3d %8v | %6d %6d %6d %6d %5d",
