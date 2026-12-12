@@ -499,7 +499,9 @@ func (p *o2Prepared) buildInlinee(
 		types,
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, c.fb, opt.SpecOptions{
-				Mode: opt.GuardDeopt, SlowWays: o2SlowWays, Prune: true, Stats: &st,
+				// Every way deopts: a slow path would keep the generic
+				// op, which an inlined body may not hold.
+				Mode: opt.GuardDeopt, SlowWays: o2InlineeSlowWays, Prune: true, Stats: &st,
 				DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
@@ -508,6 +510,16 @@ func (p *o2Prepared) buildInlinee(
 		mir.Pass{Name: "intrinsics", Run: func(f *mir.Func) error {
 			return p.intrinsicsIn(f, c.intr, in, depth)
 		}},
+		mir.Pass{Name: "body ops", Run: func(f *mir.Func) error {
+			if !o2InlineBodyOps {
+				return nil
+			}
+
+			return opt.InlineBodyOps(f, opt.BodyOptions{ //nolint:wrapcheck // the pipeline names the pass
+				Feedback: c.fb, DeoptLimit: o2DeoptLimit, Rearm: max(in.rearm, 1), Stats: &p.body,
+			})
+		}},
+		types,
 		mir.Pass{Name: "inline", Run: func(f *mir.Func) error {
 			if len(c.callees) == 0 && (o2InlineMisses == nil || len(c.misses) == 0) {
 				return nil
@@ -546,6 +558,15 @@ func (p *o2Prepared) buildInlinee(
 
 	return cf, ""
 }
+
+// o2InlineBodyOps rewrites the generic array ops and the cold property
+// sites of bodies to inline (opt.InlineBodyOps; tests switch it off), and
+// o2InlineeSlowWays is the SlowWays of their speculation (0: every way
+// deopts).
+var (
+	o2InlineBodyOps   = true
+	o2InlineeSlowWays = 0
+)
 
 // o2DeoptThrows makes the throws of inlined bodies deopts
 // (opt.DeoptThrows, M4d; tests switch it off).

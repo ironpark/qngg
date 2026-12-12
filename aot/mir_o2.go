@@ -199,8 +199,10 @@ type o2Prepared struct {
 	esc                 opt.EscapeStats
 	// throwDeopts counts the throws of inlined bodies made deopts.
 	throwDeopts int
-	in          *o2Input
-	bfb         *baseline.SpecFeedback // Tier 1.5's feedback: call targets
+	// body counts the generic ops of bodies to inline made guarded.
+	body opt.BodyStats
+	in   *o2Input
+	bfb  *baseline.SpecFeedback // Tier 1.5's feedback: call targets
 	// t15 are the calls Tier 1.5 inlines with bfb (baseline.InlinedCalls).
 	t15   map[int]baseline.InlinedCall
 	f     *mir.Func
