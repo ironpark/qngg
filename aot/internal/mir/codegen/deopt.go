@@ -104,6 +104,8 @@ type deoptGen struct {
 	// exit that branches to one.
 	stubs  []exitRef
 	stubOf map[exitRef]int
+	// inStub: the spill being emitted is a shared stub's.
+	inStub bool
 }
 
 // scanDeopts finds the guards and checks they can be lowered.
@@ -411,11 +413,13 @@ func (g *gen) deoptSpillCode(b *mir.Block, v *mir.Value) {
 		c.U32(0)
 	}
 
+	at := g.mutatedSlots(d, n)
+
 	for k := range n {
 		if sl := s.Slot(k); spilled(sl) {
 			c.LocalGet(g.tmpPtr)
 			g.slotValue(sl)
-			g.mem(wasmenc.OpI64Store, 3, uint32(k)*8)
+			g.mem(wasmenc.OpI64Store, 3, uint32(at(k))*8)
 		}
 	}
 

@@ -129,6 +129,10 @@ type causeCost struct {
 	guards                   int
 
 	inval, recomp, deopts int
+	// fastInBatch and fastCellOnly count the O2 functions with fast-ABI
+	// entries their batch calls directly, and the others with an entry
+	// for their fast cell only.
+	fastInBatch, fastCellOnly int
 }
 
 type soloSum struct {
@@ -155,6 +159,8 @@ func (c *causeCost) add(o *causeCost) {
 	c.inval += o.inval
 	c.recomp += o.recomp
 	c.deopts += o.deopts
+	c.fastInBatch += o.fastInBatch
+	c.fastCellOnly += o.fastCellOnly
 }
 
 func (c *causeCost) log(t *testing.T, name string, t15 *loadCost) {
@@ -195,7 +201,8 @@ func (c *causeCost) log(t *testing.T, name string, t15 *loadCost) {
 		share(float64(c.rec.cl), float64(c.solo.cl)),
 		c.declFns, c.decl.bytes, share(float64(c.decl.bytes), float64(c.solo.bytes)), ms(c.decl.cl),
 		share(float64(c.decl.cl), float64(c.solo.cl)))
-	t.Logf("%-14s   deopts %d, invalidations %d, recompiles %d", "", c.deopts, c.inval, c.recomp)
+	t.Logf("%-14s   deopts %d, invalidations %d, recompiles %d; fast entries: batch targets %d, fast cell only %d",
+		"", c.deopts, c.inval, c.recomp, c.fastInBatch, c.fastCellOnly)
 }
 
 // recordedBatch is a batch module compiled during a load.
@@ -236,6 +243,24 @@ func (r *batchRecorder) observe(
 func (c *causeCost) observe(b recordedBatch) {
 	m, group, items, out, d := b.m, b.group, b.items, b.out, b.d
 	c.full.observe(m, group, items, out, d)
+
+	// Fast-ABI entries: of functions their batch calls directly, or only
+	// for their fast cell (callers in other batches).
+	targets := directCallTargets(group)
+
+	for _, it := range out.Items {
+		if it.FastExport == "" && !targets[group[it.ItemIndex].bcPtr] || !it.Alt {
+			continue
+		}
+
+		c.mu.Lock()
+		if targets[group[it.ItemIndex].bcPtr] {
+			c.fastInBatch++
+		} else {
+			c.fastCellOnly++
+		}
+		c.mu.Unlock()
+	}
 
 	codegen.MeasureStripDeoptExits.Store(true)
 	stripped, err := baseline.CompileSpeculativeBatch(items, m.abi)
@@ -318,14 +343,14 @@ func (c *causeCost) observe(b recordedBatch) {
 			// whether Tier 1.5 keeps it, its bytes, direct call
 			// feedback, recompiles, has direct targets; Tier 1.5's
 			// inlined, intrinsic, unboxed field and global constant
-			// sites.
+			// sites; the bytecode's address.
 			fmt.Fprintf(c.tsv, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%t\t%d\t%d\t%d\t%t"+
-				"\t%d\t%d\t%d\t%d\n",
+				"\t%d\t%d\t%d\t%d\t%#x\n",
 				c.workload, p.f.Name, len(job.fn.Insts), p.f.NumValues, guards,
 				st.Gets+st.Puts, p.shapeReuse+p.gvn.Values, st.GConsts, st.Unboxed, st.Pruned,
 				p.inl.Sites, p.topIntrinsics, p.loops.Versioned, p.esc.Virtual, rec, o2Bytes, o2Cl.Microseconds(),
 				!declines, t15Bytes, directCallCount(p.bfb), rec, hasDirectTargets(p.bfb),
-				t15.InlinedSites, t15.IntrinsicSites, t15.SpecUnboxedFields, t15.GlobalConstSites)
+				t15.InlinedSites, t15.IntrinsicSites, t15.SpecUnboxedFields, t15.GlobalConstSites, job.bcPtr)
 		}
 
 		c.mu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -42,6 +43,8 @@ type exitRef struct {
 // took over, and guards dropped as redundant (measurements).
 var MeasureDeoptExits struct {
 	Exits, Shared, Stubs, Counts, Redundant atomic.Int64
+	// Mutated counts the stubs MutateDeoptStubSlots changed.
+	Mutated atomic.Int64
 }
 
 // planDeoptExits finds the deopt counts the shared exit takes over and the
@@ -185,8 +188,65 @@ func (g *gen) closeDeoptStubs() {
 	for _, r := range g.dx.stubs {
 		g.pop()
 		g.c.End()
+
+		g.dx.inStub = true
 		g.deoptSpillCode(r.b, r.v)
+		g.dx.inStub = false
 	}
+}
+
+// MutateDeoptStubSlots is a mutation for tests: the spill of a shared
+// stub (of a function's own frame) swaps the buffer slots of two of its
+// values whose references are treated alike (neither counted, both
+// borrowed or both moved), so the interpreter resumes with them in each
+// other's place.
+var MutateDeoptStubSlots atomic.Bool
+
+// mutatedSlots returns the buffer slot of each of exit d's n frame slots:
+// k, but for MutateDeoptStubSlots in a stub.
+func (g *gen) mutatedSlots(d rc.DeoptExit, n int) func(int) int {
+	id := func(k int) int { return k }
+
+	if !g.dx.inStub || !MutateDeoptStubSlots.Load() {
+		return id
+	}
+
+	s := d.State
+	kind := func(k int) int {
+		sl := s.Slot(k)
+
+		switch {
+		case sl.Kind != mir.SlotValue || sl.V == nil:
+			return -1
+		case !g.mayRC(sl.V):
+			return 0
+		case d.Move[k]:
+			return 2
+		default:
+			return 1
+		}
+	}
+
+	for k1 := range n {
+		for k2 := k1 + 1; k2 < n; k2++ {
+			if kind(k1) >= 0 && kind(k1) == kind(k2) && s.Slot(k1).V != s.Slot(k2).V {
+				MeasureDeoptExits.Mutated.Add(1)
+
+				return func(k int) int {
+					switch k {
+					case k1:
+						return k2
+					case k2:
+						return k1
+					}
+
+					return k
+				}
+			}
+		}
+	}
+
+	return id
 }
 
 // stubDepth returns the br depth of the shared stub of exit r, if it has
