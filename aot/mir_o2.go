@@ -423,7 +423,7 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
 				Mode: in.mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
-				NumberHints: in.admit && in.policy.numberHints,
+				NumberHints: in.numberHints(),
 				DeoptLimit:  o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
@@ -602,6 +602,13 @@ type o2Input struct {
 	// members are the bytecodes of the functions of the batch O2 first
 	// prepared the function in (o2MemberDirect).
 	members map[uint32]bool
+}
+
+// Use the same numeric guards at every inline depth. A narrow guard in
+// an inlinee invalidates the whole caller when a field switches numeric
+// tags, even if the caller already accepts both.
+func (in *o2Input) numberHints() bool {
+	return in.admit && in.policy.numberHints
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil

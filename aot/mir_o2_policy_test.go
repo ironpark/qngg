@@ -320,6 +320,45 @@ function t(v) {
 	}
 }
 
+// TestMIRO2InlineNumberHints checks the guard inside the inlined read.
+// Its single get is insufficient to admit read as a standalone function.
+func TestMIRO2InlineNumberHints(t *testing.T) {
+	const src = `
+function read(o) { return o.x; }
+function sum(o) {
+  let s = 0;
+  for (let i = 0; i < 20; i++) s += read(o);
+  return s;
+}
+function t(v) {
+  const o = {x: 1};
+  let s = 0;
+  for (let k = 0; k < 40; k++) s += sum(o);
+  o.x = v;
+  for (let k = 0; k < 40; k++) s += sum(o);
+  return s;
+}
+`
+	for _, tc := range []struct {
+		pol, call string
+		deopt     bool
+	}{
+		{"", "t(0.5)", false},
+		{"narrowhints", "t(0.5)", true},
+		{"", "t(null)", true},
+	} {
+		withO2Policy(parseO2Policy(tc.pol), func() {
+			before := o2Snapshot()
+			got, st := runO2CaseDeopts(t, src+tc.call)
+			after := o2Snapshot()
+			assert.Equal(t, interpCase(t, src+tc.call), got)
+			require.Positive(t, after.Inlined-before.Inlined)
+			assert.Equal(t, tc.deopt, st["mir_inlined"] > 0, "%s %s", tc.pol, tc.call)
+			assert.Equal(t, tc.deopt, after.Invalidations > before.Invalidations, "%s %s", tc.pol, tc.call)
+		})
+	}
+}
+
 // TestMIRO2RecompileSize checks the two size caps: recsize allows
 // one recompile and norecsize gives up at the first invalidation.
 func TestMIRO2RecompileSize(t *testing.T) {
