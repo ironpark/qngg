@@ -7,9 +7,9 @@ import (
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/libm"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 

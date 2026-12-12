@@ -11,10 +11,10 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	"github.com/ironpark/qngg/internal/wasmcache"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -838,19 +838,12 @@ func loadOrCompileBaseline(
 	bcBytes []byte,
 	opt rtmod.Options,
 	limits CompileLimits,
-	detached, legacy bool,
+	detached bool,
 ) (*wasmtime.Module, baselineCacheMeta, bool, error) {
 	var (
 		key        CacheKey
-		mirVersion string
-	)
-
-	// The same decision selects both the cache namespace and the emitter.
-	// Speculative batches are runtime-specific and never cached.
-	useMIR := !legacy && mirO0Enabled()
-	if useMIR {
 		mirVersion = codegen.Version
-	}
+	)
 
 	if cache != nil {
 		key = baselineCacheKey(&baselineKeyParams{
@@ -909,10 +902,7 @@ func loadOrCompileBaseline(
 		return nil, baselineCacheMeta{}, false, decodeError(err)
 	}
 
-	if useMIR {
-		enableMIRO0(&abi, &opt)
-	}
-
+	enableMIRO0(&abi, &opt)
 	out, err := rtmod.Compile(file, abi, opt)
 	if err != nil {
 		return nil, baselineCacheMeta{}, false, &InternalError{Stage: baselineStage, Cause: err}

@@ -5,8 +5,6 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
-	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // Loop Versioning (LICM + Guard Hoisting) and Loop-Wide Speculative i32/f64
@@ -303,7 +301,6 @@ func (fc *funcCompiler) buildVersionedLoopCandidate(h int) *versionedLoop {
 	}
 
 	instCount := 0
-	hasInlinedCall := false
 
 	for _, bID := range bodyBlocks {
 		b := fc.cfg.blocks[bID]
@@ -318,7 +315,7 @@ func (fc *funcCompiler) buildVersionedLoopCandidate(h int) *versionedLoop {
 
 		for i := b.start; i < b.end; i++ {
 			ci := &fc.cfg.insts[i]
-			if len(ci.catches) > 0 || !fc.isLoopVerSafeInst(i, ci, bodySet, &hasInlinedCall) {
+			if len(ci.catches) > 0 || !isLoopVerSafeOp(ci.inst.Op) {
 				return nil
 			}
 		}
@@ -331,7 +328,6 @@ func (fc *funcCompiler) buildVersionedLoopCandidate(h int) *versionedLoop {
 		bodySet:        bodySet,
 		bodyBlocks:     bodyBlocks,
 		outerDomKids:   computeOuterDomKids(fc.cfg, bodySet),
-		hasInlinedCall: hasInlinedCall,
 		arrayInsts:     make(map[int]int),
 		propkeyInst:    make(map[int]bool),
 		objInsts:       make(map[int]hoistedObjRef),
@@ -363,75 +359,6 @@ func (fc *funcCompiler) buildVersionedLoopCandidate(h int) *versionedLoop {
 	}
 
 	return lp
-}
-
-func isLoopSafePureInline(prep *preparedInline) bool {
-	if prep == nil || !prep.deferLookup ||
-		prep.hasMutation || prep.hasArrayMutIntr || prep.hasCtorCall ||
-		prep.vobjOut != nil || prep.vobjCons != nil {
-		return false
-	}
-
-	for _, arm := range prep.polyArms {
-		if arm.hasMutation || arm.hasArrayMutIntr || arm.hasCtorCall ||
-			arm.vobjOut != nil || arm.vobjCons != nil {
-			return false
-		}
-	}
-
-	return true
-}
-
-func (fc *funcCompiler) isLoopVerSafeInst(
-	instIdx int,
-	ci *cfgInst,
-	bodySet []bool,
-	hasInlinedCall *bool,
-) bool {
-	if isLoopVerSafeOp(ci.inst.Op) {
-		return true
-	}
-
-	if fc.spec == nil || len(fc.specInlines) == 0 {
-		return false
-	}
-
-	switch ci.inst.Op {
-	case qjsbc.OpCall, qjsbc.OpCallMethod:
-		if prep, ok := fc.specInlines[instIdx]; ok && isLoopSafePureInline(prep) {
-			*hasInlinedCall = true
-
-			return true
-		}
-	case qjsbc.OpGetVar, qjsbc.OpGetVarUndef:
-		if fc.skipInlineLookup[instIdx] && fc.isPureInlineLookupInLoop(instIdx, bodySet) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func (fc *funcCompiler) isPureInlineLookupInLoop(lookupIdx int, bodySet []bool) bool {
-	for callIdx, prep := range fc.specInlines {
-		if prep.target.LookupInstIdx != lookupIdx || !isLoopSafePureInline(prep) {
-			continue
-		}
-
-		// Verify the paired call resides inside the loop body.
-		for bID, inLoop := range bodySet {
-			if !inLoop {
-				continue
-			}
-
-			b := fc.cfg.blocks[bID]
-			if callIdx >= b.start && callIdx < b.end {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 func computeNaturalLoop(cfg *funcCFG, h int) ([]bool, []int) {
@@ -677,15 +604,7 @@ func (fc *funcCompiler) recordOnePutFieldSpec(
 		slotOffset uint32
 	)
 
-	if fc.spec != nil {
-		fb, ok := fc.spec.Fields[ci.icIndex]
-		if !ok || fb.HolderPtr != 0 || fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
-			return false
-		}
-
-		shapeID = fb.ShapeID
-		slotOffset = fb.SlotOffset
-	} else if !fc.icFastEnabled(ci) {
+	if !fc.icFastEnabled(ci) {
 		return false
 	}
 
@@ -807,9 +726,6 @@ func (fc *funcCompiler) recordHoistTarget(
 			return false
 		}
 	case qjsbc.OpGetField2:
-		if fc.skipInlineLookup[instIdx] && fc.isPureInlineLookupInLoop(instIdx, lp.bodySet) {
-			return true
-		}
 
 		if spec, isSunk := putFields[sunkFieldKey{src: origins[d-1].src, atom: in.Atom}]; isSunk {
 			return fc.recordSunkFieldInst(lp, ci, instIdx, origins[d-1].src, spec, objByKey, sunkByKey)
@@ -841,18 +757,6 @@ func (fc *funcCompiler) recordSunkFieldInst(
 	objByKey map[objHoistKey]int,
 	sunkByKey map[sunkFieldKey]int,
 ) bool {
-	if fc.specFieldType != nil && instIdx < len(fc.specFieldType) && fc.specFieldType[instIdx] != vtBot {
-		return false
-	}
-
-	if fc.spec != nil && ci.icIndex >= 0 {
-		if fb, ok := fc.spec.Fields[ci.icIndex]; ok && fb.ShapeID != 0 {
-			if fb.HolderPtr != 0 || fb.ShapeID != spec.shapeID || fb.SlotOffset != spec.slotOffset {
-				return false
-			}
-		}
-	}
-
 	objKey := objHoistKey{src: src, shapeID: spec.shapeID}
 
 	objIdx, ok := objByKey[objKey]
@@ -908,33 +812,13 @@ func (fc *funcCompiler) recordHoistedFieldTarget(
 		return false
 	}
 
-	// Skip sites already handled by pure-prefix speculative unboxing.
-	if fc.specFieldType != nil && instIdx < len(fc.specFieldType) && fc.specFieldType[instIdx] != vtBot {
-		return false
-	}
-
 	var (
 		shapeID    uint32
 		slotOffset uint32
 		specT      valType
 	)
 
-	if fc.spec != nil {
-		fb, ok := fc.spec.Fields[ci.icIndex]
-		if !ok || fb.HolderPtr != 0 || fb.ShapeID == 0 || fb.ShapeID == 0xFFFFFFFF {
-			return false
-		}
-
-		shapeID = fb.ShapeID
-		slotOffset = fb.SlotOffset
-
-		switch fb.ValHint {
-		case rtabi.ValHintInt:
-			specT = vtInt32
-		case rtabi.ValHintFloat64, rtabi.ValHintInt | rtabi.ValHintFloat64:
-			specT = vtNum
-		}
-	} else if !fc.icFastEnabled(ci) {
+	if !fc.icFastEnabled(ci) {
 		return false
 	}
 
@@ -1116,42 +1000,4 @@ func stepStackPerm[T any](op qjsbc.Op, d int, s []T) bool {
 
 func stepStackPermOrigin(op qjsbc.Op, d int, s []slotOrigin) bool {
 	return stepStackPerm(op, d, s)
-}
-
-// HasVersionedLoops reports whether baseline compiles a loop of fn with
-// loop versioning under opt (MIR O2 does not version loops yet, so aot
-// leaves such functions to baseline).
-func HasVersionedLoops(fn *qjsbc.Func, abi *rtabi.ABI, opt Options) bool {
-	if reason, _ := unsupportedReason(fn); reason != "" {
-		return false
-	}
-
-	cfg, err := buildCFG(fn)
-	if err != nil {
-		return false
-	}
-
-	fc := &funcCompiler{
-		mod: &wasmModule{}, cfg: cfg, fn: fn, abi: abi, opt: opt, c: &wasmmod.Code{}, paramCount: numParams,
-		argVarRef: make(map[int]int), locVarRef: make(map[int]int),
-	}
-
-	if len(fn.VarDefs) == fn.ArgCount+fn.VarCount && fn.VarRefCount > 0 {
-		for i := range fn.ArgCount {
-			if vd := fn.VarDefs[i]; vd.IsCaptured {
-				fc.argVarRef[i] = vd.VarRefIdx
-			}
-		}
-
-		for i := range fn.VarCount {
-			if vd := fn.VarDefs[fn.ArgCount+i]; vd.IsCaptured {
-				fc.locVarRef[i] = vd.VarRefIdx
-			}
-		}
-	}
-
-	fc.types = analyzeFuncTypes(cfg, fc.locVarRef, nil)
-	fc.analyzeVersionedLoops()
-
-	return len(fc.versionedLoops) > 0
 }

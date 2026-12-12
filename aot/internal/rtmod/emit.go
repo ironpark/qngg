@@ -134,6 +134,4 @@ const (
 // report of the functions compiled into it.
 type wasmModule struct {
 	wasmmod.Module
-
-	stressReport *DeoptStressReport // deopt stress mode (Options.DeoptStress)
 }

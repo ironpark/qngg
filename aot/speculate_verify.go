@@ -3,8 +3,8 @@ package aot
 import (
 	"encoding/binary"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 func (m *specManager) verifyLiveTargets(
@@ -212,14 +212,6 @@ func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
 	return curVal, true
 }
 
-func isFeedbackProfitable(fb *rtmod.SpecFeedback) bool {
-	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 || len(fb.GlobalConsts) >= minGlobalConstSites {
-		return true
-	}
-
-	return hasAtLeastTwoNumericFields(fb)
-}
-
 func isAsyncCandidate(fb *rtmod.SpecFeedback) bool {
 	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.PolyDirectCalls) > 0 ||
 		len(fb.Intrinsics) > 0 || len(fb.GlobalConsts) >= minGlobalConstSites || hasAtLeastTwoNumericFields(fb)
@@ -228,31 +220,6 @@ func isAsyncCandidate(fb *rtmod.SpecFeedback) bool {
 // minGlobalConstSites is the number of constant global variable reads that
 // makes a function worth a Tier 1.5 compile on their own.
 const minGlobalConstSites = 2
-
-// isBatchItemProfitable reports whether a compiled Tier 1.5 function gains
-// enough over its Tier 1 code to be installed.
-func isBatchItemProfitable(item rtmod.SpecBatchFuncOutput) bool {
-	return item.InlinedSites > 0 || item.IntrinsicSites > 0 || item.SpecUnboxedFields >= 2 ||
-		item.DirectBatchCalls > 0 || item.GlobalConstSites >= minGlobalConstSites
-}
-
-func hasSelfDirectCall(bcPtr uint32, fb *rtmod.SpecFeedback) bool {
-	for _, dt := range fb.DirectCalls {
-		if dt.CalleeBC == bcPtr {
-			return true
-		}
-	}
-
-	for _, arms := range fb.PolyDirectCalls {
-		for _, dt := range arms {
-			if dt.CalleeBC == bcPtr {
-				return true
-			}
-		}
-	}
-
-	return false
-}
 
 func hasAtLeastTwoNumericFields(fb *rtmod.SpecFeedback) bool {
 	numFields := 0

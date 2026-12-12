@@ -3,13 +3,10 @@ package aot
 import (
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
@@ -17,59 +14,14 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
-// MIR O0 and policy-guided O2 are the default. The single-tier modes
-// retain their experimental meaning for comparisons with baseline.
-const mirEnv = "QNGG_AOT_MIR"
-
-const (
-	mirOff     int32 = 0
-	mirO0      int32 = 1
-	mirO2      int32 = 2
-	mirDefault       = mirO0 | mirO2
-)
-
 var (
-	mirEnvMode = sync.OnceValue(func() int32 { return parseMIRMode(os.Getenv(mirEnv)) })
-	// mirOverride, if nonzero, overrides the environment (tests): 1 o0,
-	// 2 o2, 3 both, -1 off.
-	mirOverride atomic.Int32
 	// mirNoTier2 suppresses automatic Tier 2 on both sides of TestMIRMeasure.
 	mirNoTier2 atomic.Bool
 )
-
-// mirMode returns the MIR mode.
-func mirMode() int32 {
-	switch o := mirOverride.Load(); o {
-	case mirO0, mirO2, mirDefault:
-		return o
-	case -1:
-		return mirOff
-	}
-
-	return mirEnvMode()
-}
-
-func parseMIRMode(value string) int32 {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "off", "baseline":
-		return mirOff
-	case "o0":
-		return mirO0
-	case "o2":
-		return mirO2
-	default:
-		return mirDefault
-	}
-}
-
-// mirO0Enabled reports whether MIR O0 compiles Tier 1 code.
-func mirO0Enabled() bool { return mirMode()&mirO0 != 0 }
-
-// mirO2Enabled reports whether MIR O2 replaces Tier 1.5.
-func mirO2Enabled() bool { return mirMode()&mirO2 != 0 }
 
 // mirVerifyOwnership runs rc.VerifyOwnership on each function (tests, and
 // QNGG_MIR_VERIFY=all).

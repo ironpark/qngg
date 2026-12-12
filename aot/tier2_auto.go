@@ -25,7 +25,6 @@ const (
 )
 
 type tier2AutoOptions struct {
-	mirKernels        bool
 	detached          bool
 	disableInterrupts bool
 	disableStackCheck bool
@@ -124,11 +123,7 @@ func tryCompileTier2Shared(
 	var plainIdx []int
 
 	if opt.plainArrays {
-		if opt.mirKernels {
-			plainIdx = wasmgen.PlainArrayIndices(module)
-		} else {
-			module, plainIdx = addPlainArrayVariants(res.Module)
-		}
+		plainIdx = wasmgen.PlainArrayIndices(module)
 	}
 
 	specs, candByIdx := selectTier2Specs(res, byBindName, tier2SelectOptions{
@@ -148,12 +143,7 @@ func tryCompileTier2Shared(
 	}
 	abi := sharedABIFromOffsets(abiOffsets)
 
-	var out *wasmgen.SharedOutput
-	if opt.mirKernels {
-		out, err = wasmgen.EmitKernels(module, plainIdx, abi, cfg)
-	} else {
-		out, err = wasmgen.EmitShared(module, abi, cfg)
-	}
+	out, err := wasmgen.EmitKernels(module, plainIdx, abi, cfg)
 
 	if err != nil || out == nil || len(out.Wasm) == 0 || len(out.Funcs) == 0 {
 		return nil, false
@@ -465,7 +455,7 @@ type tier2SelectOptions struct {
 	// Array-based workload would be a large regression.
 	typedArrayEvidence bool
 	// plainIdx, when non-nil, maps a function index to its plain Array
-	// variant (-1: none) from addPlainArrayVariants. Every spec then falls
+	// variant (-1: none) from wasmgen.PlainArrayIndices. Every spec then falls
 	// back to Tier 1 on a decline.
 	plainIdx []int
 }
@@ -532,48 +522,6 @@ func selectTier2Specs(
 	}
 
 	return specs, candByIdx
-}
-
-// addPlainArrayVariants returns mod extended with a plain number-only Array
-// variant of every function that allocates no array and calls only such
-// functions: a copy with its Float64Array types replaced by ir.ElemValue
-// and its calls redirected to the copies. plainIdx maps a function index
-// to its variant's index, or -1.
-func addPlainArrayVariants(mod *ir.Module) (*ir.Module, []int) {
-	plainIdx := wasmgen.PlainArrayIndices(mod)
-	out := &ir.Module{Funcs: slices.Clone(mod.Funcs)}
-	retype := func(t ir.Type) ir.Type {
-		if t.Kind == ir.KindArray && t.Elem == ir.ElemFloat64 {
-			t.Elem = ir.ElemValue
-		}
-
-		return t
-	}
-
-	for i, f := range mod.Funcs {
-		if plainIdx[i] < 0 {
-			continue
-		}
-
-		g := ir.CloneFunc(f, retype)
-		g.Index = plainIdx[i]
-
-		for _, b := range g.Blocks {
-			for _, v := range b.Insts {
-				if v.Op == ir.OpCall {
-					v.Aux = int64(plainIdx[v.Aux])
-				}
-			}
-
-			if b.Term.Kind == ir.TermTailCall {
-				b.Term.Callee = plainIdx[b.Term.Callee]
-			}
-		}
-
-		out.Funcs = append(out.Funcs, g)
-	}
-
-	return out, plainIdx
 }
 
 func isTier2Worthy(fm *unit.FuncMeta, irf *ir.Func, fastMath bool) bool {

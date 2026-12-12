@@ -5,8 +5,8 @@ import (
 	"fmt"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -19,11 +19,6 @@ const DefaultTierUpThreshold uint16 = 50
 // TieredConfig configures automatic hot-function Baseline AOT tier-up via
 // EnableTierUp.
 type TieredConfig struct {
-	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
-	//
-	// Deprecated: This escape hatch will be removed in v0.12.0.
-	LegacyBaseline bool
-
 	// Threshold is the per-function call count at which QuickJS triggers
 	// automatic Baseline AOT compilation. Zero selects DefaultTierUpThreshold.
 	// Values above 0xFFFE are clamped to 0xFFFE by QuickJS.
@@ -230,7 +225,7 @@ func EnableTierUp(rt *qngg.Runtime, cfg ...TieredConfig) (*TieredController, err
 	}
 
 	if ctrl.enableSpec {
-		budget := speculateThreshold(c.SpeculateThreshold, c.SyncSpeculate, c.LegacyBaseline)
+		budget := speculateThreshold(c.SpeculateThreshold, c.SyncSpeculate)
 		if mgr, serr := getOrCreateSpecManager(host, abi, budget); serr == nil {
 			ctrl.specMgr = mgr
 		} else {
@@ -395,7 +390,7 @@ func (c *TieredController) compileBaselineTierUp(
 	t2Bound, t2Hit bool,
 ) ([]uint32, []uint32) {
 	mod, meta, hit, err := loadOrCompileBaseline(
-		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true, c.cfg.LegacyBaseline,
+		c.host, c.cache, c.abiOffsets, &c.abi, c.engineProfile, bcBytes, opt, c.cfg.Limits, true,
 	)
 	if err != nil {
 		return outSlots, outIC
@@ -436,7 +431,7 @@ func (c *TieredController) compileBaselineTierUp(
 
 	if c.specMgr != nil {
 		syncSpec := shouldUseSyncSpeculate(c.cfg.SyncSpeculate, c.cfg.SpeculateThreshold)
-		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec, c.cfg.LegacyBaseline)
+		c.specMgr.register(c, bcBytes, c.cfg.Limits, true, opt, toBind, slots, syncSpec)
 	}
 
 	if outSlots == nil {
@@ -519,7 +514,7 @@ func (c *TieredController) tryTierUpTier2(
 	}
 
 	t2, t2Hit := tryCompileTier2Shared(c.host, c.cache, c.abiOffsets, c.engineProfile, bcBytes, tier2AutoOptions{
-		mirKernels:        !c.cfg.LegacyBaseline && mirO0Enabled(),
+
 		detached:          true,
 		disableInterrupts: c.disableInts,
 		disableStackCheck: c.cfg.DisableStackCheck,

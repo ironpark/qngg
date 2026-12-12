@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -29,8 +29,8 @@ var specNoCtorImportCount atomic.Int64
 
 func specEscapeStats() escapeStats {
 	return escapeStats{
-		VirtualizedObjects:       rtmod.VirtualizedObjectCount() + o2VirtualObjects.Load(),
-		DeadCtorsElided:          rtmod.DeadCtorElidedCount() + o2DeadAllocs.Load(),
+		VirtualizedObjects:       o2VirtualObjects.Load(),
+		DeadCtorsElided:          o2DeadAllocs.Load(),
 		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
 	}
 }
@@ -126,15 +126,6 @@ type specFuncStats struct {
 	unboxed    int // pure-prefix unboxed numeric field loads
 	constShape int // property sites with a constant-shape fast path
 	shapeReuse int // constant-shape sites reusing an earlier shape check
-}
-
-func specStatsOf(it rtmod.SpecBatchFuncOutput) specFuncStats {
-	return specFuncStats{
-		inlined:    it.InlinedSites,
-		unboxed:    it.SpecUnboxedFields,
-		constShape: it.ConstShapeSites,
-		shapeReuse: it.ShapeChecksReused,
-	}
 }
 
 // specScript holds lazily decoded QuickJS bytecode for a compiled script or
@@ -375,16 +366,13 @@ var (
 // Let direct-call feedback mature before the first asynchronous strict
 // batch. Promoted callees still join their caller immediately. A runtime
 // shared by several bindings keeps the lowest requested budget.
-func speculateThreshold(n uint32, syncMode, legacy bool) uint32 {
+func speculateThreshold(n uint32, syncMode bool) uint32 {
 	if n != 0 {
 		return n
 	}
 
-	if !syncMode && !legacy && mirO2Enabled() {
-		k := captureSpecKnobs()
-		if k.o2Only() {
-			return 4 * DefaultSpeculateThreshold
-		}
+	if !syncMode {
+		return 4 * DefaultSpeculateThreshold
 	}
 
 	return DefaultSpeculateThreshold
@@ -424,10 +412,8 @@ func getOrCreateSpecManager(
 			stopCh:    make(chan struct{}),
 			knobs:     captureSpecKnobs(),
 		}
-		if mirO2Enabled() {
-			mgr.o2 = true
-			mgr.deoptState = deoptStressStateAddr(host)
-		}
+		mgr.o2 = true
+		mgr.deoptState = deoptStressStateAddr(host)
 
 		specManagers[tbl] = mgr
 	} else if threshold < mgr.threshold {
@@ -455,7 +441,7 @@ func (m *specManager) register(
 	opt rtmod.Options,
 	funcs []rtmod.CompiledFunc,
 	slots []uint32,
-	syncMode, legacy bool,
+	syncMode bool,
 ) {
 	if m == nil || len(funcs) == 0 || len(funcs) != len(slots) {
 		return
@@ -484,7 +470,7 @@ func (m *specManager) register(
 			opt:       opt,
 			syncMode:  syncMode,
 			// Automatic and eager bindings can share one runtime manager.
-			o2: o2EntryState{off: legacy, only: !legacy && m.o2 && m.knobs.o2Only()},
+			o2: o2EntryState{only: true},
 		}
 	}
 }
@@ -617,7 +603,6 @@ func (m *specManager) startSpeculate(ctxPtr, bcPtr uint32, entry *specEntry) (ui
 
 	rctx.rootScript = entry.script
 	rctx.rootBC = bcPtr
-	rctx.o2Only = entry.o2.only
 	rctx.collectCompanions = true
 	rctx.syncMode = entry.syncMode
 
@@ -749,7 +734,6 @@ func (m *specManager) promoteDirectCallees(ctxPtr uint32, owner specOwner, initi
 
 		rctx.rootScript = e.script
 		rctx.rootBC = cur.ref.bcPtr
-		rctx.o2Only = e.o2.only
 		rctx.collectCompanions = true
 
 		fb, checks := rctx.extractFeedbackForShape(cur.ref.bcPtr, e, 0, make(map[uint32]bool), 0)
@@ -799,7 +783,7 @@ func (m *specManager) compileSync(
 	}
 
 	p := m.o2Prepare(fn, o2, fb, entry.opt)
-	if p == nil && entry.stayTier1(o2) {
+	if p == nil {
 		// O2 everywhere leaves it in Tier 1 (mir_o2_policy.go).
 		return 0, nil
 	}
@@ -815,10 +799,6 @@ func (m *specManager) compileSync(
 		}
 	}
 
-	if alt == nil && !isFeedbackProfitable(fb) && !hasSelfDirectCall(bcPtr, fb) && len(companions) == 0 {
-		return 0, nil
-	}
-
 	syncItems := make([]rtmod.SpecBatchItem, 0, 1+len(companions))
 	syncItems = append(syncItems, rtmod.SpecBatchItem{
 		BC:          bcPtr,
@@ -827,7 +807,6 @@ func (m *specManager) compileSync(
 		Opt:         entry.opt,
 		Feedback:    fb,
 		Alt:         alt,
-		AltOnly:     entry.o2.only,
 		AltGenCell:  genCell,
 		AltFast:     altFast,
 		AltFastCell: fastCell,
@@ -854,9 +833,6 @@ func (m *specManager) compileSync(
 	}
 
 	item := batchOut.Items[0]
-	if !item.Alt && !isBatchItemProfitable(item) {
-		return 0, nil
-	}
 
 	specGlobalConstSites.Add(int64(itemGlobalConsts(item, preps)))
 
@@ -907,18 +883,14 @@ func (m *specManager) compileSync(
 	}
 
 	entry.specSlot = slots[0]
-	entry.o2.live = item.Alt
+	entry.o2.live = true
 	entry.o2.readyFast = 0
 
 	if len(slots) > 1 {
 		entry.o2.readyFast = slots[1]
 	}
 
-	if item.Alt {
-		m.installedGen(entry, genCell)
-	} else {
-		m.installedGen(entry, 0)
-	}
+	m.installedGen(entry, genCell)
 
 	m.bySlot[entry.specSlot] = entry
 	entry.owner.addSpecModule(mod, slots, gen)

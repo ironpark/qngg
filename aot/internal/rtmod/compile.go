@@ -50,13 +50,9 @@ type Options struct {
 	DisableFastABI bool
 	// ParallelAlt allows concurrent Alt calls with worker-local modules
 	// and an empty export name. Only fixed helpers and imports may be
-	// requested. Compile assigns final names in preorder after fallback.
+	// requested. Compile assigns final names in preorder after compilation.
 	ParallelAlt bool
-	// Alt, if non-nil, is offered each function baseline supports (fn of
-	// file, with debug name name) before baseline compiles it. When it
-	// reports ok, it has compiled the function into m with export name
-	// exportName, needing icCount IC slots, and baseline uses that. (MIR
-	// O0, see aot/mir.go.)
+	// Alt compiles one function with MIR O0. Declines stay on the interpreter.
 	Alt func(
 		m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string,
 	) (wf wasmmod.Func, icCount uint32, ok bool)
@@ -93,9 +89,6 @@ type Output struct {
 	NeedMemory       bool
 	NeedStackPointer bool
 	NeedTable        bool
-	// DeoptStress describes the deopt stress sites (nil without
-	// Options.DeoptStress).
-	DeoptStress *DeoptStressReport
 }
 
 // Compile translates all supported functions of file into a single Core
@@ -121,16 +114,15 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 		opt = opts[0]
 	}
 
+	if opt.Alt == nil {
+		return nil, errors.New("rtmod: missing O0 emitter")
+	}
 	mod := &wasmModule{}
 	out := &Output{}
 
 	if opt.DeoptStress {
 		opt.EnableSpeculate = false
-		out.DeoptStress = &DeoptStressReport{}
-		mod.stressReport = out.DeoptStress
 	}
-
-	lazyCache := &lazyFrameHelperCache{}
 
 	funcs := file.Funcs()
 
@@ -165,49 +157,7 @@ func Compile(file *qjsbc.File, abi rtabi.ABI, opts ...Options) (*Output, error) 
 
 			continue
 		}
-
-		cfg, err := buildCFGOpts(fn, opt.DeoptStress)
-		if err != nil {
-			out.Skipped = append(out.Skipped, SkippedFunc{
-				PreorderIndex: preIdx,
-				Name:          name,
-				PC:            -1,
-				Reason:        err.Error(),
-			})
-
-			continue
-		}
-
-		if err := VerifyRefcount(cfg); err != nil {
-			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
-		}
-
-		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
-
-		wf, err := compileFuncTier1(mod, cfg, &abi, opt, exportName, lazyCache)
-		if errors.Is(err, errFuncTooLarge) {
-			out.Skipped = append(out.Skipped, SkippedFunc{
-				PreorderIndex: preIdx,
-				Name:          name,
-				PC:            -1,
-				Reason:        err.Error(),
-			})
-
-			continue
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("baseline: func %d (%s): %w", preIdx, name, err)
-		}
-
-		mod.Funcs = append(mod.Funcs, wf)
-		out.Funcs = append(out.Funcs, CompiledFunc{
-			PreorderIndex: preIdx,
-			ExportName:    exportName,
-			Name:          name,
-			ICCount:       uint32(cfg.icCount),
-			Reducible:     cfg.reducible,
-		})
+		out.Skipped = append(out.Skipped, SkippedFunc{PreorderIndex: preIdx, Name: name, PC: -1, Reason: "MIR declined function"})
 	}
 
 	if len(mod.Funcs) > 0 {
@@ -233,7 +183,7 @@ func (opt Options) tryAlt(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, i
 	r := altResult{name: funcDebugName(file, fn, i), done: true}
 
 	r.reason, r.pc = unsupportedReason(fn)
-	if r.reason == "" && opt.Alt != nil {
+	if r.reason == "" {
 		exportName := ""
 		if !opt.ParallelAlt {
 			exportName = fmt.Sprintf("f%d", len(m.Funcs))
@@ -249,7 +199,7 @@ func (opt Options) tryAlt(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, i
 // scratch space. Leave large functions on the serial path too, since
 // their liveness and frame storage can grow quadratically.
 func (opt Options) prepareAlt(m *wasmmod.Module, file *qjsbc.File, funcs []*qjsbc.Func) []altResult {
-	if !opt.ParallelAlt || opt.Alt == nil || len(funcs) < 64 {
+	if !opt.ParallelAlt || len(funcs) < 64 {
 		return nil
 	}
 
@@ -316,14 +266,12 @@ type ctrlKind uint8
 
 const (
 	ctrlReturn ctrlKind = iota + 1
-	ctrlDeopt
 	ctrlUnwind
 	ctrlDispatchLoop
 	ctrlBlock
 	ctrlLoop
 	ctrlLoopBail
 	ctrlIf
-	ctrlDeoptStress
 )
 
 // storageState maps QuickJS formal args, locals, operand stack slots, and
@@ -378,7 +326,6 @@ type prologueState struct {
 type directABIState struct {
 	curBC           uint32
 	fastABI         *fastABISpec
-	tier1SelfFast   *fastABISpec
 	lazyFrame       bool
 	eagerFastFrame  bool
 	lazyReserveSP   bool
@@ -396,22 +343,6 @@ type borrowState struct {
 	activeCallBorrow  borrowedCallInfo
 	activeUnaryBorrow borrowedUnaryInfo
 	activeBinBorrow   borrowedBinaryInfo
-}
-
-// specState holds Tier 1.5 feedback-guided unboxing, guarded inlining,
-// intrinsic specialization, and intra-batch direct call state (zero in Tier 1).
-type specState struct {
-	spec             *SpecFeedback
-	specFieldType    []valType
-	hasSpecDeopt     bool
-	specInlines      map[int]*preparedInline
-	specIntrinsics   map[int]*preparedIntrinsic
-	skipInlineLookup map[int]bool
-	deadCtors        map[int]SpecCtorTarget // OpCallConstructor instIdx -> elided dead allocation
-	inlinePool       inlineLocalPool
-	batchCtx         *batchCompileCtx
-	batchDirectCalls map[int][]resolvedBatchDirectCall
-	constFieldInsts  map[int]bool // property sites lowered by the constant-shape path (ic_const.go)
 }
 
 // loopVerState holds loop versioning and loop-wide speculative unboxing state.
@@ -452,17 +383,15 @@ type scratchLocals struct {
 
 // funcCompiler lowers one verified funcCFG to a Func.
 type funcCompiler struct {
+	skipInlineLookup map[int]bool
+	batchCtx         *batchCompileCtx
 	storageState
 	prologueState
 	directABIState
 	borrowState
-	specState
-	shapeFactState
 	loopVerState
 	controlState
 	scratchLocals
-
-	stress deoptStressState
 
 	mod *wasmModule
 	cfg *funcCFG
@@ -476,172 +405,6 @@ type funcCompiler struct {
 
 	// Current bytecode PC for lazy sf->cur_pc updates on slow paths / calls.
 	curPC int
-}
-
-func compileFunc(mod *wasmModule, cfg *funcCFG, abi *rtabi.ABI, opt Options, exportName string) (wasmmod.Func, error) {
-	wf, _, err := compileFuncSpec(mod, cfg, abi, opt, exportName, nil)
-
-	return wf, err
-}
-
-func compileFuncTier1(
-	mod *wasmModule,
-	cfg *funcCFG,
-	abi *rtabi.ABI,
-	opt Options,
-	exportName string,
-	lazyCache *lazyFrameHelperCache,
-) (wasmmod.Func, error) {
-	var tier1Self *fastABISpec
-
-	stressSnap := mod.stressReport.snapshot()
-
-	if (!opt.EnableSpeculate || cfg.icCount == 0) && cfgHasDirectCallOp(cfg) {
-		spec := analyzeFastABI(cfg, abi, 0)
-		if spec.eligible {
-			spec.extraIdx = mod.AddExtraHelper(wasmmod.Func{})
-
-			wfFast, err := compileFuncFastABI(mod, cfg, abi, opt, nil, nil, spec, lazyCache, false)
-			if err == nil {
-				wfFast.Debug = exportName + ".fast"
-				mod.ExtraHelpers[spec.extraIdx] = wfFast
-				tier1Self = &spec
-			} else {
-				// Roll back placeholder if fast variant exceeded local cap.
-				mod.ExtraHelpers = mod.ExtraHelpers[:spec.extraIdx]
-			}
-		}
-	}
-
-	wf, _, err := compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, nil, nil, 0, tier1Self)
-	if err != nil {
-		// Neither body is used.
-		mod.stressReport.restore(stressSnap)
-	}
-
-	if err != nil && tier1Self != nil {
-		// Nothing calls the fast variant now. Stub it out rather than
-		// remove it: later helpers may already have been added after it.
-		mod.ExtraHelpers[tier1Self.extraIdx] = wasmmod.Func{
-			Debug: exportName + ".fast",
-			Sig:   tier1Self.wasmSig(),
-			Body:  unreachableCode(),
-		}
-	}
-
-	return wf, err
-}
-
-// unreachableCode returns a function body that traps.
-func unreachableCode() *wasmmod.Code {
-	c := &wasmmod.Code{}
-	c.Op(opUnreachable)
-
-	return c
-}
-
-func cfgHasDirectCallOp(cfg *funcCFG) bool {
-	for i := range cfg.insts {
-		ci := &cfg.insts[i]
-		if ci.depth >= 0 && isDirectCallOp(ci.inst.Op) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func compileFuncSpec(
-	mod *wasmModule,
-	cfg *funcCFG,
-	abi *rtabi.ABI,
-	opt Options,
-	exportName string,
-	spec *SpecFeedback,
-) (wasmmod.Func, specCompileMetrics, error) {
-	return compileFuncSpecWithBatch(mod, cfg, abi, opt, exportName, spec, nil, 0, nil)
-}
-
-func compileFuncSpecWithBatch(
-	mod *wasmModule,
-	cfg *funcCFG,
-	abi *rtabi.ABI,
-	opt Options,
-	exportName string,
-	spec *SpecFeedback,
-	batchCtx *batchCompileCtx,
-	curBC uint32,
-	tier1SelfFast *fastABISpec,
-) (wasmmod.Func, specCompileMetrics, error) {
-	var lazyCache *lazyFrameHelperCache
-	if batchCtx != nil {
-		lazyCache = &batchCtx.lazyFrameHelper
-	}
-
-	fc := &funcCompiler{
-		mod:        mod,
-		cfg:        cfg,
-		fn:         cfg.fn,
-		abi:        abi,
-		opt:        opt,
-		c:          &wasmmod.Code{},
-		paramCount: numParams,
-	}
-	fc.argVarRef = make(map[int]int)
-	fc.locVarRef = make(map[int]int)
-	fc.curBC = curBC
-	fc.tier1SelfFast = tier1SelfFast
-	fc.lazyFrameHelper = lazyCache
-	fc.spec = spec
-	fc.batchCtx = batchCtx
-
-	var metrics specCompileMetrics
-
-	stressSnap := mod.stressReport.snapshot()
-
-	if spec != nil {
-		pureBefore := analyzePurePrefix(cfg, spec)
-		fc.specFieldType, metrics.specUnboxedFields = computeSpecFieldTypes(cfg, pureBefore, spec)
-		fc.hasSpecDeopt = metrics.specUnboxedFields > 0
-		fc.specInlines, fc.skipInlineLookup = prepareSpecInlinesWithABI(cfg, spec, abi)
-		fc.specIntrinsics = prepareSpecIntrinsics(cfg, spec, abi, fc.specInlines, &fc.skipInlineLookup)
-		metrics.inlinedSites = len(fc.specInlines)
-		metrics.intrinsicSites = len(fc.specIntrinsics)
-		metrics.inlinedBCs = collectInlinedBCs(fc.specInlines)
-		fc.deadCtors, metrics.inlinedBCs = prepareDeadCtorElision(cfg, spec, metrics.inlinedBCs)
-		metrics.specMonoSites = len(spec.Fields)
-		metrics.globalConstSites = countGlobalConstSites(cfg, spec)
-		metrics.inlinedBCs, metrics.directBatchCalls = fc.prepareBatchDirectCalls(metrics.inlinedBCs)
-	}
-
-	fc.analyzePrologueNeeds()
-	fc.assignLocals()
-
-	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
-		mod.stressReport.restore(stressSnap)
-
-		return wasmmod.Func{}, specCompileMetrics{}, fmt.Errorf(
-			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
-		)
-	}
-
-	fc.emitPrologue()
-	fc.emitBodyAndEpilogue()
-
-	if err := fc.checkSSACost(); err != nil {
-		mod.stressReport.restore(stressSnap)
-
-		return wasmmod.Func{}, specCompileMetrics{}, err
-	}
-
-	metrics.constShapeSites = len(fc.constFieldInsts)
-	metrics.shapeChecksReused = len(fc.shapeReuseInst)
-
-	return wasmmod.Func{
-		Name:   exportName,
-		Locals: fc.locals,
-		Body:   fc.c,
-	}, metrics, nil
 }
 
 // ssaCost estimates the SSA construction work Cranelift does for the
@@ -686,8 +449,7 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		}
 	}
 
-	fc.types = analyzeFuncTypes(fc.cfg, fc.locVarRef, fc.specFieldType)
-	fc.analyzeSpecPrologueNeeds()
+	fc.types = analyzeFuncTypes(fc.cfg, fc.locVarRef, nil)
 
 	if len(fn.ClosureVars) > 0 {
 		fc.needOuterVRs = true
@@ -724,25 +486,15 @@ func (fc *funcCompiler) analyzePrologueNeeds() {
 		fc.needIntCountdown = true
 	}
 
-	if !fc.deoptStressOn() {
-		// Both keep values in places the interpreter does not have across
-		// instruction boundaries.
-		fc.analyzeVersionedLoops()
-		fc.detectBorrowedThisLoc()
-	}
-
-	fc.analyzeDeoptStressNeeds()
+	fc.analyzeVersionedLoops()
+	fc.detectBorrowedThisLoc()
 	fc.analyzeDirectABIPrologueNeeds()
-}
-
-func (fc *funcCompiler) wantsSpecBudget() bool {
-	return fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate()
 }
 
 func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
 	if fc.fastABI == nil {
 		if fc.needStackFrame && !fc.hasDirectCallOps && !fc.needBCBufForAtoms &&
-			!fc.needCPool && !fc.wantsSpecBudget() {
+			!fc.needCPool {
 			// Standard leaf function that only needs fnBytecode/fnBCBuf/fnStackFrame
 			// for cold throwing emitUpdateCurPC(): defer all three loads out of the
 			// hot prologue into emitUpdateCurPC().
@@ -773,16 +525,6 @@ func (fc *funcCompiler) analyzeDirectABIPrologueNeeds() {
 
 	if fc.fastABI.bcPtr == 0 && fc.fastABI.usesIC && !fc.fastABI.icInParam5 {
 		fc.needBytecode = true
-	}
-}
-
-func (fc *funcCompiler) analyzeSpecPrologueNeeds() {
-	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate() {
-		fc.needBytecode = true
-	}
-
-	if len(fc.specInlines) > 0 || len(fc.specIntrinsics) > 0 || len(fc.batchDirectCalls) > 0 {
-		fc.needRT = true
 	}
 }
 
@@ -883,8 +625,6 @@ func (fc *funcCompiler) assignLocals() {
 		}
 	}
 
-	fc.assignDeoptStressLocals()
-
 	fc.stackSlot = make([]uint32, fc.cfg.maxStack)
 	fc.stackI32 = make([]uint32, fc.cfg.maxStack)
 	fc.stackF64 = make([]uint32, fc.cfg.maxStack)
@@ -971,216 +711,12 @@ func (fc *funcCompiler) assignLocals() {
 	fc.tmpF0 = fc.allocLocal(tF64)
 	fc.tmpF1 = fc.allocLocal(tF64)
 
-	if len(fc.specInlines) > 0 {
-		fc.ensureInlinePool()
-	}
-
 	fc.assignLoopVerLocals()
-}
-
-func (fc *funcCompiler) emitPrologueCachedPtrs() {
-	if fc.needBytecode && !fc.deferColdPCState {
-		fc.mod.NeedMemory = true
-
-		if fc.curBC != 0 {
-			fc.c.I32Const(int32(fc.curBC))
-		} else {
-			fc.c.LocalGet(paramFuncObj)
-			fc.c.Op(opI32WrapI64)
-			fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
-		}
-
-		fc.c.LocalSet(fc.fnBytecode)
-	}
-
-	if fc.needCPool {
-		fc.mod.NeedMemory = true
-
-		if fc.curBC != 0 {
-			fc.c.I32Const(int32(fc.curBC))
-		} else {
-			fc.c.LocalGet(fc.fnBytecode)
-		}
-
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
-		fc.c.LocalSet(fc.fnCPool)
-	}
-
-	if fc.needBCBuf && !fc.deferColdPCState {
-		fc.mod.NeedMemory = true
-
-		if fc.curBC != 0 {
-			fc.c.I32Const(int32(fc.curBC))
-		} else {
-			fc.c.LocalGet(fc.fnBytecode)
-		}
-
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-		fc.c.LocalSet(fc.fnBCBuf)
-	}
-
-	if fc.needOuterVRs {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(paramFuncObj)
-		fc.c.Op(opI32WrapI64)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
-		fc.c.LocalSet(fc.outerVarRefs)
-	}
-
-	if fc.needStackFrame && !fc.deferColdPCState {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
-		fc.c.LocalSet(fc.fnStackFrame)
-	}
-}
-
-func (fc *funcCompiler) emitPrologue() {
-	if fc.needRT {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(paramCtx)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffCtxRuntime)
-		fc.c.LocalSet(fc.fnRT)
-	}
-
-	// Reserve the var ref pointer array before the stack check, which then
-	// covers it too.
-	fc.emitReserveVarRefSpill()
-
-	if !fc.opt.DisableStackCheck {
-		fc.mod.UseRT(rtabi.CheckStack)
-
-		if fc.abi.HasInlineStackCheck() {
-			fc.mod.NeedSP = true
-			fc.mod.NeedMemory = true
-			fc.c.GlobalGet(0)
-			fc.c.LocalGet(fc.fnRT)
-			fc.c.Mem(opI32Load, 2, fc.abi.OffRTStackLimit)
-			fc.c.Op(opI32LtU)
-			fc.c.If(tVoid)
-			fc.c.LocalGet(paramCtx)
-			fc.c.CallRT(rtabi.CheckStack)
-			fc.c.If(tVoid)
-			fc.emitReleaseVarRefSpill()
-			fc.c.U64Const(rtabi.JSException)
-			fc.c.Op(opReturn)
-			fc.c.End()
-			fc.c.End()
-		} else {
-			fc.c.LocalGet(paramCtx)
-			fc.c.CallRT(rtabi.CheckStack)
-			fc.c.If(tVoid)
-			fc.emitReleaseVarRefSpill()
-			fc.c.U64Const(rtabi.JSException)
-			fc.c.Op(opReturn)
-			fc.c.End()
-		}
-	}
-
-	fc.emitPrologueCachedPtrs()
-	fc.emitSpecBudgetCheck()
-
-	if fc.needIntCountdown {
-		fc.c.I32Const(interruptCoarsenStride)
-		fc.c.LocalSet(fc.intCountdown)
-	}
-
-	// Initialize owned non-captured vars and args to JS_UNDEFINED first so that any
-	// early OOM while allocating captured JSVarRefs can safely free them.
-	for i := range fc.fn.ArgCount {
-		if _, isCap := fc.argVarRef[i]; !isCap && !fc.argReadOnly[i] {
-			fc.c.U64Const(rtabi.JSUndefined)
-			fc.c.LocalSet(fc.argLocal[i])
-		}
-	}
-
-	for i := range fc.fn.VarCount {
-		if _, isCap := fc.locVarRef[i]; !isCap {
-			if rep := fc.varRepOf(i); rep == repAny || rep == repNonRC {
-				fc.c.U64Const(rtabi.JSUndefined)
-				fc.c.LocalSet(fc.varLocal[i])
-			}
-		}
-	}
-
-	// Populate arguments from argv[0..argc-1]. Read-only non-captured formal
-	// args borrow caller-owned argv[i] directly (zero dup on entry, zero free
-	// on exit/unwind); mutable/captured args dup RC values.
-	for i := range fc.fn.ArgCount {
-		fc.mod.NeedMemory = true
-		fc.c.I32Const(int32(i))
-		fc.c.LocalGet(paramArgc)
-		fc.c.Op(opI32LtS)
-		fc.c.If(tI64)
-		fc.c.LocalGet(paramArgv)
-		fc.c.Mem(opI64Load, 3, uint32(i)*8)
-
-		if !fc.argReadOnly[i] {
-			fc.c.LocalTee(fc.tmpA)
-			fc.emitDupIfRC(fc.tmpA)
-		}
-
-		fc.c.Else()
-		fc.c.U64Const(rtabi.JSUndefined)
-		fc.c.End()
-
-		if vrIdx, isCap := fc.argVarRef[i]; isCap {
-			fc.emitInitCapturedVR(vrIdx, i)
-		} else {
-			fc.c.LocalSet(fc.argLocal[i])
-		}
-	}
-
-	// Allocate detached JSVarRefs for captured locals (initialized to JS_UNDEFINED).
-	for i := range fc.fn.VarCount {
-		if vrIdx, isCap := fc.locVarRef[i]; isCap {
-			fc.c.U64Const(rtabi.JSUndefined)
-			fc.emitInitCapturedVR(vrIdx, fc.fn.ArgCount)
-		}
-	}
-}
-
-// emitInitCapturedVR consumes the i64 initial value on the Wasm stack,
-// allocates a detached JSVarRef in sf->var_refs[vrIdx], and frees already
-// initialized non-captured args on OOM before returning JS_EXCEPTION.
-func (fc *funcCompiler) emitInitCapturedVR(vrIdx, initArgs int) {
-	fc.c.LocalSet(fc.tmpA)
-	fc.mod.UseRT(rtabi.NewVarRef)
-	fc.c.LocalGet(paramCtx)
-	fc.c.I32Const(int32(vrIdx))
-	fc.c.LocalGet(fc.tmpA)
-	fc.c.CallRT(rtabi.NewVarRef)
-	fc.emitTeeVarRefPtr(vrIdx)
-	fc.c.Op(opI32Eqz)
-	fc.c.If(tVoid)
-
-	for j := range initArgs {
-		if _, isCap := fc.argVarRef[j]; !isCap && !fc.argReadOnly[j] {
-			fc.emitFreeIfRC(fc.argLocal[j])
-		}
-	}
-
-	fc.emitReleaseVarRefSpill()
-	fc.c.U64Const(rtabi.JSException)
-	fc.c.Op(opReturn)
-	fc.c.End()
-	fc.emitStoreVarRefPtr(vrIdx)
 }
 
 func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.c.Block(tVoid)
 	fc.pushFrame(ctrlReturn, -1)
-
-	if fc.hasSpecDeopt {
-		fc.c.Block(tVoid)
-		fc.pushFrame(ctrlDeopt, -1)
-	}
-
-	stress := fc.deoptStressSupported()
-	if stress {
-		fc.c.Block(tVoid)
-		fc.pushFrame(ctrlDeoptStress, -1)
-	}
 
 	fc.c.Block(tVoid)
 	fc.pushFrame(ctrlUnwind, -1)
@@ -1202,42 +738,16 @@ func (fc *funcCompiler) emitBodyAndEpilogue() {
 	fc.c.End() // $unwind_fn
 
 	fc.emitStackWaterfall()
-	fc.emitReleaseLiveVirtualProtos()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(true)
 	fc.emitReleaseVarRefSpill()
 	fc.c.U64Const(rtabi.JSException)
 	fc.c.Op(opReturn)
 
-	if stress {
-		fc.popFrame()
-		fc.c.End() // $deopt_stress
-
-		fc.emitDeoptStressExit()
-	}
-
-	if fc.hasSpecDeopt {
-		fc.popFrame()
-		fc.c.End() // $deopt_fn
-
-		fc.mod.UseRT(rtabi.Deopt)
-		fc.c.LocalGet(paramCtx)
-		fc.c.LocalGet(paramFuncObj)
-		fc.c.CallRT(rtabi.Deopt)
-		fc.emitStackWaterfall()
-		fc.emitReleaseLiveVirtualProtos()
-		fc.emitFreeVarsAndArgs()
-		fc.emitLazyFrameEpilogue(false)
-		fc.emitReleaseVarRefSpill()
-		fc.c.U64Const(rtabi.JSUninitialized)
-		fc.c.Op(opReturn)
-	}
-
 	fc.popFrame()
 	fc.c.End() // $return_epilogue
 
 	fc.emitStackWaterfall()
-	fc.emitReleaseLiveVirtualProtos()
 	fc.emitFreeVarsAndArgs()
 	fc.emitLazyFrameEpilogue(false)
 	fc.emitReleaseVarRefSpill()
@@ -1415,15 +925,12 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		// `try {} finally { try {} finally {} }`), so it has no stack types
 		// and can never run.
 		fc.c.Op(opUnreachable)
-		fc.excludeDeoptStress(b.end-b.start, DeoptStressExclDeadHandler)
 
 		return
 	}
 
 	var plan blockBorrowPlan
-	if !fc.deoptStressOn() {
-		plan = fc.analyzeBorrowedObjs(b)
-	}
+	plan = fc.analyzeBorrowedObjs(b)
 
 	for i := b.start; i < b.end; i++ {
 		ci := &fc.cfg.insts[i]
@@ -1433,15 +940,11 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		fc.curOutTypes = types.instOut[i]
 		fc.curUnwindTypes = fc.curInTypes
 
-		fc.emitDeoptStressSite(b, i)
-		fc.shapeFactsBeforeInst(b, i)
-
 		// Fuse binary comparison + conditional branch at block exit to avoid
 		// NaN-boxing a bool and immediately unboxing it via emitToBoolConsuming.
 		if i == b.end-2 && isFusableCmpOp(ci.inst.Op) && !fc.loopL1OpMayCallJS(ci) {
 			nextCI := &fc.cfg.insts[i+1]
 			if nextCI.inst.Op == qjsbc.OpIfFalse || nextCI.inst.Op == qjsbc.OpIfTrue {
-				fc.excludeDeoptStress(1, DeoptStressExclFusedBranch)
 				fc.activeBinBorrow = plan.borrowedBin[i]
 				fc.emitFusedCmpBranch(b, i, ci, nextCI, structured)
 				fc.activeBinBorrow = borrowedBinaryInfo{}
@@ -1488,7 +991,6 @@ func (fc *funcCompiler) emitBlockBody(b *cfgBlock, structured bool) {
 		}
 
 		fc.clearBlockBorrows()
-		fc.shapeFactsAfterInst(ci)
 	}
 
 	// Implicit fallthrough to b.succs[0] if not terminated.
@@ -2041,21 +1543,6 @@ func (fc *funcCompiler) emitInterruptCheck(depth int, catches []catchFrame) {
 	fc.c.Op(opI32LeS)
 	fc.c.If(tVoid)
 	fc.pushFrame(ctrlIf, -1)
-
-	if fc.opt.EnableSpeculate && fc.spec == nil && fc.cfg.icCount > 0 && fc.abi.HasSpeculate() {
-		// Hot loop inside a Tier 1 function: accelerate speculation budget to 1
-		// on the cold interrupt poll path so the very next call upgrades to Tier 1.5
-		// with warmed-up IC feedback (zero cycles added to the loop fast path).
-		fc.c.LocalGet(fc.fnBytecode)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCAOTSpecBudget)
-		fc.c.I32Const(1)
-		fc.c.Op(opI32GtU)
-		fc.c.If(tVoid)
-		fc.c.LocalGet(fc.fnBytecode)
-		fc.c.I32Const(1)
-		fc.c.Mem(opI32Store, 2, fc.abi.OffFuncBCAOTSpecBudget)
-		fc.c.End()
-	}
 
 	fc.emitUpdateCurPC()
 	fc.c.LocalGet(paramCtx)

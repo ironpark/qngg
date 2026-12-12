@@ -1125,7 +1125,7 @@ func (fc *funcCompiler) stepLoopSpecInst(
 		inB = cur.stack[d-1]
 	}
 
-	stepTypeInst(fc.fn, instIdx, ci, cur, fc.locVarRef, varRep, nil, fc.specFieldType)
+	stepTypeInst(fc.fn, instIdx, ci, cur, fc.locVarRef, varRep, nil, nil)
 	applyLoopSpecOverrides(
 		lp, tryI32, allowPostMut, instIdx, in, d, inA, inB, cur, varRep, candArg, candArgI32, candSunkI32,
 	)

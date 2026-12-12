@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // O2 admission and recompile policy (docs/mir-plan.md M4f, M4h).
@@ -80,12 +80,6 @@ type o2Policy struct {
 	numberHints bool
 	// genInlined: genOnce only for code that inlined calls (geninl).
 	genInlined bool
-	// t15Declined: a function admission declines goes to Tier 1.5 rather
-	// than staying in Tier 1 (measurements: t15decl).
-	t15Declined bool
-	// t15GiveUp: a function O2 gives up (o2GiveUp) goes to Tier 1.5
-	// rather than staying in Tier 1 (measurements: t15giveup).
-	t15GiveUp bool
 	// genOnce: in O2 everywhere with admission, the first invalidation
 	// from megamorphic sites compiles the function again with them slow
 	// (admission then judges what is left) instead of leaving it in
@@ -97,18 +91,6 @@ type o2Policy struct {
 	// decline: O2 everywhere leaves the functions starting at these
 	// source lines in Tier 1 (measurements, set by tests).
 	decline map[int]bool
-}
-
-// o2Only excludes the mixed-tier configurations used by the line bisect,
-// admission and legacy interop tests. None are environment options.
-func (k *specKnobs) o2Only() bool {
-	return k.o2All && k.o2Lines == nil && !k.o2Policy.t15Declined && !k.o2Policy.t15GiveUp
-}
-
-// stayTier1 also covers missing inputs and rejected builds, which have
-// no prepared function for admission to mark as declined.
-func (e *specEntry) stayTier1(in *o2Input) bool {
-	return e.o2.only || in != nil && in.declined
 }
 
 // o2AdmitHook, if set, sees every admission decision: why is "" for a
@@ -283,12 +265,6 @@ func (p *o2Prepared) o2Admit(in *o2Input) bool {
 	}
 
 	if why == "" {
-		if in.policy.t15Declined {
-			o2Counters.reject("admission: declined to tier 1.5")
-
-			return false
-		}
-
 		in.declined, in.held = true, p
 
 		o2Counters.reject("admission: declined")
@@ -370,8 +346,8 @@ func (m *specManager) o2BatchItems(
 	declined := func() []int {
 		var idx []int
 
-		for i, job := range group {
-			if job.entry.stayTier1(job.o2) && (i >= len(preps) || preps[i] == nil) {
+		for i := range group {
+			if i >= len(preps) || preps[i] == nil {
 				idx = append(idx, i)
 			}
 		}
@@ -657,15 +633,13 @@ func megamorphicIC(ic []byte) bool {
 // stays in Tier 1 (there is no Tier 1.5 to give it to).
 func (m *specManager) o2GiveUp(entry *specEntry) {
 	entry.o2.off = true
-	entry.state = specIdle
+	entry.state = specDone
 
 	if o2GiveUpHook != nil {
 		o2GiveUpHook(entry)
 	}
 
-	if entry.o2.only || m.knobs.o2All && m.knobs.o2Policy.admit && !m.knobs.o2Policy.t15GiveUp {
-		entry.state = specDone
-	}
+	entry.state = specDone
 }
 
 // retryInstall gives a hot O2 replacement one more chance if the
@@ -681,3 +655,5 @@ func (e *o2EntryState) retryInstall() bool {
 
 	return true
 }
+
+const o2MinRemoved = 2

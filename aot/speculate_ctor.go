@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 

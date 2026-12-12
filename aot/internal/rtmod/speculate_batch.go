@@ -45,14 +45,8 @@ type SpecBatchItem struct {
 	Opt           Options       // baseline options (EnableSpeculate is forced false)
 	Feedback      *SpecFeedback // live IC feedback
 	CompanionOnly bool          // internal fn_fast helper only (not exported, no spec deopt)
-	// Alt, if non-nil, is offered the function before baseline compiles
-	// it: when it reports ok it has compiled it into m with export name
-	// exportName (the IC layout of baseline's), and the batch uses that.
-	// calls gives it direct calls to the batch's functions. (MIR O2, see
-	// aot/mir_o2.go.)
+	// Alt emits an O2 member. A decline drops the member and retries the batch.
 	Alt func(m *wasmmod.Module, exportName string, calls *BatchCalls) (wasmmod.Func, bool)
-	// AltOnly drops this member and rebuilds the batch if Alt fails.
-	AltOnly bool
 	// AltGenCell is the address of the generation cell of the code Alt
 	// compiles: a word that is non-zero while that code may be called
 	// directly (its compile may be replaced by another of the same
@@ -72,19 +66,14 @@ type SpecBatchItem struct {
 // SpecBatchFuncOutput reports per-function compilation metrics within a
 // compiled speculative batch.
 type SpecBatchFuncOutput struct {
-	ItemIndex         int      // index into the input []SpecBatchItem slice
-	ExportName        string   // Wasm export name ("f0", "f1", ...)
-	ICCount           uint32   // number of IC slots
-	InlinedSites      int      // guarded small-method inline sites
-	IntrinsicSites    int      // verified C builtin intrinsic sites
-	SpecUnboxedFields int      // pure-prefix speculatively unboxed numeric loads
-	SpecMonoSites     int      // monomorphic IC sites observed
-	ConstShapeSites   int      // property sites with a constant-shape fast path (ic_const.go)
-	ShapeChecksReused int      // constant-shape sites reusing an earlier check of their receiver
-	GlobalConstSites  int      // global variable reads compiled as constants
-	DirectBatchCalls  int      // call sites lowered to intra-batch direct Wasm `call`
-	InlinedCalleeBCs  []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
-	Alt               bool     // compiled by SpecBatchItem.Alt (no baseline metrics)
+	ItemIndex        int      // index into the input []SpecBatchItem slice
+	ExportName       string   // Wasm export name ("f0", "f1", ...)
+	ICCount          uint32   // number of IC slots
+	InlinedSites     int      // guarded small-method inline sites
+	IntrinsicSites   int      // verified C builtin intrinsic sites
+	DirectBatchCalls int      // call sites lowered to intra-batch direct Wasm `call`
+	InlinedCalleeBCs []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
+	Alt              bool     // compiled by SpecBatchItem.Alt (no baseline metrics)
 	// FastExport exports the fast-ABI entry AltFast compiled, for the
 	// fast cell (SpecBatchItem.AltFastCell), or is "".
 	FastExport string
@@ -104,16 +93,6 @@ type preparedBatchItem struct {
 	cfg     *funcCFG
 }
 
-type batchDirectCallKey struct {
-	targetFuncIdx uint32
-	expectedFunc  uint64
-	calleeBC      uint32
-	tier1Slot     uint32
-	protoEpoch    uint32
-	epochCell     uint32
-	argcKey       int // 0..3 for fixed arity, -1 for varargs (>=4)
-}
-
 type resolvedBatchDirectCall struct {
 	targetFuncIdx uint32
 	target        SpecDirectCallTarget
@@ -131,7 +110,6 @@ type batchCompileCtx struct {
 	bcToFastABI       map[uint32]fastABISpec
 	bcIsCompanion     map[uint32]bool
 	companionExtraBCs map[uint32][]uint32
-	helperCache       map[batchDirectCallKey]uint32
 	lazyFrameHelper   lazyFrameHelperCache
 	// bcToGenCell maps the functions Alt compiles to their generation
 	// cells (SpecBatchItem.AltGenCell).
@@ -165,7 +143,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI) (*SpecBatchOu
 	prepared := make([]preparedBatchItem, 0, len(items))
 
 	for i, it := range items {
-		if it.Func == nil {
+		if it.Func == nil || (!it.CompanionOnly && it.Alt == nil) {
 			continue
 		}
 
@@ -387,7 +365,6 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		bcToFastABI:       make(map[uint32]fastABISpec, len(prepared)),
 		bcIsCompanion:     make(map[uint32]bool),
 		companionExtraBCs: make(map[uint32][]uint32),
-		helperCache:       make(map[batchDirectCallKey]uint32),
 		bcToGenCell:       make(map[uint32]uint32),
 		bcToFastCell:      make(map[uint32]uint32),
 	}
@@ -405,9 +382,6 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		if p.item.CompanionOnly {
 			continue
 		}
-
-		opt := p.item.Opt
-		opt.EnableSpeculate = false
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
 		if p.item.Alt != nil {
@@ -417,7 +391,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 
 				mod.Funcs = append(mod.Funcs, wf)
 				out.Funcs = append(out.Funcs, CompiledFunc{
-					PreorderIndex: p.itemIdx, ExportName: exportName, Name: specFuncName,
+					PreorderIndex: p.itemIdx, ExportName: exportName, Name: "<spec>",
 					ICCount: uint32(p.cfg.icCount), Reducible: true,
 				})
 				out.Items = append(out.Items, SpecBatchFuncOutput{
@@ -430,37 +404,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 			}
 		}
 
-		if p.item.AltOnly {
-			return nil, idx
-		}
-
-		wf, metrics, err := compileFuncSpecWithBatch(mod, p.cfg, abi, opt, exportName, p.item.Feedback, bctx, p.item.BC, nil)
-		if err != nil {
-			return nil, idx
-		}
-
-		mod.Funcs = append(mod.Funcs, wf)
-		out.Funcs = append(out.Funcs, CompiledFunc{
-			PreorderIndex: p.itemIdx,
-			ExportName:    exportName,
-			Name:          specFuncName,
-			ICCount:       uint32(p.cfg.icCount),
-			Reducible:     p.cfg.reducible,
-		})
-		out.Items = append(out.Items, SpecBatchFuncOutput{
-			ItemIndex:         p.itemIdx,
-			ExportName:        exportName,
-			ICCount:           uint32(p.cfg.icCount),
-			InlinedSites:      metrics.inlinedSites,
-			IntrinsicSites:    metrics.intrinsicSites,
-			SpecUnboxedFields: metrics.specUnboxedFields,
-			SpecMonoSites:     metrics.specMonoSites,
-			ConstShapeSites:   metrics.constShapeSites,
-			ShapeChecksReused: metrics.shapeChecksReused,
-			GlobalConstSites:  metrics.globalConstSites,
-			DirectBatchCalls:  metrics.directBatchCalls,
-			InlinedCalleeBCs:  metrics.inlinedBCs,
-		})
+		return nil, idx
 	}
 
 	for _, ft := range fastTargets {
@@ -472,16 +416,8 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		opt := p.item.Opt
 		opt.EnableSpeculate = false
 
-		fb := p.item.Feedback
-		if ft.alt {
-			// AltFast declined: an entry without speculation (the batch
-			// neither pins nor checks the callees Tier 1.5 feedback names
-			// for an Alt member).
-			fb = nil
-		}
-
 		wfFast, err := compileFuncFastABI(
-			mod, p.cfg, abi, opt, fb, bctx, ft.spec, &bctx.lazyFrameHelper, ft.companion,
+			mod, p.cfg, abi, opt, bctx, ft.spec, &bctx.lazyFrameHelper,
 		)
 		if err != nil {
 			return nil, ft.prepIdx
@@ -500,125 +436,6 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 	out.NeedTable = mod.NeedTable
 
 	return out, -1
-}
-
-// prepareBatchDirectCalls resolves monomorphic and 2..4-way polymorphic
-// non-inlined call sites whose callees are co-compiled in the same batch, while
-// respecting maxInlinedCalleeBCs so every referenced CalleeBC is guaranteed to
-// be marked aot_inlined = 1 by C.
-func (fc *funcCompiler) prepareBatchDirectCalls(inlinedBCs []uint32) ([]uint32, int) {
-	if fc.batchCtx == nil || fc.spec == nil || !fc.abi.HasDirectCall() {
-		return inlinedBCs, 0
-	}
-
-	if len(fc.spec.DirectCalls) == 0 && len(fc.spec.PolyDirectCalls) == 0 {
-		return inlinedBCs, 0
-	}
-
-	if fc.abi.OffRTProtoEpoch == 0 {
-		return inlinedBCs, 0
-	}
-
-	bcSet := make(map[uint32]bool, len(inlinedBCs))
-	for _, bc := range inlinedBCs {
-		bcSet[bc] = true
-	}
-
-	// Iterate in deterministic call-instruction order so Wasm output is
-	// completely reproducible.
-	callIdxSet := make(map[int]bool, len(fc.spec.DirectCalls)+len(fc.spec.PolyDirectCalls))
-	for callIdx := range fc.spec.DirectCalls {
-		callIdxSet[callIdx] = true
-	}
-
-	for callIdx := range fc.spec.PolyDirectCalls {
-		callIdxSet[callIdx] = true
-	}
-
-	callIdxs := make([]int, 0, len(callIdxSet))
-	for callIdx := range callIdxSet {
-		callIdxs = append(callIdxs, callIdx)
-	}
-
-	slices.Sort(callIdxs)
-
-	resolved := make(map[int][]resolvedBatchDirectCall)
-
-	for _, callIdx := range callIdxs {
-		var arms []resolvedBatchDirectCall
-
-		arms, inlinedBCs = fc.resolveDirectCallSiteArms(callIdx, bcSet, inlinedBCs)
-		if len(arms) > 0 {
-			resolved[callIdx] = arms
-		}
-	}
-
-	if len(resolved) == 0 {
-		return inlinedBCs, 0
-	}
-
-	fc.batchDirectCalls = resolved
-
-	return inlinedBCs, len(resolved)
-}
-
-func (fc *funcCompiler) resolveDirectCallSiteArms(
-	callIdx int,
-	bcSet map[uint32]bool,
-	inlinedBCs []uint32,
-) ([]resolvedBatchDirectCall, []uint32) {
-	cands := fc.directCallCandidatesAt(callIdx)
-	if len(cands) == 0 {
-		return nil, inlinedBCs
-	}
-
-	inlinedFuncs := inlinedExpectedFuncs(fc.specInlines[callIdx])
-	seenFunc := make(map[uint64]bool, len(cands))
-	arms := make([]resolvedBatchDirectCall, 0, min(len(cands), maxPolyDirectArms))
-
-	for _, dt := range cands {
-		if len(arms) >= maxPolyDirectArms {
-			break
-		}
-
-		if dt.CalleeBC == 0 || dt.ExpectedFunc < rtabi.ObjectTagThreshold ||
-			inlinedFuncs[dt.ExpectedFunc] || seenFunc[dt.ExpectedFunc] {
-			continue
-		}
-
-		arm, ok := fc.resolveBatchDirectArm(dt)
-		if !ok {
-			continue
-		}
-
-		newBCs := fc.collectNewDirectArmBCs(dt.CalleeBC, arm.isCompanion, bcSet)
-		if len(inlinedBCs)+len(newBCs) > maxInlinedCalleeBCs {
-			continue
-		}
-
-		for _, bc := range newBCs {
-			bcSet[bc] = true
-			inlinedBCs = append(inlinedBCs, bc)
-		}
-
-		seenFunc[dt.ExpectedFunc] = true
-
-		arms = append(arms, arm)
-	}
-
-	return arms, inlinedBCs
-}
-
-func (fc *funcCompiler) directCallCandidatesAt(callIdx int) []SpecDirectCallTarget {
-	if arms := fc.spec.PolyDirectCalls[callIdx]; len(arms) > 0 {
-		return arms
-	}
-
-	if dt, ok := fc.spec.DirectCalls[callIdx]; ok {
-		return []SpecDirectCallTarget{dt}
-	}
-
-	return nil
 }
 
 func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolvedBatchDirectCall, bool) {

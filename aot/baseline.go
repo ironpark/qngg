@@ -8,8 +8,8 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -23,11 +23,6 @@ const (
 // BaselineConfig configures general-purpose shared-memory Baseline AOT
 // compilation and evaluation (Tier 1).
 type BaselineConfig struct {
-	// LegacyBaseline restores the pre-MIR Tier 1 and Tier 1.5 compilers.
-	//
-	// Deprecated: This escape hatch will be removed in v0.12.0.
-	LegacyBaseline bool
-
 	// Filename sets the source filename used for stack traces and relative
 	// imports in EvalBaseline. When empty, scripts default to "<eval>" and
 	// modules default to "<module>".
@@ -501,7 +496,7 @@ func compileAndBindBaseline(
 	regexpMgr := initBaselineRegExp(host, cfg, cache)
 
 	mod, meta, hit, err := loadOrCompileBaseline(
-		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false, cfg.LegacyBaseline,
+		host, cache, abiOffsets, parsedABI, engineProfile, bcBytes, opt, cfg.Limits, false,
 	)
 	if err != nil {
 		closeBaselineCompileMods(nil, t2)
@@ -593,7 +588,7 @@ func compileAndBindBaseline(
 		}
 
 		syncSpec := shouldUseSyncSpeculate(cfg.SyncSpeculate, cfg.SpeculateThreshold)
-		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, specFuncs, specSlots, syncSpec, cfg.LegacyBaseline)
+		specMgr.register(binding, bcBytes, cfg.Limits, false, opt, specFuncs, specSlots, syncSpec)
 	}
 
 	return binding, nil
@@ -677,7 +672,7 @@ func prepareBaselineTier2(
 	}
 
 	t2, t2Hit := tryCompileTier2Shared(host, cache, abiOffsets, engineProfile, bcBytes, tier2AutoOptions{
-		mirKernels:        !cfg.LegacyBaseline && mirO0Enabled(),
+
 		detached:          false,
 		disableInterrupts: cfg.DisableInterrupts || host.Loader().DisableInterruption(),
 		disableStackCheck: cfg.DisableStackCheck,
@@ -999,7 +994,7 @@ func initBaselineSpeculate(
 		return nil, nil
 	}
 
-	budget := speculateThreshold(cfg.SpeculateThreshold, cfg.SyncSpeculate, cfg.LegacyBaseline)
+	budget := speculateThreshold(cfg.SpeculateThreshold, cfg.SyncSpeculate)
 
 	mgr, err := getOrCreateSpecManager(host, abi, budget)
 	if err != nil {

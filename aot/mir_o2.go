@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
@@ -19,6 +18,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
@@ -239,73 +239,32 @@ func (p *o2Prepared) funcStats() specFuncStats {
 	}
 }
 
-// o2MinRemoved is the number of loads and guards GVN must remove for a
-// function to be worth an O2 compile on that alone; o2PrunedAlone makes
-// a pruned call enough (M4a's gate was 1 and true; measurements).
-var (
-	o2MinRemoved  = 2
-	o2PrunedAlone = false
-)
-
-// o2Profitable reports whether p gains enough over Tier 1 code to be
-// worth a compile, by Tier 1.5's measure (isFeedbackProfitable): two
-// shape guards or slot loads GVN removed, two constant global reads, or
-// two numeric gets whose uses know their type, or a versioned loop. A
-// speculated get or put alone is about as fast as Tier 1's inline cache,
-// and a pruned call (an unexecuted call site turned into a deopt) gains
-// nothing on the paths that run. Nearly all the functions O2 takes are
-// ones Tier 1.5 would not install (TestMIRO2CostBreakdown), so each
-// costs its whole Cranelift compile: on Web Tooling the functions
-// admitted for one removed value or for pruned calls alone were about a
-// third of O2's bytes.
 func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 	if p.o2Declined(in) {
 		return false
 	}
 
-	// As Tier 1.5's isBatchItemProfitable, when O2 does at the call
-	// sites what Tier 1.5 would. Not by policy: a function taken for its
-	// calls alone was 2-7% slower than Tier 1.5's (chai, babylon).
-	if in.all && p.coversCalls() && (p.o2DirectCalls(in) || p.inl.Sites > 0 || p.topIntrinsics > 0) &&
+	if p.coversCalls() && (p.o2DirectCalls(in) || p.inl.Sites > 0 || p.topIntrinsics > 0) &&
 		p.o2CallsWorth(in.policy) {
 		return true
 	}
 
-	if in.all {
-		// A missed inline does not erase the benefit of the other sites.
-		if !p.coversInlines() {
-			inlineMiss(p.fn.Line, -1, -1, "incomplete coverage")
+	// A missed inline does not erase the benefit of the other sites.
+	if !p.coversInlines() {
+		inlineMiss(p.fn.Line, -1, -1, "incomplete coverage")
 
-			if !in.calls.allInlines {
-				o2Counters.reject("all: tier 1.5 inlines more")
+		if !in.calls.allInlines {
+			o2Counters.reject("all: tier 1.5 inlines more")
 
-				return false
-			}
+			return false
 		}
-
-		if in.admit {
-			return p.o2Admit(in)
-		}
-
-		return p.spec.Sites() > 0
 	}
 
-	// Where Tier 1.5 compiles constructor calls, only when O2 allocates
-	// them all and scalar-replaces some (M4d): its allocations call the
-	// runtime, where Tier 1.5 fills the object inline.
-	if p.bfb != nil && len(p.bfb.Ctors) > 0 && (p.esc.Virtual == 0 || !p.coversCtors(p.bfb)) {
-		o2Counters.reject("tier 1.5 constructors")
-
-		return false
+	if in.admit {
+		return p.o2Admit(in)
 	}
 
-	st := &p.spec
-
-	// Not for its versioned loops: Tier 1.5 versions them as well, and as
-	// fast (Crypto's am3 taken for its loop ran 1.06-1.15x Tier 1.5).
-	return max(p.shapeReuse, p.gvn.Values) >= o2MinRemoved || st.GConsts >= minGlobalConstSites || st.Unboxed >= 2 ||
-		p.esc.Virtual > 0 ||
-		o2PrunedAlone && st.Pruned > 0
+	return p.spec.Sites() > 0
 }
 
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
@@ -645,53 +604,6 @@ func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *rtmod.SpecFe
 	}
 }
 
-// o2DeferToTier15 makes O2 leave to Tier 1.5 the functions where Tier
-// 1.5 has what O2 lacks (o2Defer) and the functions where O2 gains too
-// little (o2Profitable); off, O2 takes every function it can speculate on
-// and Tier 1.5 is not used (strict O2, the default since M4o).
-var o2DeferToTier15 = o2DeferDefault(os.Getenv("QNGG_MIR_O2_ALL"), os.Getenv("QNGG_AOT_MIR"))
-
-// o2DeferDefault resolves o2DeferToTier15 from QNGG_MIR_O2_ALL and
-// QNGG_AOT_MIR: "1" selects strict O2 and "0" the policy mode with Tier
-// 1.5 fallback; unset, the default compilers (QNGG_AOT_MIR unset) use
-// strict O2 and an explicit QNGG_AOT_MIR mode keeps the policy mode.
-func o2DeferDefault(all, mode string) bool {
-	switch all {
-	case "1":
-		return false
-	case "0":
-		return true
-	}
-
-	return mode != ""
-}
-
-// o2Defer returns why baseline should compile fn instead of O2, or "":
-// Tier 1.5 inlines or uses intrinsics at its sites (O2 calls the functions
-// of its batch directly as Tier 1.5 does, see rtmod.BatchCalls), or baseline versions a loop of it and O2's
-// loop versioning is off (such a loop runs several times slower without
-// it; with it on, o2Prepare defers the functions where O2 left a loop
-// unversioned).
-func o2Defer(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI, bo rtmod.Options) string {
-	if in.all {
-		return ""
-	}
-
-	if why := tier15Only(fb); why != "" {
-		return why
-	}
-
-	if why := in.calls.left(fb); why != "" {
-		return why
-	}
-
-	if !o2LoopVersioning && rtmod.HasVersionedLoops(fn, abi, bo) {
-		return "versioned loop"
-	}
-
-	return ""
-}
-
 // o2AllOverInlines allows partial inline coverage in O2 everywhere.
 // QNGG_MIR_O2_ALL_INLINES=0 leaves those functions in Tier 1.
 var o2AllOverInlines = os.Getenv("QNGG_MIR_O2_ALL_INLINES") != "0"
@@ -702,22 +614,6 @@ var o2LoopVersioning = os.Getenv("QNGG_MIR_O2_LOOPS") != "0"
 
 // o2Loops configures opt.Loops (tests set the mutations).
 var o2Loops opt.LoopOptions
-
-// loopsCovered reports whether O2 versioned every loop of p it could
-// have: a function where baseline versions a loop and O2 rejected one
-// (for a reason other than having nothing to gain) stays with Tier 1.5,
-// whose loop version would run several times faster than the plain loop.
-func (p *o2Prepared) loopsCovered() bool {
-	rejected := 0
-
-	for why, n := range p.loops.Rejects {
-		if why != "no gain" {
-			rejected += n
-		}
-	}
-
-	return rejected == 0
-}
 
 // withO2Feedback returns Tier 1.5's feedback fb, or empty feedback when it
 // has nothing (nil) but O2 has something to speculate on.
@@ -739,30 +635,8 @@ func (m *specManager) o2PrepareFresh(
 		return nil
 	}
 
-	o2CountM4aCallDefer(in, fb)
-
-	if why := o2Defer(fn, in, fb, &m.abi, bo); why != "" {
-		o2Counters.reject("deferred: " + why)
-
-		return nil
-	}
-
 	p := mirO2Prepare(fn, in, fb, &m.abi)
 	if p == nil {
-		return nil
-	}
-
-	// Tier 1.5 would inline calls O2 did not (rejected bodies), or make
-	// intrinsic calls O2 did not.
-	if !in.all && !p.coversCalls() {
-		o2Counters.reject("deferred: tier 1.5 does more at calls")
-
-		return nil
-	}
-
-	if !in.all && !p.loopsCovered() && rtmod.HasVersionedLoops(fn, &m.abi, bo) {
-		o2Counters.reject("deferred: versioned loop")
-
 		return nil
 	}
 
@@ -786,23 +660,6 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 			continue
 		}
 
-		if !m.knobs.o2All && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil && job.o2.calls.directLoop &&
-			rtmod.HasVersionedLoops(job.fn, &m.abi, job.opt) {
-			// A function with a loop baseline versions, which O2 now
-			// takes when it versions the loops too (M4c), stays with
-			// Tier 1.5 when its batch calls it directly. This came
-			// from the missing fast-ABI entry of O2 code (Crypto's am3
-			// in O2 behind its Tier 1.5 callers ran 1.33x Tier 1.5),
-			// but with the entry (M4e) the policy taking such functions
-			// still ran Crypto 1.07-1.13x: the loop bodies are the
-			// rest (am3's ran 1.25x Tier 1.5's in O2 everywhere). With
-			// am3's loop at parity (mir-v9) taking them still ran
-			// Crypto 1.06-1.14x against 0.98-1.00x deferring them.
-			o2Counters.reject("deferred: direct call target with a versioned loop")
-
-			continue
-		}
-
 		if job.o2 != nil && job.o2.members == nil {
 			job.o2.members = groupBCs(group)
 		}
@@ -813,7 +670,6 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 			}
 
 			preps[i] = p
-			items[i].AltOnly = job.entry.o2.only
 			items[i].Alt = p.alt(&m.abi, job.opt)
 			items[i].AltGenCell = p.in.genCell
 
@@ -855,21 +711,13 @@ func directCallTargets(group []specJob) map[uint32]bool {
 
 // itemStats returns the statistics of batch output item it.
 func itemStats(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) specFuncStats {
-	if it.Alt && it.ItemIndex < len(preps) && preps[it.ItemIndex] != nil {
-		return preps[it.ItemIndex].funcStats()
-	}
-
-	return specStatsOf(it)
+	return preps[it.ItemIndex].funcStats()
 }
 
 // itemGlobalConsts returns the global variable reads batch output item it
 // compiled as constants.
 func itemGlobalConsts(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) int {
-	if it.Alt && it.ItemIndex < len(preps) && preps[it.ItemIndex] != nil {
-		return preps[it.ItemIndex].spec.GConsts
-	}
-
-	return it.GlobalConstSites
+	return preps[it.ItemIndex].spec.GConsts
 }
 
 func countOp(f *mir.Func, op mir.Op) int {

@@ -37,16 +37,6 @@ func (fc *funcCompiler) emitCallDirect(
 	unwindDepth int,
 	catches []catchFrame,
 ) {
-	if arms, ok := fc.fastDirectCallTargets(); ok {
-		fc.emitCallFastDirect(
-			arms,
-			funcSlot, thisSlot, hasThis,
-			argc, argStackBase, argSlots,
-			unwindDepth, catches,
-		)
-
-		return
-	}
 
 	info := fc.activeCallBorrow
 	hid := wasmmod.DirectCallHelperID(argc)
@@ -59,13 +49,6 @@ func (fc *funcCompiler) emitCallDirect(
 
 	invokeCall := func() {
 		fc.c.CallHelper(hid)
-	}
-
-	if arms, ok := fc.batchDirectCalls[fc.curInstIdx]; ok && len(arms) == 1 && !arms[0].isCompanion {
-		extraIdx := fc.getOrCreateBatchDirectCallHelper(arms[0], argc, hid)
-		invokeCall = func() {
-			fc.c.CallExtraHelper(extraIdx)
-		}
 	}
 
 	fc.emitUpdateCurPC()
@@ -340,218 +323,6 @@ func (fc *funcCompiler) emitCallSlow(
 	}
 }
 
-func isDirectCallOp(op qjsbc.Op) bool {
-	return op == qjsbc.OpCall || op == qjsbc.OpTailCall ||
-		op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
-}
-
-// getOrCreateBatchDirectCallHelper returns the module-internal extra helper
-// index for a guarded intra-batch direct Wasm `call` to dc.targetFuncIdx.
-// Helpers are deduplicated across all callers in the batch.
-func (fc *funcCompiler) getOrCreateBatchDirectCallHelper(
-	dc resolvedBatchDirectCall,
-	argc int,
-	fallbackHID wasmmod.HelperID,
-) uint32 {
-	argcKey := argc
-	if argcKey > 3 {
-		argcKey = -1
-	}
-
-	key := batchDirectCallKey{
-		targetFuncIdx: dc.targetFuncIdx,
-		expectedFunc:  dc.target.ExpectedFunc,
-		calleeBC:      dc.target.CalleeBC,
-		tier1Slot:     dc.tier1Slot,
-		protoEpoch:    dc.target.ProtoEpoch,
-		epochCell:     dc.target.EpochCell,
-		argcKey:       argcKey,
-	}
-
-	if idx, ok := fc.batchCtx.helperCache[key]; ok {
-		return idx
-	}
-
-	var wf wasmmod.Func
-	if argc <= 3 {
-		wf = fc.buildBatchDirectCallFixedHelper(dc, argc, fallbackHID)
-	} else {
-		wf = fc.buildBatchDirectCallVarHelper(dc, fallbackHID)
-	}
-
-	wf.Debug = "$batch_direct_call"
-	idx := fc.mod.AddExtraHelper(wf)
-	fc.batchCtx.helperCache[key] = idx
-
-	return idx
-}
-
-func (fc *funcCompiler) buildBatchDirectCallFixedHelper(
-	dc resolvedBatchDirectCall,
-	argc int,
-	fallbackHID wasmmod.HelperID,
-) wasmmod.Func {
-	abi := fc.abi
-
-	fc.mod.NeedMemory = true
-	fc.mod.NeedSP = true
-	fc.mod.UseRT(rtabi.OnCallException)
-
-	if dc.target.EpochCell != 0 {
-		fc.mod.UseRT(rtabi.SpecRevalidate)
-	}
-
-	params := make([]rtabi.ValType, 0, 5+argc)
-	params = append(params, rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64)
-
-	for range argc {
-		params = append(params, rtabi.I64)
-	}
-
-	const (
-		pCtx      uint32 = 0
-		pCallerSF uint32 = 1
-		pCallerRT uint32 = 2
-		pFn       uint32 = 3
-		pThis     uint32 = 4
-		pArgBase  uint32 = 5
-	)
-
-	base := pArgBase + uint32(argc)
-	lPtr := base + 0
-	lSlot := base + 1
-	lSavedSP := base + 2
-	lNewSP := base + 3
-	lPrevNT := base + 4
-	lRet := base + 5
-
-	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &wasmmod.Code{}
-
-	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
-	frameBytes := max((sfAligned+uint32(argc)*8+15)&^15, 96)
-
-	c.Block(tVoid) // $fallback (label 0)
-
-	emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
-	emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
-
-	if argc > 0 {
-		wasmmod.EmitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
-	}
-
-	emitBatchDirectCallLinkAndInvoke(
-		c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
-		func() {
-			c.I32Const(int32(argc))
-
-			if argc > 0 {
-				c.LocalGet(lPtr)
-			} else {
-				c.I32Const(0)
-			}
-		})
-
-	c.End() // $fallback
-
-	// Guard miss (polymorphic target, stale epoch, callee still Tier 1 or
-	// deopted, or stack limit): delegate to generic $callK AOT->AOT helper.
-	c.LocalGet(pCtx)
-	c.LocalGet(pCallerSF)
-	c.LocalGet(pCallerRT)
-	c.LocalGet(pFn)
-	c.LocalGet(pThis)
-
-	for i := range argc {
-		c.LocalGet(pArgBase + uint32(i))
-	}
-
-	c.CallHelper(fallbackHID)
-
-	return wasmmod.Func{
-		Sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},
-		Locals: locals,
-		Body:   c,
-	}
-}
-
-func (fc *funcCompiler) buildBatchDirectCallVarHelper(
-	dc resolvedBatchDirectCall,
-	fallbackHID wasmmod.HelperID,
-) wasmmod.Func {
-	abi := fc.abi
-
-	fc.mod.NeedMemory = true
-	fc.mod.NeedSP = true
-	fc.mod.UseRT(rtabi.OnCallException)
-
-	if dc.target.EpochCell != 0 {
-		fc.mod.UseRT(rtabi.SpecRevalidate)
-	}
-
-	const (
-		pCtx      uint32 = 0
-		pCallerSF uint32 = 1
-		pCallerRT uint32 = 2
-		pFn       uint32 = 3
-		pThis     uint32 = 4
-		pArgc     uint32 = 5
-		pArgv     uint32 = 6
-
-		lPtr     uint32 = 7
-		lSlot    uint32 = 8
-		lSavedSP uint32 = 9
-		lNewSP   uint32 = 10
-		lPrevNT  uint32 = 11
-		lRet     uint32 = 12
-	)
-
-	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
-	c := &wasmmod.Code{}
-
-	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
-
-	c.Block(tVoid) // $fallback (label 0)
-
-	emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
-	emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
-
-	c.LocalGet(lNewSP)
-	c.LocalGet(pArgv)
-	c.Mem(opI32Store, 2, abi.OffStackFrameArgBuf)
-
-	c.LocalGet(lNewSP)
-	c.LocalGet(pArgc)
-	c.Mem(opI32Store16, 1, abi.OffStackFrameArgCount)
-
-	emitBatchDirectCallLinkAndInvoke(
-		c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
-		func() {
-			c.LocalGet(pArgc)
-			c.LocalGet(pArgv)
-		})
-
-	c.End() // $fallback
-
-	c.LocalGet(pCtx)
-	c.LocalGet(pCallerSF)
-	c.LocalGet(pCallerRT)
-	c.LocalGet(pFn)
-	c.LocalGet(pThis)
-	c.LocalGet(pArgc)
-	c.LocalGet(pArgv)
-	c.CallHelper(fallbackHID)
-
-	return wasmmod.Func{
-		Sig: rtabi.FuncSig{
-			Params:  []rtabi.ValType{rtabi.I32, rtabi.I32, rtabi.I32, rtabi.I64, rtabi.I64, rtabi.I32, rtabi.I32},
-			Results: []rtabi.ValType{rtabi.I64},
-		},
-		Locals: locals,
-		Body:   c,
-	}
-}
-
 func emitBatchDirectCallGuards(
 	c *wasmmod.Code,
 	abi *rtabi.ABI,
@@ -732,3 +503,11 @@ func emitBatchDirectCallLinkAndInvoke(
 	c.LocalGet(lRet)
 	c.Op(opReturn)
 }
+func isDirectCallOp(op qjsbc.Op) bool {
+	return op == qjsbc.OpCall || op == qjsbc.OpTailCall ||
+		op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
+}
+
+// getOrCreateBatchDirectCallHelper returns the module-internal extra helper
+// index for a guarded intra-batch direct Wasm `call` to dc.targetFuncIdx.
+// Helpers are deduplicated across all callers in the batch.

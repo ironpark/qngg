@@ -2,12 +2,13 @@ package aot
 
 import (
 	"fmt"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
+
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // specKnobs are the settings a specManager compiles with, captured when
@@ -44,7 +45,7 @@ var specNoCallSpec, specNoInline, specNoDirect, specNoIntrinsic, specNoFastABI b
 func captureSpecKnobs() specKnobs {
 	return specKnobs{
 		noCall: specNoCallSpec, noInline: specNoInline, noDirect: specNoDirect, noIntrinsic: specNoIntrinsic,
-		noFastABI: specNoFastABI, o2All: !o2DeferToTier15, o2Mode: o2Mode, o2Lines: o2OnlyLines,
+		noFastABI: specNoFastABI, o2All: true, o2Mode: o2Mode, o2Lines: o2OnlyLines,
 		o2Fast: o2FastEntries, o2FastCells: o2FastCells, o2Calls: o2CallDeferrals(), o2Policy: o2PolicyKnob,
 	}
 }
@@ -881,23 +882,6 @@ const (
 	passDCE   = "dce"
 	passTypes = "types"
 )
-
-// o2CountM4aCallDefer counts a function the deferral policy of M4a would
-// have left to Tier 1.5 for its call sites (any inlining, intrinsic,
-// direct call or constructor target), for comparison with M4b's
-// (o2Stats.M4aCallDefers against the "deferred: tier 1.5 ..." rejects).
-func o2CountM4aCallDefer(in *o2Input, fb *rtmod.SpecFeedback) {
-	if in.all || !o2Speculative(in.fb) || fb == nil {
-		return
-	}
-
-	if len(fb.Inlines) > 0 || len(fb.Intrinsics) > 0 || len(fb.DirectCalls) > 0 ||
-		len(fb.PolyDirectCalls) > 0 || len(fb.Ctors) > 0 {
-		o2Counters.mu.Lock()
-		o2Counters.M4aCallDefers++
-		o2Counters.mu.Unlock()
-	}
-}
 
 // pairMinMax follows the SSA callee across branches before Speculate
 // replaces the lookup by a guarded slot load.

@@ -281,7 +281,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		compiled[outItem.ItemIndex] = true
 
 		// (O2 code guards its inlined and intrinsic callees itself.)
-		keepIntr := !outItem.Alt && (outItem.IntrinsicSites > 0 || outItem.InlinedSites > 0)
+		keepIntr := false
 
 		results = append(results, specBatchItemResult{
 			entry:            job.entry,
@@ -406,11 +406,10 @@ func selectProfitableBatchJobs(
 	}
 
 	for _, outItem := range batchOut.Items {
-		if outItem.Alt || isBatchItemProfitable(outItem) {
-			keepIdx[outItem.ItemIndex] = true
 
-			specGlobalConstSites.Add(int64(itemGlobalConsts(outItem, preps)))
-		}
+		keepIdx[outItem.ItemIndex] = true
+
+		specGlobalConstSites.Add(int64(itemGlobalConsts(outItem, preps)))
 	}
 
 	// Keep any batch member that is directly called by another kept member so

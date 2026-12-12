@@ -6,10 +6,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -188,55 +188,6 @@ func (m *specManager) fastExports(inst *wasmtime.Instance, items []specBatchItem
 	return at
 }
 
-// o2CallPolicy is what the O2 policy leaves to Tier 1.5 for calls.
-type o2CallPolicy struct {
-	// old: the deferrals from before the fast-ABI entries: a function
-	// that calls a function directly or a direct call target of its batch
-	// with a versioned loop.
-	old bool
-	// inlines: a function where Tier 1.5 would inline a call.
-	inlines bool
-	// directLoop: a direct call target of its batch with a loop baseline
-	// versions.
-	directLoop bool
-	// allInlines: QNGG_MIR_O2_ALL takes even the functions Tier 1.5
-	// inlines more calls of (o2AllOverInlines).
-	allInlines bool
-}
+type o2CallPolicy struct{ allInlines bool }
 
-// The call deferrals (QNGG_MIR_O2_DEFER_CALLS): old restores
-// o2CallPolicy.old, noloop drops the direct loop deferral, none the
-// inline deferral too.
-var (
-	o2DeferCallsMode  = os.Getenv("QNGG_MIR_O2_DEFER_CALLS")
-	o2DeferCallsOld   = o2DeferCallsMode == "old"
-	o2DeferInlines    = o2DeferCallsMode != "none"
-	o2DeferDirectLoop = o2DeferCallsMode != "none" && o2DeferCallsMode != "noloop"
-)
-
-// o2CallDeferrals returns the call policy the knobs set.
-func o2CallDeferrals() o2CallPolicy {
-	return o2CallPolicy{
-		old: o2DeferCallsOld, inlines: o2DeferInlines || o2DeferCallsOld,
-		directLoop: o2DeferDirectLoop || o2DeferCallsOld, allInlines: o2AllOverInlines,
-	}
-}
-
-// left returns why the policy leaves a function with Tier 1.5 feedback fb
-// to Tier 1.5 for its calls, or "". By policy O2 leaves to Tier 1.5 the
-// functions where Tier 1.5 would inline a call (and takes those whose
-// intrinsic calls it makes): taking the functions O2 inlines into made
-// Richards 3-4% slower than on main, DeltaBlue no faster (interleaved
-// runs). It used to leave the functions that call a function directly
-// too, when O2 code had no fast-ABI entry (step 0: Richards is 1.26x
-// slower without it).
-func (c o2CallPolicy) left(fb *rtmod.SpecFeedback) string {
-	switch {
-	case c.old && (hasDirectTargets(fb) || fb != nil && len(fb.Inlines) > 0):
-		return "tier 1.5 inlines and direct calls"
-	case c.inlines && fb != nil && len(fb.Inlines) > 0:
-		return "tier 1.5 inlines"
-	}
-
-	return ""
-}
+func o2CallDeferrals() o2CallPolicy { return o2CallPolicy{allInlines: o2AllOverInlines} }

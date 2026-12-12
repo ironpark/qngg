@@ -3,9 +3,9 @@ package aot
 import (
 	"encoding/binary"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // o2Feedback decodes the inline caches of the function at bcPtr for MIR O2

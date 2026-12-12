@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"sync"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 type specReadCtx struct {
@@ -20,7 +20,6 @@ type specReadCtx struct {
 	globalObjPtr      uint32
 	globalVarObjPtr   uint32
 	collectCompanions bool
-	o2Only            bool
 	syncMode          bool
 	companions        []specDirectCompanion
 	directCallees     []directCalleeRef
@@ -46,7 +45,7 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	rc.seenCompanionBC[res.calleeBC] = true
 	// A caller may be compiled while the target is still queued, or after
 	// its first installation. Never copy the live slot into generated code.
-	if e := res.calleeEntry; rc.o2Only && !rc.syncMode && e.o2.fast != 0 &&
+	if e := res.calleeEntry; !rc.syncMode && e.o2.fast != 0 &&
 		(e.o2.fastUsed || e.state == specQueued || e.o2.readyFast != 0) {
 		if rc.external == nil {
 			rc.external = make(map[uint32]rtmod.FastTarget)
@@ -99,9 +98,7 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 
 	// A companion has no O2 deopt entry. Keep its fast calling convention,
 	// but compile a generic body without Tier 1.5 feedback or dependencies.
-	if rc.o2Only {
-		compFB, compChecks = nil, nil
-	}
+	compFB, compChecks = nil, nil
 
 	hasIntr := compFB != nil && (len(compFB.Intrinsics) > 0 || len(compFB.Inlines) > 0)
 

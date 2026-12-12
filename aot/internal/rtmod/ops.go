@@ -1210,16 +1210,7 @@ func (fc *funcCompiler) emitPlainCallOp(ci *cfgInst) {
 		}
 	}
 
-	if fc.opt.EnableSpeculate && fc.spec == nil && ci.icIndex >= 0 && fc.abi.HasPropIC() {
-		fnReg := s[base]
-		if fc.activeCallBorrow.hasFunc {
-			fnReg = fc.activeCallBorrow.funcReg
-		}
-
-		fc.emitRecordCallIC(ci, fnReg)
-	}
-
-	fc.emitCallOrInline(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
+	fc.emitCallHelper(s[base], 0, false, argc, base+1, s[base+1:d], base, ci.catches)
 
 	if in.Op == qjsbc.OpTailCall {
 		fc.c.LocalGet(fc.tmpRes)
@@ -1260,7 +1251,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 			}
 		}
 
-		fc.emitCallOrInline(s[base+1], s[base], true, argc, base+2, s[base+2:d], base, ci.catches)
+		fc.emitCallHelper(s[base+1], s[base], true, argc, base+2, s[base+2:d], base, ci.catches)
 
 		if in.Op == qjsbc.OpTailCallMethod {
 			fc.c.LocalGet(fc.tmpRes)
@@ -1280,11 +1271,7 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		base := d - argc - 2
 		fc.emitEnsureRangeBoxed(base, d)
 
-		if ct, dead := fc.deadCtors[fc.curInstIdx]; dead {
-			fc.emitElidedDeadCtor(ct, s, base, argc, ci.catches)
-		} else {
-			fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:d], base, ci.catches)
-		}
+		fc.emitCallCtor(s[base], s[base+1], argc, s[base+2:d], base, ci.catches)
 
 		fc.c.LocalGet(fc.tmpRes)
 		fc.c.LocalSet(s[base])
@@ -1337,29 +1324,6 @@ func (fc *funcCompiler) emitCallOp(ci *cfgInst) {
 		fc.c.LocalSet(s[base])
 		fc.emitCheckException(fc.tmpRes, base, ci.catches)
 	}
-}
-
-func (fc *funcCompiler) emitCallOrInline(
-	funcSlot, thisSlot uint32,
-	hasThis bool,
-	argc, argStackBase int,
-	argSlots []uint32,
-	unwindDepth int,
-	catches []catchFrame,
-) {
-	if prep, ok := fc.specInlines[fc.curInstIdx]; ok {
-		fc.emitGuardedInlineCall(prep, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
-
-		return
-	}
-
-	if intr, ok := fc.specIntrinsics[fc.curInstIdx]; ok {
-		fc.emitGuardedIntrinsicCall(intr, funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
-
-		return
-	}
-
-	fc.emitCallHelper(funcSlot, thisSlot, hasThis, argc, argStackBase, argSlots, unwindDepth, catches)
 }
 
 func (fc *funcCompiler) emitCallHelper(

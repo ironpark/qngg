@@ -1,7 +1,6 @@
 package rtmod
 
 import (
-	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
@@ -40,14 +39,6 @@ func (fc *funcCompiler) emitGetField(ci *cfgInst, keepObj bool, forcedAtom uint3
 		fc.emitGetLengthFast(ci)
 
 		return
-	}
-
-	if !keepObj && fc.specFieldType != nil && fc.curInstIdx < len(fc.specFieldType) {
-		if wantT := fc.specFieldType[fc.curInstIdx]; wantT != vtBot {
-			fc.emitGetFieldSpecUnboxed(ci, fc.spec.Fields[ci.icIndex], wantT)
-
-			return
-		}
 	}
 
 	if !keepObj && forcedAtom == 0 && fc.emitLoopVerGetField(ci) {
@@ -146,15 +137,6 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 	fc.c.Block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	if fb, ok := fc.specConstField(ci, false); ok {
-		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
-		fc.pushFrame(ctrlBlock, -1)
-		fc.emitConstGetFieldFast(fb, objReadSlot, borrowed)
-		fc.emitGetFieldHitTail(ci, keepObj, borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
-		fc.popFrame()
-		fc.c.End() // $cmiss
-	}
-
 	fc.emitGuardICGetReceiverAndShape(objReadSlot, ci)
 	fc.emitIC4WayMatch()
 
@@ -192,8 +174,6 @@ func (fc *funcCompiler) emitGetFieldIC(ci *cfgInst, keepObj bool, forcedAtom uin
 
 	fc.popFrame()
 	fc.c.End() // $slow
-
-	fc.emitClearShapeFacts()
 
 	if borrowed {
 		if keepObj {
@@ -341,15 +321,6 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 	fc.c.Block(tVoid) // $slow
 	fc.pushFrame(ctrlBlock, -1)
 
-	if fb, ok := fc.specConstField(ci, true); ok {
-		fc.c.Block(tVoid) // $cmiss: the constant-shape path misses into the IC
-		fc.pushFrame(ctrlBlock, -1)
-		fc.emitConstPutFieldFast(fb, objReadSlot, valSlot, borrowed)
-		fc.emitPutFieldHitTail(borrowed, stackObjSlot, 2) // $cmiss, $slow, $done
-		fc.popFrame()
-		fc.c.End() // $cmiss
-	}
-
 	fc.emitGuardICObjAndShape(objReadSlot, ci)
 	// 4-way polymorphic match: qjs_rt_put_field_ic only caches own writable
 	// non-length JS_PROP_NORMAL slots (holder_ptr is guaranteed 0).
@@ -373,8 +344,6 @@ func (fc *funcCompiler) emitPutField(ci *cfgInst) {
 
 	fc.popFrame()
 	fc.c.End() // $slow
-
-	fc.emitClearShapeFacts()
 
 	if borrowed {
 		fc.emitMaterializeBorrowedObj(stackObjSlot, fc.borrowedIsThis, ci.depth, ci.catches)
@@ -453,49 +422,6 @@ func (fc *funcCompiler) emitGuardICGetReceiverAndShape(objReadSlot uint32, ci *c
 	fc.c.LocalSet(fc.tmpI1)
 }
 
-// emitRecordCallIC records observed live bytecode callees on standalone Tier 1
-// OpCall/OpTailCall sites into icData[ci.icIndex] for Tier 1.5 specialization.
-// Monomorphic hits take a single load+compare with zero C calls.
-func (fc *funcCompiler) emitRecordCallIC(ci *cfgInst, fnReg uint32) {
-	fc.mod.NeedMemory = true
-	fc.c.LocalGet(paramICData)
-	fc.c.If(tVoid)
-	fc.c.LocalGet(fnReg)
-	fc.c.U64Const(rtabi.ObjectTagThreshold)
-	fc.c.Op(opI64GeU)
-	fc.c.If(tVoid)
-
-	fc.c.LocalGet(paramICData)
-
-	if off := uint32(ci.icIndex) * fc.abi.SizeofPropIC; off != 0 {
-		fc.c.I32Const(int32(off))
-		fc.c.Op(opI32Add)
-	}
-
-	fc.c.LocalTee(fc.tmpI1)
-	fc.c.Mem(opI32Load, 2, rtabi.OffICShapeID)
-	fc.c.LocalTee(fc.tmpI0)
-	fc.c.LocalGet(fnReg)
-	fc.c.Op(opI32WrapI64)
-	fc.c.Op(opI32Ne)
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.I32Const(-1)
-	fc.c.Op(opI32Ne)
-	fc.c.Op(opI32And)
-	fc.c.If(tVoid)
-
-	fc.mod.UseRT(rtabi.RecordCallIC)
-	fc.c.LocalGet(paramCtx)
-	fc.c.LocalGet(fnReg)
-	fc.c.LocalGet(fc.tmpI1)
-	fc.c.CallRT(rtabi.RecordCallIC)
-
-	fc.c.End()
-	fc.c.End()
-	fc.c.End()
-}
-
-// emitGuardICObjAndShape verifies paramICData != 0, objReadSlot is JS_TAG_OBJECT,
 // and obj->shape->shape_id != 0 (branching to $slow at label 0 otherwise).
 // Populates tmpPtr = JSObject*, tmpI0 = shape_id, tmpI1 = &icData[ci.icIndex].
 func (fc *funcCompiler) emitGuardICObjAndShape(objReadSlot uint32, ci *cfgInst) {
@@ -545,87 +471,6 @@ func (fc *funcCompiler) emitPutFieldSlow(ci *cfgInst) {
 // emitGetVar lowers OpGetVar and OpGetVarUndef using an inline Global Variable
 // IC over (ctx->global_var_obj, ctx->global_obj) when supported.
 func (fc *funcCompiler) emitGetVar(ci *cfgInst, undefOK bool) {
-	gc, ok := fc.specGlobalConst(ci)
-	if !ok {
-		fc.emitGetVarIC(ci, undefOK)
-
-		return
-	}
-
-	dst := fc.stackSlot[ci.depth]
-
-	if gc.CellAddr == 0 {
-		fc.c.U64Const(gc.Value)
-		fc.c.LocalSet(dst)
-
-		return
-	}
-
-	// The variable still holds gc.Value while its guard cell is valid.
-	fc.mod.NeedMemory = true
-	fc.c.Block(tVoid) // $done
-	fc.pushFrame(ctrlBlock, -1)
-	fc.c.Block(tVoid) // $changed
-	fc.pushFrame(ctrlBlock, -1)
-
-	fc.c.I32Const(int32(gc.CellAddr))
-	fc.c.Mem(opI32Load, 2, 0)
-	fc.c.Op(opI32Eqz)
-	fc.c.BrIf(0) // -> $changed
-	fc.c.U64Const(gc.Value)
-	fc.c.LocalSet(dst)
-	fc.c.Br(1) // -> $done
-
-	fc.popFrame()
-	fc.c.End() // $changed
-
-	fc.emitGetVarIC(ci, undefOK)
-
-	fc.popFrame()
-	fc.c.End() // $done
-}
-
-// specGlobalConst returns the Tier 1.5 constant feedback of a global variable
-// read site.
-func (fc *funcCompiler) specGlobalConst(ci *cfgInst) (SpecGlobalConst, bool) {
-	if fc.spec == nil || ci.icIndex < 0 || len(fc.spec.GlobalConsts) == 0 {
-		return SpecGlobalConst{}, false
-	}
-
-	gc, ok := fc.spec.GlobalConsts[ci.icIndex]
-	if !ok || gc.Value >= rtabi.RefCountThreshold {
-		return SpecGlobalConst{}, false
-	}
-
-	return gc, true
-}
-
-// countGlobalConstSites counts the global variable reads of cfg that spec
-// compiles as constants.
-func countGlobalConstSites(cfg *funcCFG, spec *SpecFeedback) int {
-	if spec == nil || len(spec.GlobalConsts) == 0 {
-		return 0
-	}
-
-	n := 0
-
-	for i := range cfg.insts {
-		ci := &cfg.insts[i]
-		if ci.icIndex < 0 || (ci.inst.Op != qjsbc.OpGetVar && ci.inst.Op != qjsbc.OpGetVarUndef) {
-			continue
-		}
-
-		if gc, ok := spec.GlobalConsts[ci.icIndex]; ok && gc.Value < rtabi.RefCountThreshold {
-			n++
-		}
-	}
-
-	return n
-}
-
-// emitGetVarIC lowers a global variable read through the global variable IC
-// (or the C helper when the IC is disabled).
-func (fc *funcCompiler) emitGetVarIC(ci *cfgInst, undefOK bool) {
 	dst := fc.stackSlot[ci.depth]
 
 	if !fc.globalICEnabled(ci) {

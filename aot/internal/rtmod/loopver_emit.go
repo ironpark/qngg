@@ -752,8 +752,6 @@ func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
 	fc.c.I32Const(0)
 	fc.c.Mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
 
-	fc.emitLoopSpecBudgetAccelerate()
-
 	fc.curPC = fc.cfg.insts[fc.cfg.blocks[lp.header].start].inst.PC
 	fc.emitUpdateCurPC()
 	fc.c.LocalGet(paramCtx)
@@ -770,23 +768,6 @@ func (fc *funcCompiler) emitCoarsenedLoopInterruptCheck(lp *versionedLoop) {
 	fc.c.LocalSet(lp.intCntLocal)
 
 	fc.popFrame()
-	fc.c.End()
-}
-
-func (fc *funcCompiler) emitLoopSpecBudgetAccelerate() {
-	if !fc.opt.EnableSpeculate || fc.spec != nil || fc.cfg.icCount <= 0 || !fc.abi.HasSpeculate() {
-		return
-	}
-
-	off := fc.abi.OffFuncBCAOTSpecBudget
-	fc.c.LocalGet(fc.fnBytecode)
-	fc.c.Mem(opI32Load, 2, off)
-	fc.c.I32Const(1)
-	fc.c.Op(opI32GtU)
-	fc.c.If(tVoid)
-	fc.c.LocalGet(fc.fnBytecode)
-	fc.c.I32Const(1)
-	fc.c.Mem(opI32Store, 2, off)
 	fc.c.End()
 }
 

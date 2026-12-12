@@ -17,176 +17,6 @@ const (
 	maxInlinedBCsPerCaller = 32
 )
 
-// inlineLocalPool holds reusable Wasm locals sized to the exact maximum stack,
-// var, arg, and virtual-object counts actually required across active inline call sites.
-type inlineLocalPool struct {
-	ready      bool
-	stack      [][]uint32 // [depth][slot] i64 slots
-	stackF64   [][]uint32 // [depth][slot] unboxed f64 slots
-	vars       [][]uint32 // [depth][varIdx] i64 slots
-	args       [][]uint32 // [depth][argIdx] i64 slots
-	argProp    [][]uint32 // [depth][argIdx] i32 cached JSObject->prop pointer
-	thisReg    []uint32   // [depth] i64 borrowed receiver
-	thisP      []uint32   // [depth] i32 cached JSObject* of inlined receiver
-	thisProp   []uint32   // [depth] i32 cached this->prop pointer
-	thisSID    []uint32   // [depth] i32 cached receiver shape_id for polymorphic dispatch
-	freshProp  []uint32   // [depth] i32 cached freshObj->prop pointer
-	vobjFields [][]uint32 // [vobjID][fieldIdx] i64 virtual object field locals
-	vobjLive   []uint32   // [vobjID] i32 live flag (1 = virtual, 0 = materialized/dead)
-
-	// vobjProto is the prototype (a NaN-boxed object) that each virtual
-	// object holds a reference to while it is live, 0 for one that holds
-	// none (see heldVirtualProto).
-	vobjProto []uint64
-	protoTmp  uint32 // i64 scratch holding a vobjProto value for dup/free
-}
-
-func (fc *funcCompiler) measureInlinePoolCaps() (
-	stackCaps, varCaps, argCaps, vobjFieldCounts []int,
-	vobjProto []uint64,
-) {
-	var measure func(p *preparedInline, d int)
-
-	measure = func(p *preparedInline, d int) {
-		if len(p.polyArms) > 0 {
-			for _, arm := range p.polyArms {
-				measure(arm, d)
-			}
-
-			return
-		}
-
-		for len(stackCaps) <= d {
-			stackCaps = append(stackCaps, 0)
-			varCaps = append(varCaps, 0)
-			argCaps = append(argCaps, 0)
-		}
-
-		stackCaps[d] = max(stackCaps[d], p.cfg.maxStack)
-		varCaps[d] = max(varCaps[d], p.cfg.fn.VarCount)
-		argCaps[d] = max(argCaps[d], p.cfg.fn.ArgCount)
-
-		if d == 0 && p.vobjOut != nil {
-			vobjFieldCounts = fc.measureVirtualObjPool(p.vobjOut, vobjFieldCounts, &stackCaps[0])
-
-			for len(vobjProto) <= p.vobjOut.id {
-				vobjProto = append(vobjProto, 0)
-			}
-
-			vobjProto[p.vobjOut.id] = heldVirtualProto(p.vobjOut.prod)
-		}
-
-		for _, n := range p.nestedInlines {
-			measure(n, d+1)
-		}
-	}
-
-	for _, p := range fc.specInlines {
-		measure(p, 0)
-	}
-
-	return stackCaps, varCaps, argCaps, vobjFieldCounts, vobjProto
-}
-
-func (fc *funcCompiler) measureVirtualObjPool(
-	v *virtualObjSpec,
-	vobjFieldCounts []int,
-	stackCap0 *int,
-) []int {
-	for len(vobjFieldCounts) <= v.id {
-		vobjFieldCounts = append(vobjFieldCounts, 0)
-	}
-
-	vobjFieldCounts[v.id] = max(vobjFieldCounts[v.id], len(v.prod.template.Fields))
-
-	if v.fusedRet != nil {
-		for i := v.fusedRet.startIdx + 1; i <= v.fusedRet.retIdx; i++ {
-			ci := &fc.cfg.insts[i]
-			*stackCap0 = max(*stackCap0, ci.depth+1, ci.afterDepth+1)
-		}
-	}
-
-	return vobjFieldCounts
-}
-
-func (fc *funcCompiler) ensureInlinePool() {
-	if fc.inlinePool.ready {
-		return
-	}
-
-	stackCaps, varCaps, argCaps, vobjFieldCounts, vobjProto := fc.measureInlinePoolCaps()
-
-	depth := max(len(stackCaps), 1)
-	fc.inlinePool = inlineLocalPool{
-		ready:      true,
-		stack:      make([][]uint32, depth),
-		stackF64:   make([][]uint32, depth),
-		vars:       make([][]uint32, depth),
-		args:       make([][]uint32, depth),
-		argProp:    make([][]uint32, depth),
-		thisReg:    make([]uint32, depth),
-		thisP:      make([]uint32, depth),
-		thisProp:   make([]uint32, depth),
-		thisSID:    make([]uint32, depth),
-		freshProp:  make([]uint32, depth),
-		vobjFields: make([][]uint32, len(vobjFieldCounts)),
-		vobjLive:   make([]uint32, len(vobjFieldCounts)),
-		vobjProto:  make([]uint64, len(vobjFieldCounts)),
-	}
-
-	copy(fc.inlinePool.vobjProto, vobjProto)
-
-	if slices.ContainsFunc(vobjProto, func(p uint64) bool { return p != 0 }) {
-		fc.inlinePool.protoTmp = fc.allocLocal(tI64)
-	}
-
-	for d := range depth {
-		fc.inlinePool.thisReg[d] = fc.allocLocal(tI64)
-		fc.inlinePool.thisP[d] = fc.allocLocal(tI32)
-		fc.inlinePool.thisProp[d] = fc.allocLocal(tI32)
-		fc.inlinePool.thisSID[d] = fc.allocLocal(tI32)
-		fc.inlinePool.freshProp[d] = fc.allocLocal(tI32)
-
-		if d < len(stackCaps) && stackCaps[d] > 0 {
-			fc.inlinePool.stack[d] = make([]uint32, stackCaps[d])
-			fc.inlinePool.stackF64[d] = make([]uint32, stackCaps[d])
-
-			for i := range stackCaps[d] {
-				fc.inlinePool.stack[d][i] = fc.allocLocal(tI64)
-				fc.inlinePool.stackF64[d][i] = fc.allocLocal(tF64)
-			}
-		}
-
-		if d < len(varCaps) && varCaps[d] > 0 {
-			fc.inlinePool.vars[d] = make([]uint32, varCaps[d])
-			for i := range varCaps[d] {
-				fc.inlinePool.vars[d][i] = fc.allocLocal(tI64)
-			}
-		}
-
-		if d < len(argCaps) && argCaps[d] > 0 {
-			fc.inlinePool.args[d] = make([]uint32, argCaps[d])
-			fc.inlinePool.argProp[d] = make([]uint32, argCaps[d])
-
-			for i := range argCaps[d] {
-				fc.inlinePool.args[d][i] = fc.allocLocal(tI64)
-				fc.inlinePool.argProp[d][i] = fc.allocLocal(tI32)
-			}
-		}
-	}
-
-	for vid, nFields := range vobjFieldCounts {
-		fc.inlinePool.vobjLive[vid] = fc.allocLocal(tI32)
-		fc.inlinePool.vobjFields[vid] = make([]uint32, nFields)
-
-		for f := range nFields {
-			fc.inlinePool.vobjFields[vid][f] = fc.allocLocal(tI64)
-		}
-	}
-}
-
-// preparedInline holds the pre-validated CFG and pre-guard plan for one
-// eligible inline call target, or (when polyArms has >=2 elements) a 2-4-way
 // polymorphic dispatch site sharing a single receiver shape_id load.
 type preparedInline struct {
 	target               SpecInlineTarget
@@ -205,12 +35,9 @@ type preparedInline struct {
 	mutatesOnlyThis      bool // true if callee's only external mutations are PutFields on `this`
 	hasCtorCall          bool
 	ctorBCs              []uint32
-	freshObj             *inlineFreshObjInfo  // private ctor-allocated local mutated before return
-	preGuardThisNumSlots []uint32             // `this` own-property slot offsets verified numeric before mutation
-	vprod                *virtualProducer     // non-nil if callee returns a fixed-shape ctor object
-	vobjOut              *virtualObjSpec      // non-nil when this call site produces a non-escaping virtual object
-	vobjCons             *virtualConsumerPlan // non-nil when this call site consumes one or more virtual objects
-	polyArms             []*preparedInline    // non-empty (>=2) for polymorphic method dispatch sites
+	freshObj             *inlineFreshObjInfo // private ctor-allocated local mutated before return
+	preGuardThisNumSlots []uint32            // `this` own-property slot offsets verified numeric before mutation
+	polyArms             []*preparedInline   // non-empty (>=2) for polymorphic method dispatch sites
 }
 
 // prepareSpecInlines validates every SpecInlineTarget arm in fb against the
@@ -267,8 +94,6 @@ func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *rtabi.ABI) (
 	if len(byCall) == 0 {
 		return nil, nil
 	}
-
-	analyzeCallerEscape(cfg, byCall, skipLookup, fb)
 
 	return byCall, skipLookup
 }
@@ -647,7 +472,6 @@ func validateInlineTargetWithABI(
 	}
 
 	hoistBlock0ArgGuards(prep)
-	prep.vprod = analyzeVirtualProducer(prep)
 
 	return prep, true
 }
@@ -1213,33 +1037,4 @@ func collectInlinedBCs(inlines map[int]*preparedInline) []uint32 {
 	slices.Sort(out)
 
 	return out
-}
-
-func (p *preparedInline) maxArgCount() int {
-	if len(p.polyArms) == 0 {
-		return p.cfg.fn.ArgCount
-	}
-
-	n := 0
-	for _, arm := range p.polyArms {
-		n = max(n, arm.cfg.fn.ArgCount)
-	}
-
-	return n
-}
-
-func polySharedProtoEpoch(arms []*preparedInline) (uint32, bool) {
-	if len(arms) == 0 {
-		return 0, false
-	}
-
-	ep := arms[0].target.ProtoEpoch
-	for _, arm := range arms {
-		// Arms with epoch cells revalidate one by one.
-		if arm.target.ProtoEpoch != ep || arm.target.EpochCell != 0 {
-			return 0, false
-		}
-	}
-
-	return ep, true
 }
