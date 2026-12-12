@@ -82,8 +82,14 @@ func TestMIRO2CostCauses(t *testing.T) {
 		t15Load := o2MeasureLoad(t, w, -1, true)
 
 		specBatchObserver = o2Rec.observe
+		ex := &codegen.MeasureDeoptExits
+		e0, s0, st0, c0, r0 := ex.Exits.Load(), ex.Shared.Load(), ex.Stubs.Load(), ex.Counts.Load(), ex.Redundant.Load()
 		o2 := o2MeasureLoad(t, w, mirO2, true)
 		specBatchObserver = nil
+
+		t.Logf("%-14s exits %d: %d branch to %d shared stubs; %d deopt counts in the shared exit; %d redundant guards",
+			w.name, ex.Exits.Load()-e0, ex.Shared.Load()-s0, ex.Stubs.Load()-st0, ex.Counts.Load()-c0,
+			ex.Redundant.Load()-r0)
 
 		var t15 loadCost
 		for _, b := range t15Rec.batches {
