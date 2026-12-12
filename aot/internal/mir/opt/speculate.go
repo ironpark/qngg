@@ -29,6 +29,11 @@ type SpecOptions struct {
 	// contains only numbers. Integer-valued results can change tag as
 	// arithmetic on a field moves between int32 and double.
 	NumberHints bool
+	// ArithmeticHints accepts both numeric tags only for gets feeding
+	// arithmetic. In inlinees a tag change invalidates the whole caller,
+	// but widening every get loses int32 specialization for flags and
+	// indices (Richards).
+	ArithmeticHints bool
 	// NoSpec lists the bytecode offsets of instructions to leave generic.
 	NoSpec map[int32]bool
 	// SlowPCs lists the bytecode offsets of instructions whose guards
@@ -310,7 +315,7 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 	replaceUses(v, phi, phi)
 
 	if ts := hintTypes(ways); ts != 0 && fail != at {
-		if s.o.NumberHints {
+		if s.o.NumberHints || s.o.ArithmeticHints && usedInArithmetic(phi) {
 			ts = mir.TNumber
 		}
 
@@ -338,6 +343,18 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 	if len(ways) > 1 {
 		s.o.Stats.PolyGets++
 	}
+}
+
+// usedInArithmetic reports a direct use by a binary arithmetic operator.
+// Bitwise operators convert their operands to integers.
+func usedInArithmetic(v *mir.Value) bool {
+	for _, u := range v.Uses() {
+		if w := u.User; w != nil && w.Op == mir.OpBinary && mir.BinaryOp(w.Aux) < mir.BinShl {
+			return true
+		}
+	}
+
+	return false
 }
 
 // hintTypes returns the types the value hints of own ways allow, or 0 if

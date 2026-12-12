@@ -604,9 +604,8 @@ type o2Input struct {
 	members map[uint32]bool
 }
 
-// Use the same numeric guards at every inline depth. A narrow guard in
-// an inlinee invalidates the whole caller when a field switches numeric
-// tags, even if the caller already accepts both.
+// numberHints enables widening numeric field guards in O2 everywhere.
+// In inlinees this applies only to fields feeding arithmetic.
 func (in *o2Input) numberHints() bool {
 	return in.admit && in.policy.numberHints
 }
