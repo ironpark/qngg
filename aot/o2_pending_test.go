@@ -11,7 +11,6 @@ import (
 // Tier 1.5 features MIR O2 does not have yet (docs/mir-plan.md M4), which
 // pendingO2 names.
 const (
-	o2Inlining   = "inlining and intrinsics (M4b)"
 	o2Escape     = "escape analysis (M4d)"
 	o2Unboxing   = "field unboxing"
 	o2DeoptFacts = "deopting guards (M3)"

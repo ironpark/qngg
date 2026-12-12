@@ -636,7 +636,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 
 		st := binding.Stats()
 		assert.Positive(t, st.SpeculatedFunctions, "expected hot loop to accelerate Tier 1.5 before 256 calls (calls=%d)", calls)
-		pendingO2(t, o2Inlining).Positive(st.InlinedCallSites)
+		assert.Positive(t, st.InlinedCallSites)
 
 		require.NoError(t, binding.Close())
 	})

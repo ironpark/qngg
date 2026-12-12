@@ -224,8 +224,8 @@ type o2Prepared struct {
 
 // funcStats maps p's statistics onto Tier 1.5's: speculated property
 // sites are its constant-shape sites, guards GVN removed its reused shape
-// checks, tag-checked numeric gets its unboxed fields. O2 inlines nothing
-// yet (M4b).
+// checks, tag-checked numeric gets its unboxed fields, inlined calls its
+// inlined sites.
 func (p *o2Prepared) funcStats() specFuncStats {
 	return specFuncStats{
 		constShape: p.spec.Gets + p.spec.Puts, shapeReuse: p.shapeReuse, unboxed: p.spec.Unboxed,
