@@ -264,10 +264,13 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 		// Every function O2 speculates in, but not at the price of
 		// calls Tier 1.5 would inline (step 0: inlining is most of the
 		// gap; intrinsics and constructors little).
-		if !p.coversInlines() {
+		covers := p.coversInlines()
+		if !covers {
 			inlineMiss(p.fn.Line, -1, -1, "function deferred")
 
-			if !in.calls.allInlines {
+			// With o2AllOverInlines, only if admission takes it: else
+			// Tier 1.5 inlines there, rather than Tier 1 running it.
+			if !in.calls.allInlines || in.admit && !p.o2Benefits(in) {
 				o2Counters.reject("all: tier 1.5 inlines more")
 
 				return false

@@ -884,3 +884,8 @@ func o2CountM4aCallDefer(in *o2Input, fb *baseline.SpecFeedback) {
 		o2Counters.mu.Unlock()
 	}
 }
+
+// o2Benefits reports whether O2 everywhere's admission would take p.
+func (p *o2Prepared) o2Benefits(in *o2Input) bool {
+	return p.o2Benefit(in.policy) != ""
+}
