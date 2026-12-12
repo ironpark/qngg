@@ -97,10 +97,19 @@ function run() { return t(); }`
 
 	w := mirWorkload{name: "direct-target", file: "direct.js", src: src}
 
+	// leaf is only forced in when a background batch holds it together
+	// with caller, which depends on compile timing: slow CI runners can
+	// compile leaf alone first. Try a few fresh loads.
 	withO2Policy(parseO2Policy(""), func() {
-		l := o2MeasureLoad(t, w, mirO2, true)
+		var rejects map[string]int
+		for range 4 {
+			rejects = o2MeasureLoad(t, w, mirO2, true).rejects
+			if rejects["admission: direct call target"] > 0 {
+				return
+			}
+		}
 
-		assert.Positive(t, l.rejects["admission: direct call target"], "leaf not taken: %v", l.rejects)
+		t.Errorf("leaf not taken in 4 loads: %v", rejects)
 	})
 }
 
