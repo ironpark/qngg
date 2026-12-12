@@ -82,6 +82,8 @@ type o2EntryState struct {
 	// unstable: an invalidation came from megamorphic sites only, and O2
 	// compiled the function again with them slow (o2KeepUnstable).
 	unstable bool
+	// retriedInstall limits retries after a replacement failed live checks.
+	retriedInstall bool
 }
 
 // o2GVN configures GVN (tests set the mutation).
@@ -419,8 +421,9 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 		mir.Pass{Name: "speculate", Run: func(f *mir.Func) error {
 			return opt.Speculate(f, in.fb, opt.SpecOptions{
 				Mode: in.mode, SlowPCs: in.slowPCs, SlowWays: o2SlowWays, Prune: !in.noPrune, Stats: &p.spec,
-				NumberHints: in.numberHints(),
-				DeoptLimit:  o2DeoptLimit, Rearm: max(in.rearm, 1),
+				NumberHints:     in.numberHints(),
+				SlowArrayFields: in.admit,
+				DeoptLimit:      o2DeoptLimit, Rearm: max(in.rearm, 1),
 			})
 		}},
 		mir.Pass{Name: "ctors", Run: func(f *mir.Func) error { return p.ctorTemplates(f, in.fb, in, 0) }},

@@ -497,8 +497,10 @@ func (p *o2Prepared) inlineInto(
 			// A call where an inlined body deopted (counted at the
 			// outermost call) is inlined again, with the callees'
 			// feedback since (o2InlineRetry), once: the interpreter's
-			// frames make it after a second.
-			if depth == 0 && in.slowPCs[v.PC] && (!o2InlineRetry || in.againPCs[v.PC]) {
+			// frames make it after a second. With admission enabled,
+			// another failure may exhaust the caller's size budget.
+			// Leave the offending call out of the replacement.
+			if depth == 0 && in.slowPCs[v.PC] && (!o2InlineRetry || in.admit || in.againPCs[v.PC]) {
 				miss(idx, c.line(), "slow pc")
 
 				return nil

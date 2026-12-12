@@ -44,6 +44,9 @@ type SpecOptions struct {
 	// least that many ways take the slow path even with GuardDeopt: a
 	// site that saw that many shapes is likely to see another.
 	SlowWays int
+	// SlowArrayFields keeps a local fallback for writes and non-numeric own
+	// reads in array loops. A shape change need not invalidate the loop.
+	SlowArrayFields bool
 	// Prune turns calls that never ran in Tier 1 code into deopts
 	// (GuardDeopt only).
 	Prune bool
@@ -93,11 +96,18 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 		o.Stats = &SpecStats{}
 	}
 
-	var cands []*mir.Value
+	var (
+		cands         []*mir.Value
+		poll, element bool
+	)
 
 	for _, b := range f.Blocks {
 		for _, v := range b.Insts {
 			switch v.Op {
+			case mir.OpInterruptPoll:
+				poll = true
+			case mir.OpGetElem, mir.OpPutElem:
+				element = true
 			case mir.OpGetField, mir.OpPutField, mir.OpGetGlobal, mir.OpCall:
 				if v.Site >= 0 {
 					cands = append(cands, v)
@@ -107,6 +117,9 @@ func Speculate(f *mir.Func, fb *Feedback, o SpecOptions) error {
 		}
 	}
 
+	// Use the existing scan as a cheap proxy for an array loop. The
+	// loop pass runs later, after speculation and inlining.
+	o.SlowArrayFields = o.SlowArrayFields && poll && element
 	s := &speculator{f: f, o: o}
 
 	for _, v := range cands {
@@ -282,7 +295,14 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 
 	x := v.Args[0]
 	pre, at, post := s.isolate(v)
-	fail := s.failBlock(v, at, len(ways))
+	// Keep the local miss path when the first way is an own property,
+	// except for numeric feedback, where deopt enables typed uses.
+	ts := hintTypes(ways)
+
+	fail := at
+	if !s.o.SlowArrayFields || ts != 0 || ways[0].Holder != 0 {
+		fail = s.failBlock(v, at, len(ways))
+	}
 
 	var vals []*mir.Value
 
@@ -314,7 +334,7 @@ func (s *speculator) getField(v *mir.Value, sf *SiteFeedback) {
 	phi.Type = v.Type
 	replaceUses(v, phi, phi)
 
-	if ts := hintTypes(ways); ts != 0 && fail != at {
+	if ts != 0 && fail != at {
 		if s.o.NumberHints || s.o.ArithmeticHints && usedInArithmetic(phi) {
 			ts = mir.TNumber
 		}
@@ -388,7 +408,11 @@ func (s *speculator) putField(v *mir.Value, sf *SiteFeedback) {
 
 	x, val := v.Args[0], v.Args[1]
 	pre, at, post := s.isolate(v)
-	fail := s.failBlock(v, at, len(ways))
+
+	fail := at
+	if !s.o.SlowArrayFields {
+		fail = s.failBlock(v, at, len(ways))
+	}
 
 	s.dispatch(v, pre, fail, post, ways, func(hit *mir.Block, w Way) *mir.Block {
 		s.newValue(hit, mir.OpStoreSlot, slotAux(w.SlotOff, s.atom), v, x, val)
