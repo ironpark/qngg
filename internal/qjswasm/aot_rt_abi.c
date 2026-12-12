@@ -984,6 +984,8 @@ QJS_AOT_EXPORT uint32_t QJS_GetABIOffsets(uint32_t *out, uint32_t cap)
     f[QJS_ABI_OBJ_NUM_ELEMS_MASK]     = num_elems_mask;
     f[QJS_ABI_BC_OFF_AOT_FALLBACK_SLOT] = (uint32_t)offsetof(JSFunctionBytecode, aot_fallback_slot);
 
+    f[QJS_ABI_ROPE_OFF_LEFT]          = (uint32_t)offsetof(JSStringRope, left);
+
     uint64_t h = qjs_abi_fnv1a(f, QJS_ABI_NUM_FIELDS);
     f[QJS_ABI_HASH_LO] = (uint32_t)h;
     f[QJS_ABI_HASH_HI] = (uint32_t)(h >> 32);

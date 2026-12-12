@@ -554,6 +554,30 @@ func TestMIRO2Intrinsics(t *testing.T) {
 	})
 }
 
+// TestMIRO2CharCodeAtRope checks both states of a concatenation. A
+// primitive call linearizes the rope and caches the whole string in
+// its left child. Before that, using the left child alone would return
+// NaN for an index in the right child.
+func TestMIRO2CharCodeAtRope(t *testing.T) {
+	const src = `
+function at(s, i) { return s.charCodeAt(i); }
+const a = "a".repeat(1024), b = "한".repeat(1024);
+const rope = a + b;
+rope.charCodeAt(0);
+let sum = 0;
+for (let i = 0; i < 400; i++) sum += at(rope, i & 1 ? 1024 : 1023);
+const fresh = a + b;
+[sum, at(rope, 2048), at(fresh, 1033), at(fresh, 0)].join()`
+
+	withO2(func() {
+		before := o2Snapshot()
+		assert.Equal(t, interpCase(t, src), runO2Case(t, src))
+		after := o2Snapshot()
+		require.Positive(t, after.Intrinsics-before.Intrinsics)
+		assert.Equal(t, before.Invalidations, after.Invalidations, "cached rope repeatedly deopted")
+	})
+}
+
 // TestMIRO2IntrinsicTailDeoptStress warms up a function whose tail call O2
 // makes intrinsic, then calls it with the deopt stress mode's guards
 // firing at random: each resumes it at its tail call.

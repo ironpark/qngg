@@ -155,6 +155,9 @@ type ABI struct {
 	OffObjNumElemsByte       uint32
 	MaskObjNumElems          uint32
 	OffFuncBCAOTFallbackSlot uint32
+
+	// JSStringRope left child (cached string after linearization).
+	OffRopeLeft uint32
 }
 
 func populateABI(abi *ABI, raw []uint32) {
@@ -304,5 +307,9 @@ func populateABI(abi *ABI, raw []uint32) {
 		abi.OffObjNumElemsByte = raw[121]
 		abi.MaskObjNumElems = raw[122]
 		abi.OffFuncBCAOTFallbackSlot = raw[123]
+	}
+
+	if len(raw) > 124 {
+		abi.OffRopeLeft = raw[124]
 	}
 }

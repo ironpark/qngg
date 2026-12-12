@@ -267,18 +267,7 @@ func (g *gen) lengthFast(v, x *mir.Value, done int) {
 		g.op(wasmenc.OpI32Eq)
 		c.If(wasmenc.TypeI32)
 		c.LocalGet(g.fx.i1)
-		g.mem(wasmenc.OpI32Load, 2, abi.OffStrLen)
-
-		if abi.StrLenShift != 0 {
-			c.I32Const(int32(abi.StrLenShift))
-			g.op(wasmenc.OpI32ShrU)
-		}
-
-		if abi.StrLenMask != 0xffffffff {
-			c.I32Const(int32(abi.StrLenMask))
-			g.op(wasmenc.OpI32And)
-		}
-
+		g.flatStringLen()
 		c.Else()
 		c.LocalGet(g.fx.i1)
 		g.mem(wasmenc.OpI32Load, 2, abi.OffRopeLen)

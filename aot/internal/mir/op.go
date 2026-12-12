@@ -453,7 +453,8 @@ const (
 	// undefined when it is empty.
 	OpArrayPop
 
-	// OpCharCodeAtOK accepts a flat JS string and an int32 index.
+	// OpCharCodeAtOK accepts a flat string (including the cached string
+	// of a linearized rope) and an int32 index.
 	// OpCharCodeAt then returns the UTF-16 code unit, or NaN out of bounds.
 	OpCharCodeAtOK
 	OpCharCodeAt
