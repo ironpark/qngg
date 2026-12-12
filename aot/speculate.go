@@ -767,7 +767,13 @@ func (m *specManager) compileSync(
 		altFast           func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
 	)
 
-	if p := m.o2Prepare(fn, o2, fb, entry.opt); p != nil {
+	p := m.o2Prepare(fn, o2, fb, entry.opt)
+	if p == nil && o2 != nil && o2.declined {
+		// O2 everywhere leaves it in Tier 1 (mir_o2_policy.go).
+		return 0, nil
+	}
+
+	if p != nil {
 		alt, preps, genCell = p.alt(&m.abi, entry.opt), []*o2Prepared{p}, o2.genCell
 		if m.knobs.o2Fast {
 			altFast = p.altFast(&m.abi, entry.opt)

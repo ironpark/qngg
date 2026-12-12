@@ -2,8 +2,10 @@ package aot
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -271,7 +273,8 @@ func (c *causeCost) observe(b recordedBatch) {
 		t15Bytes, _, ok2 := soloCompile(m, base)
 
 		t15Out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{base}, m.abi)
-		declines := err == nil && len(t15Out.Items) > 0 && !isBatchItemProfitable(t15Out.Items[0])
+		// A function Tier 1.5 does not compile alone counts as declined.
+		declines := err != nil || len(t15Out.Items) == 0 || !isBatchItemProfitable(t15Out.Items[0])
 
 		if !ok1 || !ok2 {
 			continue
@@ -348,4 +351,127 @@ func directCallCount(fb *baseline.SpecFeedback) int {
 	}
 
 	return len(fb.DirectCalls) + len(fb.PolyDirectCalls)
+}
+
+// TestMIRO2PolicyMeasure compares O2 admission and recompile policies
+// (QNGG_MIR_O2_POLICY values) against Tier 1.5 on one binary: per
+// workload, a Tier 1.5 load and an O2 load per policy, run interleaved
+// (QNGG_MIR_MEASURE_ROUNDS rounds, order rotated), with the median time
+// ratio to Tier 1.5 and the speculative modules' bytes and Cranelift time
+// of each load. QNGG_MIR_POLICY_AB lists the policies, separated by ";"
+// (default "old;": the old policy and the default). It only runs with
+// QNGG_MIR_O2_MEASURE=1 (QNGG_MIR_MEASURE_ONLY selects workloads); run it
+// with QNGG_MIR_O2_ALL=1 for O2 everywhere.
+func TestMIRO2PolicyMeasure(t *testing.T) {
+	if os.Getenv("QNGG_MIR_O2_MEASURE") == "" {
+		t.Skip("set QNGG_MIR_O2_MEASURE=1")
+	}
+
+	rounds := 7
+	if n, err := strconv.Atoi(os.Getenv("QNGG_MIR_MEASURE_ROUNDS")); err == nil {
+		rounds = n
+	}
+
+	only := map[string]bool{}
+
+	for w := range strings.SplitSeq(os.Getenv("QNGG_MIR_MEASURE_ONLY"), ",") {
+		if w != "" {
+			only[w] = true
+		}
+	}
+
+	policies := []string{"old", ""}
+	if s, ok := os.LookupEnv("QNGG_MIR_POLICY_AB"); ok {
+		policies = strings.Split(s, ";")
+	}
+
+	defer mirOverride.Store(0)
+	defer func(p o2Policy) { o2PolicyKnob = p }(o2PolicyKnob)
+
+	logs := make([][]float64, len(policies))
+
+	var (
+		t15Bytes, t15Cl int64
+		bytes, cl       = make([]int64, len(policies)), make([]int64, len(policies))
+	)
+
+	for _, w := range mirMeasureWorkloads(t) {
+		if len(only) > 0 && !only[w.name] {
+			continue
+		}
+
+		t15 := o2MeasureLoad(t, w, -1, true)
+		loads := []*o2Load{t15}
+
+		for _, p := range policies {
+			o2PolicyKnob = parseO2Policy(p)
+			loads = append(loads, o2MeasureLoad(t, w, mirO2, true))
+		}
+
+		reps := max(1, int(150*time.Millisecond/max(t15.once, time.Microsecond)))
+		ratios := make([][]float64, len(policies))
+
+		for i := range rounds {
+			order := slices.Clone(loads)
+			k := i % len(order)
+			order = append(order[k:], order[:k]...)
+
+			d := map[*o2Load]time.Duration{}
+
+			for _, l := range order {
+				t0 := time.Now()
+				for range reps {
+					l.run()
+				}
+
+				d[l] = time.Since(t0)
+			}
+
+			for j := range policies {
+				ratios[j] = append(ratios[j], float64(d[loads[j+1]])/float64(d[t15]))
+			}
+		}
+
+		line := fmt.Sprintf("%-14s T1.5 %8d B %6v |", w.name, t15.spec.WasmBytes, t15.spec.Cranelift.Round(time.Millisecond))
+		t15Bytes += int64(t15.spec.WasmBytes)
+		t15Cl += int64(t15.spec.Cranelift)
+
+		for j, p := range policies {
+			slices.Sort(ratios[j])
+			r := ratios[j][len(ratios[j])/2]
+			logs[j] = append(logs[j], math.Log(r))
+			l := loads[j+1]
+			bytes[j] += int64(l.spec.WasmBytes)
+			cl[j] += int64(l.spec.Cranelift)
+			line += fmt.Sprintf(" [%s] %.3f %8d B %6v (%d O2, inval %d, recomp %d, generic %d) |", policyName(p), r,
+				l.spec.WasmBytes, l.spec.Cranelift.Round(time.Millisecond), l.spec.AltFuncs, l.o2.Invalidations,
+				l.o2.Recompiles, l.o2.Generic)
+		}
+
+		t.Log(line)
+	}
+
+	if len(logs[0]) == 0 {
+		return
+	}
+
+	for j, p := range policies {
+		s := 0.0
+		for _, x := range logs[j] {
+			s += x
+		}
+
+		t.Logf("[%s] geomean O2/T1.5 %.3f; bytes %d (T1.5 %d, %+.0f%%), Cranelift %v (T1.5 %v, %+.0f%%)", policyName(p),
+			math.Exp(s/float64(len(logs[j]))), bytes[j], t15Bytes, 100*(float64(bytes[j])/float64(t15Bytes)-1),
+			time.Duration(cl[j]).Round(time.Millisecond), time.Duration(t15Cl).Round(time.Millisecond),
+			100*(float64(cl[j])/float64(t15Cl)-1))
+	}
+}
+
+func policyName(p string) string {
+	if p == "" {
+		return "default"
+	}
+
+	return p
 }
