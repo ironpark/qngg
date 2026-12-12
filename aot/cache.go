@@ -191,7 +191,7 @@ func (c *dirCache) mac(key CacheKey, payload []byte) []byte {
 // ─────────────────────────────────────────────────────────────────────────
 
 const (
-	baselineCacheKeyDomain = "qngg-aot-baseline-cache-v1"
+	baselineCacheKeyDomain = "qngg-aot-mir-cache-v2"
 	baselineArtifactMagic  = "QBL1"
 
 	baselineFlagNeedMemory       byte = 1 << 0
@@ -217,9 +217,7 @@ type baselineKeyParams struct {
 	opt           rtmod.Options
 	limits        CompileLimits
 	bcBytes       []byte
-	// mirVersion is codegen.Version when MIR O0 compiles Tier 1 code
-	// (mir.go), and empty otherwise, which leaves the key as it was.
-	mirVersion string
+	mirVersion    string
 }
 
 // baselineCacheMeta is the binding metadata framed alongside a serialized
@@ -319,9 +317,7 @@ func baselineCacheKey(p *baselineKeyParams) CacheKey {
 
 	h.Write(flags[:])
 
-	if p.mirVersion != "" {
-		hashField(h, []byte(p.mirVersion))
-	}
+	hashField(h, []byte(p.mirVersion))
 
 	if p.opt.DeoptStress {
 		stressHash := rtmod.DeoptStressManifestHash()
@@ -840,10 +836,7 @@ func loadOrCompileBaseline(
 	limits CompileLimits,
 	detached bool,
 ) (*wasmtime.Module, baselineCacheMeta, bool, error) {
-	var (
-		key        CacheKey
-		mirVersion = codegen.Version
-	)
+	var key CacheKey
 
 	if cache != nil {
 		key = baselineCacheKey(&baselineKeyParams{
@@ -857,7 +850,7 @@ func loadOrCompileBaseline(
 			opt:           opt,
 			limits:        limits,
 			bcBytes:       bcBytes,
-			mirVersion:    mirVersion,
+			mirVersion:    codegen.Version,
 		})
 
 		mod, meta, cacheErr := loadCachedBaseline(host.Engine(), cache, key)

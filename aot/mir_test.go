@@ -17,7 +17,6 @@ import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
-	"github.com/ironpark/qngg/aot/internal/wasmmod"
 
 	"github.com/ironpark/qngg"
 	"github.com/stretchr/testify/assert"
@@ -34,39 +33,37 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 
-	{
-		s := mirCounters
-		s.mu.Lock()
-		fmt.Fprintf(os.Stderr, "MIR O0: %d/%d functions, %d/%d bytecode instructions; build %v, passes %v, codegen %v\n",
-			s.MIRFuncs, s.Funcs, s.MIRInsts, s.Insts, s.Build, s.Passes, s.Codegen)
+	s := mirCounters
+	s.mu.Lock()
+	fmt.Fprintf(os.Stderr, "MIR O0: %d/%d functions, %d/%d bytecode instructions; build %v, passes %v, codegen %v\n",
+		s.MIRFuncs, s.Funcs, s.MIRInsts, s.Insts, s.Build, s.Passes, s.Codegen)
 
-		if st := s.Stress; st.States > 0 {
-			fmt.Fprintf(os.Stderr, "  deopt stress: %d/%d states guarded; not resumable %d, landing pad %d, "+
-				"entry after var_refs %d, checkpoint %d, filtered %d\n", st.Guards, st.States, st.NotResumable, st.Pad,
-				st.EntryAfterInit, st.Checkpoint, st.Filtered)
+	if st := s.Stress; st.States > 0 {
+		fmt.Fprintf(os.Stderr, "  deopt stress: %d/%d states guarded; not resumable %d, landing pad %d, "+
+			"entry after var_refs %d, checkpoint %d, filtered %d\n", st.Guards, st.States, st.NotResumable, st.Pad,
+			st.EntryAfterInit, st.Checkpoint, st.Filtered)
+	}
+
+	keys := slices.Sorted(maps.Keys(s.Rejects))
+	for _, k := range keys {
+		fmt.Fprintf(os.Stderr, "  reject %-40s %d\n", k, s.Rejects[k])
+	}
+
+	for i, e := range s.Errors {
+		if i == 10 {
+			break
 		}
 
-		keys := slices.Sorted(maps.Keys(s.Rejects))
-		for _, k := range keys {
-			fmt.Fprintf(os.Stderr, "  reject %-40s %d\n", k, s.Rejects[k])
-		}
+		fmt.Fprintf(os.Stderr, "  error: %s\n", e)
+	}
 
-		for i, e := range s.Errors {
-			if i == 10 {
-				break
-			}
+	if len(s.Errors) > 0 && code == 0 {
+		code = 1
+	}
+	s.mu.Unlock()
 
-			fmt.Fprintf(os.Stderr, "  error: %s\n", e)
-		}
-
-		if len(s.Errors) > 0 && code == 0 {
-			code = 1
-		}
-		s.mu.Unlock()
-
-		if o2Report() && code == 0 {
-			code = 1
-		}
+	if o2Report() && code == 0 {
+		code = 1
 	}
 
 	os.Exit(code)
@@ -240,21 +237,10 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	abi := rtabi.DefaultABI()
 	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
 
-	var compiled int
-
-	alt := mirAlt(&abi, opt)
-	opt.Alt = func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
-		wf, ic, ok := alt(m, file, fn, exportName, name)
-		if ok {
-			compiled++
-		}
-
-		return wf, ic, ok
-	}
-
+	enableMIRO0(&abi, &opt)
 	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
-	assert.Equal(t, len(out.Funcs), compiled, "MIR should compile the whole corpus")
+	require.Empty(t, out.Skipped)
 
 	sum := sha256.Sum256(out.Wasm)
 
@@ -268,21 +254,18 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 		"MIR O0 code changed: bump codegen.Version and update wantVersion and wantDigest")
 }
 
-// TestMIRCacheKey checks that MIR O0 modules have their own cache keys and
-// that the legacy key does not change.
+// TestMIRCacheKey checks both module and code generator revisions.
 func TestMIRCacheKey(t *testing.T) {
 	p := baselineKeyParams{
 		abiVersion: 1, compilerVer: rtmod.CompilerVersion, manifestHash: rtmod.RuntimeManifestHash(),
 		opt: rtmod.Options{EnableICFastPath: true}, bcBytes: []byte{1, 2, 3},
 	}
-	base := baselineCacheKey(&p)
-
-	p.mirVersion = ""
-	assert.Equal(t, base, baselineCacheKey(&p))
-
 	p.mirVersion = codegen.Version
 	current := baselineCacheKey(&p)
-	assert.NotEqual(t, base, current)
+	old := p
+	old.compilerVer = "baseline-v2.17"
+	old.manifestHash = rtabi.RuntimeManifestHash(old.compilerVer)
+	assert.NotEqual(t, current, baselineCacheKey(&old))
 	p.mirVersion += "-next"
 	assert.NotEqual(t, current, baselineCacheKey(&p))
 }
