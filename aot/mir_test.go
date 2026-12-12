@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -240,7 +240,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 	require.NoError(t, err)
 
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
 
 	var compiled int
 
@@ -254,7 +254,7 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 		return wf, ic, ok
 	}
 
-	out, err := baseline.Compile(file, abi, opt)
+	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	assert.Equal(t, len(out.Funcs), compiled, "MIR should compile the whole corpus")
 
@@ -274,8 +274,8 @@ function iter(xs) { let s = ""; for (const x of xs) { if (x === 3) break; s += x
 // that the legacy key does not change.
 func TestMIRCacheKey(t *testing.T) {
 	p := baselineKeyParams{
-		abiVersion: 1, compilerVer: baseline.CompilerVersion, manifestHash: baseline.RuntimeManifestHash(),
-		opt: baseline.Options{EnableICFastPath: true}, bcBytes: []byte{1, 2, 3},
+		abiVersion: 1, compilerVer: rtmod.CompilerVersion, manifestHash: rtmod.RuntimeManifestHash(),
+		opt: rtmod.Options{EnableICFastPath: true}, bcBytes: []byte{1, 2, 3},
 	}
 	base := baselineCacheKey(&p)
 

@@ -283,7 +283,7 @@ type ICSite struct {
 // rt->proto_epoch; when the epoch moved, qjs_rt_spec_revalidate redoes
 // the lookup from the receiver (the property is named by the atom of the
 // get_field instruction at PC of the compiled function) and refreshes the
-// cell (aot/internal/baseline/epoch_cell.go, aot_rt_ops.c "Epoch cells").
+// cell (aot/internal/rtmod/epoch_cell.go, aot_rt_ops.c "Epoch cells").
 type EpochGuard struct {
 	Cell    uint32
 	Holder  uint32

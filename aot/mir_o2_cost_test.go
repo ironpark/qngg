@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -65,8 +65,8 @@ func TestMIRO2CostBreakdown(t *testing.T) {
 
 			var c o2Cost
 
-			specBatchObserver = func(m *specManager, group []specJob, items []baseline.SpecBatchItem,
-				out *baseline.SpecBatchOutput, d time.Duration,
+			specBatchObserver = func(m *specManager, group []specJob, items []rtmod.SpecBatchItem,
+				out *rtmod.SpecBatchOutput, d time.Duration,
 			) {
 				lc[i+1].observe(m, group, items, out, d)
 				c.observe(m, group, items, out, d)
@@ -108,7 +108,7 @@ type loadCost struct {
 	live time.Duration
 }
 
-func (l *loadCost) observe(m *specManager, _ []specJob, _ []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, _ time.Duration) {
+func (l *loadCost) observe(m *specManager, _ []specJob, _ []rtmod.SpecBatchItem, out *rtmod.SpecBatchOutput, _ time.Duration) {
 	cl, ok := minCompile(m, out.Wasm)
 
 	l.mu.Lock()
@@ -360,7 +360,7 @@ func (c *o2Cost) log(t *testing.T, name string) {
 // observe is specBatchObserver: it records batch out of the O2 load and
 // compiles each of its O2 functions alone, by O2 and by Tier 1.5.
 func (c *o2Cost) observe(
-	m *specManager, group []specJob, items []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, _ time.Duration,
+	m *specManager, group []specJob, items []rtmod.SpecBatchItem, out *rtmod.SpecBatchOutput, _ time.Duration,
 ) {
 	sizes := wasmBodySizes(out.Wasm)
 
@@ -448,7 +448,7 @@ func (c *o2Cost) observe(
 		o2Bytes, o2Cl, ok1 := soloCompile(m, withAlt)
 		t15Bytes, t15Cl, ok2 := soloCompile(m, base)
 
-		t15Out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{base}, m.abi)
+		t15Out, err := rtmod.CompileSpeculativeBatch([]rtmod.SpecBatchItem{base}, m.abi)
 		declines := err == nil && len(t15Out.Items) > 0 && !isBatchItemProfitable(t15Out.Items[0])
 
 		if !ok1 || !ok2 {
@@ -505,8 +505,8 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 // soloCompile compiles item alone into a module and returns its size and
 // the least of three Wasmtime compile times.
-func soloCompile(m *specManager, item baseline.SpecBatchItem) (int, time.Duration, bool) {
-	out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{item}, m.abi)
+func soloCompile(m *specManager, item rtmod.SpecBatchItem) (int, time.Duration, bool) {
+	out, err := rtmod.CompileSpeculativeBatch([]rtmod.SpecBatchItem{item}, m.abi)
 	if err != nil || out == nil || len(out.Items) == 0 || len(out.Wasm) == 0 {
 		return 0, 0, false
 	}

@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -17,7 +17,7 @@ import (
 // Fast-ABI entries of O2 code (docs/mir-plan.md M4e).
 //
 // A function O2 compiles that functions of its batch call directly gets a
-// fast-ABI entry besides its export (baseline.SpecBatchItem.AltFast): the
+// fast-ABI entry besides its export (rtmod.SpecBatchItem.AltFast): the
 // same MIR compiled by mir/codegen with baseline's fast-ABI parameter
 // layout (codegen.FastEntry), so that Tier 1.5 callers and O2 callers,
 // itself included, call it as they call a Tier 1.5 fast-ABI body. Without
@@ -38,11 +38,11 @@ var o2FastCells = os.Getenv("QNGG_MIR_O2_FAST_CELLS") != "0"
 // 1.5; a specManager captures it when it is made).
 var o2OnlyLines map[int]bool
 
-// altFast returns the baseline.SpecBatchItem.AltFast hook compiling p's
+// altFast returns the rtmod.SpecBatchItem.AltFast hook compiling p's
 // fast-ABI entry.
 func (p *o2Prepared) altFast(
-	abi *rtabi.ABI, bo baseline.Options,
-) func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool) {
+	abi *rtabi.ABI, bo rtmod.Options,
+) func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool) {
 	cgOpt := codegen.Options{
 		DisableInterrupts:   bo.DisableInterrupts,
 		DisableStackCheck:   bo.DisableStackCheck,
@@ -50,7 +50,7 @@ func (p *o2Prepared) altFast(
 		EnableArrayFastPath: bo.EnableArrayFastPath,
 	}
 
-	return func(m *wasmmod.Module, calls *baseline.BatchCalls, e baseline.AltFastEntry) (wasmmod.Func, bool) {
+	return func(m *wasmmod.Module, calls *rtmod.BatchCalls, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
 		t0 := time.Now()
 
 		wf, err := codegen.Compile(codegen.Input{
@@ -98,7 +98,7 @@ func (p *o2Prepared) altFast(
 // o2DirectCalls caches the direct call helpers of p's call sites in one
 // batch module, which p's export and its fast-ABI entry share.
 type o2DirectCalls struct {
-	calls   *baseline.BatchCalls
+	calls   *rtmod.BatchCalls
 	helpers map[o2DirectKey]o2DirectHelper
 }
 
@@ -112,7 +112,7 @@ type o2DirectHelper struct {
 	ok  bool
 }
 
-// Fast cells (baseline.SpecBatchItem.AltFastCell): a word pair per
+// Fast cells (rtmod.SpecBatchItem.AltFastCell): a word pair per
 // function O2 compiles with fast-ABI entries, the table slots of its live
 // O2 code's export and fast-ABI entry, or 0 while its live code is not
 // O2's or has no entry. A direct call whose generation cell missed (the
@@ -230,7 +230,7 @@ func o2CallDeferrals() o2CallPolicy {
 // runs). It used to leave the functions that call a function directly
 // too, when O2 code had no fast-ABI entry (step 0: Richards is 1.26x
 // slower without it).
-func (c o2CallPolicy) left(fb *baseline.SpecFeedback) string {
+func (c o2CallPolicy) left(fb *rtmod.SpecFeedback) string {
 	switch {
 	case c.old && (hasDirectTargets(fb) || fb != nil && len(fb.Inlines) > 0):
 		return "tier 1.5 inlines and direct calls"

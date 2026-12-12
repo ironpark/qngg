@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
@@ -115,15 +115,15 @@ func (s *mirStats) reject(fn *qjsbc.Func, key string) {
 	s.Rejects[key]++
 }
 
-func enableMIRO0(abi *rtabi.ABI, opt *baseline.Options) {
+func enableMIRO0(abi *rtabi.ABI, opt *rtmod.Options) {
 	opt.Alt = mirAlt(abi, *opt)
 	// Test hooks observe export names and compilation order.
 	opt.ParallelAlt = mirTrace == nil && mirCompiled == nil && !opt.DeoptStress && mirGuards.Load() == nil
 }
 
-// mirAlt returns the baseline.Options.Alt hook compiling with MIR O0.
+// mirAlt returns the rtmod.Options.Alt hook compiling with MIR O0.
 func mirAlt(
-	abi *rtabi.ABI, opt baseline.Options,
+	abi *rtabi.ABI, opt rtmod.Options,
 ) func(*wasmmod.Module, *qjsbc.File, *qjsbc.Func, string, string) (wasmmod.Func, uint32, bool) {
 	cgOpt := codegen.Options{
 		DisableInterrupts: opt.DisableInterrupts,

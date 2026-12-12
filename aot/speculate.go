@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -29,13 +29,13 @@ var specNoCtorImportCount atomic.Int64
 
 func specEscapeStats() escapeStats {
 	return escapeStats{
-		VirtualizedObjects:       baseline.VirtualizedObjectCount() + o2VirtualObjects.Load(),
-		DeadCtorsElided:          baseline.DeadCtorElidedCount() + o2DeadAllocs.Load(),
+		VirtualizedObjects:       rtmod.VirtualizedObjectCount() + o2VirtualObjects.Load(),
+		DeadCtorsElided:          rtmod.DeadCtorElidedCount() + o2DeadAllocs.Load(),
 		ModulesWithoutCtorImport: specNoCtorImportCount.Load(),
 	}
 }
 
-func feedbackHasCtorTemplate(fb *baseline.SpecFeedback) bool {
+func feedbackHasCtorTemplate(fb *rtmod.SpecFeedback) bool {
 	if fb == nil {
 		return false
 	}
@@ -57,7 +57,7 @@ func feedbackHasCtorTemplate(fb *baseline.SpecFeedback) bool {
 	return false
 }
 
-func recordBatchCtorElimination(items []baseline.SpecBatchItem, wasmBytes []byte) {
+func recordBatchCtorElimination(items []rtmod.SpecBatchItem, wasmBytes []byte) {
 	if len(wasmBytes) == 0 {
 		return
 	}
@@ -128,7 +128,7 @@ type specFuncStats struct {
 	shapeReuse int // constant-shape sites reusing an earlier shape check
 }
 
-func specStatsOf(it baseline.SpecBatchFuncOutput) specFuncStats {
+func specStatsOf(it rtmod.SpecBatchFuncOutput) specFuncStats {
 	return specFuncStats{
 		inlined:    it.InlinedSites,
 		unboxed:    it.SpecUnboxedFields,
@@ -202,9 +202,9 @@ type specEntry struct {
 	tier1Slot uint32
 	specSlot  uint32
 	icCount   uint32
-	opt       baseline.Options
+	opt       rtmod.Options
 	syncMode  bool
-	siteMap   *baseline.FuncSiteMap
+	siteMap   *rtmod.FuncSiteMap
 	siteErr   bool
 
 	state           specState
@@ -221,7 +221,7 @@ func (e *specEntry) fn() *qjsbc.Func {
 	return e.script.funcAt(e.preIdx)
 }
 
-func (e *specEntry) ensureSiteMap() *baseline.FuncSiteMap {
+func (e *specEntry) ensureSiteMap() *rtmod.FuncSiteMap {
 	if e.siteMap != nil || e.siteErr {
 		return e.siteMap
 	}
@@ -233,7 +233,7 @@ func (e *specEntry) ensureSiteMap() *baseline.FuncSiteMap {
 		return nil
 	}
 
-	sm, err := baseline.InspectFuncSites(fn)
+	sm, err := rtmod.InspectFuncSites(fn)
 	if err != nil {
 		e.siteErr = true
 
@@ -290,8 +290,8 @@ type specDirectCompanion struct {
 	bcPtr     uint32
 	tier1Slot uint32
 	fn        *qjsbc.Func
-	opt       baseline.Options
-	fb        *baseline.SpecFeedback
+	opt       rtmod.Options
+	fb        *rtmod.SpecFeedback
 	checks    []liveTargetCheck
 	hasIntr   bool
 }
@@ -305,8 +305,8 @@ type specJob struct {
 	bcPtr      uint32
 	tier1Slot  uint32
 	fn         *qjsbc.Func
-	opt        baseline.Options
-	fb         *baseline.SpecFeedback
+	opt        rtmod.Options
+	fb         *rtmod.SpecFeedback
 	checks     []liveTargetCheck
 	companions []specDirectCompanion
 	protoEpoch uint32
@@ -350,7 +350,7 @@ type specManager struct {
 	bySlot         map[uint32]*specEntry
 	owners         map[specOwner]bool
 	builtinsLoaded bool
-	builtins       map[uint64]baseline.SpecIntrinsicKind
+	builtins       map[uint64]rtmod.SpecIntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
 	o2             bool                      // MIR O2 available to non-legacy bindings
@@ -452,8 +452,8 @@ func (m *specManager) register(
 	bcBytes []byte,
 	limits CompileLimits,
 	detached bool,
-	opt baseline.Options,
-	funcs []baseline.CompiledFunc,
+	opt rtmod.Options,
+	funcs []rtmod.CompiledFunc,
 	slots []uint32,
 	syncMode, legacy bool,
 ) {
@@ -664,7 +664,7 @@ func (m *specManager) enqueueSpecJob(
 	bcPtr uint32,
 	entry *specEntry,
 	fn *qjsbc.Func,
-	fb *baseline.SpecFeedback,
+	fb *rtmod.SpecFeedback,
 	checks []liveTargetCheck,
 	companions []specDirectCompanion,
 	protoEpoch uint32,
@@ -777,20 +777,20 @@ func (m *specManager) compileSync(
 	bcPtr uint32,
 	entry *specEntry,
 	fn *qjsbc.Func,
-	fb *baseline.SpecFeedback,
+	fb *rtmod.SpecFeedback,
 	companions []specDirectCompanion,
 	o2 *o2Input,
 ) (uint32, []uint32) {
 	entry.state = specDone
 
 	var (
-		alt   func(*wasmmod.Module, string, *baseline.BatchCalls) (wasmmod.Func, bool)
+		alt   func(*wasmmod.Module, string, *rtmod.BatchCalls) (wasmmod.Func, bool)
 		preps []*o2Prepared
 	)
 
 	var (
 		genCell, fastCell uint32
-		altFast           func(*wasmmod.Module, *baseline.BatchCalls, baseline.AltFastEntry) (wasmmod.Func, bool)
+		altFast           func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool)
 	)
 
 	if o2 != nil && o2.members == nil {
@@ -819,8 +819,8 @@ func (m *specManager) compileSync(
 		return 0, nil
 	}
 
-	syncItems := make([]baseline.SpecBatchItem, 0, 1+len(companions))
-	syncItems = append(syncItems, baseline.SpecBatchItem{
+	syncItems := make([]rtmod.SpecBatchItem, 0, 1+len(companions))
+	syncItems = append(syncItems, rtmod.SpecBatchItem{
 		BC:          bcPtr,
 		Tier1Slot:   entry.tier1Slot,
 		Func:        fn,
@@ -838,7 +838,7 @@ func (m *specManager) compileSync(
 			continue
 		}
 
-		syncItems = append(syncItems, baseline.SpecBatchItem{
+		syncItems = append(syncItems, rtmod.SpecBatchItem{
 			BC:            comp.bcPtr,
 			Tier1Slot:     comp.tier1Slot,
 			Func:          comp.fn,
@@ -848,7 +848,7 @@ func (m *specManager) compileSync(
 		})
 	}
 
-	batchOut, err := baseline.CompileSpeculativeBatch(syncItems, m.abi)
+	batchOut, err := rtmod.CompileSpeculativeBatch(syncItems, m.abi)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return 0, nil
 	}
@@ -979,23 +979,23 @@ func (m *specManager) loadBuiltins() {
 
 	kinds := [...]struct {
 		idx  int
-		kind baseline.SpecIntrinsicKind
+		kind rtmod.SpecIntrinsicKind
 	}{
-		{aotbridge.BuiltinMathSqrt, baseline.IntrinsicMathSqrt},
-		{aotbridge.BuiltinMathAbs, baseline.IntrinsicMathAbs},
-		{aotbridge.BuiltinMathFloor, baseline.IntrinsicMathFloor},
-		{aotbridge.BuiltinMathCeil, baseline.IntrinsicMathCeil},
-		{aotbridge.BuiltinMathTrunc, baseline.IntrinsicMathTrunc},
-		{aotbridge.BuiltinMathMin, baseline.IntrinsicMathMin},
-		{aotbridge.BuiltinMathMax, baseline.IntrinsicMathMax},
-		{aotbridge.BuiltinMathImul, baseline.IntrinsicMathImul},
-		{aotbridge.BuiltinArrayPush, baseline.IntrinsicArrayPush},
-		{aotbridge.BuiltinArrayPop, baseline.IntrinsicArrayPop},
-		{aotbridge.BuiltinFuncCall, baseline.IntrinsicFuncCall},
-		{aotbridge.BuiltinStringCharCodeAt, baseline.IntrinsicStringCharCodeAt},
+		{aotbridge.BuiltinMathSqrt, rtmod.IntrinsicMathSqrt},
+		{aotbridge.BuiltinMathAbs, rtmod.IntrinsicMathAbs},
+		{aotbridge.BuiltinMathFloor, rtmod.IntrinsicMathFloor},
+		{aotbridge.BuiltinMathCeil, rtmod.IntrinsicMathCeil},
+		{aotbridge.BuiltinMathTrunc, rtmod.IntrinsicMathTrunc},
+		{aotbridge.BuiltinMathMin, rtmod.IntrinsicMathMin},
+		{aotbridge.BuiltinMathMax, rtmod.IntrinsicMathMax},
+		{aotbridge.BuiltinMathImul, rtmod.IntrinsicMathImul},
+		{aotbridge.BuiltinArrayPush, rtmod.IntrinsicArrayPush},
+		{aotbridge.BuiltinArrayPop, rtmod.IntrinsicArrayPop},
+		{aotbridge.BuiltinFuncCall, rtmod.IntrinsicFuncCall},
+		{aotbridge.BuiltinStringCharCodeAt, rtmod.IntrinsicStringCharCodeAt},
 	}
 
-	bm := make(map[uint64]baseline.SpecIntrinsicKind, len(kinds))
+	bm := make(map[uint64]rtmod.SpecIntrinsicKind, len(kinds))
 	for _, entry := range kinds {
 		if entry.idx < len(funcs) && funcs[entry.idx] >= rtabi.ObjectTagThreshold {
 			bm[funcs[entry.idx]] = entry.kind

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -381,12 +381,12 @@ func mirSize(t *testing.T, w mirWorkload) (bytesMIR, bytesBase int, goMIR, goBas
 	require.NoError(t, err)
 
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true}
 
 	var clBase, clMIR []time.Duration
-	compile := func(o baseline.Options) (int, time.Duration) {
+	compile := func(o rtmod.Options) (int, time.Duration) {
 		t0 := time.Now()
-		out, err := baseline.Compile(file, abi, o)
+		out, err := rtmod.Compile(file, abi, o)
 		el := time.Since(t0)
 
 		require.NoError(t, err)
@@ -486,7 +486,7 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 
 		bundles++
 		abi := rtabi.DefaultABI()
-		opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: os.Getenv("QNGG_MIR_DEFAULT_MEASURE") != ""}
+		opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: os.Getenv("QNGG_MIR_DEFAULT_MEASURE") != ""}
 		mopt := opt
 		enableMIRO0(&abi, &mopt)
 		engine := wasmengine.NewEngine()
@@ -499,7 +499,7 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 				}
 
 				start := time.Now()
-				out, err := baseline.Compile(cf.File, abi, opts)
+				out, err := rtmod.Compile(cf.File, abi, opts)
 				dst.goOnly[i] += time.Since(start)
 				require.NoError(t, err)
 				module, err := wasmtime.NewModule(engine, out.Wasm)
@@ -527,7 +527,7 @@ func TestMIRMeasureWTCompile(t *testing.T) {
 func BenchmarkMIRO0Compile(b *testing.B) {
 	corpus := mirtest.LoadCorpus(b)
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
 	enableMIRO0(&abi, &opt)
 	for _, group := range []string{"webtooling", "octane"} {
 		var files []*qjsbc.File
@@ -543,7 +543,7 @@ func BenchmarkMIRO0Compile(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				for _, file := range files {
-					if _, err := baseline.Compile(file, abi, opt); err != nil {
+					if _, err := rtmod.Compile(file, abi, opt); err != nil {
 						b.Fatal(err)
 					}
 				}

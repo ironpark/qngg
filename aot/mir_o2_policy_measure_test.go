@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 )
@@ -211,8 +211,8 @@ type recordedBatch struct {
 	group []specJob
 	// recompiles are the jobs' entries' recompiles when compiled.
 	recompiles []int
-	items      []baseline.SpecBatchItem
-	out        *baseline.SpecBatchOutput
+	items      []rtmod.SpecBatchItem
+	out        *rtmod.SpecBatchOutput
 	d          time.Duration
 }
 
@@ -222,7 +222,7 @@ type batchRecorder struct {
 }
 
 func (r *batchRecorder) observe(
-	m *specManager, group []specJob, items []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, d time.Duration,
+	m *specManager, group []specJob, items []rtmod.SpecBatchItem, out *rtmod.SpecBatchOutput, d time.Duration,
 ) {
 	rec := make([]int, len(group))
 	for i, job := range group {
@@ -263,21 +263,21 @@ func (c *causeCost) observe(b recordedBatch) {
 	}
 
 	codegen.MeasureStripDeoptExits.Store(true)
-	stripped, err := baseline.CompileSpeculativeBatch(items, m.abi)
+	stripped, err := rtmod.CompileSpeculativeBatch(items, m.abi)
 	codegen.MeasureStripDeoptExits.Store(false)
 
 	if err == nil {
 		c.noExits.observe(m, group, items, stripped, d)
 	}
 
-	noFast := make([]baseline.SpecBatchItem, len(items))
+	noFast := make([]rtmod.SpecBatchItem, len(items))
 	copy(noFast, items)
 
 	for i := range noFast {
 		noFast[i].AltFast, noFast[i].AltFastCell = nil, 0
 	}
 
-	if out2, err := baseline.CompileSpeculativeBatch(noFast, m.abi); err == nil {
+	if out2, err := rtmod.CompileSpeculativeBatch(noFast, m.abi); err == nil {
 		c.noFast.observe(m, group, noFast, out2, d)
 	}
 
@@ -303,7 +303,7 @@ func (c *causeCost) observe(b recordedBatch) {
 		o2Bytes, o2Cl, ok1 := soloCompile(m, withAlt)
 		t15Bytes, t15Cl, ok2 := soloCompile(m, base)
 
-		t15Out, err := baseline.CompileSpeculativeBatch([]baseline.SpecBatchItem{base}, m.abi)
+		t15Out, err := rtmod.CompileSpeculativeBatch([]rtmod.SpecBatchItem{base}, m.abi)
 		// A function Tier 1.5 does not compile alone counts as declined.
 		declines := err != nil || len(t15Out.Items) == 0 || !isBatchItemProfitable(t15Out.Items[0])
 
@@ -334,7 +334,7 @@ func (c *causeCost) observe(b recordedBatch) {
 				poly = len(p.bfb.PolyDirectCalls)
 			}
 
-			var t15 baseline.SpecBatchFuncOutput
+			var t15 rtmod.SpecBatchFuncOutput
 			if err == nil && len(t15Out.Items) > 0 {
 				t15 = t15Out.Items[0]
 			}
@@ -382,7 +382,7 @@ func countGuards(f *mir.Func) int {
 	return n
 }
 
-func directCallCount(fb *baseline.SpecFeedback) int {
+func directCallCount(fb *rtmod.SpecFeedback) int {
 	if fb == nil {
 		return 0
 	}

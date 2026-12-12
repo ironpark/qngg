@@ -7,7 +7,7 @@ import (
 
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/libm"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/internal/aotbridge"
@@ -22,7 +22,7 @@ const (
 	profileKindRegExp   = "regexp"
 )
 
-// fastSuffix marks the fast-ABI body of a function in baseline.Output.FuncNames.
+// fastSuffix marks the fast-ABI body of a function in rtmod.Output.FuncNames.
 const fastSuffix = ".fast"
 
 // describeModule tells a profiling runtime what mod holds before it is
@@ -76,7 +76,7 @@ func jsFuncLabel(file *qjsbc.File, fn *qjsbc.Func, name string) string {
 
 // baselineFileLabels labels the exports of a baseline module compiled from
 // file, and their fast-ABI bodies.
-func baselineFileLabels(file *qjsbc.File, funcs []baseline.CompiledFunc) map[string]string {
+func baselineFileLabels(file *qjsbc.File, funcs []rtmod.CompiledFunc) map[string]string {
 	labels := make(map[string]string, 2*len(funcs))
 
 	for _, cf := range funcs {
@@ -96,7 +96,7 @@ func baselineFileLabels(file *qjsbc.File, funcs []baseline.CompiledFunc) map[str
 // baselineLabels labels the exports of a baseline module compiled from
 // bcBytes, decoding it again when called.
 func baselineLabels(
-	bcBytes []byte, limits CompileLimits, detached bool, funcs []baseline.CompiledFunc,
+	bcBytes []byte, limits CompileLimits, detached bool, funcs []rtmod.CompiledFunc,
 ) func() map[string]string {
 	return func() map[string]string {
 		var (
@@ -180,7 +180,7 @@ func (m *specManager) specBatchLabels(
 }
 
 // batchItemSlots returns the Tier 1 slots of items.
-func batchItemSlots(items []baseline.SpecBatchItem) []uint32 {
+func batchItemSlots(items []rtmod.SpecBatchItem) []uint32 {
 	slots := make([]uint32, len(items))
 	for i, it := range items {
 		slots[i] = it.Tier1Slot

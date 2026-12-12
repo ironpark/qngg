@@ -11,7 +11,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -214,7 +214,7 @@ type baselineKeyParams struct {
 	compilerVer   string
 	manifestHash  [sha256.Size]byte
 	detached      bool
-	opt           baseline.Options
+	opt           rtmod.Options
 	limits        CompileLimits
 	bcBytes       []byte
 	// mirVersion is codegen.Version when MIR O0 compiles Tier 1 code
@@ -224,15 +224,15 @@ type baselineKeyParams struct {
 
 // baselineCacheMeta is the binding metadata framed alongside a serialized
 // Wasmtime native module inside a Cache artifact so cache hits skip
-// qjsbc.Decode, baseline.Compile, and Cranelift completely.
+// qjsbc.Decode, rtmod.Compile, and Cranelift completely.
 type baselineCacheMeta struct {
 	TotalFuncs       uint32
 	NeedMemory       bool
 	NeedStackPointer bool
 	NeedTable        bool
 	Imports          []string
-	Funcs            []baseline.CompiledFunc
-	Skipped          []baseline.SkippedFunc
+	Funcs            []rtmod.CompiledFunc
+	Skipped          []rtmod.SkippedFunc
 }
 
 func resolveBaselineCache(cache Cache, cacheDir string, host aotbridge.Host) (Cache, error) {
@@ -324,7 +324,7 @@ func baselineCacheKey(p *baselineKeyParams) CacheKey {
 	}
 
 	if p.opt.DeoptStress {
-		stressHash := baseline.DeoptStressManifestHash()
+		stressHash := rtmod.DeoptStressManifestHash()
 		hashField(h, stressHash[:])
 	}
 
@@ -547,7 +547,7 @@ func decodeBaselineImports(r *baselineArtifactReader) ([]string, error) {
 	return imports, nil
 }
 
-func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]baseline.CompiledFunc, error) {
+func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]rtmod.CompiledFunc, error) {
 	n, err := r.readU32()
 	if err != nil {
 		return nil, err
@@ -557,7 +557,7 @@ func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]baseli
 		return nil, fmt.Errorf("%w: baseline compiled func count %d exceeds payload", errCacheArtifact, n)
 	}
 
-	funcs := make([]baseline.CompiledFunc, n)
+	funcs := make([]rtmod.CompiledFunc, n)
 	for i := range n {
 		preIdx, err := r.readU32()
 		if err != nil {
@@ -592,7 +592,7 @@ func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]baseli
 			return nil, err
 		}
 
-		funcs[i] = baseline.CompiledFunc{
+		funcs[i] = rtmod.CompiledFunc{
 			PreorderIndex: int(preIdx),
 			ExportName:    exportName,
 			Name:          name,
@@ -604,7 +604,7 @@ func decodeBaselineFuncs(r *baselineArtifactReader, totalFuncs uint32) ([]baseli
 	return funcs, nil
 }
 
-func decodeBaselineSkipped(r *baselineArtifactReader, totalFuncs uint32) ([]baseline.SkippedFunc, error) {
+func decodeBaselineSkipped(r *baselineArtifactReader, totalFuncs uint32) ([]rtmod.SkippedFunc, error) {
 	n, err := r.readU32()
 	if err != nil {
 		return nil, err
@@ -614,7 +614,7 @@ func decodeBaselineSkipped(r *baselineArtifactReader, totalFuncs uint32) ([]base
 		return nil, fmt.Errorf("%w: baseline skipped count %d exceeds payload", errCacheArtifact, n)
 	}
 
-	skipped := make([]baseline.SkippedFunc, n)
+	skipped := make([]rtmod.SkippedFunc, n)
 	for i := range n {
 		preIdx, err := r.readU32()
 		if err != nil {
@@ -640,7 +640,7 @@ func decodeBaselineSkipped(r *baselineArtifactReader, totalFuncs uint32) ([]base
 			return nil, err
 		}
 
-		skipped[i] = baseline.SkippedFunc{
+		skipped[i] = rtmod.SkippedFunc{
 			PreorderIndex: int(preIdx),
 			Name:          name,
 			PC:            int(int32(pc)),
@@ -746,7 +746,7 @@ func checkBaselineImportKind(imp *wasmtime.ImportType, name string, kind abiExpo
 	return nil
 }
 
-func checkBaselineExports(exports []*wasmtime.ExportType, funcs []baseline.CompiledFunc) error {
+func checkBaselineExports(exports []*wasmtime.ExportType, funcs []rtmod.CompiledFunc) error {
 	if len(exports) != len(funcs) {
 		return fmt.Errorf("%w: baseline module has %d exports, want %d", errABIMismatch, len(exports), len(funcs))
 	}
@@ -836,7 +836,7 @@ func loadOrCompileBaseline(
 	parsedABI *rtabi.ABI,
 	engineProfile string,
 	bcBytes []byte,
-	opt baseline.Options,
+	opt rtmod.Options,
 	limits CompileLimits,
 	detached, legacy bool,
 ) (*wasmtime.Module, baselineCacheMeta, bool, error) {
@@ -858,8 +858,8 @@ func loadOrCompileBaseline(
 			abiFieldCount: abiOffsets.FieldCount,
 			abiHash:       abiOffsets.Hash,
 			engineProfile: engineProfile,
-			compilerVer:   baseline.CompilerVersion,
-			manifestHash:  baseline.RuntimeManifestHash(),
+			compilerVer:   rtmod.CompilerVersion,
+			manifestHash:  rtmod.RuntimeManifestHash(),
 			detached:      detached,
 			opt:           opt,
 			limits:        limits,
@@ -913,7 +913,7 @@ func loadOrCompileBaseline(
 		enableMIRO0(&abi, &opt)
 	}
 
-	out, err := baseline.Compile(file, abi, opt)
+	out, err := rtmod.Compile(file, abi, opt)
 	if err != nil {
 		return nil, baselineCacheMeta{}, false, &InternalError{Stage: baselineStage, Cause: err}
 	}

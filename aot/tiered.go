@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -373,7 +373,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 		return outSlots, outIC
 	}
 
-	opt := baseline.Options{
+	opt := rtmod.Options{
 		DisableInterrupts:   c.disableInts,
 		DisableStackCheck:   c.cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
@@ -389,7 +389,7 @@ func (c *TieredController) handleTierUp(bcBytes []byte, existingSlots []uint32) 
 func (c *TieredController) compileBaselineTierUp(
 	bcBytes []byte,
 	existingSlots []uint32,
-	opt baseline.Options,
+	opt rtmod.Options,
 	avail int,
 	outSlots, outIC []uint32,
 	t2Bound, t2Hit bool,
@@ -471,7 +471,7 @@ func (c *TieredController) recordTierUpCacheHit(t2Bound, t2Hit, baseHit, hasBase
 
 func (c *TieredController) installBaselineTierUpMod(
 	mod *wasmtime.Module,
-	toBind []baseline.CompiledFunc,
+	toBind []rtmod.CompiledFunc,
 ) ([]uint32, uint64, bool) {
 	inst, err := c.host.Instantiate(mod)
 	if err != nil {

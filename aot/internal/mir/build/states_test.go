@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -232,11 +232,11 @@ func TestFrameStatesMatchDeoptStress(t *testing.T) {
 func (sc *stateCheck) checkFile(t *testing.T, cf mirtest.CorpusFile) {
 	t.Helper()
 
-	out, err := baseline.Compile(cf.File, rtabi.DefaultABI(), baseline.Options{
+	out, err := rtmod.Compile(cf.File, rtabi.DefaultABI(), rtmod.Options{
 		EnableArrayFastPath: true, EnableICFastPath: true, DeoptStress: true,
 	})
 	if err != nil {
-		t.Fatalf("%s: baseline.Compile: %v", cf.Name, err)
+		t.Fatalf("%s: rtmod.Compile: %v", cf.Name, err)
 	}
 
 	if len(out.Funcs) == 0 {
@@ -473,7 +473,7 @@ func throwingInRegion(c *funcCFG, h *cfgBlock) (qjsbc.Op, bool) {
 // sites in code order, a fast-ABI body before or after the other. A body
 // is aligned when the report's spilled slot counts (LiveSlots) equal its
 // parsed sites' written slots.
-func (sc *stateCheck) alignLiveCounts(out *baseline.Output, bodies map[string][][]*stressSite) {
+func (sc *stateCheck) alignLiveCounts(out *rtmod.Output, bodies map[string][][]*stressSite) {
 	r := out.DeoptStress
 	k := 0
 

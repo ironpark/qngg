@@ -6,19 +6,19 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/ironpark/qngg/aot"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // evalInlinePathParity runs script like evalDiffParity and checks that
 // Tier 1.5 compiled inline path p for it.
-func evalInlinePathParity(t *testing.T, script, filename string, p baseline.InlinePath) aot.BaselineStats {
+func evalInlinePathParity(t *testing.T, script, filename string, p rtmod.InlinePath) aot.BaselineStats {
 	t.Helper()
 
 	want, _ := evalDiffParity(t, script, filename)
-	before := baseline.InlinePathSites(p)
+	before := rtmod.InlinePathSites(p)
 	got, st := evalSpecString(t, filename, script, 8, true)
 	assert.Equal(t, want, got)
-	assert.Positive(t, baseline.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
+	assert.Positive(t, rtmod.InlinePathSites(p)-before, "the inlined body must compile the path instead of aborting")
 
 	return st
 }
@@ -45,7 +45,7 @@ func TestSpecInlineOwnLengthParity(t *testing.T) {
 		t + ":" + u.join(",");
 	`
 
-	st := evalInlinePathParity(t, script, "inline_own_length.js", baseline.InlinePathOwnLength)
+	st := evalInlinePathParity(t, script, "inline_own_length.js", rtmod.InlinePathOwnLength)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -71,7 +71,7 @@ func TestSpecInlineStringTruthinessParity(t *testing.T) {
 		n + ":" + m + ":" + check(b) + check2(b);
 	`
 
-	st := evalInlinePathParity(t, script, "inline_string_truthy.js", baseline.InlinePathStringTruthy)
+	st := evalInlinePathParity(t, script, "inline_string_truthy.js", rtmod.InlinePathStringTruthy)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -98,7 +98,7 @@ func TestSpecInlinePushGrowParity(t *testing.T) {
 		r.join(",");
 	`
 
-	st := evalInlinePathParity(t, script, "inline_push_grow.js", baseline.InlinePathPushGrow)
+	st := evalInlinePathParity(t, script, "inline_push_grow.js", rtmod.InlinePathPushGrow)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -135,7 +135,7 @@ func TestSpecInlineStringKeyGetParity(t *testing.T) {
 		out.length + ":" + out.slice(0, 13).join(",") + ":" + tail.join(",");
 	`
 
-	st := evalInlinePathParity(t, script, "inline_string_key_get.js", baseline.InlinePathStringKeyGet)
+	st := evalInlinePathParity(t, script, "inline_string_key_get.js", rtmod.InlinePathStringKeyGet)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -185,10 +185,10 @@ func TestSpecInlinePolyOwnFieldParity(t *testing.T) {
 		n + ":" + s + ":" + tail.join(",");
 	`
 
-	before := baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)
-	st := evalInlinePathParity(t, script, "inline_poly_field.js", baseline.InlinePathPolyOwnField)
+	before := rtmod.InlinePathSites(rtmod.InlinePathPolyOwnFieldSlots)
+	st := evalInlinePathParity(t, script, "inline_poly_field.js", rtmod.InlinePathPolyOwnField)
 
-	assert.Positive(t, baseline.InlinePathSites(baseline.InlinePathPolyOwnFieldSlots)-before,
+	assert.Positive(t, rtmod.InlinePathSites(rtmod.InlinePathPolyOwnFieldSlots)-before,
 		"type and flag sit at different slots in different shapes")
 
 	assert.Positive(t, st.InlinedCallSites)
@@ -216,7 +216,7 @@ func TestSpecInlineFloatModParity(t *testing.T) {
 		s.toFixed(6) + ":" + out.join(",");
 	`
 
-	st := evalInlinePathParity(t, script, "inline_float_mod.js", baseline.InlinePathFloatMod)
+	st := evalInlinePathParity(t, script, "inline_float_mod.js", rtmod.InlinePathFloatMod)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -248,7 +248,7 @@ func TestSpecInlineStringEqualityParity(t *testing.T) {
 		n + ":" + k + ":" + m(p, "Ā") + d(p, "ā") + m(p, 7);
 	`
 
-	st := evalInlinePathParity(t, script, "inline_string_eq.js", baseline.InlinePathStringEq)
+	st := evalInlinePathParity(t, script, "inline_string_eq.js", rtmod.InlinePathStringEq)
 
 	assert.Positive(t, st.InlinedCallSites)
 }
@@ -278,7 +278,7 @@ func TestSpecInlineStringConcatParity(t *testing.T) {
 		out + ":" + last + ":" + str(big).length + ":" + str(odd) + ":" + str(wide) + ":" + str(big).slice(-40);
 	`
 
-	st := evalInlinePathParity(t, script, "inline_string_concat.js", baseline.InlinePathStringConcat)
+	st := evalInlinePathParity(t, script, "inline_string_concat.js", rtmod.InlinePathStringConcat)
 
 	assert.Positive(t, st.InlinedCallSites)
 }

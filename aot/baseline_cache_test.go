@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/assert"
@@ -109,7 +109,7 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	assert.Positive(t, st1.ICSites)
 	assert.Empty(t, rec.take())
 
-	// Second run in a fresh runtime: cache hit -> skips decode, baseline.Compile, and Cranelift!
+	// Second run in a fresh runtime: cache hit -> skips decode, rtmod.Compile, and Cranelift!
 	rt2, err := qngg.New()
 	require.NoError(t, err)
 	defer rt2.Close()
@@ -216,10 +216,10 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 		abiFieldCount: 82,
 		abiHash:       0x123456789abcdef0,
 		engineProfile: "qngg-epoch=false;mem_move=false;stack=2097152;bulk-memory;tail-call",
-		compilerVer:   baseline.CompilerVersion,
-		manifestHash:  baseline.RuntimeManifestHash(),
+		compilerVer:   rtmod.CompilerVersion,
+		manifestHash:  rtmod.RuntimeManifestHash(),
 		detached:      false,
-		opt: baseline.Options{
+		opt: rtmod.Options{
 			EnableArrayFastPath: true,
 			EnableICFastPath:    true,
 		},
@@ -333,7 +333,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	wrongExportMeta := goodMeta
-	wrongExportMeta.Funcs = append([]baseline.CompiledFunc(nil), goodMeta.Funcs...)
+	wrongExportMeta.Funcs = append([]rtmod.CompiledFunc(nil), goodMeta.Funcs...)
 	wrongExportMeta.Funcs[0].ExportName = "wrong_export_name"
 
 	badCases := map[string][]byte{
@@ -595,7 +595,7 @@ func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
 // TestCompilerVersionMatchesCodegenFingerprint guards persistent native-code
 // caches against silent staleness: if baseline Wasm emission changes across
 // representative kernels (loopver/specI32, arrays, IC, instanceof, literals,
-// typeof/string-eq, closures), this test fails until baseline.CompilerVersion
+// typeof/string-eq, closures), this test fails until rtmod.CompilerVersion
 // is bumped alongside the recorded digest.
 func TestCompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	t.Parallel()
@@ -638,7 +638,7 @@ function kernelManyCaptured(a) {
 	file, err := qjsbc.Decode(prog.Bytes(), qjsbc.Limits{})
 	require.NoError(t, err)
 
-	out, err := baseline.Compile(file, rtabi.DefaultABI(), baseline.Options{
+	out, err := rtmod.Compile(file, rtabi.DefaultABI(), rtmod.Options{
 		EnableArrayFastPath: true,
 		EnableICFastPath:    true,
 		EnableSpeculate:     true,
@@ -649,15 +649,15 @@ function kernelManyCaptured(a) {
 	sum := sha256.Sum256(out.Wasm)
 	gotDigest := hex.EncodeToString(sum[:])
 
-	// Pair baseline.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
+	// Pair rtmod.CompilerVersion with the deterministic SHA-256 of emitted Wasm.
 	const (
 		wantVersion = "baseline-v2.17"
 		wantDigest  = "23ca1341ea31bcac7a6fd3a9f61e8b5c22348280ceb1c2a96a52010670afdad6"
 	)
 
-	assert.Equal(t, wantVersion, baseline.CompilerVersion,
-		"baseline.CompilerVersion changed; update wantVersion and wantDigest together")
+	assert.Equal(t, wantVersion, rtmod.CompilerVersion,
+		"rtmod.CompilerVersion changed; update wantVersion and wantDigest together")
 	assert.Equal(t, wantDigest, gotDigest,
-		"baseline Wasm codegen changed without bumping baseline.CompilerVersion (%s); bump CompilerVersion and update wantDigest to %s",
-		baseline.CompilerVersion, gotDigest)
+		"baseline Wasm codegen changed without bumping rtmod.CompilerVersion (%s); bump CompilerVersion and update wantDigest to %s",
+		rtmod.CompilerVersion, gotDigest)
 }

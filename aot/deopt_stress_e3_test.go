@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/stretchr/testify/require"
@@ -64,12 +64,12 @@ func TestDeoptStressE3Report(t *testing.T) {
 
 	defer rt.Close()
 
-	tier1 := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
+	tier1 := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
 	stress := tier1
 	stress.DeoptStress = true
 
 	var (
-		all       baseline.DeoptStressReport
+		all       rtmod.DeoptStressReport
 		defBytes  int
 		strBytes  int
 		defFuncs  int
@@ -86,10 +86,10 @@ func TestDeoptStressE3Report(t *testing.T) {
 		})
 		require.NoError(t, err, in.name)
 
-		def, err := baseline.Compile(file, rtabi.DefaultABI(), tier1)
+		def, err := rtmod.Compile(file, rtabi.DefaultABI(), tier1)
 		require.NoError(t, err, in.name)
 
-		st, err := baseline.Compile(file, rtabi.DefaultABI(), stress)
+		st, err := rtmod.Compile(file, rtabi.DefaultABI(), stress)
 		require.NoError(t, err, in.name)
 
 		r := st.DeoptStress
@@ -147,7 +147,7 @@ func TestDeoptStressE3Report(t *testing.T) {
 	t.Logf("captured variables per site (moved from var_refs): %s", histogram(all.CapturedSlots))
 }
 
-func mergeDeoptReport(dst, src *baseline.DeoptStressReport) {
+func mergeDeoptReport(dst, src *rtmod.DeoptStressReport) {
 	dst.Funcs += src.Funcs
 	dst.FastABIFuncs += src.FastABIFuncs
 	dst.DispatcherFuncs += src.DispatcherFuncs

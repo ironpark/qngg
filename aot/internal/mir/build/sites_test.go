@@ -3,7 +3,7 @@ package build
 import (
 	"testing"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 )
@@ -47,7 +47,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 		for fi, fn := range cf.File.Funcs() {
 			funcs++
 
-			want, werr := baseline.InspectFuncSites(fn)
+			want, werr := rtmod.InspectFuncSites(fn)
 
 			var c *funcCFG
 

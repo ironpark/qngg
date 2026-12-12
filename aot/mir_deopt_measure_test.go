@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
@@ -152,10 +152,10 @@ func mirDeoptMeasureCompile(
 	mirCounters.mu.Unlock()
 
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true}
 	opt.Alt = mirAlt(&abi, opt)
 
-	out, err := baseline.Compile(file, abi, opt)
+	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 
 	const n = 3

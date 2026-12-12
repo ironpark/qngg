@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // declinedFunc is what an O2-everywhere load saw of a function its
@@ -138,7 +138,7 @@ func TestMIRO2AdmitBisect(t *testing.T) {
 
 		// Tier 1.5's view of the declined functions.
 		specBatchObserver = func(
-			m *specManager, group []specJob, items []baseline.SpecBatchItem, out *baseline.SpecBatchOutput, _ time.Duration,
+			m *specManager, group []specJob, items []rtmod.SpecBatchItem, out *rtmod.SpecBatchOutput, _ time.Duration,
 		) {
 			mu.Lock()
 			defer mu.Unlock()

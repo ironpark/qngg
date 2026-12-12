@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
@@ -32,7 +32,7 @@ import (
 // into guards and concrete ops from the feedback in b->aot_ic
 // (opt.Speculate, fed by o2Feedback), GVN removes the guards and loads a
 // dominating one makes redundant, and the RC pass and mir/codegen finish
-// it inside the speculation batch's module (baseline.SpecBatchItem.Alt).
+// it inside the speculation batch's module (rtmod.SpecBatchItem.Alt).
 // A function MIR does not build, or whose site numbering differs from
 // baseline's (both tiers share IC numbering), is compiled by baseline's Tier
 // 1.5 as before. The Tier 1 slot stays the fallback (aot_fallback_slot).
@@ -61,7 +61,7 @@ type o2EntryState struct {
 	only       bool // O2 is the only speculative tier for this binding.
 	off        bool // Tier 1.5 only (legacy binding or O2 gave up)
 	// genCell and readyGen are the generation cells of the live and of
-	// the compiled, not yet installed O2 code (baseline.SpecBatchItem.
+	// the compiled, not yet installed O2 code (rtmod.SpecBatchItem.
 	// AltGenCell), 0 if none.
 	genCell, readyGen uint32
 	// fast is the function's fast cell (mir_o2_fastabi.go), 0 if none;
@@ -138,7 +138,7 @@ type o2Stats struct {
 	// recompiles gave slow-path guards.
 	Invalidations, Recompiles, NoSpec int
 	// DirectCalls counts the call sites of O2 code calling functions of
-	// their batch directly (baseline.BatchCalls).
+	// their batch directly (rtmod.BatchCalls).
 	DirectCalls int
 	// Inlined counts the calls O2 code inlined, InlinedValues the values
 	// of their bodies.
@@ -191,7 +191,7 @@ func (s *o2Stats) reject(key string) {
 type o2Prepared struct {
 	fn *qjsbc.Func
 	// inlined are the bytecodes of the callees inlined (at any depth),
-	// which the code pins (baseline.BatchCalls.Pin).
+	// which the code pins (rtmod.BatchCalls.Pin).
 	inlined []uint32
 	inl     opt.InlineStats
 	// topInlined counts the calls of the function itself inlined,
@@ -211,9 +211,9 @@ type o2Prepared struct {
 	// body counts the generic ops of bodies to inline made guarded.
 	body opt.BodyStats
 	in   *o2Input
-	bfb  *baseline.SpecFeedback // Tier 1.5's feedback: call targets
-	// t15 are the calls Tier 1.5 inlines with bfb (baseline.InlinedCalls).
-	t15   map[int]baseline.InlinedCall
+	bfb  *rtmod.SpecFeedback // Tier 1.5's feedback: call targets
+	// t15 are the calls Tier 1.5 inlines with bfb (rtmod.InlinedCalls).
+	t15   map[int]rtmod.InlinedCall
 	f     *mir.Func
 	res   *rc.Result
 	spec  opt.SpecStats
@@ -311,7 +311,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is baseline's
 // site map of fn, which the MIR sites must match.
-func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
+func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
 	s := o2Counters
 
 	s.mu.Lock()
@@ -361,7 +361,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *r
 // sitesMatch reports whether every IC site of baseline's site map is a
 // site of f with the same kind and instruction (the hidden coupling of plan §10 M4: the
 // feedback is recorded by baseline's Tier 1 code).
-func sitesMatch(f *mir.Func, sm *baseline.FuncSiteMap) bool {
+func sitesMatch(f *mir.Func, sm *rtmod.FuncSiteMap) bool {
 	if sm == nil || sm.ICCount != f.ICCount {
 		return false
 	}
@@ -497,10 +497,10 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	return res, nil
 }
 
-// alt returns the baseline.SpecBatchItem.Alt hook generating p's code.
+// alt returns the rtmod.SpecBatchItem.Alt hook generating p's code.
 func (p *o2Prepared) alt(
-	abi *rtabi.ABI, bo baseline.Options,
-) func(*wasmmod.Module, string, *baseline.BatchCalls) (wasmmod.Func, bool) {
+	abi *rtabi.ABI, bo rtmod.Options,
+) func(*wasmmod.Module, string, *rtmod.BatchCalls) (wasmmod.Func, bool) {
 	cgOpt := codegen.Options{
 		DisableInterrupts:   bo.DisableInterrupts,
 		DisableStackCheck:   bo.DisableStackCheck,
@@ -508,7 +508,7 @@ func (p *o2Prepared) alt(
 		EnableArrayFastPath: bo.EnableArrayFastPath,
 	}
 
-	return func(m *wasmmod.Module, exportName string, calls *baseline.BatchCalls) (wasmmod.Func, bool) {
+	return func(m *wasmmod.Module, exportName string, calls *rtmod.BatchCalls) (wasmmod.Func, bool) {
 		t0 := time.Now()
 
 		if !p.pinInlined(calls) {
@@ -576,7 +576,7 @@ func (p *o2Prepared) alt(
 // o2Input is what MIR O2 compiles a function from, read on the JS thread.
 type o2Input struct {
 	fb       *opt.Feedback
-	siteMap  *baseline.FuncSiteMap
+	siteMap  *rtmod.FuncSiteMap
 	slowPCs  map[int32]bool    // bytecode positions whose guards take the slow path
 	againPCs map[int32]bool    // slow positions that deopted again
 	noPrune  bool              // a recompile: no call pruning
@@ -585,7 +585,7 @@ type o2Input struct {
 	fastCell uint32            // the function's fast cell, 0 if none
 	fastUsed bool              // modules may call the function through its fast cell
 	callees  map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
-	external map[uint32]baseline.FastTarget
+	external map[uint32]rtmod.FastTarget
 	// calleeMisses are Tier 1.5's inline targets not in callees, by call
 	// instruction: why (measurements).
 	calleeMisses map[int]string
@@ -615,7 +615,7 @@ func (in *o2Input) numberHints() bool {
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
-func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *baseline.SpecFeedback) *o2Input {
+func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *rtmod.SpecFeedback) *o2Input {
 	if !rc.m.o2 || entry == nil || entry.o2.off {
 		return nil
 	}
@@ -668,11 +668,11 @@ func o2DeferDefault(all, mode string) bool {
 
 // o2Defer returns why baseline should compile fn instead of O2, or "":
 // Tier 1.5 inlines or uses intrinsics at its sites (O2 calls the functions
-// of its batch directly as Tier 1.5 does, see baseline.BatchCalls), or baseline versions a loop of it and O2's
+// of its batch directly as Tier 1.5 does, see rtmod.BatchCalls), or baseline versions a loop of it and O2's
 // loop versioning is off (such a loop runs several times slower without
 // it; with it on, o2Prepare defers the functions where O2 left a loop
 // unversioned).
-func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.ABI, bo baseline.Options) string {
+func o2Defer(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI, bo rtmod.Options) string {
 	if in.all {
 		return ""
 	}
@@ -685,7 +685,7 @@ func o2Defer(fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, abi *rtabi.
 		return why
 	}
 
-	if !o2LoopVersioning && baseline.HasVersionedLoops(fn, abi, bo) {
+	if !o2LoopVersioning && rtmod.HasVersionedLoops(fn, abi, bo) {
 		return "versioned loop"
 	}
 
@@ -721,9 +721,9 @@ func (p *o2Prepared) loopsCovered() bool {
 
 // withO2Feedback returns Tier 1.5's feedback fb, or empty feedback when it
 // has nothing (nil) but O2 has something to speculate on.
-func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedback {
+func withO2Feedback(fb *rtmod.SpecFeedback, in *o2Input) *rtmod.SpecFeedback {
 	if fb == nil && in != nil && o2Speculative(in.fb) {
-		return &baseline.SpecFeedback{}
+		return &rtmod.SpecFeedback{}
 	}
 
 	return fb
@@ -732,7 +732,7 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 // o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
 // take it or it has nothing to speculate on. o2Prepare caches it.
 func (m *specManager) o2PrepareFresh(
-	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
+	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, bo rtmod.Options,
 ) *o2Prepared {
 	if in == nil || fn == nil ||
 		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
@@ -760,7 +760,7 @@ func (m *specManager) o2PrepareFresh(
 		return nil
 	}
 
-	if !in.all && !p.loopsCovered() && baseline.HasVersionedLoops(fn, &m.abi, bo) {
+	if !in.all && !p.loopsCovered() && rtmod.HasVersionedLoops(fn, &m.abi, bo) {
 		o2Counters.reject("deferred: versioned loop")
 
 		return nil
@@ -776,7 +776,7 @@ func (m *specManager) o2PrepareFresh(
 // attachO2 sets the O2 hook of the batch items of group's jobs (the first
 // len(group) items, see buildBatchItems) and returns what O2 prepared, by
 // item.
-func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) []*o2Prepared {
+func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*o2Prepared {
 	var preps []*o2Prepared
 
 	targets := directCallTargets(group)
@@ -787,7 +787,7 @@ func (m *specManager) attachO2(items []baseline.SpecBatchItem, group []specJob) 
 		}
 
 		if !m.knobs.o2All && o2LoopVersioning && targets[job.bcPtr] && job.o2 != nil && job.o2.calls.directLoop &&
-			baseline.HasVersionedLoops(job.fn, &m.abi, job.opt) {
+			rtmod.HasVersionedLoops(job.fn, &m.abi, job.opt) {
 			// A function with a loop baseline versions, which O2 now
 			// takes when it versions the loops too (M4c), stays with
 			// Tier 1.5 when its batch calls it directly. This came
@@ -854,7 +854,7 @@ func directCallTargets(group []specJob) map[uint32]bool {
 }
 
 // itemStats returns the statistics of batch output item it.
-func itemStats(it baseline.SpecBatchFuncOutput, preps []*o2Prepared) specFuncStats {
+func itemStats(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) specFuncStats {
 	if it.Alt && it.ItemIndex < len(preps) && preps[it.ItemIndex] != nil {
 		return preps[it.ItemIndex].funcStats()
 	}
@@ -864,7 +864,7 @@ func itemStats(it baseline.SpecBatchFuncOutput, preps []*o2Prepared) specFuncSta
 
 // itemGlobalConsts returns the global variable reads batch output item it
 // compiled as constants.
-func itemGlobalConsts(it baseline.SpecBatchFuncOutput, preps []*o2Prepared) int {
+func itemGlobalConsts(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) int {
 	if it.Alt && it.ItemIndex < len(preps) && preps[it.ItemIndex] != nil {
 		return preps[it.ItemIndex].spec.GConsts
 	}
@@ -1021,7 +1021,7 @@ type specCompileStats struct {
 	Cranelift                                     time.Duration
 }
 
-func (s *specCompileStats) add(out *baseline.SpecBatchOutput, d time.Duration, err error) {
+func (s *specCompileStats) add(out *rtmod.SpecBatchOutput, d time.Duration, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

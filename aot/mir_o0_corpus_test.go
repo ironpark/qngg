@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -24,7 +24,7 @@ func TestMIRO0Corpus(t *testing.T) {
 	}
 
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true}
 	corpus := mirtest.LoadCorpus(t) // also initializes Wasmtime
 	engine := wasmengine.NewEngine()
 	defer engine.Close()
@@ -40,7 +40,7 @@ func TestMIRO0Corpus(t *testing.T) {
 	var total, compiled, covered, insts, coveredInsts int
 
 	for _, cf := range corpus {
-		base, err := baseline.Compile(cf.File, abi, opt)
+		base, err := rtmod.Compile(cf.File, abi, opt)
 		require.NoError(t, err, cf.Name)
 		funcs := cf.File.Funcs()
 		total += len(funcs)
@@ -66,7 +66,7 @@ func TestMIRO0Corpus(t *testing.T) {
 			}
 			return wf, ic, ok
 		}
-		out, err := baseline.Compile(cf.File, abi, o0)
+		out, err := rtmod.Compile(cf.File, abi, o0)
 		require.NoError(t, err, cf.Name)
 		if len(out.Wasm) != 0 {
 			require.NoError(t, wasmtime.ModuleValidate(engine, out.Wasm), cf.Name)
@@ -137,13 +137,13 @@ func TestMIRO0HelperOpcodes(t *testing.T) {
 	}
 
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{}
-	base, err := baseline.Compile(file, abi, opt)
+	opt := rtmod.Options{}
+	base, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Len(t, base.Funcs, 1)
 	before := mirCounters.MIRFuncs
 	opt.Alt = mirAlt(&abi, opt)
-	out, err := baseline.Compile(file, abi, opt)
+	out, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Equal(t, before+1, mirCounters.MIRFuncs)
 
@@ -159,7 +159,7 @@ func TestMIRO0Parallel(t *testing.T) {
 	file := mirtest.CompileSource(t, "function* gen(){} function fallback(x){return x+1}"+
 		strings.Repeat("(function(a,i,f){a[i]=f(a.length);return a[i]}) ;", 96))
 	abi := rtabi.DefaultABI()
-	opt := baseline.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true, SkipPreorder: map[int]bool{5: true}}
+	opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true, EnableSpeculate: true, SkipPreorder: map[int]bool{5: true}}
 	alt := mirAlt(&abi, opt)
 	opt.Alt = func(m *wasmmod.Module, file *qjsbc.File, fn *qjsbc.Func, exportName, name string) (wasmmod.Func, uint32, bool) {
 		if name == "fallback" {
@@ -167,12 +167,12 @@ func TestMIRO0Parallel(t *testing.T) {
 		}
 		return alt(m, file, fn, exportName, name)
 	}
-	serial, err := baseline.Compile(file, abi, opt)
+	serial, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Greater(t, len(serial.Funcs), 64)
 	require.Len(t, serial.Skipped, 1)
 	opt.ParallelAlt = true
-	parallel, err := baseline.Compile(file, abi, opt)
+	parallel, err := rtmod.Compile(file, abi, opt)
 	require.NoError(t, err)
 	require.Equal(t, serial, parallel)
 }

@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/qngg"
-	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
@@ -476,7 +476,7 @@ func compileAndBindBaseline(
 
 	stress := enableDeoptStress(host)
 	enableSpec := !cfg.DisableSpeculate && canEnableBaselineSpeculate(abiOffsets) && !stress
-	opt := baseline.Options{
+	opt := rtmod.Options{
 		DisableInterrupts:   cfg.DisableInterrupts,
 		DisableStackCheck:   cfg.DisableStackCheck,
 		EnableArrayFastPath: true,
@@ -609,7 +609,7 @@ func bindTier2OverBaseline(
 	abiOffsets aotbridge.ABIOffsets,
 	binding *BaselineBinding,
 	t2Bind []tier2CompiledFunc,
-	toBind []baseline.CompiledFunc,
+	toBind []rtmod.CompiledFunc,
 	bcPtrs []uint32,
 ) (map[int]bool, error) {
 	t1Slot := make(map[int]uint32, len(toBind))
@@ -669,7 +669,7 @@ func prepareBaselineTier2(
 	engineProfile string,
 	bcBytes []byte,
 	cfg BaselineConfig,
-	opt *baseline.Options,
+	opt *rtmod.Options,
 ) (*tier2Compiled, []tier2CompiledFunc, bool) {
 	avail := host.Table().Available()
 	if avail == 0 {
@@ -826,7 +826,7 @@ func bindBaselineToBinding(
 	host aotbridge.Host,
 	binding *BaselineBinding,
 	mod *wasmtime.Module,
-	toBind []baseline.CompiledFunc,
+	toBind []rtmod.CompiledFunc,
 	bcPtrs []uint32,
 	specMgr *specManager,
 ) (uint64, int, error) {
@@ -876,7 +876,7 @@ func closeBaselineCompileMods(mod *wasmtime.Module, t2 *tier2Compiled) {
 func instantiateAndInstallBaseline(
 	host aotbridge.Host,
 	mod *wasmtime.Module,
-	toBind []baseline.CompiledFunc,
+	toBind []rtmod.CompiledFunc,
 ) ([]uint32, uint64, error) {
 	inst, err := host.Instantiate(mod)
 	if err != nil {
@@ -905,7 +905,7 @@ func instantiateAndInstallBaseline(
 	return slots, gen, nil
 }
 
-func capBaselineFuncs(binding *BaselineBinding, funcs []baseline.CompiledFunc, avail int) []baseline.CompiledFunc {
+func capBaselineFuncs(binding *BaselineBinding, funcs []rtmod.CompiledFunc, avail int) []rtmod.CompiledFunc {
 	if len(funcs) <= avail {
 		return funcs
 	}
@@ -986,7 +986,7 @@ func initBaselineSpeculate(
 	host aotbridge.Host,
 	abiOffsets aotbridge.ABIOffsets,
 	cfg BaselineConfig,
-	opt *baseline.Options,
+	opt *rtmod.Options,
 ) (*rtabi.ABI, *specManager) {
 	if !opt.EnableSpeculate {
 		return nil, nil
