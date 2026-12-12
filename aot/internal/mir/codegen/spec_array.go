@@ -281,14 +281,28 @@ func (g *gen) preExtend(v *mir.Value) {
 	g.brIf(fail)
 
 	if !g.opt.DisableInterrupts {
-		// The fill polls at most once per interruptStride iterations,
-		// each poll taking interruptStride from the counter.
+		// A descending first store makes the array sparse permanently.
+		// Poll early when the remaining budget would force that fallback
+		// (Crypto's am3 charges each iteration in a companion). Recheck
+		// after polling: a fresh budget may still be too small, and an
+		// interrupt must never see a partially filled extension.
+		lowBudget := func() {
+			c.LocalGet(paramCtx)
+			g.mem(wasmenc.OpI32Load, 2, abi.OffCtxInterruptCounter)
+			g.get(n)
+			c.I32Const(interruptStride)
+			g.op(wasmenc.OpI32Add, wasmenc.OpI32LeS)
+		}
+
+		lowBudget()
+		g.ifVoid()
+		g.curPC(v.PC)
 		c.LocalGet(paramCtx)
-		g.mem(wasmenc.OpI32Load, 2, abi.OffCtxInterruptCounter)
-		g.get(n)
-		c.I32Const(interruptStride)
-		g.op(wasmenc.OpI32Add, wasmenc.OpI32LeS)
+		g.call(rtabi.PollInterrupt)
+		c.BrIf(g.excDepth(v))
+		lowBudget()
 		g.brIf(fail)
+		g.end()
 	}
 
 	// Append zeros from count to n-1: $arr_append, or

@@ -335,12 +335,14 @@ t()`
 // old turns them all off.
 func TestMIRO2PolicyAllOnly(t *testing.T) {
 	p := parseO2Policy("")
-	assert.True(t, p.noCompanions && p.memberDirect && p.genOnce)
+	assert.True(t, !p.noCompanions && p.memberDirect && p.genOnce)
 	assert.Equal(t, o2InstsPerCall, p.callDiv)
 	assert.Equal(t, o2RecompileSize, p.recSize)
 
 	assert.False(t, p.avoidCompanions(&o2Input{all: false}), "policy mode avoids companions")
+	p = parseO2Policy("nocompanions")
 	assert.True(t, p.avoidCompanions(&o2Input{all: true}))
+	assert.False(t, p.avoidCompanions(&o2Input{}))
 	assert.Equal(t, o2MaxRecompiles, p.maxRecompiles(nil, false), "policy mode: recsize")
 
 	old := parseO2Policy("old")
@@ -351,8 +353,7 @@ func TestMIRO2PolicyAllOnly(t *testing.T) {
 // TestMIRO2Companions checks O2 everywhere's direct calls to companions
 // (a callee compiled in another batch, of which the caller's batch has a
 // Tier 1.5 copy): by default O2 code calls the copy; with nocompanions it
-// calls the callee through its slot (Crypto's bnpMultiplyTo calling am3:
-// 1.57-1.97x Tier 1.5 calling the copies, 1.04-1.11x without), and with
+// calls the callee through its slot, and with
 // memberdirect a direct call to a function outside the batch is no
 // benefit, so a caller with nothing else is declined. A synchronous
 // compile's batch is the function and its companions.
@@ -371,7 +372,7 @@ function caller(o) { let s = 0; for (let i = 0; i < 4; i++) s += leaf(o, i); ret
 function t() { const c = new C(2); let s = 0; for (let i = 0; i < 300; i++) s += caller(c); return s; }
 t()`
 
-	for _, pol := range []string{"companions,anydirect", "nocompanions,anydirect", "nocompanions,memberdirect"} {
+	for _, pol := range []string{"anydirect", "nocompanions,anydirect", "nocompanions,memberdirect"} {
 		withO2Policy(parseO2Policy(pol), func() {
 			before, r0 := o2Snapshot(), o2Rejects()
 			assert.Equal(t, interpCase(t, src), runO2Case(t, src))
@@ -381,7 +382,7 @@ t()`
 			declined := r1["admission: declined"] - r0["admission: declined"]
 
 			switch pol {
-			case "companions,anydirect":
+			case "anydirect":
 				assert.Positive(t, direct, "%s: no direct call to the companion", pol)
 				assert.Zero(t, declined, "%s: declined", pol)
 			case "nocompanions,anydirect":

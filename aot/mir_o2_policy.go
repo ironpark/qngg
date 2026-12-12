@@ -35,10 +35,9 @@ import (
 // function of recSize instructions or more is given up after one
 // recompile.
 //
-// Direct calls of O2 code in O2 everywhere go to the functions compiled in
-// its batch, not to companions (Tier 1.5 copies, which would not exist
-// either, and ran Crypto 1.6-2x Tier 1.5 from bnpMultiplyTo's calls of
-// am3).
+// An admitted caller can also call a fast-ABI companion directly.
+// The earlier Crypto slowdown came from countdown fills falling back
+// to descending stores at low interrupt budgets (codegen.preExtend).
 
 type o2Policy struct {
 	// admit: O2 everywhere takes a function only for its benefit.
@@ -56,7 +55,7 @@ type o2Policy struct {
 	remMin, remDiv int
 	// noCompanions: O2 code calls directly only the functions compiled
 	// in its batch, not companions (baseline.BatchCalls.AvoidCompanions);
-	// O2 everywhere only (companions turns it off).
+	// O2 everywhere only (nocompanions for measurements).
 	noCompanions bool
 	// memberDirect: a direct call is a benefit only to a function of the
 	// batch (o2DirectCalls; anydirect turns it off).
@@ -108,7 +107,7 @@ var o2PolicyKnob = parseO2Policy(os.Getenv("QNGG_MIR_O2_POLICY"))
 func parseO2Policy(s string) o2Policy {
 	p := o2Policy{
 		admit: true, backoff: true, prune: true, generic: true, genOnce: true,
-		noCompanions: true, memberDirect: true, callDiv: o2InstsPerCall, recSize: o2RecompileSize,
+		memberDirect: true, callDiv: o2InstsPerCall, recSize: o2RecompileSize,
 		remMin: o2MinRemoved, remDiv: o2InstsPerRemoved,
 	}
 
