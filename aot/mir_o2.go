@@ -564,6 +564,10 @@ type o2Input struct {
 	// Tier 1; forceAdmit: its batch calls it directly, take it anyway.
 	admit, declined, forceAdmit bool
 	policy                      o2Policy
+	// prepared: o2Prepare ran, with result prep; held is the function
+	// admission declined (o2Prepare returns it if forceAdmit is set).
+	prepared   bool
+	prep, held *o2Prepared
 }
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
@@ -666,10 +670,10 @@ func withO2Feedback(fb *baseline.SpecFeedback, in *o2Input) *baseline.SpecFeedba
 	return fb
 }
 
-// o2Prepare prepares fn for O2, or returns nil when MIR does not take it
-// or it has nothing to speculate on (baseline's Tier 1.5 then compiles
-// it).
-func (m *specManager) o2Prepare(
+// o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
+// take it or it has nothing to speculate on (baseline's Tier 1.5 then
+// compiles it). o2Prepare caches it.
+func (m *specManager) o2PrepareFresh(
 	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
 ) *o2Prepared {
 	if in == nil || fn == nil ||

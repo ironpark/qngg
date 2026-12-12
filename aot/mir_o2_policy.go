@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ironpark/qngg/aot/internal/baseline"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
@@ -137,15 +138,9 @@ func (p *o2Prepared) o2Benefit(pol o2Policy) string {
 // function it declines stays in Tier 1: in.declined tells the batch to
 // drop it rather than give it to Tier 1.5.
 func (p *o2Prepared) o2Admit(in *o2Input) bool {
-	if in.forceAdmit {
-		o2Counters.reject("admission: direct call target")
-
-		return true
-	}
-
 	why := p.o2Benefit(in.policy)
 	if why == "" {
-		in.declined = true
+		in.declined, in.held = true, p
 
 		o2Counters.reject("admission: declined")
 
@@ -155,6 +150,30 @@ func (p *o2Prepared) o2Admit(in *o2Input) bool {
 	o2Counters.reject("admission: " + why)
 
 	return true
+}
+
+// o2Prepare is o2PrepareFresh, once per input: a batch attaches O2 to its
+// jobs again after dropping some (o2BatchItems, compileBatchAsync), and
+// the result does not change. A function admission declined is returned
+// when its batch has set forceAdmit since.
+func (m *specManager) o2Prepare(
+	fn *qjsbc.Func, in *o2Input, fb *baseline.SpecFeedback, bo baseline.Options,
+) *o2Prepared {
+	if in == nil {
+		return nil
+	}
+
+	if !in.prepared {
+		in.prep, in.prepared = m.o2PrepareFresh(fn, in, fb, bo), true
+	}
+
+	if in.prep == nil && in.held != nil && in.forceAdmit {
+		in.prep, in.held, in.declined = in.held, nil, false
+
+		o2Counters.reject("admission: direct call target")
+	}
+
+	return in.prep
 }
 
 // o2BatchItems returns group's batch items with O2 attached (attachO2),
