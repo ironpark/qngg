@@ -598,7 +598,8 @@ func o2Intrinsics(tfb *baseline.SpecFeedback, abi *rtabi.ABI) map[int]*opt.Intri
 
 	for idx, t := range tfb.Intrinsics {
 		ic := o2Intrinsic(&t)
-		if ic == nil || t.ExpectedFunc < rtabi.ObjectTagThreshold {
+		if ic == nil || t.ExpectedFunc < rtabi.ObjectTagThreshold ||
+			ic.Kind != opt.IntrinsicMath && (!o2ArrayIntrinsics || !abi.HasFastArrayIntrinsic()) {
 			continue
 		}
 
@@ -627,6 +628,10 @@ func o2Intrinsic(t *baseline.SpecIntrinsicTarget) *opt.IntrinsicCall {
 	case ops[t.Kind] != 0:
 		ic.Op = ops[t.Kind]
 		ic.Arity = ic.Op.Arity()
+	case t.Kind == baseline.IntrinsicArrayPush:
+		ic.Kind, ic.Arity = opt.IntrinsicArrayPush, 1
+	case t.Kind == baseline.IntrinsicArrayPop:
+		ic.Kind, ic.Arity = opt.IntrinsicArrayPop, 0
 	case t.Kind == baseline.IntrinsicCFuncFF || t.Kind == baseline.IntrinsicCFuncFFF:
 		// The call_indirect type must be the C function's.
 		proto, arity := baseline.CProtoFF, 1
@@ -646,12 +651,16 @@ func o2Intrinsic(t *baseline.SpecIntrinsicTarget) *opt.IntrinsicCall {
 	return ic
 }
 
+// o2ArrayIntrinsics makes Array.prototype.push and pop intrinsic in O2
+// code (tests switch it off).
+var o2ArrayIntrinsics = true
+
 // o2IntrinsicKinds counts Tier 1.5's intrinsic targets of fb O2 makes too.
 func o2IntrinsicKinds(fb *baseline.SpecFeedback) int {
 	n := 0
 
 	for _, t := range fb.Intrinsics {
-		if o2Intrinsic(&t) != nil {
+		if ic := o2Intrinsic(&t); ic != nil && (ic.Kind == opt.IntrinsicMath || o2ArrayIntrinsics) {
 			n++
 		}
 	}

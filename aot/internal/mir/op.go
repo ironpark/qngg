@@ -112,9 +112,13 @@ const (
 	// FUncatchable: every exception the op raises is uncatchable (an
 	// interrupt), so it never needs an exception edge.
 	FUncatchable
+	// FHiddenWrites: what the op writes a resumed interpreter cannot tell
+	// from no write (a reallocation that keeps the values), so a guard
+	// after it in its instruction may resume before it.
+	FHiddenWrites
 )
 
-var flagNames = [...]string{"throw", "deopt", "runjs", "release", "frames", "uncatchable"}
+var flagNames = [...]string{"throw", "deopt", "runjs", "release", "frames", "uncatchable", "hidden"}
 
 func (f Flags) String() string {
 	s := ""
@@ -424,6 +428,26 @@ const (
 	// its own). It deopts at its state when the allocation fails (the
 	// interpreter then makes the object, or throws).
 	OpAllocObj
+
+	// Array.prototype.push and pop (O2, M4.5: opt.Intrinsics).
+
+	// OpArrayPushOK: whether Args[0] is a fast, extensible JS_CLASS_ARRAY
+	// with the realm's standard prototype and a writable length equal to
+	// its count, with room for one more element, which it makes by
+	// reallocating the elements (qjs_rt_arr_reserve) when full; the
+	// reallocation leaves the array as it was (FHiddenWrites).
+	OpArrayPushOK
+	// OpArrayPush appends Args[1] to the array Args[0] (that OpArrayPushOK
+	// accepted, with nothing between) and returns its new length.
+	OpArrayPush
+	// OpArrayPopOK: whether Args[0] is a fast JS_CLASS_ARRAY with the
+	// realm's standard prototype and a writable length equal to its
+	// count.
+	OpArrayPopOK
+	// OpArrayPop removes the last element of the array Args[0] (that
+	// OpArrayPopOK accepted, with nothing between) and returns it, or
+	// undefined when it is empty.
+	OpArrayPop
 
 	NumOps
 )
@@ -825,6 +849,16 @@ var OpTable = normalizeOps([NumOps]OpInfo{
 		Reads: EShapesProto | EProtoEpoch | EObjSlots},
 	OpAllocObj: {Name: "allocobj", Args: Variadic, MinArgs: 1, ArgRep: RepTagged, Result: RepTagged, Type: TObject,
 		ResOwn: ResOwned, Aux: AuxInt, Writes: EAlloc, Flags: FMayDeopt},
+
+	OpArrayPushOK: {Name: "arraypushok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
+		Reads: EElements | EShapesProto | EArrayLen, Writes: EElements | EAlloc, Flags: FHiddenWrites},
+	// The array takes a reference of its own to the value.
+	OpArrayPush: {Name: "arraypush", Args: 2, ArgRep: RepTagged, Result: RepTagged, Type: TInt32,
+		Reads: EElements | EArrayLen, Writes: EElements | EArrayLen},
+	OpArrayPopOK: {Name: "arraypopok", Args: 1, ArgRep: RepTagged, Result: RepBool, Type: TBool,
+		Reads: EElements | EShapesProto | EArrayLen},
+	OpArrayPop: {Name: "arraypop", Args: 1, ArgRep: RepTagged, Result: RepTagged, Type: TJS, ResOwn: ResOwned,
+		Reads: EElements | EArrayLen, Writes: EElements | EArrayLen},
 })
 
 // constant is a constant op: borrowed from the function (see
@@ -892,6 +926,9 @@ func normalizeOps(table [NumOps]OpInfo) [NumOps]OpInfo {
 		}
 
 		in.observable = in.Writes &^ unobservable
+		if in.Flags&FHiddenWrites != 0 {
+			in.observable = 0
+		}
 
 		if in.Flags&FMayRunJS != 0 {
 			in.Reads, in.Writes = EAll, EAll

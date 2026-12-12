@@ -961,6 +961,8 @@ func (g *gen) inst(b *mir.Block, i int, v *mir.Value) error {
 		g.deoptInst(b, v)
 	case mir.OpAllocObj:
 		g.allocObj(b, v)
+	case mir.OpArrayPushOK, mir.OpArrayPush, mir.OpArrayPopOK, mir.OpArrayPop:
+		g.arrayIntrinsic(v)
 	default:
 		if isSpecOp(v.Op) {
 			g.specInst(v)

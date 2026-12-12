@@ -17,6 +17,8 @@ const (
 	HelperCallN
 	HelperIntrArrPush
 	HelperIntrArrPop
+	HelperIntrArrPushOK
+	HelperIntrArrPopOK
 	helperCount
 )
 
@@ -32,4 +34,7 @@ var helperNames = [helperCount]string{
 	HelperCallN:       "$callN",
 	HelperIntrArrPush: "$intr_arr_push",
 	HelperIntrArrPop:  "$intr_arr_pop",
+	// MIR O2's push and pop intrinsics (mir/codegen spec_call_intr.go).
+	HelperIntrArrPushOK: "$intr_arr_push_ok",
+	HelperIntrArrPopOK:  "$intr_arr_pop_ok",
 }
