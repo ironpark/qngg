@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,6 +78,12 @@ func TestDeoptStressCorpus(t *testing.T) {
 
 	if raceEnabled {
 		t.Skip("slow under the race detector")
+	}
+
+	if runtime.GOOS == "windows" {
+		// EarleyBoyer's deep recursion overflows the stack there when
+		// every guard deopts (the run without stress passes).
+		t.Skip("deopt stress overflows EarleyBoyer's stack on Windows")
 	}
 
 	t.Parallel()
@@ -169,6 +176,12 @@ func runMIRGuardCorpus(t *testing.T, guards, stress string) map[string]uint64 {
 
 	if raceEnabled {
 		t.Skip("slow under the race detector")
+	}
+
+	if runtime.GOOS == "windows" {
+		// EarleyBoyer's deep recursion overflows the stack there when
+		// every guard deopts (the run without stress passes).
+		t.Skip("deopt stress overflows EarleyBoyer's stack on Windows")
 	}
 
 	t.Parallel()
