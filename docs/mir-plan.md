@@ -1,6 +1,6 @@
 # MIR: baseline을 대체하는 최적화 IR — 설계와 단계별 이전 계획
 
-- 상태: M0~M7 구현 완료(브랜치, v0.12.0 대상). 아래 설계와 전환 기준은 단계별 기록이다.
+- 상태: M0~M7b 구현 완료(브랜치, v0.12.0 대상). 아래 설계와 전환 기준은 단계별 기록이다.
 - 기준 커밋: `f0453ec` (v0.9.0 + Tier 2 plain-Array 커널)
 - 범위: 일반 함수는 MIR O0, 투기 재컴파일은 MIR O2를 쓴다. 자동 Tier 2 배열 커널은 MIR에서 `ir`로 하강한다.
 
@@ -47,6 +47,7 @@
 | M5e (O0 Go 컴파일 시간) | 구현 완료(`mir-v18`·`baseline-v2.17` 유지). O0 함수를 최대 8개씩 병렬 컴파일하고 순서대로 모듈을 조립한다. RC 삽입 계획·예외 출구를 ID로 찾고 중복 순회와 Wasm 버퍼 복사를 줄였다. `9b1e8a6` 대비 WT 18개 O0/legacy 시간비(5쌍 중앙값)는 Go 2.229 → **0.723**, Go + Cranelift 0.692 → **0.545**. 캐시 없는 Marked 시작 시간(7쌍)은 873 → 819 ms. 코퍼스 60개와 측정 입력 16개의 O0 Wasm 해시가 모두 일치했다. | `5c61c3d`, `BenchmarkMIRO0Compile`·`TestMIRO0Parallel`, [프로파일과 교차 측정](research/mir-m5e.md) |
 | M6 (자동 Tier 2 배열 커널) | 구현 완료(브랜치). 기본값과 o0에서 plain Array·Float64Array의 진입 검사와 루프 분석을 MIR로 옮기고 SIMD·4배 unroll은 `ir`로 하강한다. NavierStokes 7개 진입점과 Wasm 바이트 동일. 9라운드 시간비 중앙값은 Compute 0.994, SIMDTypedArray 0.982, SIMDKernels 1.007, NavierStokes 0.997. `mir-v16`·`baseline-v2.17`·`tier2-shared-v3` 유지. | `0f3792f`, `TestArrayVersions`·`TestTier2KernelTransitions`·[승격 범위와 측정](research/mir-m6.md) |
 | M7 (baseline 삭제) | 구현 완료(브랜치). 기존 Tier 1·1.5 컴파일러와 정책 모드, `WithLegacyBaseline`·`LegacyBaseline`을 제거했다. `QNGG_AOT_MIR`·`QNGG_MIR_O2_ALL`은 무시한다. O2 거절 시 O0를 유지한다. 모듈 조립·IC·피드백·직접 호출과 투기 없는 내부 fast 진입점은 `rtmod`로 옮겼다. `eacf0e0` 대비 측정 입력 16개와 코퍼스 60개의 O0·O2(고정 피드백) Wasm 해시가 모두 일치한다. `mir-v19` 유지, 캐시 키 변경. | [의존성 분류와 검증](research/mir-m7.md), `TestMIRO0Corpus` 80,903/80,904 |
+| M7b (내부 fast 진입점의 MIR 전환) | 구현 완료(`mir-v21`). 배치 사본과 O2가 거절한 fast 진입점을 MIR O0로 컴파일한다. 인수는 Wasm 매개변수로 전달하며 투기와 deopt는 사용하지 않는다. 이전 코드 생성기를 삭제하고 O2 피드백·인라인 분석·배치 구성·직접 호출을 `mir/spec`으로 옮겼다. `rtmod`에는 ABI·사전 필터·모듈 조립·바인딩 메타데이터가 남았다. `83b538a` 대비 입력 76개의 O0 Wasm 해시가 모두 일치한다. | [파일별 분류와 반복 측정](research/mir-m7b.md), `TestMIRGenericFast` |
 
 배경 조사: `docs/research/mir-inventory-baseline.md`, `mir-inventory-tier2.md`, `mir-inventory-runtime.md`.
 

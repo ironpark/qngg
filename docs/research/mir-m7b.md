@@ -81,3 +81,76 @@ The WT geometric mean was 1.00194, within the 0.5% noise allowance.
 The highest ratios were 1.0126 for Octane and 1.0112 for WT. No load
 reported an IC site mismatch. Live O2 scheduling and feedback vary, so
 changes in compilation cost include differences in batch membership.
+
+### Marked
+
+`BenchmarkColdStart/Marked` used 10 iterations per process for each
+of `qngg-aot` and `qngg-aot-memcache`. The first five alternating pairs
+started with main. Cold time rose from roughly 530 to 575 ms on both
+builds, one load apart, putting their medians at 536.604 and 573.471 ms.
+Seven additional pairs started with the candidate. All 12 pairs are
+included below. The highest 1-minute starting load was 5.78.
+
+| ms/op | 83b538a | MIR fast | Ratio |
+|---|---:|---:|---:|
+| Cold | 572.859 [526.888, 578.495] | 573.598 [528.829, 579.907] | 1.0013 |
+| Memcache | 11.161 [10.433, 11.457] | 11.195 [10.602, 11.363] | 1.0031 |
+
+## Package boundary after cleanup
+
+The timing gate ran before deleting the compiler. The remaining
+`rtmod` files are abi.go, compile.go and prefilter.go. Both tiers share
+the prefilter, compile options and output metadata. The O2 manager and
+workers consume `mir/spec`, which owns the IC and inline analyses,
+bytecode ownership checks, batch index allocation and guarded dispatch.
+The two fast body generators share the conversion to codegen.FastEntry
+in aot/mir_o2_fastabi.go. Only the speculative path installs recursive
+call guards and resolves calls with feedback. No C or public API changed.
+
+| Package (direct files only) | Production before | Production after | Tests before | Tests after |
+|---|---:|---:|---:|---:|
+| aot/internal/rtmod | 24,500 | 345 | 1,540 | 0 |
+| aot/internal/mir/spec | 0 | 6,009 | 0 | 1,175 |
+| aot | 18,123 | 18,148 | 40,144 | 40,226 |
+
+Other packages have zero net change in line count. Together the two
+internal packages shed 18,146 production lines. The old representation
+tests went away with typeinfo.go. TestMIRGenericFast checks that a
+declined entry leaves a valid private helper at arities 0 through 8
+with and without ICs, including an unpacked frame case. Existing
+companion, direct-call, recursion, exception, leak and deopt tests
+continue to exercise execution.
+
+## O0 byte identity
+
+With the pinned QuickJS tests and copied dist in both worktrees, a
+temporary test used mirDeoptMeasureLoad on mirMeasureWorkloads, then
+mirtest.LoadCorpus. Each input ran through rtmod.Compile with
+enableMIRO0, IC, arrays and tier-up enabled, QNGG_MIR_NO_VERIFY=1.
+All 16 measurement modules (15,973 compiled functions) and 60 corpus
+modules (80,903) had identical Wasm SHA-256 digests on 83b538a and the
+split tree. The SHA-256 of the 76 newline-terminated records
+`HASH <name> <compiled count> <lowercase hex digest>` was
+`6e93f19e5b894eee2d1d7464325736dc94f41cca3f878e4e781e948dd2314e58`.
+
+## Verification and open issue
+
+Build, native and Windows vet, golangci-lint (zero issues), gofmt,
+`go test ./... -count=1`, and a separate `go test ./aot/ -count=1`
+passed. Staticcheck U1000 passed for rtmod and mir/spec with and without
+tests, and for aot with tests. Running it across ./aot/... also reports
+four unused test declarations present on 83b538a (countTerm in mir/opt,
+wire.u32 and rawCapture in qjsbc, and unhexNum in unit).
+
+Both `QNGG_MIR_VERIFY=all go test ./aot/... -run Corpus -count=1 -timeout 0`
+and `go test ./aot -run DeoptStress -count=1 -timeout 0` passed.
+Combining the full verifier with deopt stress in an additional run failed
+TestMIRO2EscapeDeoptStress, TestMIRO2InlineDeoptStress and
+TestMIRO2LoopsInlinedDeoptStress. Running those three alone with
+`QNGG_MIR_VERIFY=all` reproduced the same failure on 83b538a and the
+MIR companion prototype. The verifier reports `argc outside the entry block`
+after the inline pass, so the expected speculative entries never run.
+This remains an independent inliner issue.
+
+The benchmarks module passed vet and the one-iteration smoke run
+(`go test -run "^$" -bench . -benchtime=1x`, 167 benchmark rows).
