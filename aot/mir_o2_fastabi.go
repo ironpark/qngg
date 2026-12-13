@@ -7,23 +7,14 @@ import (
 	"time"
 
 	"github.com/ironpark/qngg/aot/internal/mir"
+	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
+	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
-
-// Fast-ABI entries of O2 code (docs/mir-plan.md M4e).
-//
-// A function O2 compiles that functions of its batch call directly gets a
-// fast-ABI entry besides its export (rtmod.SpecBatchItem.AltFast): the
-// same MIR compiled by mir/codegen with baseline's fast-ABI parameter
-// layout (codegen.FastEntry), so that Tier 1.5 callers and O2 callers,
-// itself included, call it as they call a Tier 1.5 fast-ABI body. Without
-// it a call into O2 code set up a JSStackFrame and arg_buf per call, which
-// made calls into O2 code about 1.45 times as slow as into Tier 1.5 code
-// (TestMIRO2CallEntryMeasure), the same as Tier 1.5 without its fast ABI.
 
 // o2FastEntries turns the fast-ABI entries of O2 code on (tests and
 // measurements switch them off with QNGG_MIR_O2_FAST=0).
@@ -33,36 +24,59 @@ var o2FastEntries = os.Getenv("QNGG_MIR_O2_FAST") != "0"
 // them off).
 var o2FastCells = os.Getenv("QNGG_MIR_O2_FAST_CELLS") != "0"
 
+// Both kinds of entry must agree on the Wasm signature and frame layout.
+func fastInput(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e rtmod.AltFastEntry) codegen.Input {
+	return codegen.Input{
+		Module: m, ABI: abi, Fn: fn,
+		Options: codegen.Options{
+			DisableInterrupts: o.DisableInterrupts, DisableStackCheck: o.DisableStackCheck,
+			EnableICFastPath: o.EnableICFastPath, EnableArrayFastPath: o.EnableArrayFastPath,
+		},
+		Fast: &codegen.FastEntry{
+			ArgParams: e.ArgParams, ICParam: e.ICParam, Sig: e.Sig, BC: e.BC, Leaf: e.Leaf,
+			LazyFrameEnter: e.LazyFrameEnter, StackStep: e.StackStep,
+		},
+	}
+}
+
+// emitGenericFast lowers companion copies and declined O2 entries through
+// O0. Private helpers have no feedback, deopt guards or tier-up budget.
+func emitGenericFast(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
+	f, rej := build.Build(fn, build.Options{MappedArguments: true, O0: true})
+	if rej != nil {
+		return wasmmod.Func{}, false
+	}
+
+	res, err := mirPasses(f, fn, o.EnableArrayFastPath, nil)
+	if err != nil {
+		return wasmmod.Func{}, false
+	}
+
+	in := fastInput(m, abi, fn, o, e)
+	in.F, in.Unwind = f, res
+	wf, err := codegen.Compile(in)
+
+	return wf, err == nil
+}
+
 // altFast returns the rtmod.SpecBatchItem.AltFast hook compiling p's
 // fast-ABI entry.
 func (p *o2Prepared) altFast(
 	abi *rtabi.ABI, bo rtmod.Options,
 ) func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool) {
-	cgOpt := codegen.Options{
-		DisableInterrupts:   bo.DisableInterrupts,
-		DisableStackCheck:   bo.DisableStackCheck,
-		EnableICFastPath:    bo.EnableICFastPath,
-		EnableArrayFastPath: bo.EnableArrayFastPath,
-	}
-
 	return func(m *wasmmod.Module, calls *rtmod.BatchCalls, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
 		t0 := time.Now()
 
-		wf, err := codegen.Compile(codegen.Input{
-			Module: m, ABI: abi, Fn: p.fn, F: p.f, Unwind: p.res, Options: cgOpt,
-			DirectCall: p.directCall(calls),
-			Fast: &codegen.FastEntry{
-				ExtraIdx: e.ExtraIdx, Tier1Slot: e.Tier1Slot, GenCell: e.GenCell,
-				Self: func(v *mir.Value) bool {
-					idx, ok := p.f.CallInst[v]
+		in := fastInput(m, abi, p.fn, bo, e)
+		in.F, in.Unwind = p.f, p.res
+		in.DirectCall = p.directCall(calls)
+		in.Fast.ExtraIdx, in.Fast.Tier1Slot, in.Fast.GenCell = e.ExtraIdx, e.Tier1Slot, e.GenCell
+		in.Fast.Self = func(v *mir.Value) bool {
+			idx, ok := p.f.CallInst[v]
+			return ok && p.bfb != nil && p.bfb.DirectCalls[idx].CalleeBC == e.BC
+		}
 
-					return ok && p.bfb != nil && p.bfb.DirectCalls[idx].CalleeBC == e.BC
-				},
-				ArgParams: e.ArgParams, ICParam: e.ICParam, Sig: e.Sig, BC: e.BC, Leaf: e.Leaf,
-				LazyFrameEnter: e.LazyFrameEnter, StackStep: e.StackStep,
-			},
-		})
-
+		wf, err := codegen.Compile(in)
 		s := o2Counters
 		s.mu.Lock()
 		defer s.mu.Unlock()

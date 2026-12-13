@@ -126,7 +126,7 @@ type preparedFastTarget struct {
 // one JIT code buffer, and one set of internal helpers ($call0..$call3), and
 // monomorphic call sites targeting another function in the same batch lower to
 // guarded direct Wasm `call` instructions (skipping call_indirect + table lookup).
-func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI) (*SpecBatchOutput, error) {
+func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic GenericFast) (*SpecBatchOutput, error) {
 	if err := abi.Validate(); err != nil {
 		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
@@ -170,7 +170,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI) (*SpecBatchOu
 	// maxBaselineLocals after inlining: drop that item and rebuild with
 	// consistent 0..k-1 module function indices.
 	for len(prepared) > 0 {
-		out, failedIdx := compilePreparedSpecBatch(prepared, &abi)
+		out, failedIdx := compilePreparedSpecBatch(prepared, &abi, generic)
 		if failedIdx < 0 {
 			return out, nil
 		}
@@ -343,7 +343,7 @@ func registerCompanionFastTarget(
 	return preparedFastTarget{prepIdx: idx, spec: spec}, true
 }
 
-func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*SpecBatchOutput, int) {
+func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, generic GenericFast) (*SpecBatchOutput, int) {
 	bctx := &batchCompileCtx{
 		bcToFuncIdx:   make(map[uint32]uint32, len(prepared)),
 		bcToTier1Slot: make(map[uint32]uint32, len(prepared)),
@@ -397,13 +397,9 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI) (*Sp
 		}
 
 		p := prepared[ft.prepIdx]
-		opt := p.item.Opt
-		opt.EnableSpeculate = false
-
-		wfFast, err := compileFuncFastABI(
-			mod, p.cfg, abi, opt, bctx, ft.spec, &bctx.lazyFrameHelper,
-		)
-		if err != nil {
+		calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
+		wfFast, ok := generic(&mod.Module, abi, p.item.Func, p.item.Opt, calls.altFastEntry(ft.spec))
+		if !ok {
 			return nil, ft.prepIdx
 		}
 
@@ -459,3 +455,6 @@ func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolved
 		fastCell:      fc.batchCtx.bcToFastCell[dt.CalleeBC],
 	}, true
 }
+
+// GenericFast compiles an internal entry without feedback or deoptimization.
+type GenericFast func(*wasmmod.Module, *rtabi.ABI, *qjsbc.Func, Options, AltFastEntry) (wasmmod.Func, bool)

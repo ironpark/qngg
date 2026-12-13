@@ -98,9 +98,12 @@ func o0Emitter(
 
 		// Code with deopt exits cannot resume in a frame with a mapped
 		// arguments object (build.Options.MappedArguments).
-		guards := opt.DeoptStress || mirGuards.Load() != nil
+		guards := mirGuards.Load()
+		if opt.DeoptStress && guards == nil {
+			guards = &mir.DeoptStressOptions{}
+		}
 
-		f, rej := build.Build(fn, build.Options{MappedArguments: !guards, O0: !guards})
+		f, rej := build.Build(fn, build.Options{MappedArguments: guards == nil, O0: guards == nil})
 		if rej != nil {
 			if s != nil {
 				s.reject(fn, "build: "+rej.Key())
@@ -113,7 +116,7 @@ func o0Emitter(
 			t1 = time.Now()
 		}
 
-		res, err := mirPasses(f, fn, opt.DeoptStress, opt.EnableArrayFastPath)
+		res, err := mirPasses(f, fn, opt.EnableArrayFastPath, guards)
 		if err != nil {
 			if s != nil {
 				s.reject(fn, "passes")
@@ -186,14 +189,15 @@ func (s *mirStats) recordCodegen(file *qjsbc.File, fn *qjsbc.Func, name string, 
 // mirPasses runs DCE and type propagation, versions restartable loops
 // and inserts RC operations. Stress builds retain full states and use
 // their guards in place of loop versioning.
-func mirPasses(f *mir.Func, fn *qjsbc.Func, stress, arrays bool) (*rc.Result, error) {
+func mirPasses(f *mir.Func, fn *qjsbc.Func, arrays bool, guards *mir.DeoptStressOptions) (*rc.Result, error) {
 	var (
 		stats mir.DeoptStressStats
 		so    mir.DeoptStressOptions
 	)
 
-	if g := mirGuards.Load(); g != nil {
-		so, stress = *g, true
+	stress := guards != nil
+	if stress {
+		so = *guards
 	}
 
 	types := mir.Pass{Name: "types", Run: func(f *mir.Func) error {

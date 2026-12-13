@@ -205,7 +205,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		return &specBatchResult{owner: owner, declined: o2Declined}
 	}
 
-	batchOut, err := rtmod.CompileSpeculativeBatch(items, m.abi)
+	batchOut, err := rtmod.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		res := declineAllJobs(owner, group)
 		res.declined = append(res.declined, o2Declined...)
@@ -230,7 +230,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			return &specBatchResult{owner: owner, declined: declined}
 		}
 
-		batchOut, err = rtmod.CompileSpeculativeBatch(items, m.abi)
+		batchOut, err = rtmod.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
 		if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 			return &specBatchResult{
 				owner:    owner,

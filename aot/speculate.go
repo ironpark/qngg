@@ -826,7 +826,7 @@ func (m *specManager) compileSync(
 		})
 	}
 
-	batchOut, err := rtmod.CompileSpeculativeBatch(syncItems, m.abi)
+	batchOut, err := rtmod.CompileSpeculativeBatch(syncItems, m.abi, emitGenericFast)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return 0, nil
 	}
