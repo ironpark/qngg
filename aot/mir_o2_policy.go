@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // O2 admission and recompile policy (docs/mir-plan.md M4f, M4h).
@@ -52,7 +52,7 @@ type o2Policy struct {
 	// admits none for it (measurements: remmin=N, remdiv=N, noremoved).
 	remMin, remDiv int
 	// noCompanions: O2 code calls directly only the functions compiled
-	// in its batch, not companions (rtmod.BatchCalls.AvoidCompanions);
+	// in its batch, not companions (spec.BatchCalls.AvoidCompanions);
 	// O2 everywhere only (nocompanions for measurements).
 	noCompanions bool
 	// memberDirect: a direct call is a benefit only to a function of the
@@ -311,7 +311,7 @@ func o2ForceCallees(group []specJob, preps []*o2Prepared) bool {
 // the result does not change. A function admission declined is returned
 // when its batch has set forceAdmit since.
 func (m *specManager) o2Prepare(
-	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback,
+	fn *qjsbc.Func, in *o2Input, fb *spec.Feedback,
 ) *o2Prepared {
 	if in == nil {
 		return nil
@@ -337,7 +337,7 @@ func (m *specManager) o2Prepare(
 // call is a direct one only to a member of the batch).
 func (m *specManager) o2BatchItems(
 	group []specJob,
-) ([]specJob, []rtmod.SpecBatchItem, []*o2Prepared, []*specEntry) {
+) ([]specJob, []spec.BatchItem, []*o2Prepared, []*specEntry) {
 	items := m.buildBatchItems(group)
 	preps := m.attachO2(items, group)
 
@@ -396,7 +396,7 @@ func (m *specManager) o2BatchItems(
 }
 
 // directCalleeBCs returns the bytecode of the functions fb calls directly.
-func directCalleeBCs(fb *rtmod.SpecFeedback) []uint32 {
+func directCalleeBCs(fb *spec.Feedback) []uint32 {
 	var bcs []uint32
 
 	for _, dt := range fb.DirectCalls {

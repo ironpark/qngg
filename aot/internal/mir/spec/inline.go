@@ -1,10 +1,11 @@
-package rtmod
+package spec
 
 import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 const (
@@ -19,7 +20,7 @@ const (
 
 // polymorphic dispatch site sharing a single receiver shape_id load.
 type preparedInline struct {
-	target               SpecInlineTarget
+	target               InlineTarget
 	cfg                  *funcCFG
 	thisLoc              int            // >=0 if block 0 starts with immutable `push_this; put_loc k`
 	deferLookup          bool           // true if lookup (OpGetField2/OpGetVar) can be skipped on fast path
@@ -40,10 +41,10 @@ type preparedInline struct {
 	polyArms             []*preparedInline   // non-empty (>=2) for polymorphic method dispatch sites
 }
 
-// prepareSpecInlines validates every SpecInlineTarget arm in fb against the
+// prepareSpecInlines validates every InlineTarget arm in fb against the
 // caller's CFG, returning only sites that satisfy strict acyclic, refcount,
 // evaluation-order, GC/ABA BC cap, and no-throw-after-mutation soundness rules.
-func prepareSpecInlinesWithABI(cfg *funcCFG, fb *SpecFeedback, abi *rtabi.ABI) (map[int]*preparedInline, map[int]bool) {
+func prepareSpecInlinesWithABI(cfg *funcCFG, fb *Feedback, abi *rtabi.ABI) (map[int]*preparedInline, map[int]bool) {
 	if fb == nil || len(fb.Inlines) == 0 {
 		return nil, nil
 	}
@@ -98,7 +99,7 @@ func prepareMonoInlineSite(
 	cfg *funcCFG,
 	lookupIdx, callIdx int,
 	callCI *cfgInst,
-	t *SpecInlineTarget,
+	t *InlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
 	abi *rtabi.ABI,
@@ -127,7 +128,7 @@ func prepareInlineSite(
 	cfg *funcCFG,
 	callIdx int,
 	callCI *cfgInst,
-	targets []SpecInlineTarget,
+	targets []InlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
 	abi *rtabi.ABI,
@@ -205,7 +206,7 @@ func prepareInlineSite(
 
 func preparePolyDirectInlineSite(
 	callCI *cfgInst,
-	targets []SpecInlineTarget,
+	targets []InlineTarget,
 	depth, maxDepth int,
 	usedBCs map[uint32]bool,
 	abi *rtabi.ABI,
@@ -308,7 +309,7 @@ func tryAdmitInlineBCs(usedBCs map[uint32]bool, p *preparedInline) bool {
 	return true
 }
 
-func isInlineableCallSiteOp(op qjsbc.Op, kind SpecInlineKind) bool {
+func isInlineableCallSiteOp(op qjsbc.Op, kind InlineKind) bool {
 	switch kind {
 	case InlineProtoMethod, InlineOwnMethod:
 		return op == qjsbc.OpCallMethod || op == qjsbc.OpTailCallMethod
@@ -374,19 +375,19 @@ func IsInlineEligible(fn *qjsbc.Func) bool {
 		return false
 	}
 
-	if reason, _ := UnsupportedReason(fn); reason != "" {
+	if reason, _ := rtmod.UnsupportedReason(fn); reason != "" {
 		return false
 	}
 
 	return true
 }
 
-func validateInlineTarget(target *SpecInlineTarget, depth, maxDepth int) (*preparedInline, bool) {
+func validateInlineTarget(target *InlineTarget, depth, maxDepth int) (*preparedInline, bool) {
 	return validateInlineTargetWithABI(target, depth, maxDepth, nil)
 }
 
 func validateInlineTargetWithABI(
-	target *SpecInlineTarget, depth, maxDepth int, abi *rtabi.ABI,
+	target *InlineTarget, depth, maxDepth int, abi *rtabi.ABI,
 ) (*preparedInline, bool) {
 	fn := target.Callee
 	if !IsInlineEligible(fn) || target.ExpectedFunc == 0 {
@@ -472,7 +473,7 @@ func validateInlineTargetWithABI(
 	return prep, true
 }
 
-func computeMutatesOnlyThis(prep *preparedInline, target *SpecInlineTarget) bool {
+func computeMutatesOnlyThis(prep *preparedInline, target *InlineTarget) bool {
 	if prep.hasCtorCall || prep.hasArrayMutIntr || (target.Kind != InlineProtoMethod && target.Kind != InlineOwnMethod) {
 		return false
 	}
@@ -539,7 +540,7 @@ func detectMutatedInlineArgs(cfg *funcCFG) []bool {
 	return mut
 }
 
-func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDepth int, abi *rtabi.ABI) {
+func prepareNestedInlines(prep *preparedInline, fb *Feedback, depth, maxDepth int, abi *rtabi.ABI) {
 	cfg := prep.cfg
 
 	callIdxs := make([]int, 0, len(fb.Inlines))
@@ -580,7 +581,7 @@ func prepareNestedInlines(prep *preparedInline, fb *SpecFeedback, depth, maxDept
 	}
 }
 
-func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []SpecInlineTarget) bool {
+func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []InlineTarget) bool {
 	if nCallIdx < 0 || nCallIdx >= len(cfg.insts) {
 		return false
 	}
@@ -599,7 +600,7 @@ func isNestedInlineSiteCandidate(cfg *funcCFG, nCallIdx int, nTargets []SpecInli
 
 // checkInlineBodySafety verifies that every instruction in prep.cfg is
 // supported by inlineEmitter and enforces the No-Throw-After-Mutation rule.
-func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth int, abi *rtabi.ABI) bool {
+func checkInlineBodySafety(prep *preparedInline, target *InlineTarget, depth int, abi *rtabi.ABI) bool {
 	cfg := prep.cfg
 	mutatedEntry := make([]bool, len(cfg.blocks))
 
@@ -622,7 +623,7 @@ func checkInlineBodySafety(prep *preparedInline, target *SpecInlineTarget, depth
 func checkInlineBlockSafety(
 	prep *preparedInline,
 	b *cfgBlock,
-	target *SpecInlineTarget,
+	target *InlineTarget,
 	depth int,
 	mutated bool,
 	abi *rtabi.ABI,
@@ -690,8 +691,8 @@ func checkInlineInst(
 	b *cfgBlock,
 	instIdx int,
 	ci *cfgInst,
-	fb *SpecFeedback,
-	target *SpecInlineTarget,
+	fb *Feedback,
+	target *InlineTarget,
 	depth int,
 	mutated bool,
 	abi *rtabi.ABI,
@@ -766,7 +767,7 @@ func checkInlineInst(
 	}
 }
 
-func checkInlineGlobalOrInstanceof(ci *cfgInst, fb *SpecFeedback, mutated bool) bool {
+func checkInlineGlobalOrInstanceof(ci *cfgInst, fb *Feedback, mutated bool) bool {
 	if fb == nil || ci.icIndex < 0 {
 		return false
 	}
@@ -816,8 +817,8 @@ func checkInlineGetField(
 	b *cfgBlock,
 	instIdx int,
 	ci *cfgInst,
-	fb *SpecFeedback,
-	target *SpecInlineTarget,
+	fb *Feedback,
+	target *InlineTarget,
 	mutated bool,
 ) bool {
 	if fb == nil || ci.icIndex < 0 {
@@ -851,8 +852,8 @@ func checkInlinePutField(
 	b *cfgBlock,
 	instIdx int,
 	ci *cfgInst,
-	fb *SpecFeedback,
-	target *SpecInlineTarget,
+	fb *Feedback,
+	target *InlineTarget,
 	mutated bool,
 ) bool {
 	if fb == nil || ci.icIndex < 0 {
@@ -914,7 +915,7 @@ func checkAlreadyGuardedReceiver(
 	b *cfgBlock,
 	recvIdx int,
 	wantShape uint32,
-	target *SpecInlineTarget,
+	target *InlineTarget,
 ) bool {
 	if recvIdx < b.start {
 		return false
@@ -958,7 +959,7 @@ func findPutFieldReceiverInst(cfg *funcCFG, b *cfgBlock, putIdx int) int {
 	return -1
 }
 
-func bindGuardedPutReceiver(prep *preparedInline, objIdx int, wantShape uint32, target *SpecInlineTarget) bool {
+func bindGuardedPutReceiver(prep *preparedInline, objIdx int, wantShape uint32, target *InlineTarget) bool {
 	oc := &prep.cfg.insts[objIdx]
 	if isInlineThisPush(prep, oc.inst) &&
 		(target.Kind == InlineProtoMethod || target.Kind == InlineOwnMethod) &&

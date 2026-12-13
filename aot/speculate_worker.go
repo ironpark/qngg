@@ -3,7 +3,7 @@ package aot
 import (
 	"time"
 
-	"github.com/ironpark/qngg/aot/internal/rtmod"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/internal/aotbridge"
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 )
@@ -188,8 +188,8 @@ func partitionJobsByOwner(batch []specJob) [][]specJob {
 // specBatchObserver, if set, sees every asynchronous speculative batch
 // module compiled, with the time Wasmtime took (measurements).
 var specBatchObserver func(
-	m *specManager, group []specJob, items []rtmod.SpecBatchItem,
-	out *rtmod.SpecBatchOutput, cranelift time.Duration,
+	m *specManager, group []specJob, items []spec.BatchItem,
+	out *spec.BatchOutput, cranelift time.Duration,
 )
 
 func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
@@ -205,7 +205,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 		return &specBatchResult{owner: owner, declined: o2Declined}
 	}
 
-	batchOut, err := rtmod.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
+	batchOut, err := spec.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		res := declineAllJobs(owner, group)
 		res.declined = append(res.declined, o2Declined...)
@@ -230,7 +230,7 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 			return &specBatchResult{owner: owner, declined: declined}
 		}
 
-		batchOut, err = rtmod.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
+		batchOut, err = spec.CompileSpeculativeBatch(items, m.abi, emitGenericFast)
 		if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 			return &specBatchResult{
 				owner:    owner,
@@ -306,12 +306,12 @@ func (m *specManager) compileBatchAsync(group []specJob) *specBatchResult {
 	}
 }
 
-func buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
-	items := make([]rtmod.SpecBatchItem, 0, len(group))
+func buildBatchItems(group []specJob) []spec.BatchItem {
+	items := make([]spec.BatchItem, 0, len(group))
 	seenBC := make(map[uint32]bool, len(group))
 
 	for _, job := range group {
-		items = append(items, rtmod.SpecBatchItem{
+		items = append(items, spec.BatchItem{
 			BC:        job.bcPtr,
 			Tier1Slot: job.tier1Slot,
 			Func:      job.fn,
@@ -331,7 +331,7 @@ func buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
 			}
 
 			seenBC[comp.bcPtr] = true
-			items = append(items, rtmod.SpecBatchItem{
+			items = append(items, spec.BatchItem{
 				BC:            comp.bcPtr,
 				Tier1Slot:     comp.tier1Slot,
 				Func:          comp.fn,
@@ -345,7 +345,7 @@ func buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
 }
 
 func selectProfitableBatchJobs(
-	group []specJob, batchOut *rtmod.SpecBatchOutput, preps []*o2Prepared,
+	group []specJob, batchOut *spec.BatchOutput, preps []*o2Prepared,
 ) ([]specJob, []*specEntry) {
 	keepIdx := make([]bool, len(group))
 	bcToIdx := make(map[uint32]int, len(group))
@@ -394,7 +394,7 @@ func selectProfitableBatchJobs(
 	return kept, declined
 }
 
-func markDirectCallTargetsKept(fb *rtmod.SpecFeedback, bcToIdx map[uint32]int, keepIdx []bool) bool {
+func markDirectCallTargetsKept(fb *spec.Feedback, bcToIdx map[uint32]int, keepIdx []bool) bool {
 	changed := false
 
 	for _, dt := range fb.DirectCalls {

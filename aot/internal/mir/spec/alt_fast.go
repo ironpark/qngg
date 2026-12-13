@@ -1,16 +1,15 @@
-package rtmod
+package spec
 
 import (
 	"strconv"
 
-	"github.com/ironpark/qngg/aot/internal/wasmenc"
-
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
 // AltFastEntry is the fast-ABI entry layout of a batch member compiled by
-// SpecBatchItem.Alt: parameters (ctx i32, funcObj i64, this i64, then
+// BatchItem.Alt: parameters (ctx i32, funcObj i64, this i64, then
 // the formal arguments, with icData i32 as parameter 5 when ICParam is 5)
 // and an i64 result. Arguments past the call's are undefined, extra ones
 // dropped; all are borrowed. The callee polls interrupts and checks the
@@ -80,7 +79,8 @@ func memberFastSpec(p preparedBatchItem, abi *rtabi.ABI) fastABISpec {
 // through its AltFast hook, if the batch gave it one. It returns the
 // entry's export name, if it exports it for the fast cell.
 func compileAltFast(
-	mod *wasmmod.Module, p preparedBatchItem, idx int, fastTargets []preparedFastTarget, calls *BatchCalls, exportName string,
+	mod *wasmmod.Module, p preparedBatchItem, idx int, fastTargets []preparedFastTarget,
+	calls *BatchCalls, exportName string,
 ) string {
 	if p.item.AltFast == nil {
 		return ""
@@ -114,7 +114,7 @@ func compileAltFast(
 	return ""
 }
 
-// Fast cells (SpecBatchItem.AltFastCell).
+// Fast cells (BatchItem.AltFastCell).
 //
 // A direct call of a batch member Alt compiled calls the module's copy of
 // the member's code while that compile is the function's live code (its

@@ -1,15 +1,16 @@
-package rtmod
+package spec
 
 import (
 	"errors"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
-// SpecFieldFeedback describes monomorphic runtime IC feedback for one
+// FieldFeedback describes monomorphic runtime IC feedback for one
 // OpGetField, OpGetField2, OpPutField, or OpGetVar site.
-type SpecFieldFeedback struct {
+type FieldFeedback struct {
 	ShapeID    uint32 // receiver shape_id (or global_var_obj shape_id for GetVar)
 	SlotOffset uint32 // byte offset into holder->prop
 	ProtoEpoch uint32 // rt->proto_epoch (proto GetField) or global_obj shape_id (GetVar)
@@ -20,13 +21,13 @@ type SpecFieldFeedback struct {
 	EpochCell uint32
 }
 
-// SpecInlineKind distinguishes how a guarded inline call site validates its target.
-type SpecInlineKind uint8
+// InlineKind distinguishes how a guarded inline call site validates its target.
+type InlineKind uint8
 
 const (
 	// InlineProtoMethod guards obj->shape->shape_id == ShapeID,
 	// rt->proto_epoch == ProtoEpoch, and *(HolderPtr->prop + SlotOffset) == ExpectedFunc.
-	InlineProtoMethod SpecInlineKind = iota + 1
+	InlineProtoMethod InlineKind = iota + 1
 	// InlineOwnMethod guards obj->shape->shape_id == ShapeID,
 	// *(obj->prop + SlotOffset) == ExpectedFunc, and rt->proto_epoch == ProtoEpoch.
 	InlineOwnMethod
@@ -38,29 +39,29 @@ const (
 	InlineDirectFunc
 )
 
-// SpecInlineTarget describes a monomorphic small callee observed at an
+// InlineTarget describes a monomorphic small callee observed at an
 // OpGetField2+OpCallMethod or OpGetVar+OpCall site.
-type SpecInlineTarget struct {
-	Kind           SpecInlineKind
-	CallInstIdx    int           // CFG inst index of OpCall* / OpTailCall*
-	LookupInstIdx  int           // CFG inst index of OpGetField2 or OpGetVar
-	ShapeID        uint32        // expected receiver shape_id (or global_var_obj shape_id)
-	SlotOffset     uint32        // byte offset into holder/obj/global->prop
-	ProtoEpoch     uint32        // expected rt->proto_epoch
-	HolderPtr      uint32        // prototype JSObject* (InlineProtoMethod) or 0/1 (InlineGlobalFunc)
-	GlobalObjShape uint32        // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
-	ExpectedFunc   uint64        // expected NaN-boxed JSValue of the callee function object
-	CalleeBC       uint32        // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
-	Callee         *qjsbc.Func   // decoded callee bytecode
-	CalleeFeedback *SpecFeedback // callee's own monomorphic IC feedback (optional)
-	EpochCell      uint32        // epoch cell address, or 0 to compare with ProtoEpoch
+type InlineTarget struct {
+	Kind           InlineKind
+	CallInstIdx    int         // CFG inst index of OpCall* / OpTailCall*
+	LookupInstIdx  int         // CFG inst index of OpGetField2 or OpGetVar
+	ShapeID        uint32      // expected receiver shape_id (or global_var_obj shape_id)
+	SlotOffset     uint32      // byte offset into holder/obj/global->prop
+	ProtoEpoch     uint32      // expected rt->proto_epoch
+	HolderPtr      uint32      // prototype JSObject* (InlineProtoMethod) or 0/1 (InlineGlobalFunc)
+	GlobalObjShape uint32      // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
+	ExpectedFunc   uint64      // expected NaN-boxed JSValue of the callee function object
+	CalleeBC       uint32      // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
+	Callee         *qjsbc.Func // decoded callee bytecode
+	CalleeFeedback *Feedback   // callee's own monomorphic IC feedback (optional)
+	EpochCell      uint32      // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
-// SpecIntrinsicKind identifies a verified realm-standard C builtin function.
-type SpecIntrinsicKind uint8
+// IntrinsicKind identifies a verified realm-standard C builtin function.
+type IntrinsicKind uint8
 
 const (
-	IntrinsicNone SpecIntrinsicKind = iota
+	IntrinsicNone IntrinsicKind = iota
 	IntrinsicMathSqrt
 	IntrinsicMathAbs
 	IntrinsicMathFloor
@@ -96,26 +97,26 @@ func CFuncSigProto(sig uint64) uint8 { return uint8(sig >> 40) }
 // CFuncSigFunc returns the c_function table index of a u.cfunc signature.
 func CFuncSigFunc(sig uint64) uint32 { return uint32(sig) }
 
-// SpecIntrinsicTarget describes a verified canonical C builtin observed at an
+// IntrinsicTarget describes a verified canonical C builtin observed at an
 // OpGetField2+OpCallMethod / OpTailCallMethod or OpGetVar+OpCall site.
-type SpecIntrinsicTarget struct {
-	Kind           SpecIntrinsicKind
-	CallInstIdx    int            // CFG inst index of OpCall* / OpTailCall*
-	LookupInstIdx  int            // CFG inst index of OpGetField2 / OpGetVar, or -1 if non-deferrable
-	LookupKind     SpecInlineKind // InlineProtoMethod, InlineOwnMethod, or InlineGlobalFunc
-	ShapeID        uint32         // expected receiver shape_id (or global_var_obj shape_id)
-	SlotOffset     uint32         // byte offset into holder/obj/global->prop
-	ProtoEpoch     uint32         // expected rt->proto_epoch
-	HolderPtr      uint32         // prototype JSObject* (InlineProtoMethod) or 0/1 (InlineGlobalFunc)
-	GlobalObjShape uint32         // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
-	ExpectedFunc   uint64         // expected NaN-boxed JSValue of canonical C builtin
-	ExpectedCFunc  uint64         // 8-byte u.cfunc.{c_function, length, cproto, magic} signature
-	EpochCell      uint32         // epoch cell address, or 0 to compare with ProtoEpoch
+type IntrinsicTarget struct {
+	Kind           IntrinsicKind
+	CallInstIdx    int        // CFG inst index of OpCall* / OpTailCall*
+	LookupInstIdx  int        // CFG inst index of OpGetField2 / OpGetVar, or -1 if non-deferrable
+	LookupKind     InlineKind // InlineProtoMethod, InlineOwnMethod, or InlineGlobalFunc
+	ShapeID        uint32     // expected receiver shape_id (or global_var_obj shape_id)
+	SlotOffset     uint32     // byte offset into holder/obj/global->prop
+	ProtoEpoch     uint32     // expected rt->proto_epoch
+	HolderPtr      uint32     // prototype JSObject* (InlineProtoMethod) or 0/1 (InlineGlobalFunc)
+	GlobalObjShape uint32     // expected global_obj shape_id (InlineGlobalFunc when HolderPtr == 0)
+	ExpectedFunc   uint64     // expected NaN-boxed JSValue of canonical C builtin
+	ExpectedCFunc  uint64     // 8-byte u.cfunc.{c_function, length, cproto, magic} signature
+	EpochCell      uint32     // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
-// SpecGlobalConst describes an OpGetVar / OpGetVarUndef site whose global
+// GlobalConst describes an OpGetVar / OpGetVarUndef site whose global
 // variable MIR O2 code treats as a constant.
-type SpecGlobalConst struct {
+type GlobalConst struct {
 	// Value is the NaN-boxed value the site reads. It is never refcounted.
 	Value uint64
 	// CellAddr is the address of the valid word of the variable's guard cell
@@ -125,28 +126,28 @@ type SpecGlobalConst struct {
 	CellAddr uint32
 }
 
-// SpecFeedback supplies live runtime IC observations for speculative MIR O2
+// Feedback supplies live runtime IC observations for speculative MIR O2
 // compilation of one hot function.
-type SpecFeedback struct {
-	Fields          map[int]SpecFieldFeedback      // icIndex -> monomorphic field/global/instanceof feedback
-	GlobalConsts    map[int]SpecGlobalConst        // icIndex -> global variable read as a constant
-	Inlines         map[int][]SpecInlineTarget     // CallInstIdx -> 1..4 guarded inline target arms
-	Intrinsics      map[int]SpecIntrinsicTarget    // CallInstIdx -> verified C builtin intrinsic target
-	Ctors           map[int]SpecCtorTarget         // OpCallConstructor instIdx -> guarded constructor target
-	DirectCalls     map[int]SpecDirectCallTarget   // CallInstIdx -> mono AOT callee for intra-batch direct call
-	PolyDirectCalls map[int][]SpecDirectCallTarget // CallInstIdx -> 2..4 AOT callees for poly direct call
-	ProtoEpoch      uint32                         // live rt->proto_epoch when feedback was sampled
-	MaxDepth        int                            // max nested inline depth (<=0 selects defaultMaxInlineDepth)
+type Feedback struct {
+	Fields          map[int]FieldFeedback      // icIndex -> monomorphic field/global/instanceof feedback
+	GlobalConsts    map[int]GlobalConst        // icIndex -> global variable read as a constant
+	Inlines         map[int][]InlineTarget     // CallInstIdx -> 1..4 guarded inline target arms
+	Intrinsics      map[int]IntrinsicTarget    // CallInstIdx -> verified C builtin intrinsic target
+	Ctors           map[int]CtorTarget         // OpCallConstructor instIdx -> guarded constructor target
+	DirectCalls     map[int]DirectCallTarget   // CallInstIdx -> mono AOT callee for intra-batch direct call
+	PolyDirectCalls map[int][]DirectCallTarget // CallInstIdx -> 2..4 AOT callees for poly direct call
+	ProtoEpoch      uint32                     // live rt->proto_epoch when feedback was sampled
+	MaxDepth        int                        // max nested inline depth (<=0 selects defaultMaxInlineDepth)
 
 	// LengthFields maps the icIndex of an OpGetLength whose IC saw one
 	// receiver shape with an own `length` data property (not an array or
 	// string) to that shape and slot. Only inlined bodies use it.
-	LengthFields map[int]SpecFieldFeedback
+	LengthFields map[int]FieldFeedback
 
 	// PolyFields maps the icIndex of an OpGetField or OpGetField2 whose IC
 	// saw 2..4 receiver shapes, each holding the property as an own data
 	// property, to those shapes and slots. Only inlined bodies use it.
-	PolyFields map[int][]SpecFieldFeedback
+	PolyFields map[int][]FieldFeedback
 }
 
 // FuncSite describes one IC site inside a decoded function.
@@ -170,7 +171,7 @@ type FuncSiteMap struct {
 
 // InspectFuncSites builds the CFG for fn and returns its IC site map.
 func InspectFuncSites(fn *qjsbc.Func) (*FuncSiteMap, error) {
-	if reason, _ := UnsupportedReason(fn); reason != "" {
+	if reason, _ := rtmod.UnsupportedReason(fn); reason != "" {
 		return nil, errors.New(reason)
 	}
 

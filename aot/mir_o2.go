@@ -16,6 +16,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
 	"github.com/ironpark/qngg/aot/internal/mir/rc"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
@@ -50,7 +51,7 @@ type o2EntryState struct {
 
 	off bool // O2 gave up
 	// genCell and readyGen are the generation cells of the live and of
-	// the compiled, not yet installed O2 code (rtmod.SpecBatchItem.
+	// the compiled, not yet installed O2 code (spec.BatchItem.
 	// AltGenCell), 0 if none.
 	genCell, readyGen uint32
 	// fast is the function's fast cell (mir_o2_fastabi.go), 0 if none;
@@ -127,7 +128,7 @@ type o2Stats struct {
 	// recompiles gave slow-path guards.
 	Invalidations, Recompiles, NoSpec int
 	// DirectCalls counts the call sites of O2 code calling functions of
-	// their batch directly (rtmod.BatchCalls).
+	// their batch directly (spec.BatchCalls).
 	DirectCalls int
 	// Inlined counts the calls O2 code inlined, InlinedValues the values
 	// of their bodies.
@@ -177,7 +178,7 @@ func (s *o2Stats) reject(key string) {
 type o2Prepared struct {
 	fn *qjsbc.Func
 	// inlined are the bytecodes of the callees inlined (at any depth),
-	// which the code pins (rtmod.BatchCalls.Pin).
+	// which the code pins (spec.BatchCalls.Pin).
 	inlined []uint32
 	inl     opt.InlineStats
 	// topInlined counts the calls of the function itself inlined,
@@ -197,9 +198,9 @@ type o2Prepared struct {
 	// body counts the generic ops of bodies to inline made guarded.
 	body opt.BodyStats
 	in   *o2Input
-	bfb  *rtmod.SpecFeedback // call target feedback
-	// planned are the inline sites identified by the batch planner (rtmod.InlinedCalls).
-	planned map[int]rtmod.InlinedCall
+	bfb  *spec.Feedback // call target feedback
+	// planned are the inline sites identified by the batch planner (spec.InlinedCalls).
+	planned map[int]spec.InlinedCall
 	f       *mir.Func
 	res     *rc.Result
 	spec    opt.SpecStats
@@ -256,7 +257,7 @@ func (p *o2Prepared) o2Profitable(in *o2Input) bool {
 // mirO2Prepare builds fn in MIR and runs the O2 passes with feedback fb,
 // or returns nil when MIR does not take the function. sm is rtmod's
 // site map of fn, which the MIR sites must match.
-func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtabi.ABI) *o2Prepared {
+func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *spec.Feedback, abi *rtabi.ABI) *o2Prepared {
 	s := o2Counters
 
 	s.mu.Lock()
@@ -285,7 +286,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtab
 	}
 
 	t1 := time.Now()
-	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, planned: rtmod.InlinedCalls(fn, fb, abi)}
+	p := &o2Prepared{fn: fn, in: in, f: f, build: t1.Sub(t0), bfb: fb, planned: spec.InlinedCalls(fn, fb, abi)}
 
 	res, err := o2Passes(p, in)
 	if err != nil {
@@ -306,7 +307,7 @@ func mirO2Prepare(fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback, abi *rtab
 // sitesMatch reports whether every IC site of rtmod's site map is a
 // site of f with the same kind and instruction (the hidden coupling of plan §10 M4: the
 // feedback is recorded by MIR O0).
-func sitesMatch(f *mir.Func, sm *rtmod.FuncSiteMap) bool {
+func sitesMatch(f *mir.Func, sm *spec.FuncSiteMap) bool {
 	if sm == nil || sm.ICCount != f.ICCount {
 		return false
 	}
@@ -442,10 +443,10 @@ func o2Passes(p *o2Prepared, in *o2Input) (*rc.Result, error) {
 	return res, nil
 }
 
-// alt returns the rtmod.SpecBatchItem.Alt hook generating p's code.
+// alt returns the spec.BatchItem.Alt hook generating p's code.
 func (p *o2Prepared) alt(
 	abi *rtabi.ABI, bo rtmod.Options,
-) func(*wasmmod.Module, string, *rtmod.BatchCalls) (wasmmod.Func, bool) {
+) func(*wasmmod.Module, string, *spec.BatchCalls) (wasmmod.Func, bool) {
 	cgOpt := codegen.Options{
 		DisableInterrupts:   bo.DisableInterrupts,
 		DisableStackCheck:   bo.DisableStackCheck,
@@ -453,7 +454,7 @@ func (p *o2Prepared) alt(
 		EnableArrayFastPath: bo.EnableArrayFastPath,
 	}
 
-	return func(m *wasmmod.Module, exportName string, calls *rtmod.BatchCalls) (wasmmod.Func, bool) {
+	return func(m *wasmmod.Module, exportName string, calls *spec.BatchCalls) (wasmmod.Func, bool) {
 		t0 := time.Now()
 
 		if !p.pinInlined(calls) {
@@ -521,7 +522,7 @@ func (p *o2Prepared) alt(
 // o2Input is what MIR O2 compiles a function from, read on the JS thread.
 type o2Input struct {
 	fb       *opt.Feedback
-	siteMap  *rtmod.FuncSiteMap
+	siteMap  *spec.FuncSiteMap
 	slowPCs  map[int32]bool    // bytecode positions whose guards take the slow path
 	againPCs map[int32]bool    // slow positions that deopted again
 	noPrune  bool              // a recompile: no call pruning
@@ -530,7 +531,7 @@ type o2Input struct {
 	fastCell uint32            // the function's fast cell, 0 if none
 	fastUsed bool              // modules may call the function through its fast cell
 	callees  map[int]*o2Callee // the callees to inline, by call instruction (mir_o2_inline.go)
-	external map[uint32]rtmod.FastTarget
+	external map[uint32]spec.FastTarget
 	// calleeMisses are planned inline targets not in callees, by call
 	// instruction: why (measurements).
 	calleeMisses map[int]string
@@ -560,7 +561,7 @@ func (in *o2Input) numberHints() bool {
 
 // o2Input decodes the O2 input of the function at bcPtr, or returns nil
 // when O2 is off or the function has no inline caches.
-func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *rtmod.SpecFeedback) *o2Input {
+func (rc *specReadCtx) o2Input(bcPtr uint32, entry *specEntry, tfb *spec.Feedback) *o2Input {
 	if entry == nil || entry.o2.off {
 		return nil
 	}
@@ -603,9 +604,9 @@ var o2Loops opt.LoopOptions
 
 // withO2Feedback returns call feedback fb, or empty feedback when it
 // has nothing (nil) but O2 has something to speculate on.
-func withO2Feedback(fb *rtmod.SpecFeedback, in *o2Input) *rtmod.SpecFeedback {
+func withO2Feedback(fb *spec.Feedback, in *o2Input) *spec.Feedback {
 	if fb == nil && in != nil && o2Speculative(in.fb) {
-		return &rtmod.SpecFeedback{}
+		return &spec.Feedback{}
 	}
 
 	return fb
@@ -614,7 +615,7 @@ func withO2Feedback(fb *rtmod.SpecFeedback, in *o2Input) *rtmod.SpecFeedback {
 // o2PrepareFresh prepares fn for O2, or returns nil when MIR does not
 // take it or it has nothing to speculate on. o2Prepare caches it.
 func (m *specManager) o2PrepareFresh(
-	fn *qjsbc.Func, in *o2Input, fb *rtmod.SpecFeedback,
+	fn *qjsbc.Func, in *o2Input, fb *spec.Feedback,
 ) *o2Prepared {
 	if in == nil || fn == nil ||
 		!o2Speculative(in.fb) && !hasDirectTargets(fb) && len(in.callees) == 0 && len(in.intr) == 0 {
@@ -636,7 +637,7 @@ func (m *specManager) o2PrepareFresh(
 // attachO2 sets the O2 hook of the batch items of group's jobs (the first
 // len(group) items, see buildBatchItems) and returns what O2 prepared, by
 // item.
-func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*o2Prepared {
+func (m *specManager) attachO2(items []spec.BatchItem, group []specJob) []*o2Prepared {
 	var preps []*o2Prepared
 
 	for i, job := range group {
@@ -665,13 +666,13 @@ func (m *specManager) attachO2(items []rtmod.SpecBatchItem, group []specJob) []*
 }
 
 // itemStats returns the statistics of batch output item it.
-func itemStats(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) specFuncStats {
+func itemStats(it spec.BatchFuncOutput, preps []*o2Prepared) specFuncStats {
 	return preps[it.ItemIndex].funcStats()
 }
 
 // itemGlobalConsts returns the global variable reads batch output item it
 // compiled as constants.
-func itemGlobalConsts(it rtmod.SpecBatchFuncOutput, preps []*o2Prepared) int {
+func itemGlobalConsts(it spec.BatchFuncOutput, preps []*o2Prepared) int {
 	return preps[it.ItemIndex].spec.GConsts
 }
 
@@ -818,7 +819,7 @@ type specCompileStats struct {
 	Cranelift                           time.Duration
 }
 
-func (s *specCompileStats) add(out *rtmod.SpecBatchOutput, d time.Duration, err error) {
+func (s *specCompileStats) add(out *spec.BatchOutput, d time.Duration, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

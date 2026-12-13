@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"fmt"

@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"slices"
@@ -8,18 +8,18 @@ import (
 
 // IsMath reports whether k is one of the pure numeric Math.* intrinsics
 // (including direct f_f / f_f_f C function calls such as Math.pow).
-func (k SpecIntrinsicKind) IsMath() bool {
+func (k IntrinsicKind) IsMath() bool {
 	return k.isMathUnary() || k.isMathBinary() || k.isCFuncF64()
 }
 
 // isCFuncF64 reports whether k calls a JS_CFUNC_f_f / JS_CFUNC_f_f_f C
 // function directly through __indirect_function_table.
-func (k SpecIntrinsicKind) isCFuncF64() bool {
+func (k IntrinsicKind) isCFuncF64() bool {
 	return k == IntrinsicCFuncFF || k == IntrinsicCFuncFFF
 }
 
 // cfuncF64Arity returns the number of float64 arguments of a direct C call.
-func (k SpecIntrinsicKind) cfuncF64Arity() int {
+func (k IntrinsicKind) cfuncF64Arity() int {
 	if k == IntrinsicCFuncFFF {
 		return 2
 	}
@@ -27,7 +27,7 @@ func (k SpecIntrinsicKind) cfuncF64Arity() int {
 	return 1
 }
 
-func (k SpecIntrinsicKind) isMathUnary() bool {
+func (k IntrinsicKind) isMathUnary() bool {
 	switch k {
 	case IntrinsicMathSqrt, IntrinsicMathAbs, IntrinsicMathFloor,
 		IntrinsicMathCeil, IntrinsicMathTrunc:
@@ -37,15 +37,15 @@ func (k SpecIntrinsicKind) isMathUnary() bool {
 	}
 }
 
-func (k SpecIntrinsicKind) isMathBinary() bool {
+func (k IntrinsicKind) isMathBinary() bool {
 	return k == IntrinsicMathMin || k == IntrinsicMathMax || k == IntrinsicMathImul
 }
 
-func (k SpecIntrinsicKind) isArrayMut() bool {
+func (k IntrinsicKind) isArrayMut() bool {
 	return k == IntrinsicArrayPush || k == IntrinsicArrayPop
 }
 
-func (k SpecIntrinsicKind) validArity(argc int) bool {
+func (k IntrinsicKind) validArity(argc int) bool {
 	switch {
 	case k.isMathUnary(), k == IntrinsicArrayPush, k == IntrinsicStringCharCodeAt:
 		return argc == 1
@@ -65,7 +65,7 @@ func (k SpecIntrinsicKind) validArity(argc int) bool {
 }
 
 type preparedIntrinsic struct {
-	target      SpecIntrinsicTarget
+	target      IntrinsicTarget
 	deferLookup bool
 }
 
@@ -94,7 +94,7 @@ func (p *preparedIntrinsic) isSupportedByABI(abi *rtabi.ABI) bool {
 	}
 }
 
-func canDeferIntrinsicLookup(cfg *funcCFG, t *SpecIntrinsicTarget, callIdx int) bool {
+func canDeferIntrinsicLookup(cfg *funcCFG, t *IntrinsicTarget, callIdx int) bool {
 	if t.LookupInstIdx < 0 || t.LookupInstIdx >= callIdx || t.ShapeID == 0 {
 		return false
 	}
@@ -106,7 +106,7 @@ func canDeferIntrinsicLookup(cfg *funcCFG, t *SpecIntrinsicTarget, callIdx int) 
 	return sameBlockPureBetween(cfg, t.LookupInstIdx, callIdx)
 }
 
-func prepareInlineIntrinsics(prep *preparedInline, fb *SpecFeedback, abi *rtabi.ABI) {
+func prepareInlineIntrinsics(prep *preparedInline, fb *Feedback, abi *rtabi.ABI) {
 	if fb == nil || len(fb.Intrinsics) == 0 {
 		return
 	}

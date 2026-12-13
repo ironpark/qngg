@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"fmt"
@@ -7,6 +7,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
@@ -21,13 +22,13 @@ const maxInlinedCalleeBCs = 32
 // inline at a polymorphic intra-batch fast-ABI direct call site.
 const maxPolyDirectArms = 4
 
-// SpecDirectCallTarget describes a monomorphic AOT callee observed at an
+// DirectCallTarget describes a monomorphic AOT callee observed at an
 // OpCall* / OpTailCall* site that was not inlined (for example because it is
 // larger than maxInlineInsts, contains loops, or is recursive). When the
 // callee is co-compiled in the same CompileSpeculativeBatch module, the call
 // site lowers to a guarded direct Wasm `call` bypassing call_indirect and
 // __indirect_function_table lookup.
-type SpecDirectCallTarget struct {
+type DirectCallTarget struct {
 	CallInstIdx  int    // CFG inst index of OpCall* / OpTailCall*
 	ExpectedFunc uint64 // expected NaN-boxed JSValue of the callee function object
 	CalleeBC     uint32 // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
@@ -36,14 +37,14 @@ type SpecDirectCallTarget struct {
 	EpochCell    uint32 // epoch cell address, or 0 to compare with ProtoEpoch
 }
 
-// SpecBatchItem describes one hot function to compile inside a coalesced
+// BatchItem describes one hot function to compile inside a coalesced
 // multi-function MIR O2 Wasm module.
-type SpecBatchItem struct {
+type BatchItem struct {
 	BC            uint32        // live JSFunctionBytecode* of this function
 	Tier1Slot     uint32        // current Tier 1 aot_slot of this function
 	Func          *qjsbc.Func   // decoded bytecode
-	Opt           Options       // baseline options (EnableSpeculate is forced false)
-	Feedback      *SpecFeedback // live IC feedback
+	Opt           rtmod.Options // MIR compilation options
+	Feedback      *Feedback     // live IC feedback
 	CompanionOnly bool          // internal fn_fast helper only (not exported, no spec deopt)
 	// Alt emits an O2 member. A decline drops the member and retries the batch.
 	Alt func(m *wasmmod.Module, exportName string, calls *BatchCalls) (wasmmod.Func, bool)
@@ -54,7 +55,7 @@ type SpecBatchItem struct {
 	AltGenCell uint32
 	// AltFast, if non-nil, compiles the fast-ABI entry of the function
 	// when Alt compiled it and the batch calls it directly (alt_fast.go);
-	// calls is Alt's. When it reports false, rtmod emits a generic body for the entry.
+	// calls is Alt's. When it reports false, the batch requests an O0 body.
 	AltFast func(m *wasmmod.Module, calls *BatchCalls, e AltFastEntry) (wasmmod.Func, bool)
 	// AltFastCell is the address of the function's fast cell, or 0
 	// (alt_fast.go). With a fast cell, the function gets a fast-ABI entry
@@ -62,10 +63,10 @@ type SpecBatchItem struct {
 	AltFastCell uint32
 }
 
-// SpecBatchFuncOutput reports per-function compilation metrics within a
+// BatchFuncOutput reports per-function compilation metrics within a
 // compiled speculative batch.
-type SpecBatchFuncOutput struct {
-	ItemIndex        int      // index into the input []SpecBatchItem slice
+type BatchFuncOutput struct {
+	ItemIndex        int      // index into the input []BatchItem slice
 	ExportName       string   // Wasm export name ("f0", "f1", ...)
 	ICCount          uint32   // number of IC slots
 	InlinedSites     int      // guarded small-method inline sites
@@ -73,27 +74,27 @@ type SpecBatchFuncOutput struct {
 	DirectBatchCalls int      // call sites lowered to intra-batch direct Wasm `call`
 	InlinedCalleeBCs []uint32 // unique live CalleeBC pointers to mark aot_inlined = 1
 	// FastExport exports the fast-ABI entry AltFast compiled, for the
-	// fast cell (SpecBatchItem.AltFastCell), or is "".
+	// fast cell (BatchItem.AltFastCell), or is "".
 	FastExport string
 }
 
-// SpecBatchOutput is the compiled single-module result for a batch of hot
+// BatchOutput is the compiled single-module result for a batch of hot
 // MIR O2 functions sharing one Wasm module, VMContext, and internal helpers.
-type SpecBatchOutput struct {
-	Output
+type BatchOutput struct {
+	rtmod.Output
 
-	Items []SpecBatchFuncOutput
+	Items []BatchFuncOutput
 }
 
 type preparedBatchItem struct {
 	itemIdx int
-	item    SpecBatchItem
+	item    BatchItem
 	cfg     *funcCFG
 }
 
 type resolvedBatchDirectCall struct {
 	targetFuncIdx uint32
-	target        SpecDirectCallTarget
+	target        DirectCallTarget
 	tier1Slot     uint32
 	strict        bool
 	isCompanion   bool
@@ -109,7 +110,7 @@ type batchCompileCtx struct {
 	bcIsCompanion   map[uint32]bool
 	lazyFrameHelper lazyFrameHelperCache
 	// bcToGenCell maps the functions Alt compiles to their generation
-	// cells (SpecBatchItem.AltGenCell).
+	// cells (BatchItem.AltGenCell).
 	bcToGenCell map[uint32]uint32
 	// bcToFastCell maps them to their fast cells (AltFastCell).
 	bcToFastCell map[uint32]uint32
@@ -126,13 +127,13 @@ type preparedFastTarget struct {
 // one JIT code buffer, and one set of internal helpers ($call0..$call3), and
 // monomorphic call sites targeting another function in the same batch lower to
 // guarded direct Wasm `call` instructions (skipping call_indirect + table lookup).
-func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic GenericFast) (*SpecBatchOutput, error) {
+func CompileSpeculativeBatch(items []BatchItem, abi rtabi.ABI, generic GenericFast) (*BatchOutput, error) {
 	if err := abi.Validate(); err != nil {
 		return nil, err //nolint:wrapcheck // rtabi errors already carry the "baseline:" prefix
 	}
 
 	if len(items) == 0 {
-		return &SpecBatchOutput{}, nil
+		return &BatchOutput{}, nil
 	}
 
 	prepared := make([]preparedBatchItem, 0, len(items))
@@ -142,7 +143,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic Gener
 			continue
 		}
 
-		if reason, _ := UnsupportedReason(it.Func); reason != "" {
+		if reason, _ := rtmod.UnsupportedReason(it.Func); reason != "" {
 			continue
 		}
 
@@ -163,11 +164,11 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic Gener
 	}
 
 	if len(prepared) == 0 {
-		return &SpecBatchOutput{}, nil
+		return &BatchOutput{}, nil
 	}
 
 	// Retry loop handles the rare case where an individual function exceeds
-	// maxBaselineLocals after inlining: drop that item and rebuild with
+	// the MIR size limit after inlining: drop that item and rebuild with
 	// consistent 0..k-1 module function indices.
 	for len(prepared) > 0 {
 		out, failedIdx := compilePreparedSpecBatch(prepared, &abi, generic)
@@ -178,7 +179,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic Gener
 		prepared = slices.Delete(prepared, failedIdx, failedIdx+1)
 	}
 
-	return &SpecBatchOutput{}, nil
+	return &BatchOutput{}, nil
 }
 
 func inlinedExpectedFuncs(prep *preparedInline) map[uint64]bool {
@@ -224,7 +225,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 			inlinedSites, _ = prepareSpecInlinesWithABI(p.cfg, fb, abi)
 		}
 
-		addTarget := func(callIdx int, dt SpecDirectCallTarget) {
+		addTarget := func(callIdx int, dt DirectCallTarget) {
 			if dt.CalleeBC == 0 {
 				return
 			}
@@ -343,7 +344,9 @@ func registerCompanionFastTarget(
 	return preparedFastTarget{prepIdx: idx, spec: spec}, true
 }
 
-func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, generic GenericFast) (*SpecBatchOutput, int) {
+func compilePreparedSpecBatch(
+	prepared []preparedBatchItem, abi *rtabi.ABI, generic GenericFast,
+) (*BatchOutput, int) {
 	bctx := &batchCompileCtx{
 		bcToFuncIdx:   make(map[uint32]uint32, len(prepared)),
 		bcToTier1Slot: make(map[uint32]uint32, len(prepared)),
@@ -358,10 +361,10 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 	mod := &wasmmod.Module{}
 	fastTargets := registerBatchFastTargets(bctx, mod, prepared, targetedBCs, abi)
 
-	out := &SpecBatchOutput{
-		Items: make([]SpecBatchFuncOutput, 0, len(prepared)),
+	out := &BatchOutput{
+		Items: make([]BatchFuncOutput, 0, len(prepared)),
 	}
-	out.Funcs = make([]CompiledFunc, 0, len(prepared))
+	out.Funcs = make([]rtmod.CompiledFunc, 0, len(prepared))
 
 	for idx, p := range prepared {
 		if p.item.CompanionOnly {
@@ -380,11 +383,11 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 		fastExport := compileAltFast(mod, p, idx, fastTargets, calls, exportName)
 
 		mod.Funcs = append(mod.Funcs, wf)
-		out.Funcs = append(out.Funcs, CompiledFunc{
+		out.Funcs = append(out.Funcs, rtmod.CompiledFunc{
 			PreorderIndex: p.itemIdx, ExportName: exportName, Name: "<spec>",
 			ICCount: uint32(p.cfg.icCount), Reducible: true,
 		})
-		out.Items = append(out.Items, SpecBatchFuncOutput{
+		out.Items = append(out.Items, BatchFuncOutput{
 			ItemIndex: p.itemIdx, ExportName: exportName, ICCount: uint32(p.cfg.icCount),
 			DirectBatchCalls: calls.Sites(), InlinedCalleeBCs: calls.Pinned(),
 			InlinedSites: calls.inlined, IntrinsicSites: calls.intrinsics, FastExport: fastExport,
@@ -398,6 +401,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 
 		p := prepared[ft.prepIdx]
 		calls := newBatchCalls(mod, abi, bctx, p.item.Opt)
+
 		wfFast, ok := generic(mod, abi, p.item.Func, p.item.Opt, calls.altFastEntry(ft.spec))
 		if !ok {
 			return nil, ft.prepIdx
@@ -418,7 +422,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 	return out, -1
 }
 
-func (bc *BatchCalls) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolvedBatchDirectCall, bool) {
+func (bc *BatchCalls) resolveBatchDirectArm(dt DirectCallTarget) (resolvedBatchDirectCall, bool) {
 	isComp := bc.batchCtx.bcIsCompanion[dt.CalleeBC]
 
 	var targetFuncIdx uint32
@@ -457,4 +461,4 @@ func (bc *BatchCalls) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolvedBa
 }
 
 // GenericFast compiles an internal entry without feedback or deoptimization.
-type GenericFast func(*wasmmod.Module, *rtabi.ABI, *qjsbc.Func, Options, AltFastEntry) (wasmmod.Func, bool)
+type GenericFast func(*wasmmod.Module, *rtabi.ABI, *qjsbc.Func, rtmod.Options, AltFastEntry) (wasmmod.Func, bool)

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
@@ -35,7 +36,7 @@ func specEscapeStats() escapeStats {
 	}
 }
 
-func feedbackHasCtorTemplate(fb *rtmod.SpecFeedback) bool {
+func feedbackHasCtorTemplate(fb *spec.Feedback) bool {
 	if fb == nil {
 		return false
 	}
@@ -57,7 +58,7 @@ func feedbackHasCtorTemplate(fb *rtmod.SpecFeedback) bool {
 	return false
 }
 
-func recordBatchCtorElimination(items []rtmod.SpecBatchItem, wasmBytes []byte) {
+func recordBatchCtorElimination(items []spec.BatchItem, wasmBytes []byte) {
 	if len(wasmBytes) == 0 {
 		return
 	}
@@ -195,7 +196,7 @@ type specEntry struct {
 	icCount   uint32
 	opt       rtmod.Options
 	syncMode  bool
-	siteMap   *rtmod.FuncSiteMap
+	siteMap   *spec.FuncSiteMap
 	siteErr   bool
 
 	state           specState
@@ -212,7 +213,7 @@ func (e *specEntry) fn() *qjsbc.Func {
 	return e.script.funcAt(e.preIdx)
 }
 
-func (e *specEntry) ensureSiteMap() *rtmod.FuncSiteMap {
+func (e *specEntry) ensureSiteMap() *spec.FuncSiteMap {
 	if e.siteMap != nil || e.siteErr {
 		return e.siteMap
 	}
@@ -224,7 +225,7 @@ func (e *specEntry) ensureSiteMap() *rtmod.FuncSiteMap {
 		return nil
 	}
 
-	sm, err := rtmod.InspectFuncSites(fn)
+	sm, err := spec.InspectFuncSites(fn)
 	if err != nil {
 		e.siteErr = true
 
@@ -294,7 +295,7 @@ type specJob struct {
 	tier1Slot  uint32
 	fn         *qjsbc.Func
 	opt        rtmod.Options
-	fb         *rtmod.SpecFeedback
+	fb         *spec.Feedback
 	checks     []liveTargetCheck
 	companions []specDirectCompanion
 	protoEpoch uint32
@@ -337,7 +338,7 @@ type specManager struct {
 	bySlot         map[uint32]*specEntry
 	owners         map[specOwner]bool
 	builtinsLoaded bool
-	builtins       map[uint64]rtmod.SpecIntrinsicKind
+	builtins       map[uint64]spec.IntrinsicKind
 	epochPools     map[uint32]*epochCellPool // by QJSAOTGConstTable address
 	deoptState     uint32                    // QJSDeoptStress address (per-site deopt counts), 0 if none
 
@@ -656,7 +657,7 @@ func (m *specManager) enqueueSpecJob(
 	bcPtr uint32,
 	entry *specEntry,
 	fn *qjsbc.Func,
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	checks []liveTargetCheck,
 	companions []specDirectCompanion,
 	protoEpoch uint32,
@@ -768,7 +769,7 @@ func (m *specManager) compileSync(
 	bcPtr uint32,
 	entry *specEntry,
 	fn *qjsbc.Func,
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	companions []specDirectCompanion,
 	o2 *o2Input,
 ) (uint32, []uint32) {
@@ -776,7 +777,7 @@ func (m *specManager) compileSync(
 
 	var (
 		fastCell uint32
-		altFast  func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool)
+		altFast  func(*wasmmod.Module, *spec.BatchCalls, spec.AltFastEntry) (wasmmod.Func, bool)
 	)
 
 	if o2 != nil && o2.members == nil {
@@ -799,8 +800,8 @@ func (m *specManager) compileSync(
 		}
 	}
 
-	syncItems := make([]rtmod.SpecBatchItem, 0, 1+len(companions))
-	syncItems = append(syncItems, rtmod.SpecBatchItem{
+	syncItems := make([]spec.BatchItem, 0, 1+len(companions))
+	syncItems = append(syncItems, spec.BatchItem{
 		BC:          bcPtr,
 		Tier1Slot:   entry.tier1Slot,
 		Func:        fn,
@@ -817,7 +818,7 @@ func (m *specManager) compileSync(
 			continue
 		}
 
-		syncItems = append(syncItems, rtmod.SpecBatchItem{
+		syncItems = append(syncItems, spec.BatchItem{
 			BC:            comp.bcPtr,
 			Tier1Slot:     comp.tier1Slot,
 			Func:          comp.fn,
@@ -826,7 +827,7 @@ func (m *specManager) compileSync(
 		})
 	}
 
-	batchOut, err := rtmod.CompileSpeculativeBatch(syncItems, m.abi, emitGenericFast)
+	batchOut, err := spec.CompileSpeculativeBatch(syncItems, m.abi, emitGenericFast)
 	if err != nil || batchOut == nil || len(batchOut.Items) == 0 {
 		return 0, nil
 	}
@@ -950,23 +951,23 @@ func (m *specManager) loadBuiltins() {
 
 	kinds := [...]struct {
 		idx  int
-		kind rtmod.SpecIntrinsicKind
+		kind spec.IntrinsicKind
 	}{
-		{aotbridge.BuiltinMathSqrt, rtmod.IntrinsicMathSqrt},
-		{aotbridge.BuiltinMathAbs, rtmod.IntrinsicMathAbs},
-		{aotbridge.BuiltinMathFloor, rtmod.IntrinsicMathFloor},
-		{aotbridge.BuiltinMathCeil, rtmod.IntrinsicMathCeil},
-		{aotbridge.BuiltinMathTrunc, rtmod.IntrinsicMathTrunc},
-		{aotbridge.BuiltinMathMin, rtmod.IntrinsicMathMin},
-		{aotbridge.BuiltinMathMax, rtmod.IntrinsicMathMax},
-		{aotbridge.BuiltinMathImul, rtmod.IntrinsicMathImul},
-		{aotbridge.BuiltinArrayPush, rtmod.IntrinsicArrayPush},
-		{aotbridge.BuiltinArrayPop, rtmod.IntrinsicArrayPop},
-		{aotbridge.BuiltinFuncCall, rtmod.IntrinsicFuncCall},
-		{aotbridge.BuiltinStringCharCodeAt, rtmod.IntrinsicStringCharCodeAt},
+		{aotbridge.BuiltinMathSqrt, spec.IntrinsicMathSqrt},
+		{aotbridge.BuiltinMathAbs, spec.IntrinsicMathAbs},
+		{aotbridge.BuiltinMathFloor, spec.IntrinsicMathFloor},
+		{aotbridge.BuiltinMathCeil, spec.IntrinsicMathCeil},
+		{aotbridge.BuiltinMathTrunc, spec.IntrinsicMathTrunc},
+		{aotbridge.BuiltinMathMin, spec.IntrinsicMathMin},
+		{aotbridge.BuiltinMathMax, spec.IntrinsicMathMax},
+		{aotbridge.BuiltinMathImul, spec.IntrinsicMathImul},
+		{aotbridge.BuiltinArrayPush, spec.IntrinsicArrayPush},
+		{aotbridge.BuiltinArrayPop, spec.IntrinsicArrayPop},
+		{aotbridge.BuiltinFuncCall, spec.IntrinsicFuncCall},
+		{aotbridge.BuiltinStringCharCodeAt, spec.IntrinsicStringCharCodeAt},
 	}
 
-	bm := make(map[uint64]rtmod.SpecIntrinsicKind, len(kinds))
+	bm := make(map[uint64]spec.IntrinsicKind, len(kinds))
 	for _, entry := range kinds {
 		if entry.idx < len(funcs) && funcs[entry.idx] >= rtabi.ObjectTagThreshold {
 			bm[funcs[entry.idx]] = entry.kind

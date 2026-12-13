@@ -6,12 +6,12 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // Constructor templates and escape analysis in MIR O2 (M4d): Tier 1.5's
-// constructor targets with a template (rtmod.SpecCtorTarget, read by
+// constructor targets with a template (spec.CtorTarget, read by
 // recordCtorFeedback) become opt.CtorTemplate, each with an epoch cell of
 // its own, which O2 compiles as allocations (opt.CtorTemplates, in the
 // function and in the callees it inlines) and scalar-replaces when they do
@@ -30,7 +30,7 @@ var o2VirtualObjects, o2DeadAllocs atomic.Int64
 
 // o2Ctors returns the templates of Tier 1.5's constructor targets of tfb, by
 // call instruction, or nil.
-func (rc *specReadCtx) o2Ctors(tfb *rtmod.SpecFeedback) map[int]*opt.CtorTemplate {
+func (rc *specReadCtx) o2Ctors(tfb *spec.Feedback) map[int]*opt.CtorTemplate {
 	if tfb == nil || len(tfb.Ctors) == 0 || rc.m.knobs.o2Mode != opt.GuardDeopt {
 		return nil
 	}
@@ -54,7 +54,7 @@ func (rc *specReadCtx) o2Ctors(tfb *rtmod.SpecFeedback) map[int]*opt.CtorTemplat
 }
 
 // o2Ctor returns the template of ct, or nil.
-func (rc *specReadCtx) o2Ctor(ct *rtmod.SpecCtorTarget) *opt.CtorTemplate {
+func (rc *specReadCtx) o2Ctor(ct *spec.CtorTarget) *opt.CtorTemplate {
 	tm := ct.Template
 	if tm == nil || len(tm.LiveAtoms) != len(tm.Fields) || len(tm.Fields) == 0 || ct.CtorShapeID == 0 ||
 		ct.ExpectedCtor < rtabi.ObjectTagThreshold || ct.ExpectedProto < rtabi.ObjectTagThreshold || ct.CtorBC == 0 ||
@@ -88,11 +88,11 @@ func (rc *specReadCtx) o2Ctor(ct *rtmod.SpecCtorTarget) *opt.CtorTemplate {
 		var k opt.CtorFieldKind
 
 		switch f.SrcKind {
-		case rtmod.CtorFieldArg:
+		case spec.CtorFieldArg:
 			k = opt.FieldArg
-		case rtmod.CtorFieldConst:
+		case spec.CtorFieldConst:
 			k = opt.FieldConst
-		case rtmod.CtorFieldArgOrConst:
+		case spec.CtorFieldArgOrConst:
 			k = opt.FieldArgOrConst
 		default:
 			return nil
@@ -152,7 +152,7 @@ func (p *o2Prepared) escape(f *mir.Func, in *o2Input) error {
 
 // o2TemplatesCtors reports whether every constructor target of fb has a
 // template O2 can compile (o2Ctor's static conditions).
-func o2TemplatesCtors(fb *rtmod.SpecFeedback) bool {
+func o2TemplatesCtors(fb *spec.Feedback) bool {
 	for _, ct := range fb.Ctors {
 		tm := ct.Template
 		if tm == nil || len(tm.LiveAtoms) != len(tm.Fields) || len(tm.Fields) == 0 ||

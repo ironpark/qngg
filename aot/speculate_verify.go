@@ -3,8 +3,8 @@ package aot
 import (
 	"encoding/binary"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 func (m *specManager) verifyLiveTargets(
@@ -212,7 +212,7 @@ func (rc *specReadCtx) walkSavedChain(chain []rawICEntry) (uint64, bool) {
 	return curVal, true
 }
 
-func isAsyncCandidate(fb *rtmod.SpecFeedback) bool {
+func isAsyncCandidate(fb *spec.Feedback) bool {
 	return len(fb.Inlines) > 0 || len(fb.DirectCalls) > 0 || len(fb.PolyDirectCalls) > 0 ||
 		len(fb.Intrinsics) > 0 || len(fb.GlobalConsts) >= minGlobalConstSites || hasAtLeastTwoNumericFields(fb)
 }
@@ -221,7 +221,7 @@ func isAsyncCandidate(fb *rtmod.SpecFeedback) bool {
 // makes a function worth a MIR O2 compile on their own.
 const minGlobalConstSites = 2
 
-func hasAtLeastTwoNumericFields(fb *rtmod.SpecFeedback) bool {
+func hasAtLeastTwoNumericFields(fb *spec.Feedback) bool {
 	numFields := 0
 
 	for _, f := range fb.Fields {

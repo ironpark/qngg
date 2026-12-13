@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"testing"
@@ -34,8 +34,8 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, calleeSM.ICCount)
 
-	calleeFB := &SpecFeedback{
-		Fields: map[int]SpecFieldFeedback{
+	calleeFB := &Feedback{
+		Fields: map[int]FieldFeedback{
 			0: {ShapeID: 42, SlotOffset: 0, ValHint: rtabi.ValHintInt},
 			1: {ShapeID: 42, SlotOffset: 0},
 		},
@@ -63,11 +63,11 @@ func TestInspectFuncSitesAndSpecInlineValidation(t *testing.T) {
 	assert.Equal(t, rtabi.SiteGetField2, callerSM.Sites[0].Kind)
 	assert.Equal(t, 2, callerSM.Sites[0].CallInstIdx)
 
-	callerFB := &SpecFeedback{
-		Fields: map[int]SpecFieldFeedback{
+	callerFB := &Feedback{
+		Fields: map[int]FieldFeedback{
 			0: {ShapeID: 42, SlotOffset: 8, ProtoEpoch: 7, HolderPtr: 0x1000},
 		},
-		Inlines: map[int][]SpecInlineTarget{
+		Inlines: map[int][]InlineTarget{
 			2: {{
 				Kind:           InlineProtoMethod,
 				CallInstIdx:    2,
@@ -104,7 +104,7 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 		},
 	}
 
-	_, ok := validateInlineTarget(&SpecInlineTarget{
+	_, ok := validateInlineTarget(&InlineTarget{
 		Kind:         InlineGlobalFunc,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x1000,
 		Callee:       cyclic,
@@ -127,13 +127,13 @@ func TestSpecInlineRejectsCyclicAndPostMutationThrow(t *testing.T) {
 		},
 	}
 
-	_, ok = validateInlineTarget(&SpecInlineTarget{
+	_, ok = validateInlineTarget(&InlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      10,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x1000,
 		Callee:       postMutAdd,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 10, SlotOffset: 0},
 			},
 		},
@@ -146,7 +146,7 @@ type inlineSummary struct {
 	InlinedCalleeBCs []uint32
 }
 
-func inlineSitesForTest(fn *qjsbc.Func, fb *SpecFeedback) (inlineSummary, error) {
+func inlineSitesForTest(fn *qjsbc.Func, fb *Feedback) (inlineSummary, error) {
 	cfg, err := buildCFG(fn)
 	if err != nil {
 		return inlineSummary{}, err

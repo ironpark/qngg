@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"sync"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 type specReadCtx struct {
@@ -24,7 +24,7 @@ type specReadCtx struct {
 	companions        []specDirectCompanion
 	directCallees     []directCalleeRef
 	seenCompanionBC   map[uint32]bool
-	external          map[uint32]rtmod.FastTarget
+	external          map[uint32]spec.FastTarget
 }
 
 func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
@@ -45,10 +45,10 @@ func (rc *specReadCtx) recordDirectCompanion(res resolvedCallee) {
 	rc.seenCompanionBC[res.calleeBC] = true
 	if cell := rc.externalFastCell(res); cell != 0 {
 		if rc.external == nil {
-			rc.external = make(map[uint32]rtmod.FastTarget)
+			rc.external = make(map[uint32]spec.FastTarget)
 		}
 
-		rc.external[res.calleeBC] = rtmod.FastTarget{Cell: cell, Args: res.calleeFn.ArgCount}
+		rc.external[res.calleeBC] = spec.FastTarget{Cell: cell, Args: res.calleeFn.ArgCount}
 	}
 
 	rc.directCallees = append(rc.directCallees, directCalleeRef{
@@ -153,9 +153,9 @@ func readLiveICEntry(icBytes []byte, icIdx int, liveShape uint32) (rawICEntry, b
 }
 
 func (rc *specReadCtx) recordSiteFeedback(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	e0 rawICEntry,
 	depth int,
 	visiting map[uint32]bool,
@@ -164,13 +164,13 @@ func (rc *specReadCtx) recordSiteFeedback(
 	case rtabi.SiteGetField:
 		if e0.shapeID != rtabi.StringICShapeID {
 			if e0.holderPtr == 0 {
-				fb.Fields[site.ICIndex] = rtmod.SpecFieldFeedback{
+				fb.Fields[site.ICIndex] = spec.FieldFeedback{
 					ShapeID:    e0.shapeID,
 					SlotOffset: e0.slotOffset,
 					ValHint:    uint8(e0.protoEpoch),
 				}
 			} else if e0.protoEpoch == rc.curEpoch {
-				fb.Fields[site.ICIndex] = rtmod.SpecFieldFeedback{
+				fb.Fields[site.ICIndex] = spec.FieldFeedback{
 					ShapeID:    e0.shapeID,
 					SlotOffset: e0.slotOffset,
 					ProtoEpoch: e0.protoEpoch,
@@ -185,21 +185,21 @@ func (rc *specReadCtx) recordSiteFeedback(
 					kind:  checkGlobalChain,
 					chain: chain,
 				}); ok {
-					return rc.attachResolvedCall(fb, rtmod.InlineDirectFunc, site, e0, res, depth, visiting)
+					return rc.attachResolvedCall(fb, spec.InlineDirectFunc, site, e0, res, depth, visiting)
 				}
 			}
 		}
 
 	case rtabi.SitePutField:
 		if e0.holderPtr == 0 {
-			fb.Fields[site.ICIndex] = rtmod.SpecFieldFeedback{
+			fb.Fields[site.ICIndex] = spec.FieldFeedback{
 				ShapeID:    e0.shapeID,
 				SlotOffset: e0.slotOffset,
 			}
 		}
 
 	case rtabi.SiteGetVar:
-		fb.Fields[site.ICIndex] = rtmod.SpecFieldFeedback{
+		fb.Fields[site.ICIndex] = spec.FieldFeedback{
 			ShapeID:    e0.shapeID,
 			SlotOffset: e0.slotOffset,
 			ProtoEpoch: e0.protoEpoch,
@@ -219,7 +219,7 @@ func (rc *specReadCtx) recordSiteFeedback(
 
 	case rtabi.SiteInstanceof:
 		if e0.holderPtr == 0 && e0.protoEpoch == rc.curEpoch {
-			fb.Fields[site.ICIndex] = rtmod.SpecFieldFeedback{
+			fb.Fields[site.ICIndex] = spec.FieldFeedback{
 				ShapeID:    e0.shapeID,
 				SlotOffset: e0.slotOffset,
 				ProtoEpoch: e0.protoEpoch,
@@ -233,16 +233,16 @@ func (rc *specReadCtx) recordSiteFeedback(
 // recordOwnLength records a get_length site whose IC saw an object with an
 // own `length` data property. Arrays and strings take get_length's inline
 // fast paths and do not reach the IC.
-func recordOwnLength(fb *rtmod.SpecFeedback, icIndex int, e0 rawICEntry) {
+func recordOwnLength(fb *spec.Feedback, icIndex int, e0 rawICEntry) {
 	if e0.holderPtr != 0 || e0.shapeID == rtabi.StringICShapeID {
 		return
 	}
 
 	if fb.LengthFields == nil {
-		fb.LengthFields = make(map[int]rtmod.SpecFieldFeedback)
+		fb.LengthFields = make(map[int]spec.FieldFeedback)
 	}
 
-	fb.LengthFields[icIndex] = rtmod.SpecFieldFeedback{
+	fb.LengthFields[icIndex] = spec.FieldFeedback{
 		ShapeID:    e0.shapeID,
 		SlotOffset: e0.slotOffset,
 	}
@@ -258,8 +258,8 @@ type resolvedCallee struct {
 }
 
 func (rc *specReadCtx) recordGlobalCallSite(
-	fb *rtmod.SpecFeedback,
-	site rtmod.FuncSite,
+	fb *spec.Feedback,
+	site spec.FuncSite,
 	e0 rawICEntry,
 	depth int,
 	visiting map[uint32]bool,
@@ -288,11 +288,11 @@ func (rc *specReadCtx) recordGlobalCallSite(
 	}
 
 	if intrKind, cfuncSig, ok := rc.matchBuiltinIntrinsic(fnVal, depth); ok && intrKind.IsMath() {
-		fb.Intrinsics[site.CallInstIdx] = rtmod.SpecIntrinsicTarget{
+		fb.Intrinsics[site.CallInstIdx] = spec.IntrinsicTarget{
 			Kind:           intrKind,
 			CallInstIdx:    site.CallInstIdx,
 			LookupInstIdx:  site.InstIdx,
-			LookupKind:     rtmod.InlineGlobalFunc,
+			LookupKind:     spec.InlineGlobalFunc,
 			ShapeID:        e0.shapeID,
 			SlotOffset:     e0.slotOffset,
 			ProtoEpoch:     rc.curEpoch,
@@ -331,7 +331,7 @@ func (rc *specReadCtx) recordGlobalCallSite(
 
 	res.globalObjShape = globalObjShape
 
-	return rc.attachResolvedCall(fb, rtmod.InlineGlobalFunc, site, e0, res, depth, visiting)
+	return rc.attachResolvedCall(fb, spec.InlineGlobalFunc, site, e0, res, depth, visiting)
 }
 
 func (rc *specReadCtx) resolveCalleeFunc(fnVal uint64, baseCheck liveTargetCheck) (resolvedCallee, bool) {
@@ -380,9 +380,9 @@ func (rc *specReadCtx) resolveCalleeFunc(fnVal uint64, baseCheck liveTargetCheck
 }
 
 func (rc *specReadCtx) attachResolvedCall(
-	fb *rtmod.SpecFeedback,
-	kind rtmod.SpecInlineKind,
-	site rtmod.FuncSite,
+	fb *spec.Feedback,
+	kind spec.InlineKind,
+	site spec.FuncSite,
 	e0 rawICEntry,
 	res resolvedCallee,
 	depth int,
@@ -393,9 +393,9 @@ func (rc *specReadCtx) attachResolvedCall(
 	addedCheck := false
 
 	// Record candidate for guarded small-method inlining (acyclic only).
-	if !visiting[res.calleeBC] && rtmod.IsInlineEligible(res.calleeFn) {
+	if !visiting[res.calleeBC] && spec.IsInlineEligible(res.calleeFn) {
 		calleeFB, nestedChecks := rc.extractFeedbackForShape(res.calleeBC, res.calleeEntry, depth+1, visiting, 0)
-		fb.Inlines[site.CallInstIdx] = []rtmod.SpecInlineTarget{{
+		fb.Inlines[site.CallInstIdx] = []spec.InlineTarget{{
 			Kind:           kind,
 			CallInstIdx:    site.CallInstIdx,
 			LookupInstIdx:  site.InstIdx,
@@ -419,7 +419,7 @@ func (rc *specReadCtx) attachResolvedCall(
 	// inliner) when the callee belongs to the same owner, has no captured
 	// var_refs, and lives in the same realm.
 	if depth == 0 && rc.canDirectCall(res) {
-		fb.DirectCalls[site.CallInstIdx] = rtmod.SpecDirectCallTarget{
+		fb.DirectCalls[site.CallInstIdx] = spec.DirectCallTarget{
 			CallInstIdx:  site.CallInstIdx,
 			ExpectedFunc: res.fnVal,
 			CalleeBC:     res.calleeBC,
@@ -632,9 +632,9 @@ func readFieldICEntry(icBytes []byte, icIdx int, receiverShapeID uint32) (rawICE
 // intra-batch direct call candidates, and receiver-shape specialization for
 // polymorphic fields inside inherited methods.
 func (rc *specReadCtx) recordSiteFeedbackPoly(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	depth int,
 	visiting map[uint32]bool,
 	receiverShapeID uint32,
@@ -664,32 +664,32 @@ func (rc *specReadCtx) recordSiteFeedbackPoly(
 // shapes when every one holds the property as an own data property, for
 // inlined bodies to dispatch on the shape (esprima's Parser.match reads
 // the type of tokens of several shapes).
-func recordPolyOwnFields(fb *rtmod.SpecFeedback, icIndex int, entries []rawICEntry) {
+func recordPolyOwnFields(fb *spec.Feedback, icIndex int, entries []rawICEntry) {
 	if len(entries) < 2 {
 		return
 	}
 
-	arms := make([]rtmod.SpecFieldFeedback, 0, len(entries))
+	arms := make([]spec.FieldFeedback, 0, len(entries))
 
 	for _, e := range entries {
 		if e.holderPtr != 0 || e.shapeID == 0 || e.shapeID >= rtabi.StringICShapeID {
 			return
 		}
 
-		arms = append(arms, rtmod.SpecFieldFeedback{ShapeID: e.shapeID, SlotOffset: e.slotOffset})
+		arms = append(arms, spec.FieldFeedback{ShapeID: e.shapeID, SlotOffset: e.slotOffset})
 	}
 
 	if fb.PolyFields == nil {
-		fb.PolyFields = make(map[int][]rtmod.SpecFieldFeedback)
+		fb.PolyFields = make(map[int][]spec.FieldFeedback)
 	}
 
 	fb.PolyFields[icIndex] = arms
 }
 
 func (rc *specReadCtx) recordGetField2Poly(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	depth int,
 	visiting map[uint32]bool,
 	receiverShapeID uint32,
@@ -714,9 +714,9 @@ func (rc *specReadCtx) recordGetField2Poly(
 	}
 
 	var (
-		targets        []rtmod.SpecInlineTarget
+		targets        []spec.InlineTarget
 		checks         []liveTargetCheck
-		directArms     []rtmod.SpecDirectCallTarget
+		directArms     []spec.DirectCallTarget
 		seenDirectFunc map[uint64]bool
 	)
 
@@ -732,7 +732,7 @@ func (rc *specReadCtx) recordGetField2Poly(
 
 		armCheckAdded := false
 
-		if !visiting[res.calleeBC] && rtmod.IsInlineEligible(res.calleeFn) {
+		if !visiting[res.calleeBC] && spec.IsInlineEligible(res.calleeFn) {
 			target, armChecks := rc.buildInlineArm(kind, site, e, res, depth, visiting)
 			targets = append(targets, target)
 			checks = append(checks, armChecks...)
@@ -755,9 +755,9 @@ func (rc *specReadCtx) recordGetField2Poly(
 }
 
 func (rc *specReadCtx) recordStandaloneCallSitePoly(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	depth int,
 	visiting map[uint32]bool,
 ) []liveTargetCheck {
@@ -771,9 +771,9 @@ func (rc *specReadCtx) recordStandaloneCallSitePoly(
 	}
 
 	var (
-		targets        []rtmod.SpecInlineTarget
+		targets        []spec.InlineTarget
 		checks         []liveTargetCheck
-		directArms     []rtmod.SpecDirectCallTarget
+		directArms     []spec.DirectCallTarget
 		seenDirectFunc map[uint64]bool
 	)
 
@@ -791,10 +791,10 @@ func (rc *specReadCtx) recordStandaloneCallSitePoly(
 
 		armCheckAdded := false
 
-		if !visiting[res.calleeBC] && rtmod.IsInlineEligible(res.calleeFn) {
+		if !visiting[res.calleeBC] && spec.IsInlineEligible(res.calleeFn) {
 			calleeFB, nestedChecks := rc.extractFeedbackForShape(res.calleeBC, res.calleeEntry, depth+1, visiting, 0)
-			targets = append(targets, rtmod.SpecInlineTarget{
-				Kind:           rtmod.InlineDirectFunc,
+			targets = append(targets, spec.InlineTarget{
+				Kind:           spec.InlineDirectFunc,
 				CallInstIdx:    site.CallInstIdx,
 				LookupInstIdx:  -1,
 				ProtoEpoch:     rc.curEpoch,
@@ -826,7 +826,7 @@ func (rc *specReadCtx) recordPolyDirectArm(
 	callInstIdx, capHint int,
 	res resolvedCallee,
 	armCheckAdded bool,
-	directArms *[]rtmod.SpecDirectCallTarget,
+	directArms *[]spec.DirectCallTarget,
 	seenDirectFunc *map[uint64]bool,
 	checks *[]liveTargetCheck,
 ) {
@@ -843,7 +843,7 @@ func (rc *specReadCtx) recordPolyDirectArm(
 	}
 
 	(*seenDirectFunc)[res.fnVal] = true
-	*directArms = append(*directArms, rtmod.SpecDirectCallTarget{
+	*directArms = append(*directArms, spec.DirectCallTarget{
 		CallInstIdx:  callInstIdx,
 		ExpectedFunc: res.fnVal,
 		CalleeBC:     res.calleeBC,
@@ -858,9 +858,9 @@ func (rc *specReadCtx) recordPolyDirectArm(
 }
 
 func assignDirectCallTargets(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	callInstIdx int,
-	directArms []rtmod.SpecDirectCallTarget,
+	directArms []spec.DirectCallTarget,
 ) {
 	if len(directArms) == 1 {
 		fb.DirectCalls[callInstIdx] = directArms[0]
@@ -870,7 +870,7 @@ func assignDirectCallTargets(
 }
 
 func (rc *specReadCtx) recordGetField2Field(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icIndex int,
 	entries []rawICEntry,
 	receiverShapeID uint32,
@@ -887,12 +887,12 @@ func (rc *specReadCtx) recordGetField2Field(
 	}
 
 	if eField.holderPtr == 0 {
-		fb.Fields[icIndex] = rtmod.SpecFieldFeedback{
+		fb.Fields[icIndex] = spec.FieldFeedback{
 			ShapeID:    eField.shapeID,
 			SlotOffset: eField.slotOffset,
 		}
 	} else if eField.protoEpoch == rc.curEpoch {
-		fb.Fields[icIndex] = rtmod.SpecFieldFeedback{
+		fb.Fields[icIndex] = spec.FieldFeedback{
 			ShapeID:    eField.shapeID,
 			SlotOffset: eField.slotOffset,
 			ProtoEpoch: eField.protoEpoch,
@@ -902,18 +902,18 @@ func (rc *specReadCtx) recordGetField2Field(
 }
 
 func (rc *specReadCtx) buildInlineArm(
-	kind rtmod.SpecInlineKind,
-	site rtmod.FuncSite,
+	kind spec.InlineKind,
+	site spec.FuncSite,
 	e rawICEntry,
 	res resolvedCallee,
 	depth int,
 	visiting map[uint32]bool,
-) (rtmod.SpecInlineTarget, []liveTargetCheck) {
+) (spec.InlineTarget, []liveTargetCheck) {
 	calleeFB, nestedChecks := rc.extractFeedbackForShape(
 		res.calleeBC, res.calleeEntry, depth+1, visiting, e.shapeID,
 	)
 
-	target := rtmod.SpecInlineTarget{
+	target := spec.InlineTarget{
 		Kind:           kind,
 		CallInstIdx:    site.CallInstIdx,
 		LookupInstIdx:  site.InstIdx,
@@ -934,7 +934,7 @@ func (rc *specReadCtx) buildInlineArm(
 	return target, armChecks
 }
 
-func prioritizeReceiverArm(targets []rtmod.SpecInlineTarget, receiverShapeID uint32) {
+func prioritizeReceiverArm(targets []spec.InlineTarget, receiverShapeID uint32) {
 	if receiverShapeID == 0 || len(targets) <= 1 {
 		return
 	}
@@ -964,23 +964,23 @@ func selectFieldEntry(entries []rawICEntry, receiverShapeID uint32) (rawICEntry,
 	return rawICEntry{}, false
 }
 
-func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (rtmod.SpecIntrinsicKind, uint64, bool) {
+func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (spec.IntrinsicKind, uint64, bool) {
 	if fnVal < rtabi.ObjectTagThreshold {
-		return rtmod.IntrinsicNone, 0, false
+		return spec.IntrinsicNone, 0, false
 	}
 
 	kind, ok := rc.m.builtins[fnVal]
-	if !ok || kind == rtmod.IntrinsicNone {
+	if !ok || kind == spec.IntrinsicNone {
 		return rc.matchCFuncF64Intrinsic(fnVal)
 	}
 
-	if kind == rtmod.IntrinsicFuncCall && depth > 0 {
-		return rtmod.IntrinsicNone, 0, false
+	if kind == spec.IntrinsicFuncCall && depth > 0 {
+		return spec.IntrinsicNone, 0, false
 	}
 
 	sig, ok := rc.readCFuncSig(uint32(fnVal))
 	if !ok {
-		return rtmod.IntrinsicNone, 0, false
+		return spec.IntrinsicNone, 0, false
 	}
 
 	return kind, sig, true
@@ -993,19 +993,19 @@ func (rc *specReadCtx) matchBuiltinIntrinsic(fnVal uint64, depth int) (rtmod.Spe
 // __indirect_function_table once the callee identity and its whole u.cfunc
 // signature (c_function included) are guarded, which keeps results
 // bit-identical and makes a reassigned Math.pow fall back to a normal call.
-func (rc *specReadCtx) matchCFuncF64Intrinsic(fnVal uint64) (rtmod.SpecIntrinsicKind, uint64, bool) {
+func (rc *specReadCtx) matchCFuncF64Intrinsic(fnVal uint64) (spec.IntrinsicKind, uint64, bool) {
 	sig, ok := rc.readCFuncSig(uint32(fnVal))
 	if !ok {
-		return rtmod.IntrinsicNone, 0, false
+		return spec.IntrinsicNone, 0, false
 	}
 
-	switch rtmod.CFuncSigProto(sig) {
-	case rtmod.CProtoFF:
-		return rtmod.IntrinsicCFuncFF, sig, true
-	case rtmod.CProtoFFF:
-		return rtmod.IntrinsicCFuncFFF, sig, true
+	switch spec.CFuncSigProto(sig) {
+	case spec.CProtoFF:
+		return spec.IntrinsicCFuncFF, sig, true
+	case spec.CProtoFFF:
+		return spec.IntrinsicCFuncFFF, sig, true
 	default:
-		return rtmod.IntrinsicNone, 0, false
+		return spec.IntrinsicNone, 0, false
 	}
 }
 
@@ -1030,9 +1030,9 @@ func (rc *specReadCtx) readCFuncSig(objPtr uint32) (uint64, bool) {
 }
 
 func (rc *specReadCtx) tryRecordGetField2Intrinsic(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	entries []rawICEntry,
 	depth int,
 ) ([]liveTargetCheck, bool) {
@@ -1044,7 +1044,7 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 	if entries[0].holderPtr != 0 {
 		var (
 			commonFnVal uint64
-			commonKind  rtmod.SpecIntrinsicKind
+			commonKind  spec.IntrinsicKind
 			commonSig   uint64
 		)
 
@@ -1079,11 +1079,11 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 			lookupIdx = site.InstIdx
 		}
 
-		fb.Intrinsics[site.CallInstIdx] = rtmod.SpecIntrinsicTarget{
+		fb.Intrinsics[site.CallInstIdx] = spec.IntrinsicTarget{
 			Kind:          commonKind,
 			CallInstIdx:   site.CallInstIdx,
 			LookupInstIdx: lookupIdx,
-			LookupKind:    rtmod.InlineProtoMethod,
+			LookupKind:    spec.InlineProtoMethod,
 			ShapeID:       e0.shapeID,
 			SlotOffset:    e0.slotOffset,
 			ProtoEpoch:    rc.curEpoch,
@@ -1125,11 +1125,11 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 		return nil, false
 	}
 
-	fb.Intrinsics[site.CallInstIdx] = rtmod.SpecIntrinsicTarget{
+	fb.Intrinsics[site.CallInstIdx] = spec.IntrinsicTarget{
 		Kind:          kind,
 		CallInstIdx:   site.CallInstIdx,
 		LookupInstIdx: site.InstIdx,
-		LookupKind:    rtmod.InlineOwnMethod,
+		LookupKind:    spec.InlineOwnMethod,
 		ShapeID:       e0.shapeID,
 		SlotOffset:    e0.slotOffset,
 		ProtoEpoch:    rc.curEpoch,
@@ -1148,10 +1148,10 @@ func (rc *specReadCtx) tryRecordGetField2Intrinsic(
 
 func (rc *specReadCtx) resolvePolyArmCallee(
 	icBytes []byte,
-	site rtmod.FuncSite,
+	site spec.FuncSite,
 	e rawICEntry,
 	numWays int,
-) (rtmod.SpecInlineKind, resolvedCallee, bool) {
+) (spec.InlineKind, resolvedCallee, bool) {
 	if e.holderPtr != 0 {
 		if e.protoEpoch != rc.curEpoch {
 			return 0, resolvedCallee{}, false
@@ -1168,7 +1168,7 @@ func (rc *specReadCtx) resolvePolyArmCallee(
 			slotOffset: e.slotOffset,
 		})
 
-		return rtmod.InlineProtoMethod, res, ok
+		return spec.InlineProtoMethod, res, ok
 	}
 
 	if numWays != 1 || len(site.ChainICs) < 2 {
@@ -1185,7 +1185,7 @@ func (rc *specReadCtx) resolvePolyArmCallee(
 		chain: chain,
 	})
 
-	return rtmod.InlineOwnMethod, res, ok
+	return spec.InlineOwnMethod, res, ok
 }
 
 func (rc *specReadCtx) extractFeedbackForShape(
@@ -1194,7 +1194,7 @@ func (rc *specReadCtx) extractFeedbackForShape(
 	depth int,
 	visiting map[uint32]bool,
 	receiverShapeID uint32,
-) (*rtmod.SpecFeedback, []liveTargetCheck) {
+) (*spec.Feedback, []liveTargetCheck) {
 	if visiting[bcPtr] {
 		return nil, nil
 	}
@@ -1217,12 +1217,12 @@ func (rc *specReadCtx) extractFeedbackForShape(
 		return nil, nil
 	}
 
-	fb := &rtmod.SpecFeedback{
-		Fields:          make(map[int]rtmod.SpecFieldFeedback),
-		Inlines:         make(map[int][]rtmod.SpecInlineTarget),
-		Intrinsics:      make(map[int]rtmod.SpecIntrinsicTarget),
-		DirectCalls:     make(map[int]rtmod.SpecDirectCallTarget),
-		PolyDirectCalls: make(map[int][]rtmod.SpecDirectCallTarget),
+	fb := &spec.Feedback{
+		Fields:          make(map[int]spec.FieldFeedback),
+		Inlines:         make(map[int][]spec.InlineTarget),
+		Intrinsics:      make(map[int]spec.IntrinsicTarget),
+		DirectCalls:     make(map[int]spec.DirectCallTarget),
+		PolyDirectCalls: make(map[int][]spec.DirectCallTarget),
 		ProtoEpoch:      rc.curEpoch,
 	}
 

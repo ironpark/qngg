@@ -1,8 +1,9 @@
-package rtmod
+package spec
 
 import (
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // InlinedCall is a call site MIR O2 inlines (InlinedCalls).
@@ -22,12 +23,12 @@ type InlinedArm struct {
 // InlinedCalls returns the call sites of fn, by call instruction, at which
 // the inline planner accepts targets from fb. MIR O2 checks the
 // resulting plan against its own lowering.
-func InlinedCalls(fn *qjsbc.Func, fb *SpecFeedback, abi *rtabi.ABI) map[int]InlinedCall {
+func InlinedCalls(fn *qjsbc.Func, fb *Feedback, abi *rtabi.ABI) map[int]InlinedCall {
 	if fn == nil || fb == nil || len(fb.Inlines) == 0 {
 		return nil
 	}
 
-	if reason, _ := UnsupportedReason(fn); reason != "" {
+	if reason, _ := rtmod.UnsupportedReason(fn); reason != "" {
 		return nil
 	}
 

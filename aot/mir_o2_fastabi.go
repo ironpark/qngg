@@ -9,6 +9,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
@@ -25,7 +26,7 @@ var o2FastEntries = os.Getenv("QNGG_MIR_O2_FAST") != "0"
 var o2FastCells = os.Getenv("QNGG_MIR_O2_FAST_CELLS") != "0"
 
 // Both kinds of entry must agree on the Wasm signature and frame layout.
-func fastInput(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e rtmod.AltFastEntry) codegen.Input {
+func fastInput(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e spec.AltFastEntry) codegen.Input {
 	return codegen.Input{
 		Module: m, ABI: abi, Fn: fn,
 		Options: codegen.Options{
@@ -41,7 +42,9 @@ func fastInput(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Option
 
 // emitGenericFast lowers companion copies and declined O2 entries through
 // O0. Private helpers have no feedback, deopt guards or tier-up budget.
-func emitGenericFast(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
+func emitGenericFast(
+	m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.Options, e spec.AltFastEntry,
+) (wasmmod.Func, bool) {
 	f, rej := build.Build(fn, build.Options{MappedArguments: true, O0: true})
 	if rej != nil {
 		return wasmmod.Func{}, false
@@ -59,12 +62,12 @@ func emitGenericFast(m *wasmmod.Module, abi *rtabi.ABI, fn *qjsbc.Func, o rtmod.
 	return wf, err == nil
 }
 
-// altFast returns the rtmod.SpecBatchItem.AltFast hook compiling p's
+// altFast returns the spec.BatchItem.AltFast hook compiling p's
 // fast-ABI entry.
 func (p *o2Prepared) altFast(
 	abi *rtabi.ABI, bo rtmod.Options,
-) func(*wasmmod.Module, *rtmod.BatchCalls, rtmod.AltFastEntry) (wasmmod.Func, bool) {
-	return func(m *wasmmod.Module, calls *rtmod.BatchCalls, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
+) func(*wasmmod.Module, *spec.BatchCalls, spec.AltFastEntry) (wasmmod.Func, bool) {
+	return func(m *wasmmod.Module, calls *spec.BatchCalls, e spec.AltFastEntry) (wasmmod.Func, bool) {
 		t0 := time.Now()
 
 		in := fastInput(m, abi, p.fn, bo, e)
@@ -73,6 +76,7 @@ func (p *o2Prepared) altFast(
 		in.Fast.ExtraIdx, in.Fast.Tier1Slot, in.Fast.GenCell = e.ExtraIdx, e.Tier1Slot, e.GenCell
 		in.Fast.Self = func(v *mir.Value) bool {
 			idx, ok := p.f.CallInst[v]
+
 			return ok && p.bfb != nil && p.bfb.DirectCalls[idx].CalleeBC == e.BC
 		}
 
@@ -107,7 +111,7 @@ func (p *o2Prepared) altFast(
 // o2DirectCalls caches the direct call helpers of p's call sites in one
 // batch module, which p's export and its fast-ABI entry share.
 type o2DirectCalls struct {
-	calls   *rtmod.BatchCalls
+	calls   *spec.BatchCalls
 	helpers map[o2DirectKey]o2DirectHelper
 }
 
@@ -121,7 +125,7 @@ type o2DirectHelper struct {
 	ok  bool
 }
 
-// Fast cells (rtmod.SpecBatchItem.AltFastCell): a word pair per
+// Fast cells (spec.BatchItem.AltFastCell): a word pair per
 // function O2 compiles with fast-ABI entries, the table slots of its live
 // O2 code's export and fast-ABI entry, or 0 while its live code is not
 // O2's or has no entry. A direct call whose generation cell missed (the

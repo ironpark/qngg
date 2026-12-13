@@ -8,6 +8,7 @@ import (
 	wasmtime "github.com/ironpark/wasmtime-pure-go"
 
 	"github.com/ironpark/qngg/aot/internal/libm"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
@@ -180,7 +181,7 @@ func (m *specManager) specBatchLabels(
 }
 
 // batchItemSlots returns the Tier 1 slots of items.
-func batchItemSlots(items []rtmod.SpecBatchItem) []uint32 {
+func batchItemSlots(items []spec.BatchItem) []uint32 {
 	slots := make([]uint32, len(items))
 	for i, it := range items {
 		slots[i] = it.Tier1Slot

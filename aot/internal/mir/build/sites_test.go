@@ -5,7 +5,7 @@ import (
 
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 )
 
 // cfgSite is one IC site of the ported CFG analysis.
@@ -14,7 +14,7 @@ type cfgSite struct {
 	kind        mir.SiteKind
 }
 
-// cfgSites lists the IC sites of c in block order, as baseline's
+// cfgSites lists the IC sites of c in block order, as the feedback planner's
 // InspectFuncSites walks them.
 func cfgSites(c *funcCFG) []cfgSite {
 	var sites []cfgSite
@@ -31,9 +31,9 @@ func cfgSites(c *funcCFG) []cfgSite {
 }
 
 // TestSiteNumberingMatchesBaseline checks, for every function of the corpus,
-// that the ported CFG analysis accepts exactly the functions baseline's
+// that the ported CFG analysis accepts exactly the functions the planner's
 // InspectFuncSites accepts, with the same aot_ic count, and gives every
-// baseline IC site (get_field, get_field2, put_field, get_var, put_var,
+// feedback planner IC site (get_field, get_field2, put_field, get_var, put_var,
 // instanceof, standalone call) the same index at the same cloned
 // instruction. The get_length and object literal sites, which
 // InspectFuncSites does not list, must take exactly the remaining indices.
@@ -47,7 +47,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 		for fi, fn := range cf.File.Funcs() {
 			funcs++
 
-			want, werr := rtmod.InspectFuncSites(fn)
+			want, werr := spec.InspectFuncSites(fn)
 
 			var c *funcCFG
 
@@ -60,7 +60,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			}
 
 			if (werr == nil) != (reason == "") {
-				t.Errorf("%s func %d: baseline error %v, port %q", cf.Name, fi, werr, reason)
+				t.Errorf("%s func %d: feedback planner error %v, port %q", cf.Name, fi, werr, reason)
 
 				continue
 			}
@@ -72,7 +72,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			accepted++
 
 			if c.icCount != want.ICCount {
-				t.Errorf("%s func %d: ICCount %d, baseline %d", cf.Name, fi, c.icCount, want.ICCount)
+				t.Errorf("%s func %d: ICCount %d, feedback planner %d", cf.Name, fi, c.icCount, want.ICCount)
 
 				continue
 			}
@@ -95,7 +95,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			for _, ws := range want.Sites {
 				s, ok := byIndex[ws.ICIndex]
 				if !ok || s.inst != ws.InstIdx || int(s.kind) != int(ws.Kind) {
-					t.Errorf("%s func %d: baseline site %d (%v at inst %d), port %+v", cf.Name, fi,
+					t.Errorf("%s func %d: feedback planner site %d (%v at inst %d), port %+v", cf.Name, fi,
 						ws.ICIndex, ws.Kind, ws.InstIdx, s)
 				}
 
@@ -104,7 +104,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 
 			for _, s := range byIndex {
 				if s.kind != mir.SiteGetLength && s.kind != mir.SiteObjectLiteral {
-					t.Errorf("%s func %d: site %+v missing from baseline", cf.Name, fi, s)
+					t.Errorf("%s func %d: site %+v missing from feedback planner", cf.Name, fi, s)
 				}
 			}
 
@@ -119,7 +119,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 			builtSites += len(f.Sites)
 
 			if f.ICCount != c.icCount {
-				t.Errorf("%s func %d: MIR ICCount %d, baseline %d", cf.Name, fi, f.ICCount, c.icCount)
+				t.Errorf("%s func %d: MIR ICCount %d, feedback planner %d", cf.Name, fi, f.ICCount, c.icCount)
 			}
 
 			dropped += checkBuiltSites(t, cf.Name, fi, f, got, handlerInsts(c))
@@ -130,7 +130,7 @@ func TestSiteNumberingMatchesBaseline(t *testing.T) {
 		t.Errorf("nothing compared: %d accepted, %d built, %d sites", accepted, built, sites)
 	}
 
-	t.Logf("site numbering: %d funcs, %d accepted by baseline with %d IC sites, all equal; "+
+	t.Logf("site numbering: %d funcs, %d accepted by feedback planner with %d IC sites, all equal; "+
 		"%d built by MIR with %d sites, %d dropped in unreachable catch handlers",
 		funcs, accepted, sites, built, builtSites, dropped)
 }

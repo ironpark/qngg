@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"testing"
@@ -51,10 +51,10 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 	}
 
 	// Build a 4-way polymorphic site with distinct shape IDs and CalleeBCs.
-	targets := make([]SpecInlineTarget, 4)
+	targets := make([]InlineTarget, 4)
 	for i := range 4 {
 		sid := uint32(100 + i)
-		targets[i] = SpecInlineTarget{
+		targets[i] = InlineTarget{
 			Kind:          InlineProtoMethod,
 			CallInstIdx:   2,
 			LookupInstIdx: 1,
@@ -65,8 +65,8 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 			ExpectedFunc:  rtabi.ObjectTagThreshold | uint64(0x2000+i*0x10),
 			CalleeBC:      uint32(0x3000 + i*0x10),
 			Callee:        armFns[i],
-			CalleeFeedback: &SpecFeedback{
-				Fields: map[int]SpecFieldFeedback{
+			CalleeFeedback: &Feedback{
+				Fields: map[int]FieldFeedback{
 					0: {ShapeID: sid, SlotOffset: uint32(i * 8)},
 				},
 				ProtoEpoch: 9,
@@ -74,8 +74,8 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		}
 	}
 
-	out, err := inlineSitesForTest(caller, &SpecFeedback{
-		Inlines:    map[int][]SpecInlineTarget{2: targets},
+	out, err := inlineSitesForTest(caller, &Feedback{
+		Inlines:    map[int][]InlineTarget{2: targets},
 		ProtoEpoch: 9,
 	})
 	require.NoError(t, err)
@@ -83,7 +83,7 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 	assert.Equal(t, []uint32{0x3000, 0x3010, 0x3020, 0x3030}, out.InlinedCalleeBCs)
 
 	// Replace arm 2 with a cyclic (ineligible) callee; the remaining 3 arms must still inline.
-	targetsWithCyclic := append([]SpecInlineTarget(nil), targets...)
+	targetsWithCyclic := append([]InlineTarget(nil), targets...)
 	targetsWithCyclic[2].Callee = &qjsbc.Func{
 		Kind: qjsbc.FuncNormal,
 		Insts: []qjsbc.Inst{
@@ -92,8 +92,8 @@ func TestPolyInline4WayAndPartialArms(t *testing.T) {
 		},
 	}
 
-	out3, err := inlineSitesForTest(caller, &SpecFeedback{
-		Inlines:    map[int][]SpecInlineTarget{2: targetsWithCyclic},
+	out3, err := inlineSitesForTest(caller, &Feedback{
+		Inlines:    map[int][]InlineTarget{2: targetsWithCyclic},
 		ProtoEpoch: 9,
 	})
 	require.NoError(t, err)
@@ -109,7 +109,7 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 
 	pc := 0
 
-	inlines := make(map[int][]SpecInlineTarget)
+	inlines := make(map[int][]InlineTarget)
 	callee := makeFieldGetterCallee(10)
 
 	for s := range 10 {
@@ -124,11 +124,11 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 		)
 		pc += 10
 
-		arms := make([]SpecInlineTarget, 4)
+		arms := make([]InlineTarget, 4)
 		for w := range 4 {
 			sid := uint32(200 + s*4 + w)
 			bc := uint32(0x4000 + (s*4+w)*0x10)
-			arms[w] = SpecInlineTarget{
+			arms[w] = InlineTarget{
 				Kind:          InlineProtoMethod,
 				CallInstIdx:   callIdx,
 				LookupInstIdx: lkIdx,
@@ -139,8 +139,8 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 				ExpectedFunc:  rtabi.ObjectTagThreshold | uint64(0x5000+s*4+w),
 				CalleeBC:      bc,
 				Callee:        callee,
-				CalleeFeedback: &SpecFeedback{
-					Fields:     map[int]SpecFieldFeedback{0: {ShapeID: sid, SlotOffset: 0}},
+				CalleeFeedback: &Feedback{
+					Fields:     map[int]FieldFeedback{0: {ShapeID: sid, SlotOffset: 0}},
 					ProtoEpoch: 3,
 				},
 			}
@@ -157,7 +157,7 @@ func TestPolyInlineBCCapEnforced(t *testing.T) {
 		Insts:    insts,
 	}
 
-	out, err := inlineSitesForTest(caller, &SpecFeedback{
+	out, err := inlineSitesForTest(caller, &Feedback{
 		Inlines:    inlines,
 		ProtoEpoch: 3,
 	})
@@ -186,7 +186,7 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 		},
 	}
 
-	prep, ok := validateInlineTarget(&SpecInlineTarget{
+	prep, ok := validateInlineTarget(&InlineTarget{
 		Kind:         InlineGlobalFunc,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
@@ -214,14 +214,14 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 		},
 	}
 
-	prepArb, ok := validateInlineTarget(&SpecInlineTarget{
+	prepArb, ok := validateInlineTarget(&InlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      50,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       arbPutCallee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 50, SlotOffset: 0},
 				1: {ShapeID: 50, SlotOffset: 8},
 				2: {ShapeID: 60, SlotOffset: 0},
@@ -255,18 +255,18 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 	chains := InspectCtorChains(subCallee)
 	require.Equal(t, []int{0, 1}, chains[9])
 
-	prepSub, ok := validateInlineTarget(&SpecInlineTarget{
+	prepSub, ok := validateInlineTarget(&InlineTarget{
 		Kind:         InlineOwnMethod,
 		ShapeID:      70,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       subCallee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2, HolderPtr: 0},
 				1: {ShapeID: 71, SlotOffset: 8},
 			},
-			Ctors: map[int]SpecCtorTarget{
+			Ctors: map[int]CtorTarget{
 				9: {
 					ExpectedCtor: rtabi.ObjectTagThreshold | 0x6000,
 					ProtoEpoch:   5,
@@ -282,18 +282,18 @@ func TestInlineMutatedArgsPreMutationPutFieldAndColdThrow(t *testing.T) {
 	assert.NotEmpty(t, prepSub.coldThrowBlocks)
 
 	// Same OpCallConstructor callee at nested depth 1 must be rejected.
-	_, okNested := validateInlineTarget(&SpecInlineTarget{
+	_, okNested := validateInlineTarget(&InlineTarget{
 		Kind:         InlineOwnMethod,
 		ShapeID:      70,
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x2000,
 		CalleeBC:     0x3000,
 		Callee:       subCallee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 1, SlotOffset: 0, ProtoEpoch: 2, HolderPtr: 0},
 				1: {ShapeID: 71, SlotOffset: 8},
 			},
-			Ctors: map[int]SpecCtorTarget{
+			Ctors: map[int]CtorTarget{
 				9: {
 					ExpectedCtor: rtabi.ObjectTagThreshold | 0x6000,
 					ProtoEpoch:   5,

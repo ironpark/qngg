@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"sync/atomic"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // Epoch cells (see aot/internal/rtmod/epoch_cell.go and "Epoch cells" in
@@ -170,7 +170,7 @@ func (rc *specReadCtx) funcIdentityCell(expected uint64, calleeBC uint32) uint32
 // assignEpochCells gives every site of fb, and of the feedback of the
 // callees it inlines, whose guard compares rt->proto_epoch an epoch cell.
 // Constructor and instanceof guards keep comparing with the baked epoch.
-func (rc *specReadCtx) assignEpochCells(fb *rtmod.SpecFeedback) {
+func (rc *specReadCtx) assignEpochCells(fb *spec.Feedback) {
 	if fb == nil {
 		return
 	}
@@ -182,7 +182,7 @@ func (rc *specReadCtx) assignEpochCells(fb *rtmod.SpecFeedback) {
 	}
 
 	for idx, t := range fb.Intrinsics {
-		if t.LookupKind == rtmod.InlineProtoMethod && t.LookupInstIdx >= 0 {
+		if t.LookupKind == spec.InlineProtoMethod && t.LookupInstIdx >= 0 {
 			t.EpochCell = rc.protoLookupCell(t.ShapeID, t.HolderPtr, t.SlotOffset, 0, 0)
 			fb.Intrinsics[idx] = t
 		}
@@ -210,11 +210,11 @@ func (rc *specReadCtx) assignEpochCells(fb *rtmod.SpecFeedback) {
 	}
 }
 
-func (rc *specReadCtx) assignInlineCell(t *rtmod.SpecInlineTarget) {
+func (rc *specReadCtx) assignInlineCell(t *spec.InlineTarget) {
 	switch t.Kind {
-	case rtmod.InlineProtoMethod:
+	case spec.InlineProtoMethod:
 		t.EpochCell = rc.protoLookupCell(t.ShapeID, t.HolderPtr, t.SlotOffset, t.ExpectedFunc, t.CalleeBC)
-	case rtmod.InlineOwnMethod, rtmod.InlineGlobalFunc, rtmod.InlineDirectFunc:
+	case spec.InlineOwnMethod, spec.InlineGlobalFunc, spec.InlineDirectFunc:
 		t.EpochCell = rc.funcIdentityCell(t.ExpectedFunc, t.CalleeBC)
 	}
 

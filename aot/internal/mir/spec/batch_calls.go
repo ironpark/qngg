@@ -1,15 +1,15 @@
-package rtmod
+package spec
 
 import (
 	"slices"
 
-	"github.com/ironpark/qngg/aot/internal/wasmenc"
-
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
-// BatchCalls lets the code SpecBatchItem.Alt compiles (MIR O2) call the
+// BatchCalls lets the code BatchItem.Alt compiles (MIR O2) call the
 // functions of its batch directly. DirectCall
 // returns an extra helper of the module with the signature of the
 // generic direct call helper (wasmmod.DirectCallHelperID), which a call
@@ -18,13 +18,13 @@ import (
 // installed, its realm) and calls the target's code in the module: its
 // fast-ABI entry when it has one, its export otherwise; any other callee
 // goes to the next target's helper and, after the last, to the generic
-// helper. The callees' bytecodes are pinned (SpecBatchFuncOutput.
+// helper. The callees' bytecodes are pinned (BatchFuncOutput.
 // InlinedCalleeBCs).
 type BatchCalls struct {
 	mod      *wasmmod.Module
 	abi      *rtabi.ABI
 	batchCtx *batchCompileCtx
-	opt      Options
+	opt      rtmod.Options
 	// bcs are the pinned callee bytecodes; bcSet the same as a set.
 	bcs   []uint32
 	bcSet map[uint32]bool
@@ -36,7 +36,7 @@ type BatchCalls struct {
 	noCompanions bool
 	external     map[uint32]FastTarget
 	// inlined and intrinsics count the call sites the Alt code inlined
-	// and made intrinsic (its SpecBatchFuncOutput's InlinedSites and
+	// and made intrinsic (its BatchFuncOutput's InlinedSites and
 	// IntrinsicSites).
 	inlined, intrinsics int
 }
@@ -47,7 +47,7 @@ func (bc *BatchCalls) NoteSpecialized(inlined, intrinsics int) {
 	bc.inlined, bc.intrinsics = inlined, intrinsics
 }
 
-func newBatchCalls(mod *wasmmod.Module, abi *rtabi.ABI, bctx *batchCompileCtx, opt Options) *BatchCalls {
+func newBatchCalls(mod *wasmmod.Module, abi *rtabi.ABI, bctx *batchCompileCtx, opt rtmod.Options) *BatchCalls {
 	return &BatchCalls{
 		mod: mod, abi: abi, batchCtx: bctx, opt: opt,
 		bcSet: map[uint32]bool{},
@@ -116,7 +116,7 @@ func (bc *BatchCalls) SetFastTargets(targets map[uint32]FastTarget) {
 
 // DirectCall returns the extra helper calling targets (1..4 arms) with
 // argc arguments, or ok false when no target can be called directly.
-func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx uint32, ok bool) {
+func (bc *BatchCalls) DirectCall(targets []DirectCallTarget, argc int) (idx uint32, ok bool) {
 	if bc.batchCtx == nil || !bc.abi.HasDirectCall() || bc.abi.OffRTProtoEpoch == 0 {
 		return 0, false
 	}

@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"errors"
@@ -463,7 +463,6 @@ func (c *funcCFG) scanReachableFeatures() {
 			ci.icIndex = c.icCount
 			c.icCount++
 		}
-
 	}
 }
 
@@ -1095,7 +1094,6 @@ func (c *funcCFG) analyzeObjLiterals() {
 
 			c.insts[i].icIndex = c.icCount
 			c.icCount++
-
 		}
 	}
 }

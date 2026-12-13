@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"slices"
@@ -257,7 +257,7 @@ type inlineFreshObjInfo struct {
 // via OpCallConstructor in block 0, stores it into a write-once local locIdx,
 // mutates/reads only its own properties (or calls a this-only nested method on
 // it), and returns it without letting it escape before OpReturn.
-func detectInlineFreshObj(prep *preparedInline, fb *SpecFeedback, depth int) *inlineFreshObjInfo {
+func detectInlineFreshObj(prep *preparedInline, fb *Feedback, depth int) *inlineFreshObjInfo {
 	if depth != 0 || fb == nil || len(fb.Ctors) != 1 || len(prep.cfg.blocks) == 0 {
 		return nil
 	}
@@ -421,7 +421,7 @@ func expandFreshSetLoc(prep *preparedInline, setIdx int) {
 	}
 }
 
-func verifyFreshObjUses(prep *preparedInline, fb *SpecFeedback, info *inlineFreshObjInfo) bool {
+func verifyFreshObjUses(prep *preparedInline, fb *Feedback, info *inlineFreshObjInfo) bool {
 	cfg := prep.cfg
 
 	for _, b := range cfg.blocks {
@@ -501,7 +501,7 @@ func recordFreshObjShape(info *inlineFreshObjInfo, shapeID uint32) bool {
 }
 
 func recordFreshObjField(
-	fb *SpecFeedback,
+	fb *Feedback,
 	ck *cfgInst,
 	k int,
 	info *inlineFreshObjInfo,
@@ -519,7 +519,7 @@ func recordFreshObjField(
 
 func classifyFreshObjGetLoc(
 	prep *preparedInline,
-	fb *SpecFeedback,
+	fb *Feedback,
 	b *cfgBlock,
 	getIdx int,
 	info *inlineFreshObjInfo,
@@ -594,7 +594,7 @@ const (
 // are own-property PutFields on pre-guarded `this` (like Color.prototype.limit)
 // can safely execute comparisons/branches/arithmetic after its first PutField
 // by pre-validating at entry that all read `this` property slots hold numbers.
-func analyzePostMutSafeNumeric(prep *preparedInline, target *SpecInlineTarget) ([]uint32, bool) {
+func analyzePostMutSafeNumeric(prep *preparedInline, target *InlineTarget) ([]uint32, bool) {
 	if target.Kind != InlineProtoMethod && target.Kind != InlineOwnMethod {
 		return nil, false
 	}
@@ -674,8 +674,8 @@ func mergePostMutState(entrySet []bool, entryState [][]postMutSlotKind, succID i
 
 func stepPostMutInst(
 	prep *preparedInline,
-	target *SpecInlineTarget,
-	fb *SpecFeedback,
+	target *InlineTarget,
+	fb *Feedback,
 	b *cfgBlock,
 	i int,
 	st []postMutSlotKind,
@@ -743,8 +743,8 @@ func stepPostMutInst(
 
 func stepPostMutFieldOp(
 	prep *preparedInline,
-	target *SpecInlineTarget,
-	fb *SpecFeedback,
+	target *InlineTarget,
+	fb *Feedback,
 	ci *cfgInst,
 	i int,
 	st []postMutSlotKind,

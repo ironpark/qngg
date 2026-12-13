@@ -1,10 +1,11 @@
-package rtmod
+package spec
 
 import (
 	"slices"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // CtorFieldSrcKind identifies how a fixed-shape constructor initializes one own
@@ -40,12 +41,12 @@ type CtorTemplate struct {
 	CrossFile bool     // true when CtorFn was decoded from a different qjsbc.File than caller/consumer
 }
 
-// SpecCtorTarget describes a monomorphic constructor observed at an
+// CtorTarget describes a monomorphic constructor observed at an
 // OpCallConstructor site inside an inlineable callee (such as Vector.add /
 // Vector.subtract / Vector.multiplyScalar / Vector.cross), enabling the callee
 // to be inlined into its caller with a fast constructor identity guard and
 // optional escape-analysis scalar replacement.
-type SpecCtorTarget struct {
+type CtorTarget struct {
 	ExpectedCtor uint64 // expected NaN-boxed JSValue of the constructor function object
 	ProtoEpoch   uint32 // expected rt->proto_epoch
 	CtorBC       uint32 // live JSFunctionBytecode* (marked aot_inlined = 1 by C)
@@ -147,7 +148,7 @@ func InspectCtorChains(fn *qjsbc.Func) map[int][]int {
 		return nil
 	}
 
-	if reason, _ := UnsupportedReason(fn); reason != "" {
+	if reason, _ := rtmod.UnsupportedReason(fn); reason != "" {
 		return nil
 	}
 
@@ -269,7 +270,7 @@ func checkInlineCallCtor(
 	prep *preparedInline,
 	instIdx int,
 	ci *cfgInst,
-	fb *SpecFeedback,
+	fb *Feedback,
 	depth int,
 	mutated bool,
 ) bool {

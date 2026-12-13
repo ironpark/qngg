@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/mir/mirtest"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -48,14 +49,14 @@ func TestMIRGenericFast(t *testing.T) {
 			}
 			opt := rtmod.Options{EnableArrayFastPath: true, EnableICFastPath: true}
 			declined := false
-			item := rtmod.SpecBatchItem{
+			item := spec.BatchItem{
 				BC: 0x2000, Tier1Slot: 1, Func: fn, Opt: opt, AltGenCell: 8, AltFastCell: 16,
-				Alt: func(m *wasmmod.Module, export string, _ *rtmod.BatchCalls) (wasmmod.Func, bool) {
+				Alt: func(m *wasmmod.Module, export string, _ *spec.BatchCalls) (wasmmod.Func, bool) {
 					wf, _, reason := o0Emitter(&abi, opt)(m, file, fn, export, name)
 					require.Empty(t, reason)
 					return wf, true
 				},
-				AltFast: func(_ *wasmmod.Module, _ *rtmod.BatchCalls, e rtmod.AltFastEntry) (wasmmod.Func, bool) {
+				AltFast: func(_ *wasmmod.Module, _ *spec.BatchCalls, e spec.AltFastEntry) (wasmmod.Func, bool) {
 					declined = true
 					require.Len(t, e.ArgParams, fn.ArgCount)
 					for i, p := range e.ArgParams {
@@ -68,7 +69,7 @@ func TestMIRGenericFast(t *testing.T) {
 					return wasmmod.Func{}, false
 				},
 			}
-			batch, err := rtmod.CompileSpeculativeBatch([]rtmod.SpecBatchItem{item}, abi, emitGenericFast)
+			batch, err := spec.CompileSpeculativeBatch([]spec.BatchItem{item}, abi, emitGenericFast)
 			require.NoError(t, err)
 			require.True(t, declined)
 			require.Len(t, batch.Items, 1)

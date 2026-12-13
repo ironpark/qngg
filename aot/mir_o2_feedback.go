@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // o2Feedback decodes the inline caches of the function at bcPtr for MIR O2
@@ -143,7 +143,7 @@ func (rc *specReadCtx) o2GlobalSite(sf *opt.SiteFeedback, icBytes []byte, icIdx 
 		return
 	}
 
-	tmp := &rtmod.SpecFeedback{}
+	tmp := &spec.Feedback{}
 	// O2 takes objects too (opt's OpConstObj, a dup of the value).
 	rc.recordGlobalConstOf(tmp, icIdx, e0, func(v uint64) bool {
 		return isEmbeddableGlobalConst(v) || v >= rtabi.ObjectTagThreshold
@@ -174,7 +174,7 @@ func o2Speculative(fb *opt.Feedback) bool {
 // get_field2. The baseline matcher stops at a block boundary in the
 // arguments. Save only a hint here. The call still guards the actual
 // function value and C signature, even if evaluating an argument ran JS.
-func (rc *specReadCtx) unpairedMinMax(ic []byte, prev, site rtmod.FuncSite) *opt.IntrinsicCall {
+func (rc *specReadCtx) unpairedMinMax(ic []byte, prev, site spec.FuncSite) *opt.IntrinsicCall {
 	if prev.Kind != rtabi.SiteGetVar || prev.InstIdx+1 != site.InstIdx || !rc.m.abi.HasIntrinsicGuards() {
 		return nil
 	}
@@ -185,9 +185,9 @@ func (rc *specReadCtx) unpairedMinMax(ic []byte, prev, site rtmod.FuncSite) *opt
 	}
 
 	kind, sig, ok := rc.matchBuiltinIntrinsic(val, 0)
-	if !ok || kind != rtmod.IntrinsicMathMin && kind != rtmod.IntrinsicMathMax {
+	if !ok || kind != spec.IntrinsicMathMin && kind != spec.IntrinsicMathMax {
 		return nil
 	}
 
-	return o2Intrinsic(&rtmod.SpecIntrinsicTarget{Kind: kind, ExpectedFunc: val, ExpectedCFunc: sig})
+	return o2Intrinsic(&spec.IntrinsicTarget{Kind: kind, ExpectedFunc: val, ExpectedCFunc: sig})
 }

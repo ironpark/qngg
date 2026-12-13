@@ -1,4 +1,4 @@
-package rtmod
+package spec
 
 import (
 	"slices"
@@ -32,7 +32,7 @@ func TestCheckInlineColdICUncommonTrapRules(t *testing.T) {
 		},
 	}
 
-	target := &SpecInlineTarget{
+	target := &InlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      42,
 		SlotOffset:   0,
@@ -41,8 +41,8 @@ func TestCheckInlineColdICUncommonTrapRules(t *testing.T) {
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 42, SlotOffset: 0},
 				1: {ShapeID: 42, SlotOffset: 8},
 				// IC 2 intentionally omitted (cold branch).
@@ -55,7 +55,7 @@ func TestCheckInlineColdICUncommonTrapRules(t *testing.T) {
 	require.NotNil(t, prep)
 
 	// Megamorphic (0xFFFFFFFF) must still be rejected.
-	target.CalleeFeedback.Fields[2] = SpecFieldFeedback{ShapeID: 0xFFFFFFFF}
+	target.CalleeFeedback.Fields[2] = FieldFeedback{ShapeID: 0xFFFFFFFF}
 	_, ok = validateInlineTarget(target, 0, 2)
 	assert.False(t, ok, "megamorphic GetField must not be treated as a cold uncommon trap")
 }
@@ -77,7 +77,7 @@ func TestCheckInlineColdICRejectedAfterMutation(t *testing.T) {
 		},
 	}
 
-	target := &SpecInlineTarget{
+	target := &InlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      42,
 		SlotOffset:   0,
@@ -86,8 +86,8 @@ func TestCheckInlineColdICRejectedAfterMutation(t *testing.T) {
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 42, SlotOffset: 0},
 			},
 		},
@@ -137,7 +137,7 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 		},
 	}
 
-	target := &SpecInlineTarget{
+	target := &InlineTarget{
 		Kind:         InlineProtoMethod,
 		ShapeID:      42,
 		SlotOffset:   0,
@@ -146,12 +146,12 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 		ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 		CalleeBC:     0x4000,
 		Callee:       callee,
-		CalleeFeedback: &SpecFeedback{
-			Fields: map[int]SpecFieldFeedback{
+		CalleeFeedback: &Feedback{
+			Fields: map[int]FieldFeedback{
 				0: {ShapeID: 42, SlotOffset: 0},
 				1: {ShapeID: 77, SlotOffset: 8, ProtoEpoch: 1, HolderPtr: 0x5000},
 			},
-			Intrinsics: map[int]SpecIntrinsicTarget{
+			Intrinsics: map[int]IntrinsicTarget{
 				4: {
 					Kind:          IntrinsicArrayPush,
 					CallInstIdx:   4,
@@ -173,7 +173,7 @@ func TestCheckInlineArrayPushEnforcesNoThrowAfterMutation(t *testing.T) {
 	assert.False(t, ok, "cold GetField after Array.push intrinsic must be rejected")
 
 	// When IC 2 is warm on already-guarded `this` (ShapeID 42), it IS safe!
-	target.CalleeFeedback.Fields[2] = SpecFieldFeedback{ShapeID: 42, SlotOffset: 16}
+	target.CalleeFeedback.Fields[2] = FieldFeedback{ShapeID: 42, SlotOffset: 16}
 	prep, ok := validateInlineTarget(target, 0, 2)
 	require.True(t, ok)
 	assert.True(t, prep.hasMutation)
@@ -192,8 +192,8 @@ func TestCheckInlinePutArrayElFirstMutationOnly(t *testing.T) {
 		{Op: qjsbc.OpReturnUndef, PC: 9},
 	}
 
-	newTarget := func(insts []qjsbc.Inst) *SpecInlineTarget {
-		return &SpecInlineTarget{
+	newTarget := func(insts []qjsbc.Inst) *InlineTarget {
+		return &InlineTarget{
 			Kind:         InlineProtoMethod,
 			ShapeID:      42,
 			ProtoEpoch:   1,
@@ -201,8 +201,8 @@ func TestCheckInlinePutArrayElFirstMutationOnly(t *testing.T) {
 			ExpectedFunc: rtabi.ObjectTagThreshold | 0x3000,
 			CalleeBC:     0x4000,
 			Callee:       &qjsbc.Func{Kind: qjsbc.FuncNormal, ArgCount: 2, Insts: insts},
-			CalleeFeedback: &SpecFeedback{
-				Fields: map[int]SpecFieldFeedback{
+			CalleeFeedback: &Feedback{
+				Fields: map[int]FieldFeedback{
 					0: {ShapeID: 42, SlotOffset: 0},
 					1: {ShapeID: 42, SlotOffset: 8},
 				},

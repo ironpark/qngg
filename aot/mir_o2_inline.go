@@ -6,9 +6,9 @@ import (
 	"github.com/ironpark/qngg/aot/internal/mir"
 	"github.com/ironpark/qngg/aot/internal/mir/build"
 	"github.com/ironpark/qngg/aot/internal/mir/opt"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // specKnobs are the settings a specManager compiles with, captured when
@@ -45,7 +45,7 @@ func captureSpecKnobs() specKnobs {
 
 // stripCallSpec drops fb's call site feedback (and rc's direct call
 // companions) as the manager's knobs say.
-func (rc *specReadCtx) stripCallSpec(fb *rtmod.SpecFeedback) {
+func (rc *specReadCtx) stripCallSpec(fb *spec.Feedback) {
 	k := &rc.m.knobs
 
 	if fb == nil {
@@ -67,7 +67,7 @@ func (rc *specReadCtx) stripCallSpec(fb *rtmod.SpecFeedback) {
 }
 
 // buildBatchItems is buildBatchItems with the manager's knobs applied.
-func (m *specManager) buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
+func (m *specManager) buildBatchItems(group []specJob) []spec.BatchItem {
 	items := buildBatchItems(group)
 
 	if m.knobs.noFastABI {
@@ -79,7 +79,7 @@ func (m *specManager) buildBatchItems(group []specJob) []rtmod.SpecBatchItem {
 	return items
 }
 
-// Generation cells (rtmod.SpecBatchItem.AltGenCell): a function O2
+// Generation cells (spec.BatchItem.AltGenCell): a function O2
 // compiles may be compiled again after an invalidation, and code that
 // calls it directly (a $call helper of BatchCalls) must
 // then call the new code, not the module's copy of the old: each compile
@@ -154,7 +154,7 @@ func (m *specManager) retireGenCell(entry *specEntry) {
 
 // directCall returns the codegen.Input.DirectCall hook of p: a call whose
 // batch feedback has direct call targets calls them through calls.
-func (p *o2Prepared) directCall(calls *rtmod.BatchCalls) func(*mir.Value, int) (uint32, bool) {
+func (p *o2Prepared) directCall(calls *spec.BatchCalls) func(*mir.Value, int) (uint32, bool) {
 	if calls == nil || p.bfb == nil || len(p.bfb.DirectCalls)+len(p.bfb.PolyDirectCalls) == 0 {
 		return nil
 	}
@@ -182,7 +182,7 @@ func (p *o2Prepared) directCall(calls *rtmod.BatchCalls) func(*mir.Value, int) (
 		if idx, ok := p.f.CallInst[v]; ok {
 			targets := p.bfb.PolyDirectCalls[idx]
 			if dt, ok := p.bfb.DirectCalls[idx]; ok && len(targets) == 0 {
-				targets = []rtmod.SpecDirectCallTarget{dt}
+				targets = []spec.DirectCallTarget{dt}
 			}
 
 			if len(targets) > 0 {
@@ -208,12 +208,12 @@ func (p *o2Prepared) directTarget(idx int) bool {
 
 // hasDirectTargets reports whether the batch feedback fb has direct call
 // targets, which O2 calls directly too.
-func hasDirectTargets(fb *rtmod.SpecFeedback) bool {
+func hasDirectTargets(fb *spec.Feedback) bool {
 	return fb != nil && len(fb.DirectCalls)+len(fb.PolyDirectCalls) > 0
 }
 
 // supportsCallTargets checks whether O2 can specialize each requested call kind.
-func supportsCallTargets(fb *rtmod.SpecFeedback) bool {
+func supportsCallTargets(fb *spec.Feedback) bool {
 	if o2IntrinsicKinds(fb) < len(fb.Intrinsics) || len(fb.Ctors) > 0 && !o2TemplatesCtors(fb) {
 		return false
 	}
@@ -241,7 +241,7 @@ type o2Callee struct {
 	expected uint64
 	cell     uint32
 	fb       *opt.Feedback
-	siteMap  *rtmod.FuncSiteMap
+	siteMap  *spec.FuncSiteMap
 	// arms, if set, are the callees of a polymorphic site (the rest of
 	// the o2Callee is unset).
 	arms    []*o2Callee
@@ -269,7 +269,7 @@ func inlineMiss(callerLine, calleeLine, depth int, why string) {
 
 // o2Callees returns the callees of the planned inline targets of tfb, by
 // call instruction, with their O2 feedback.
-func (rc *specReadCtx) o2Callees(tfb *rtmod.SpecFeedback, depth int) (map[int]*o2Callee, map[int]string) {
+func (rc *specReadCtx) o2Callees(tfb *spec.Feedback, depth int) (map[int]*o2Callee, map[int]string) {
 	if tfb == nil || len(tfb.Inlines) == 0 || depth >= o2InlineDepth || rc.m.knobs.noInline ||
 		rc.m.knobs.o2Mode != opt.GuardDeopt {
 		return nil, nil
@@ -318,7 +318,7 @@ func (rc *specReadCtx) o2Callees(tfb *rtmod.SpecFeedback, depth int) (map[int]*o
 
 // o2PolyCallee groups receivers that share a function into one inline arm.
 // It returns nil with a reason when the call cannot be inlined.
-func (rc *specReadCtx) o2PolyCallee(t []rtmod.SpecInlineTarget, depth int) (*o2Callee, string) {
+func (rc *specReadCtx) o2PolyCallee(t []spec.InlineTarget, depth int) (*o2Callee, string) {
 	if !o2PolyInline {
 		return nil, "polymorphic"
 	}
@@ -353,7 +353,7 @@ func (rc *specReadCtx) o2PolyCallee(t []rtmod.SpecInlineTarget, depth int) (*o2C
 
 // o2CalleeOf returns the callee of the planned inline target t, or nil
 // and why not.
-func (rc *specReadCtx) o2CalleeOf(t *rtmod.SpecInlineTarget, depth int) (*o2Callee, string) {
+func (rc *specReadCtx) o2CalleeOf(t *spec.InlineTarget, depth int) (*o2Callee, string) {
 	if t.Callee == nil || t.CalleeBC == 0 || t.EpochCell == 0 || t.ExpectedFunc < rtabi.ObjectTagThreshold {
 		return nil, "target"
 	}
@@ -419,7 +419,7 @@ func (p *o2Prepared) inline(f *mir.Func, in *o2Input) error {
 // the planned inline targets of f not offered (measurements).
 func (p *o2Prepared) inlineInto(
 	f *mir.Func, fn *qjsbc.Func, callees map[int]*o2Callee, misses map[int]string,
-	planned map[int]rtmod.InlinedCall, in *o2Input, depth int,
+	planned map[int]spec.InlinedCall, in *o2Input, depth int,
 ) error {
 	line := fn.Line
 	seen := map[int]bool{}
@@ -512,7 +512,7 @@ func (c *o2Callee) line() int {
 // of a function at depth (planned: what planned inlines there), or returns
 // nil and why not: a polymorphic site inlines all its arms or none.
 func (p *o2Prepared) inlineCallee(
-	c *o2Callee, in *o2Input, planned rtmod.InlinedCall, depth int,
+	c *o2Callee, in *o2Input, planned spec.InlinedCall, depth int,
 ) (*opt.InlineCallee, string) {
 	arms := c.arms
 	if len(arms) == 0 {
@@ -547,7 +547,7 @@ func (p *o2Prepared) inlineCallee(
 
 // plannedNested returns the calls planned inlines in the arm of c that
 // inlines the callee at bc.
-func plannedNested(c rtmod.InlinedCall, bc uint32) map[int]rtmod.InlinedCall {
+func plannedNested(c spec.InlinedCall, bc uint32) map[int]spec.InlinedCall {
 	for _, a := range c.Arms {
 		if a.CalleeBC == bc {
 			return a.Nested
@@ -560,7 +560,7 @@ func plannedNested(c rtmod.InlinedCall, bc uint32) map[int]rtmod.InlinedCall {
 // buildInlinee returns the MIR of callee c ready to inline, or nil and
 // why not.
 func (p *o2Prepared) buildInlinee(
-	c *o2Callee, in *o2Input, planned map[int]rtmod.InlinedCall, depth int,
+	c *o2Callee, in *o2Input, planned map[int]spec.InlinedCall, depth int,
 ) (*mir.Func, string) {
 	cf, rej := build.Build(c.fn, build.Options{})
 	if rej != nil {
@@ -670,7 +670,7 @@ var o2DeoptThrows = true
 
 // pinInlined pins the bytecodes of the callees p inlined; false if the
 // function cannot pin them all.
-func (p *o2Prepared) pinInlined(calls *rtmod.BatchCalls) bool {
+func (p *o2Prepared) pinInlined(calls *spec.BatchCalls) bool {
 	for _, bc := range p.inlined {
 		if !calls.Pin(bc) {
 			return false
@@ -682,7 +682,7 @@ func (p *o2Prepared) pinInlined(calls *rtmod.BatchCalls) bool {
 
 // o2Intrinsics returns the intrinsic calls O2 makes of the planner's
 // intrinsic targets of tfb, by call instruction.
-func o2Intrinsics(tfb *rtmod.SpecFeedback, abi *rtabi.ABI) map[int]*opt.IntrinsicCall {
+func o2Intrinsics(tfb *spec.Feedback, abi *rtabi.ABI) map[int]*opt.IntrinsicCall {
 	if tfb == nil || len(tfb.Intrinsics) == 0 || !abi.HasIntrinsicGuards() {
 		return nil
 	}
@@ -709,12 +709,12 @@ func o2Intrinsics(tfb *rtmod.SpecFeedback, abi *rtabi.ABI) map[int]*opt.Intrinsi
 }
 
 // o2Intrinsic returns the intrinsic call O2 makes of t, nil if none.
-func o2Intrinsic(t *rtmod.SpecIntrinsicTarget) *opt.IntrinsicCall {
-	ops := map[rtmod.SpecIntrinsicKind]mir.MathOp{
-		rtmod.IntrinsicMathSqrt: mir.MathSqrt, rtmod.IntrinsicMathAbs: mir.MathAbs,
-		rtmod.IntrinsicMathFloor: mir.MathFloor, rtmod.IntrinsicMathCeil: mir.MathCeil,
-		rtmod.IntrinsicMathTrunc: mir.MathTrunc, rtmod.IntrinsicMathMin: mir.MathMin,
-		rtmod.IntrinsicMathMax: mir.MathMax,
+func o2Intrinsic(t *spec.IntrinsicTarget) *opt.IntrinsicCall {
+	ops := map[spec.IntrinsicKind]mir.MathOp{
+		spec.IntrinsicMathSqrt: mir.MathSqrt, spec.IntrinsicMathAbs: mir.MathAbs,
+		spec.IntrinsicMathFloor: mir.MathFloor, spec.IntrinsicMathCeil: mir.MathCeil,
+		spec.IntrinsicMathTrunc: mir.MathTrunc, spec.IntrinsicMathMin: mir.MathMin,
+		spec.IntrinsicMathMax: mir.MathMax,
 	}
 
 	ic := &opt.IntrinsicCall{Expected: t.ExpectedFunc, CFunc: t.ExpectedCFunc}
@@ -723,26 +723,26 @@ func o2Intrinsic(t *rtmod.SpecIntrinsicTarget) *opt.IntrinsicCall {
 	case ops[t.Kind] != 0:
 		ic.Op = ops[t.Kind]
 		ic.Arity = ic.Op.Arity()
-	case t.Kind == rtmod.IntrinsicStringCharCodeAt:
+	case t.Kind == spec.IntrinsicStringCharCodeAt:
 		ic.Kind, ic.Arity = opt.IntrinsicCharCodeAt, 1
-	case t.Kind == rtmod.IntrinsicFuncCall:
+	case t.Kind == spec.IntrinsicFuncCall:
 		ic.Kind = opt.IntrinsicFuncCall
-	case t.Kind == rtmod.IntrinsicArrayPush:
+	case t.Kind == spec.IntrinsicArrayPush:
 		ic.Kind, ic.Arity = opt.IntrinsicArrayPush, 1
-	case t.Kind == rtmod.IntrinsicArrayPop:
+	case t.Kind == spec.IntrinsicArrayPop:
 		ic.Kind, ic.Arity = opt.IntrinsicArrayPop, 0
-	case t.Kind == rtmod.IntrinsicCFuncFF || t.Kind == rtmod.IntrinsicCFuncFFF:
+	case t.Kind == spec.IntrinsicCFuncFF || t.Kind == spec.IntrinsicCFuncFFF:
 		// The call_indirect type must be the C function's.
-		proto, arity := rtmod.CProtoFF, 1
-		if t.Kind == rtmod.IntrinsicCFuncFFF {
-			proto, arity = rtmod.CProtoFFF, 2
+		proto, arity := spec.CProtoFF, 1
+		if t.Kind == spec.IntrinsicCFuncFFF {
+			proto, arity = spec.CProtoFFF, 2
 		}
 
-		if rtmod.CFuncSigProto(t.ExpectedCFunc) != proto || rtmod.CFuncSigFunc(t.ExpectedCFunc) == 0 {
+		if spec.CFuncSigProto(t.ExpectedCFunc) != proto || spec.CFuncSigFunc(t.ExpectedCFunc) == 0 {
 			return nil
 		}
 
-		ic.Op, ic.Arity = mir.MathCFuncOp(rtmod.CFuncSigFunc(t.ExpectedCFunc)), arity
+		ic.Op, ic.Arity = mir.MathCFuncOp(spec.CFuncSigFunc(t.ExpectedCFunc)), arity
 	default:
 		return nil
 	}
@@ -755,7 +755,7 @@ func o2Intrinsic(t *rtmod.SpecIntrinsicTarget) *opt.IntrinsicCall {
 var o2ArrayIntrinsics = true
 
 // o2IntrinsicKinds counts planned intrinsic targets of fb O2 makes too.
-func o2IntrinsicKinds(fb *rtmod.SpecFeedback) int {
+func o2IntrinsicKinds(fb *spec.Feedback) int {
 	n := 0
 
 	for _, t := range fb.Intrinsics {

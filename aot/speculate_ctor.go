@@ -5,18 +5,18 @@ import (
 	"encoding/binary"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 	"github.com/ironpark/qngg/internal/aotbridge"
 )
 
 func (rc *specReadCtx) recordCtorFeedback(
-	fb *rtmod.SpecFeedback,
+	fb *spec.Feedback,
 	icBytes []byte,
 	entry *specEntry,
 ) []liveTargetCheck {
-	chains := rtmod.InspectCtorChains(entry.fn())
+	chains := spec.InspectCtorChains(entry.fn())
 	if len(chains) == 0 {
 		return nil
 	}
@@ -53,7 +53,7 @@ func (rc *specReadCtx) recordCtorFeedback(
 			}
 		}
 
-		ct := rtmod.SpecCtorTarget{
+		ct := spec.CtorTarget{
 			ExpectedCtor: ctorVal,
 			ProtoEpoch:   rc.curEpoch,
 			CtorBC:       ctorBC,
@@ -71,7 +71,7 @@ func (rc *specReadCtx) recordCtorFeedback(
 		initCheck := rc.enrichCtorTarget(&ct, &baseCheck, ctorObj, ctorEntry, entry)
 
 		if fb.Ctors == nil {
-			fb.Ctors = make(map[int]rtmod.SpecCtorTarget)
+			fb.Ctors = make(map[int]spec.CtorTarget)
 		}
 
 		fb.Ctors[ctorIdx] = ct
@@ -87,7 +87,7 @@ func (rc *specReadCtx) recordCtorFeedback(
 }
 
 func (rc *specReadCtx) enrichCtorTarget(
-	ct *rtmod.SpecCtorTarget,
+	ct *spec.CtorTarget,
 	baseCheck *liveTargetCheck,
 	ctorObj uint32,
 	ctorEntry *specEntry,
@@ -130,7 +130,7 @@ func (rc *specReadCtx) enrichCtorTarget(
 	}
 
 	// Case 1: Direct fixed-shape constructor (`function Point(x, y) { this.x = x; this.y = y; }`).
-	if tmpl, ok := rtmod.AnalyzeCtorTemplate(ctorFn); ok {
+	if tmpl, ok := spec.AnalyzeCtorTemplate(ctorFn); ok {
 		liveAtoms, ok := rc.readTemplateLiveAtoms(ct.CtorBC, tmpl)
 		if !ok || !rc.protoChainAllowsCreate(protoObj, liveAtoms) {
 			return nil
@@ -159,7 +159,7 @@ func (rc *specReadCtx) enrichCtorTarget(
 }
 
 func (rc *specReadCtx) enrichDelegatedCtorTarget(
-	ct *rtmod.SpecCtorTarget,
+	ct *spec.CtorTarget,
 	baseCheck *liveTargetCheck,
 	ctorFn *qjsbc.Func,
 	ctorShapeID, protoSlotOff uint32,
@@ -167,7 +167,7 @@ func (rc *specReadCtx) enrichDelegatedCtorTarget(
 	protoObj uint32,
 	callerEntry *specEntry,
 ) *liveTargetCheck {
-	_, getFieldPC, isDel := rtmod.IsDelegatedApplyCtor(ctorFn)
+	_, getFieldPC, isDel := spec.IsDelegatedApplyCtor(ctorFn)
 	if !isDel {
 		return nil
 	}
@@ -229,7 +229,7 @@ func (rc *specReadCtx) enrichDelegatedCtorTarget(
 		return nil
 	}
 
-	tmpl, ok := rtmod.AnalyzeCtorTemplate(initFn)
+	tmpl, ok := spec.AnalyzeCtorTemplate(initFn)
 	if !ok {
 		return nil
 	}
@@ -481,7 +481,7 @@ func probeCanonicalApplyFuncPtr(abi rtabi.ABI) uint32 {
 	return cfuncPtr
 }
 
-func (rc *specReadCtx) readTemplateLiveAtoms(bcPtr uint32, tmpl *rtmod.CtorTemplate) ([]uint32, bool) {
+func (rc *specReadCtx) readTemplateLiveAtoms(bcPtr uint32, tmpl *spec.CtorTemplate) ([]uint32, bool) {
 	if tmpl == nil || len(tmpl.PutPCs) != len(tmpl.Fields) {
 		return nil, false
 	}

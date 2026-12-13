@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"sync/atomic"
 
+	"github.com/ironpark/qngg/aot/internal/mir/spec"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/aot/internal/rtmod"
 )
 
 // Global constant speculation.
@@ -39,14 +39,14 @@ var specGlobalConstSites atomic.Int64
 
 // recordGlobalConst adds the constant feedback of the global variable read
 // site icIndex whose monomorphic IC entry is e0.
-func (rc *specReadCtx) recordGlobalConst(fb *rtmod.SpecFeedback, icIndex int, e0 rawICEntry) {
+func (rc *specReadCtx) recordGlobalConst(fb *spec.Feedback, icIndex int, e0 rawICEntry) {
 	rc.recordGlobalConstOf(fb, icIndex, e0, isEmbeddableGlobalConst)
 }
 
 // recordGlobalConstOf is recordGlobalConst for the values embeddable
 // accepts.
 func (rc *specReadCtx) recordGlobalConstOf(
-	fb *rtmod.SpecFeedback, icIndex int, e0 rawICEntry, embeddable func(uint64) bool,
+	fb *spec.Feedback, icIndex int, e0 rawICEntry, embeddable func(uint64) bool,
 ) {
 	gvShape, ok := rc.readObjShapeID(rc.globalVarObjPtr)
 	if !ok || gvShape != e0.shapeID {
@@ -96,10 +96,10 @@ func (rc *specReadCtx) recordGlobalConstOf(
 	}
 
 	if fb.GlobalConsts == nil {
-		fb.GlobalConsts = make(map[int]rtmod.SpecGlobalConst)
+		fb.GlobalConsts = make(map[int]spec.GlobalConst)
 	}
 
-	fb.GlobalConsts[icIndex] = rtmod.SpecGlobalConst{Value: val, CellAddr: cell}
+	fb.GlobalConsts[icIndex] = spec.GlobalConst{Value: val, CellAddr: cell}
 }
 
 // isEmbeddableGlobalConst reports whether v is an int32, float64 or boolean.

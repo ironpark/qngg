@@ -9,7 +9,7 @@ import (
 	"github.com/ironpark/qngg/aot/internal/wasmenc"
 )
 
-// Fast-ABI entries (O2, baseline.AltFastEntry).
+// Fast-ABI entries (O2, spec.AltFastEntry).
 //
 // With Input.Fast, Compile emits the function as baseline's fast-ABI
 // entry instead of a JSAOTFunc: its callers in the batch (Tier 1.5 code
@@ -40,7 +40,7 @@ import (
 //     frame, or none, as aot_sf: never rt->current_stack_frame, which may
 //     be the caller's dispatch frame.
 
-// FastEntry is the layout of a fast-ABI entry (baseline.AltFastEntry).
+// FastEntry is the layout of a fast-ABI entry (spec.AltFastEntry).
 type FastEntry struct {
 	// Self identifies monomorphic recursive calls to this entry.
 	Self                         func(*mir.Value) bool
