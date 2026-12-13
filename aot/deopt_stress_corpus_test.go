@@ -68,7 +68,9 @@ func TestDeoptStressCorpus(t *testing.T) {
 	for _, seed := range deoptStressCorpusSeeds {
 		statsFile := filepath.Join(t.TempDir(), "stats.txt")
 
-		cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=30m")
+		// A child timeout below the parent's default 10m makes a hung seed
+		// panic with its own goroutine dump, kept in the error below.
+		cmd := exec.Command(os.Args[0], "-test.run", runPattern, "-test.count=1", "-test.timeout=3m")
 		cmd.Env = append(os.Environ(),
 			"QNGG_AOT_DEOPT_STRESS="+seed,
 			aot.DeoptStressStatsFileEnv+"="+statsFile,
@@ -76,12 +78,13 @@ func TestDeoptStressCorpus(t *testing.T) {
 
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			tail := string(out)
-			if len(tail) > 8192 {
-				tail = tail[len(tail)-8192:]
+			// The head names a timed-out test; the tail has the failure.
+			msg := string(out)
+			if len(msg) > 16384 {
+				msg = msg[:8192] + "\n...\n" + msg[len(msg)-8192:]
 			}
 
-			t.Errorf("seed %s: %v\n%s", seed, err, tail)
+			t.Errorf("seed %s: %v\n%s", seed, err, msg)
 
 			continue
 		}

@@ -219,7 +219,7 @@ Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites
 | `Splay` | 1.39 ms | **730 µs** | 3.67 ms | **101 µs** | **1.90×** | **5.0×** |
 | `NavierStokes` | 35.6 ms | **2.51 ms** | 260 ms | **1.77 ms** | **14.21×** | **103.8×** |
 
-Geometric mean across all 8 Octane 2.0 suites: **QNGG `aot` is 5.91× faster than QuickJS-NG and 19.1× faster than `goja`** (interpreter-only QNGG is `3.23×` faster than `goja`; V8 is `~8×` faster than QNGG `aot`). Against the legacy compiler (`aot.WithLegacyBaseline()`, `QNGG_AOT_MIR=off`) in the same session, the default is 1.2% faster (geomean 0.988; RayTrace 0.92, EarleyBoyer 0.96).
+Geometric mean across all 8 Octane 2.0 suites: **QNGG `aot` is 5.91× faster than QuickJS-NG and 19.1× faster than `goja`** (interpreter-only QNGG is `3.23×` faster than `goja`; V8 is `~8×` faster than QNGG `aot`).
 
 ### Web Tooling Benchmark
 
@@ -246,7 +246,7 @@ The 18 [V8 Web Tooling Benchmark](https://github.com/v8/web-tooling-benchmark) w
 | `typescript` | 228 ms | **146 ms** | 596 ms | **16.3 ms** | **1.56×** | 2.61× |
 | `uglify-js` | 414 ms | **318 ms** | 849 ms | **28.5 ms** | **1.30×** | 2.05× |
 
-Geometric means: interpreter-only QNGG is **2.83× faster than `goja`** (V8 is ~19× faster than QNGG), and QNGG `aot` is **1.53× faster than QuickJS-NG** on all 18 workloads (V8 is ~13× faster than QNGG `aot`). Against the legacy compiler in the same session, the default is 4.7% faster (geomean 0.953; espree 0.84, acorn 0.90; babylon 1.02 is the only workload over 1.02).
+Geometric means: interpreter-only QNGG is **2.83× faster than `goja`** (V8 is ~19× faster than QNGG), and QNGG `aot` is **1.53× faster than QuickJS-NG** on all 18 workloads (V8 is ~13× faster than QNGG `aot`).
 
 ### Tier 2 Wasm SIMD128 Auto-Vectorization (`v128`)
 
