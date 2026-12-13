@@ -15,7 +15,7 @@ import (
 func waitForSpeculated(
 	t *testing.T,
 	ctx context.Context,
-	binding *aot.BaselineBinding,
+	binding *aot.EvalBinding,
 	fn *qngg.Value,
 	want string,
 ) {
@@ -97,7 +97,7 @@ func TestPolyDirectABIFourWayRichardsPattern(t *testing.T) {
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 			Filename:           "poly_direct_4way.js",
 			SpeculateThreshold: thresh,
 		})
@@ -171,7 +171,7 @@ func TestPolyDirectABIMixedInlineAndDirectDeltaBluePattern(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "poly_mixed.js",
 		SpeculateThreshold: 20,
 	})
@@ -278,7 +278,7 @@ func TestPolyDirectABIMissMonkeyPatchGCAndErrorStack(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, baseScript, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, baseScript, aot.EvalConfig{
 		Filename:           "poly_edge.js",
 		SpeculateThreshold: 8,
 	})
@@ -384,7 +384,7 @@ func TestReadOnlyClosureVarsInliningAndNoAliasing(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 
 		Filename:           "closure_inline.js",
 		SpeculateThreshold: 8,
@@ -461,7 +461,7 @@ func TestReadOnlyClosureVarsTDZAbort(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "closure_tdz.js",
 		SpeculateThreshold: 8,
 	})
@@ -513,7 +513,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 
 			// Compile and bind the AOT loop with an uncanceled context first so
 			// slow CI compilation never expires the timeout before entering JS.
-			v, binding, err := aot.EvalBaseline(context.Background(), rt, tc.script, aot.BaselineConfig{
+			v, binding, err := aot.Eval(context.Background(), rt, tc.script, aot.EvalConfig{
 				Filename: tc.name + ".js",
 			})
 			require.NoError(t, err)
@@ -563,7 +563,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 			Filename: "grid.js",
 		})
 		require.NoError(t, err)
@@ -597,7 +597,7 @@ func TestInterruptCoarseningCancellationNestedAndSpecAcceleration(t *testing.T) 
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 			Filename:           "accel.js",
 			SpeculateThreshold: 256,
 		})
@@ -667,7 +667,7 @@ func TestReadOnlyClosureVarsGCInvalidation(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 
 		Filename:           "closure_gc.js",
 		SpeculateThreshold: 8,

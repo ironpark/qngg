@@ -122,7 +122,7 @@ func runO2Case(t *testing.T, src string) string {
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+	v, b, err := Eval(ctx, rt, src, EvalConfig{
 		NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 	})
 	require.NoError(t, err)
@@ -326,7 +326,7 @@ for (let i = 0; i < 20; i++) f(new H({ k: i }), { z: i, y: 2 });
 
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{
+		v, b, err := Eval(context.Background(), rt, src, EvalConfig{
 			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 		})
 		require.NoError(t, err)
@@ -375,7 +375,7 @@ func TestMIRO2DeoptStress(t *testing.T) {
 				rt, err := qngg.New()
 				require.NoError(t, err)
 
-				v, b, err := EvalBaseline(ctx, rt, defs+"\n0", BaselineConfig{
+				v, b, err := Eval(ctx, rt, defs+"\n0", EvalConfig{
 					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 				})
 				require.NoError(t, err)
@@ -570,7 +570,7 @@ function prime(o,j) { return j & 1 ? get(o, 3, j, 1, 2) + j : 0; }
 
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, bind, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 64})
+		v, bind, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 64})
 		require.NoError(t, err)
 		v.Free()
 

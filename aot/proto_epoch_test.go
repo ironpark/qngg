@@ -16,13 +16,13 @@ import (
 // speculation after a few calls.
 var protoEpochTiers = []struct {
 	name string
-	cfg  aot.BaselineConfig
+	cfg  aot.EvalConfig
 }{
-	{"tier1", aot.BaselineConfig{NonStrict: true, DisableSpeculate: true}},
-	{"tier1.5", aot.BaselineConfig{NonStrict: true, SpeculateThreshold: 4}},
+	{"tier1", aot.EvalConfig{NonStrict: true, DisableSpeculate: true}},
+	{"tier1.5", aot.EvalConfig{NonStrict: true, SpeculateThreshold: 4}},
 }
 
-func evalAOTConfigString(t *testing.T, script string, cfg aot.BaselineConfig) string {
+func evalAOTConfigString(t *testing.T, script string, cfg aot.EvalConfig) string {
 	t.Helper()
 
 	ctx := context.Background()
@@ -32,7 +32,7 @@ func evalAOTConfigString(t *testing.T, script string, cfg aot.BaselineConfig) st
 	defer func() { require.NoError(t, rt.Close()) }()
 
 	cfg.Filename = "proto_epoch.js"
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, cfg)
+	v, binding, err := aot.Eval(ctx, rt, script, cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, binding.Close()) }()
 
@@ -306,7 +306,7 @@ func TestProtoEpochStableUnderClosureChurn(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, closureChurnScript, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, closureChurnScript, aot.EvalConfig{
 		Filename:           "closure_churn.js",
 		NonStrict:          true,
 		SpeculateThreshold: 4,

@@ -38,7 +38,7 @@ func evalBaselineParity(t *testing.T, name, src string, nonStrict bool) {
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	vAOT, b, errAOT := aot.EvalBaseline(ctx, rtAOT, src, aot.BaselineConfig{Filename: name, NonStrict: nonStrict})
+	vAOT, b, errAOT := aot.Eval(ctx, rtAOT, src, aot.EvalConfig{Filename: name, NonStrict: nonStrict})
 	defer vAOT.Free()
 	defer b.Close()
 
@@ -453,7 +453,7 @@ func TestBaselineArrayRefcountGCStress(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := aot.EvalBaseline(ctx, rt, `
+	v, b, err := aot.Eval(ctx, rt, `
 		const arr = new Array(256);
 		for (let i = 0; i < 256; i++) arr[i] = i;
 
@@ -471,7 +471,7 @@ func TestBaselineArrayRefcountGCStress(t *testing.T) {
 			}
 			return acc;
 		}
-	`, aot.BaselineConfig{Filename: "gc_arr.js"})
+	`, aot.EvalConfig{Filename: "gc_arr.js"})
 	require.NoError(t, err)
 	v.Free()
 	defer b.Close()

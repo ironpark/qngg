@@ -46,7 +46,7 @@ n`
 		rt, err := qngg.New()
 		require.NoError(t, err)
 
-		v, b, err := EvalBaseline(context.Background(), rt, script, BaselineConfig{NonStrict: true, Filename: "checktag.js"})
+		v, b, err := Eval(context.Background(), rt, script, EvalConfig{NonStrict: true, Filename: "checktag.js"})
 		require.NoError(t, err)
 		assert.Equal(t, "1", v.String())
 		v.Free()

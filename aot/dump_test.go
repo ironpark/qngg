@@ -25,10 +25,10 @@ func TestDumpEnv(t *testing.T) {
 
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(context.Background(), rt, `
+	v, binding, err := aot.Eval(context.Background(), rt, `
 		function add(a, b) { return a + b; }
 		add(1, 2);
-	`, aot.BaselineConfig{Filename: "dump.js", DisableSpeculate: true, DisableRegExpJIT: true})
+	`, aot.EvalConfig{Filename: "dump.js", DisableSpeculate: true, DisableRegExpJIT: true})
 	require.NoError(t, err)
 	v.Free()
 

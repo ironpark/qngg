@@ -15,7 +15,7 @@ import (
 // interpreter and under AOT with cfg, calls step(0..n-1) in both and requires
 // the same result from every call. gcEvery > 0 runs the GC in both runtimes
 // after every gcEvery-th call.
-func stepParity(t *testing.T, src string, n, gcEvery int, cfg aot.BaselineConfig) {
+func stepParity(t *testing.T, src string, n, gcEvery int, cfg aot.EvalConfig) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -26,7 +26,7 @@ func stepParity(t *testing.T, src string, n, gcEvery int, cfg aot.BaselineConfig
 		defer rt.Close()
 
 		if useAOT {
-			v, b, err := aot.EvalBaseline(ctx, rt, src, cfg)
+			v, b, err := aot.Eval(ctx, rt, src, cfg)
 			require.NoError(t, err)
 			v.Free()
 
@@ -261,10 +261,10 @@ func TestBaselineMegamorphicPropertyCache(t *testing.T) {
 
 	tiers := []struct {
 		name string
-		cfg  aot.BaselineConfig
+		cfg  aot.EvalConfig
 	}{
-		{"Tier1", aot.BaselineConfig{DisableSpeculate: true}},
-		{"Tier1.5", aot.BaselineConfig{SpeculateThreshold: 4}},
+		{"Tier1", aot.EvalConfig{DisableSpeculate: true}},
+		{"Tier1.5", aot.EvalConfig{SpeculateThreshold: 4}},
 	}
 
 	for _, tc := range cases {

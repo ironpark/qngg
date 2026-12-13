@@ -27,7 +27,7 @@ type CacheKey = qngg.CacheKey
 // Cache stores and retrieves serialized Wasmtime native code artifacts. It is
 // an alias of qngg.Cache: pass the same Cache to qngg.WithCache(cache) to share
 // one cache across qjs.wasm and all AOT compilation on that runtime, or pass it
-// explicitly via Config.Cache / BaselineConfig.Cache / TieredConfig.Cache.
+// explicitly via Config.Cache / EvalConfig.Cache / TieredConfig.Cache.
 type Cache = qngg.Cache
 
 // NewMemoryCache returns a concurrency-safe in-memory LRU Cache (identical to

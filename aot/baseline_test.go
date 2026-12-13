@@ -45,7 +45,7 @@ func TestBaselineQuickJSSuites(t *testing.T) {
 
 	cases := []struct {
 		file      string
-		cfg       aot.BaselineConfig
+		cfg       aot.EvalConfig
 		minFuncs  int
 		maxStack  int
 		useCWD    bool
@@ -53,21 +53,21 @@ func TestBaselineQuickJSSuites(t *testing.T) {
 	}{
 		{
 			file:      "test_language.js",
-			cfg:       aot.BaselineConfig{NonStrict: true},
+			cfg:       aot.EvalConfig{NonStrict: true},
 			minFuncs:  50,
 			maxStack:  224 * 1024,
 			useSource: true,
 		},
 		{
 			file:     "test_builtin.js",
-			cfg:      aot.BaselineConfig{AsModule: true},
+			cfg:      aot.EvalConfig{AsModule: true},
 			minFuncs: 80,
 			maxStack: 224 * 1024,
 			useCWD:   true,
 		},
 		{
 			file:      "test_closure.js",
-			cfg:       aot.BaselineConfig{NonStrict: true},
+			cfg:       aot.EvalConfig{NonStrict: true},
 			minFuncs:  15,
 			maxStack:  224 * 1024,
 			useSource: true,
@@ -100,17 +100,17 @@ func TestBaselineQuickJSSuites(t *testing.T) {
 
 			var (
 				val *qngg.Value
-				b   *aot.BaselineBinding
+				b   *aot.EvalBinding
 			)
 
 			if tc.useSource {
 				data, err := os.ReadFile(filepath.Join(testsDir, tc.file))
 				require.NoError(t, err)
 
-				val, b, err = aot.EvalBaseline(ctx, rt, string(data), tc.cfg)
+				val, b, err = aot.Eval(ctx, rt, string(data), tc.cfg)
 				require.NoError(t, err)
 			} else {
-				val, b, err = aot.EvalBaselineFile(ctx, rt, tc.file, tc.cfg)
+				val, b, err = aot.EvalFile(ctx, rt, tc.file, tc.cfg)
 				require.NoError(t, err)
 			}
 
@@ -162,7 +162,7 @@ func TestBaselineTestdataParity(t *testing.T) {
 			require.NoError(t, err)
 			defer rtAOT.Close()
 
-			vAOT, b, errAOT := aot.EvalBaselineFile(ctx, rtAOT, relSlash, aot.BaselineConfig{})
+			vAOT, b, errAOT := aot.EvalFile(ctx, rtAOT, relSlash, aot.EvalConfig{})
 			defer vAOT.Free()
 			defer b.Close()
 
@@ -195,7 +195,7 @@ func TestBaselineTestdataParity(t *testing.T) {
 			require.NoError(t, err)
 			defer rtAOT.Close()
 
-			vAOT, b, errAOT := aot.EvalBaselineFile(ctx, rtAOT, relSlash, aot.BaselineConfig{AsModule: true})
+			vAOT, b, errAOT := aot.EvalFile(ctx, rtAOT, relSlash, aot.EvalConfig{AsModule: true})
 			defer vAOT.Free()
 			defer b.Close()
 
@@ -288,7 +288,7 @@ function tearDown() {
 			require.NoError(t, err)
 			defer rt.Close()
 
-			v, binding, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: suite.file, NonStrict: true})
+			v, binding, err := aot.Eval(ctx, rt, src, aot.EvalConfig{Filename: suite.file, NonStrict: true})
 			require.NoError(t, err)
 			v.Free()
 			defer binding.Close()
@@ -384,7 +384,7 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		prog, err := rt.Compile(src, qngg.WithFilename("closure.js"))
 		require.NoError(t, err)
 
-		v, b, err := aot.EvalBaselineProgram(ctx, rt, prog)
+		v, b, err := aot.EvalProgram(ctx, rt, prog)
 		require.NoError(t, err)
 		assert.Equal(t, int64(42), v.Int64())
 		v.Free()
@@ -434,11 +434,11 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 					timer = time.AfterFunc(25*time.Millisecond, cancel)
 				}))
 
-				v, b, err := aot.EvalBaseline(callCtx, rt, `
+				v, b, err := aot.Eval(callCtx, rt, `
 					function spin() { let x = 0; while (true) { x++; } }
 					armCancel();
 					spin();
-				`, aot.BaselineConfig{Filename: "spin.js"})
+				`, aot.EvalConfig{Filename: "spin.js"})
 				assert.Nil(t, v)
 				assert.Nil(t, b)
 				require.ErrorIs(t, err, qngg.ErrInterrupted)
@@ -453,7 +453,7 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, b, err := aot.EvalBaseline(ctx, rt, `
+		v, b, err := aot.Eval(ctx, rt, `
 			function recurse(n) { return recurse(n + 1); }
 			let caught = "";
 			try {
@@ -462,7 +462,7 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 				caught = e.name;
 			}
 			caught;
-		`, aot.BaselineConfig{Filename: "rec.js"})
+		`, aot.EvalConfig{Filename: "rec.js"})
 		require.NoError(t, err)
 		defer v.Free()
 		defer b.Close()
@@ -477,13 +477,13 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, b, err := aot.EvalBaseline(ctx, rt, `
+		v, b, err := aot.Eval(ctx, rt, `
 			function f1(x) { return x + 1; }
 			function f2(x) { return f1(x) + 2; }
 			function f3(x) { return f2(x) + 3; }
 			function f4(x) { return f3(x) + 4; }
 			f4(32);
-		`, aot.BaselineConfig{Filename: "capped.js"})
+		`, aot.EvalConfig{Filename: "capped.js"})
 		require.NoError(t, err)
 		defer v.Free()
 		defer b.Close()
@@ -493,7 +493,7 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		assert.Equal(t, 3, b.Stats().SkippedFunctions)
 
 		// Second script when 0 slots remain still evaluates cleanly on interpreter.
-		v2, b2, err := aot.EvalBaseline(ctx, rt, `function g(x) { return x * 2; } g(21);`, aot.BaselineConfig{Filename: "capped2.js"})
+		v2, b2, err := aot.Eval(ctx, rt, `function g(x) { return x * 2; } g(21);`, aot.EvalConfig{Filename: "capped2.js"})
 		require.NoError(t, err)
 		defer v2.Free()
 		defer b2.Close()
@@ -510,11 +510,11 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		defer base.Close()
 
-		v, b, err := aot.EvalBaseline(ctx, base, `
+		v, b, err := aot.Eval(ctx, base, `
 			function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
 			globalThis.fib = fib;
 			fib(10);
-		`, aot.BaselineConfig{Filename: "snap.js"})
+		`, aot.EvalConfig{Filename: "snap.js"})
 		require.NoError(t, err)
 		assert.Equal(t, int64(55), v.Int64())
 		v.Free()
@@ -549,10 +549,10 @@ func TestBaselineFeaturesAndLifecycle(t *testing.T) {
 		host, err := aotbridge.HostFor(rt)
 		require.NoError(t, err)
 
-		v, b, err := aot.EvalBaseline(ctx, rt, `
+		v, b, err := aot.Eval(ctx, rt, `
 			function helper() { throw new TypeError("boom"); }
 			helper();
-		`, aot.BaselineConfig{Filename: "boom.js"})
+		`, aot.EvalConfig{Filename: "boom.js"})
 		assert.Nil(t, v)
 		assert.Nil(t, b)
 		require.Error(t, err)

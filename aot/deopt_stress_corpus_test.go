@@ -285,7 +285,7 @@ func TestDeoptStressCorpusEntryInterrupt(t *testing.T) {
 
 		require.NoError(t, aot.ConfigureDeoptStress(rt, seed*1000+i, max(rate, 0.001), 0, aot.DeoptStressKnobEntryInterrupt))
 
-		_, binding, err := aot.EvalBaseline(context.Background(), rt, deoptStressMixScript, sloppy)
+		_, binding, err := aot.Eval(context.Background(), rt, deoptStressMixScript, sloppy)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "interrupted")
 

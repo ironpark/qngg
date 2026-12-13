@@ -650,7 +650,7 @@ func TestBaselineShapeChurnABAAndGCStress(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := aot.EvalBaseline(ctx, rt, `
+	v, b, err := aot.Eval(ctx, rt, `
 		function readTarget(o) { return o.target; }
 		function writeTarget(o, v) { o.target = v; }
 
@@ -676,7 +676,7 @@ func TestBaselineShapeChurnABAAndGCStress(t *testing.T) {
 			}
 			return sum;
 		}
-	`, aot.BaselineConfig{Filename: "shape_churn.js"})
+	`, aot.EvalConfig{Filename: "shape_churn.js"})
 	require.NoError(t, err)
 	v.Free()
 	defer b.Close()

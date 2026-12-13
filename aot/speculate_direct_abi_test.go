@@ -105,7 +105,7 @@ func TestDirectABIIntraBatchAritiesAndMissingExtraArgs(t *testing.T) {
 
 	// Async coalesced batch (SpeculateThreshold > 16) so all callees land in a
 	// shared Tier 1.5 Wasm module and hit fast direct-ABI intra-batch calls.
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "arities.js",
 		SpeculateThreshold: 20,
 	})
@@ -180,7 +180,7 @@ func TestDirectABISelfAndMutualRecursion(t *testing.T) {
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 			Filename:           "recursion.js",
 			SpeculateThreshold: thresh,
 		})
@@ -261,7 +261,7 @@ func TestDirectABIStackOverflowCatchable(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "stackoverflow.js",
 		SpeculateThreshold: 8,
 	})
@@ -322,7 +322,7 @@ func TestDirectABIErrorStackParity(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "direct_stack.js",
 		SpeculateThreshold: 8,
 	})
@@ -374,7 +374,7 @@ func TestDirectABIMonkeyPatchAndSpecDeopt(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "monkey.js",
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -463,7 +463,7 @@ func TestDirectABINewTargetPreservation(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "new_target.js",
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -490,7 +490,7 @@ func TestDirectABIInterruptionInRecursion(t *testing.T) {
 		slowFib(15);
 	`
 
-	v, binding, err := aot.EvalBaseline(context.Background(), rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(context.Background(), rt, script, aot.EvalConfig{
 		Filename:           "interrupt_rec.js",
 		SpeculateThreshold: 8,
 	})
@@ -540,7 +540,7 @@ func TestDirectABITier1SelfRecursion(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:         "tier1_self.js",
 		DisableSpeculate: true,
 	})

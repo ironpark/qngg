@@ -302,7 +302,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 Compiles QuickJS-NG bytecode directly to native code on Wasmtime Cranelift with `CGO_ENABLED=0` and bit-identical QuickJS semantics:
 
-- **MIR O0 + O2 — General dynamic JS** (`aot.WithAOT`, `aot.EvalBaseline`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~5.9× over QuickJS-NG (**19.1×** over `goja` on Octane 2.0) and automatically promotes eligible numeric/TypedArray loops to Tier 2 SIMD128. Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
+- **MIR O0 + O2 — General dynamic JS** (`aot.WithAOT`, `aot.Eval`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~5.9× over QuickJS-NG (**19.1×** over `goja` on Octane 2.0) and automatically promotes eligible numeric/TypedArray loops to Tier 2 SIMD128. Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
 - **Tier 2 — Numeric & TypedArray kernels** (`aot.Load`, `aot.Compile`): unboxed `f64`/`i32` + automatic Wasm SIMD128 (`v128`) vectorization — **15×–71×** scalar speedup and up to **79×** extra SIMD speedup on TypedArray loops, with zero-copy shared-memory JS dispatch or direct allocation-free Go `Func.CallFloat64` calls.
 
 ```go

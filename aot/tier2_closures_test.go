@@ -57,7 +57,7 @@ func TestTier2StaticClosureCalls(t *testing.T) {
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	va, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "static_closures.js", NonStrict: true})
+	va, b, err := Eval(ctx, rt, src, EvalConfig{Filename: "static_closures.js", NonStrict: true})
 	require.NoError(t, err)
 
 	got := va.String()

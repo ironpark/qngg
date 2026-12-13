@@ -141,7 +141,7 @@ func BenchmarkOctane(b *testing.B) {
 				}
 				b.Cleanup(func() { rt.Close() })
 
-				v, binding, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: suite.name + ".js", NonStrict: true})
+				v, binding, err := aot.Eval(ctx, rt, src, aot.EvalConfig{Filename: suite.name + ".js", NonStrict: true})
 				if err != nil {
 					b.Fatal(err)
 				}

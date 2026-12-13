@@ -117,7 +117,7 @@ func TestMIRO2LoopsInlinedDeoptStress(t *testing.T) {
 				rt, err := qngg.New()
 				require.NoError(t, err)
 
-				v, b, err := EvalBaseline(ctx, rt, defs+"\n0", BaselineConfig{
+				v, b, err := Eval(ctx, rt, defs+"\n0", EvalConfig{
 					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 				})
 				require.NoError(t, err)

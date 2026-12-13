@@ -96,7 +96,7 @@ func TestBaselineLeavesHugeFunctionsToInterpreter(t *testing.T) {
 
 			src := hugeFuncSource(k, n, captured)
 
-			val, binding, err := aot.EvalBaseline(context.Background(), rt, src, aot.BaselineConfig{Filename: "huge.js"})
+			val, binding, err := aot.Eval(context.Background(), rt, src, aot.EvalConfig{Filename: "huge.js"})
 			require.NoError(t, err)
 			defer func() { require.NoError(t, binding.Close()) }()
 			assert.Equal(t, want, val.Int64())

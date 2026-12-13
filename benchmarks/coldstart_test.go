@@ -70,9 +70,9 @@ func BenchmarkColdStart(b *testing.B) {
 			}
 
 			// qnggEval evaluates the script in a new runtime, plainly if cfg is
-			// nil or else with aot.EvalBaseline, and calls run. wantHit is
-			// whether EvalBaseline must find its compilation in the cache.
-			qnggEval := func(b *testing.B, cfg *aot.BaselineConfig, wantHit bool, opts ...qngg.Option) {
+			// nil or else with aot.Eval, and calls run. wantHit is
+			// whether Eval must find its compilation in the cache.
+			qnggEval := func(b *testing.B, cfg *aot.EvalConfig, wantHit bool, opts ...qngg.Option) {
 				b.Helper()
 
 				rt, err := qngg.New(opts...)
@@ -93,7 +93,7 @@ func BenchmarkColdStart(b *testing.B) {
 					return
 				}
 
-				v, binding, err := aot.EvalBaseline(ctx, rt, cs.src, *cfg)
+				v, binding, err := aot.Eval(ctx, rt, cs.src, *cfg)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -191,9 +191,9 @@ func BenchmarkColdStart(b *testing.B) {
 				}
 			})
 
-			aotCfg := &aot.BaselineConfig{Filename: "cold.js", NonStrict: true}
+			aotCfg := &aot.EvalConfig{Filename: "cold.js", NonStrict: true}
 
-			// aot.EvalBaseline without a cache compiles the script to native
+			// aot.Eval without a cache compiles the script to native
 			// code in every op.
 			b.Run("qngg-aot", func(b *testing.B) {
 				for b.Loop() {
@@ -204,7 +204,7 @@ func BenchmarkColdStart(b *testing.B) {
 			// With a shared in-memory cache, ops after the first load the
 			// compiled script. The RegExp JIT still compiles the hot patterns
 			// of each new runtime, which norejit turns off.
-			memcache := func(b *testing.B, cfg *aot.BaselineConfig) {
+			memcache := func(b *testing.B, cfg *aot.EvalConfig) {
 				cache := qngg.NewMemoryCache()
 				qnggEval(b, cfg, false, qngg.WithCache(cache))
 
@@ -224,7 +224,7 @@ func BenchmarkColdStart(b *testing.B) {
 			// module, and for aot the script's, are loaded from a warm
 			// on-disk cache instead of the in-memory compilation of earlier
 			// runtimes.
-			process := func(b *testing.B, cfg *aot.BaselineConfig) {
+			process := func(b *testing.B, cfg *aot.EvalConfig) {
 				dir := b.TempDir()
 				open := func() qngg.Option {
 					cache, err := qngg.NewDirCache(dir, dirCacheOpts()...)

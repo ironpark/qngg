@@ -46,15 +46,15 @@ var webToolingEngines = []webToolingEngine{
 	}},
 	{"qngg-aot", func(tb testing.TB, name, src string) (func() error, func() error) {
 		rt := newQNGGRuntime(tb)
-		v, binding, err := func() (v *qngg.Value, binding *aot.BaselineBinding, err error) {
+		v, binding, err := func() (v *qngg.Value, binding *aot.EvalBinding, err error) {
 			// Report compiler panics as a failure of this sub-benchmark
 			// instead of crashing the whole benchmark binary.
 			defer func() {
 				if r := recover(); r != nil {
-					err = fmt.Errorf("aot.EvalBaseline panicked: %v", r)
+					err = fmt.Errorf("aot.Eval panicked: %v", r)
 				}
 			}()
-			return aot.EvalBaseline(context.Background(), rt, src, aot.BaselineConfig{
+			return aot.Eval(context.Background(), rt, src, aot.EvalConfig{
 				Filename:  name + ".js",
 				NonStrict: true,
 				Limits:    webtooling.AOTLimits,

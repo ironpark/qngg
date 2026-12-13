@@ -318,7 +318,7 @@ func runEscapeStress(t *testing.T, name string, seed, fireAt uint64, knobs uint3
 	rt, err := qngg.New(opts...)
 	require.NoError(t, err)
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
+	v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
 	require.NoError(t, err)
 	v.Free()
 

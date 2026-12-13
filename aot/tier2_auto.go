@@ -31,7 +31,7 @@ type tier2AutoOptions struct {
 	fastMath          bool
 	// plainArrays adds plain number-only Array variants (ir.ElemValue) of
 	// the functions with array parameters, and makes every guard fall back
-	// to the function's Tier 1 code on a decline (Fallback): the Baseline
+	// to the function's Tier 1 code on a decline (Fallback): the MIR
 	// path then binds Tier 2 over Tier 1 instead of skipping Tier 1.
 	plainArrays  bool
 	skipPreorder map[int]bool
@@ -72,7 +72,7 @@ type tier2Candidate struct {
 // loop or FastMath functions from bcBytes into a single shared-memory Wasm
 // module using unit.Compile + wasmgen.EmitShared (SIMD128, 4x scalar unroll,
 // and opt-in FastMath). It returns (nil, false) when no function in bcBytes is
-// eligible or on any non-fatal decline so Tier 1 Baseline handles compilation.
+// eligible or on any non-fatal decline so Tier 1 (MIR O0) handles compilation.
 func tryCompileTier2Shared(
 	host aotbridge.Host,
 	cache Cache,
@@ -451,7 +451,7 @@ type tier2SelectOptions struct {
 	// with that evidence: a Tier 2 guard miss (for example a plain Array
 	// argument, as in Octane NavierStokes' FluidField helpers) then declines
 	// straight to the QuickJS interpreter, because Tier 2 replaces the
-	// function's Baseline code, so promoting such a closure on an
+	// function's Tier 1 code, so promoting such a closure on an
 	// Array-based workload would be a large regression.
 	typedArrayEvidence bool
 	// plainIdx, when non-nil, maps a function index to its plain Array

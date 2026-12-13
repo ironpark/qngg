@@ -315,7 +315,7 @@ func runO2CaseDeopts(t *testing.T, src string) (string, map[string]uint64) {
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
+	v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
 	require.NoError(t, err)
 
 	got := v.String()
@@ -381,7 +381,7 @@ func TestMIRO2InlineDeoptStress(t *testing.T) {
 				rt, err := qngg.New()
 				require.NoError(t, err)
 
-				v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+				v, b, err := Eval(ctx, rt, src, EvalConfig{
 					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 				})
 				require.NoError(t, err)
@@ -613,7 +613,7 @@ func TestMIRO2IntrinsicTailDeoptStress(t *testing.T) {
 			rt, err := qngg.New()
 			require.NoError(t, err)
 
-			v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+			v, b, err := Eval(ctx, rt, src, EvalConfig{
 				NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 			})
 			require.NoError(t, err)

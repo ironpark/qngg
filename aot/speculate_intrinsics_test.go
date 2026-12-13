@@ -30,13 +30,13 @@ func evalInterpString(t *testing.T, script string) string {
 	return v.String()
 }
 
-func evalAOTSpecString(t *testing.T, filename, script string) (string, aot.BaselineStats) {
+func evalAOTSpecString(t *testing.T, filename, script string) (string, aot.EvalStats) {
 	t.Helper()
 
 	return evalSpecString(t, filename, script, 4)
 }
 
-func evalSpecString(t *testing.T, filename, script string, threshold uint32) (string, aot.BaselineStats) {
+func evalSpecString(t *testing.T, filename, script string, threshold uint32) (string, aot.EvalStats) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -45,7 +45,7 @@ func evalSpecString(t *testing.T, filename, script string, threshold uint32) (st
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: threshold,

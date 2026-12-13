@@ -396,7 +396,7 @@ func TestMIRO2LoopDeoptStress(t *testing.T) {
 				rt, err := qngg.New()
 				require.NoError(t, err)
 
-				v, b, err := EvalBaseline(ctx, rt, defs+"\n0", BaselineConfig{
+				v, b, err := Eval(ctx, rt, defs+"\n0", EvalConfig{
 					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 				})
 				require.NoError(t, err)
@@ -442,7 +442,7 @@ function fill() {
 }
 for(let k=0;k<80;k++) fill();`
 		before := o2Snapshot()
-		v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
+		v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true})
 		require.NoError(t, err)
 		v.Free()
 		defer func() { require.NoError(t, b.Close()) }()

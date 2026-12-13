@@ -2,11 +2,24 @@
 
 This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#aot-compilation). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` (`factorial`, `normalize`, `label`) and runtime `rt` from the README's AOT overview.
 
-## General JavaScript in v0.12.0
+## General JavaScript
 
-`WithAOT` and `EnableTierUp` compile hot functions with MIR O0. `EvalBaseline` and its file and bytecode variants compile eligible functions eagerly. MIR O2 uses inline cache feedback to specialize hot functions. A declined specialization leaves O0 installed.
+`WithAOT` and `EnableTierUp` compile hot functions with MIR O0. `Eval` and its file, bytecode and program variants compile eligible functions eagerly. MIR O2 uses inline cache feedback to specialize hot functions. A declined specialization leaves O0 installed.
 
-Remove `WithLegacyBaseline()` from option lists and `LegacyBaseline` from `TieredConfig` and `BaselineConfig` literals. The compiler ignores `QNGG_AOT_MIR` and `QNGG_MIR_O2_ALL`. Use `aot.WithAOT(aot.WithDisableSpeculate())` or set `DisableSpeculate: true` in either config for O0 without O2. Automatic Tier 2 remains independent. Existing `BaselineBinding` and `BaselineStats` callers keep their API. The first run populates a new native-code cache namespace.
+**Migrating from v0.11:** remove `WithLegacyBaseline()` from option lists and `LegacyBaseline` from `TieredConfig` and `EvalConfig` literals. The compiler ignores `QNGG_AOT_MIR` and `QNGG_MIR_O2_ALL`. Use `aot.WithAOT(aot.WithDisableSpeculate())` or set `DisableSpeculate: true` in either config for O0 without O2. Automatic Tier 2 remains independent. The first run populates a new native-code cache namespace.
+
+**Renamed after v0.12.0:** the eager API no longer carries the removed baseline compiler's name. The old names remain as deprecated aliases.
+
+| Old name | New name |
+| --- | --- |
+| `EvalBaseline` | `Eval` |
+| `EvalBaselineFile` | `EvalFile` |
+| `EvalBaselineBytecode` | `EvalBytecode` |
+| `EvalBaselineProgram` | `EvalProgram` |
+| `BaselineConfig` | `EvalConfig` |
+| `BaselineBinding` | `EvalBinding` |
+| `BaselineStats` | `EvalStats` |
+| `BaselineSkip` | `EvalSkip` |
 
 ## Calling Compiled Functions from Go
 

@@ -408,7 +408,7 @@ func TestClosureFastShapeES2023ParityAndLifecycle(t *testing.T) {
 			run(500);
 		`
 
-		val, b, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{NonStrict: true})
+		val, b, err := aot.Eval(ctx, rt, src, aot.EvalConfig{NonStrict: true})
 		require.NoError(t, err)
 		defer b.Close()
 
@@ -478,11 +478,11 @@ func TestClosureFastShapeES2023ParityAndLifecycle(t *testing.T) {
 
 		require.NoError(t, rt2.Restore(snap))
 
-		v2, b2, err := aot.EvalBaseline(ctx, rt2, `
+		v2, b2, err := aot.Eval(ctx, rt2, `
 			const m = makeAdder(20);
 			const obj = new m.ctor(7);
 			m.arrow(3) + obj.sum + (m.ctor.prototype.constructor === m.ctor ? 1 : 0);
-		`, aot.BaselineConfig{NonStrict: true})
+		`, aot.EvalConfig{NonStrict: true})
 		require.NoError(t, err)
 		defer b2.Close()
 		defer v2.Free()
@@ -500,7 +500,7 @@ func benchBaselineLoop(b *testing.B, setupJS, callJS string) {
 	require.NoError(b, err)
 	defer rt.Close()
 
-	val, binding, err := aot.EvalBaseline(ctx, rt, setupJS, aot.BaselineConfig{NonStrict: true})
+	val, binding, err := aot.Eval(ctx, rt, setupJS, aot.EvalConfig{NonStrict: true})
 	require.NoError(b, err)
 	defer binding.Close()
 	val.Free()

@@ -53,7 +53,7 @@ func o2MeasureLoad(t *testing.T, w mirWorkload, spec bool) *o2Load {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
-	v, b, err := EvalBaseline(context.Background(), rt, w.src, BaselineConfig{
+	v, b, err := Eval(context.Background(), rt, w.src, EvalConfig{
 		Filename: w.file, NonStrict: true, DisableSpeculate: !spec, Limits: w.limits,
 	})
 	require.NoError(t, err)

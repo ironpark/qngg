@@ -524,7 +524,7 @@ func TestMIRO2DeoptStubs(t *testing.T) {
 
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, defs+"\n0", BaselineConfig{
+		v, b, err := Eval(ctx, rt, defs+"\n0", EvalConfig{
 			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 		})
 		require.NoError(t, err)

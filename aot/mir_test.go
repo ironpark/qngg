@@ -185,7 +185,7 @@ func TestMIRO0Smoke(t *testing.T) {
 
 			before := mirCounters.MIRFuncs
 
-			v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true})
+			v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true})
 			require.NoError(t, err)
 
 			got := v.String()
@@ -299,7 +299,7 @@ function run(xs) {
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 
-		v, b, err := EvalBaseline(context.Background(), rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
+		v, b, err := Eval(context.Background(), rt, src, EvalConfig{NonStrict: true, DisableSpeculate: true})
 		require.NoError(t, err)
 		v.Free()
 

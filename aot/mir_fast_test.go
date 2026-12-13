@@ -299,7 +299,7 @@ func TestMIRFastPaths(t *testing.T) {
 				before, rejBefore := mirCounters.MIRFuncs, mirCounters.Funcs-mirCounters.MIRFuncs
 				mirCounters.mu.Unlock()
 
-				v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: !spec})
+				v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, DisableSpeculate: !spec})
 				require.NoError(t, err)
 
 				got := v.String()

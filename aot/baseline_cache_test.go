@@ -91,7 +91,7 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	require.NoError(t, err)
 	defer rt1.Close()
 
-	v1, b1, err := EvalBaseline(ctx, rt1, script, BaselineConfig{Filename: "cache.js", Cache: dirCache})
+	v1, b1, err := Eval(ctx, rt1, script, EvalConfig{Filename: "cache.js", Cache: dirCache})
 	require.NoError(t, err)
 	defer b1.Close()
 
@@ -110,7 +110,7 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 	require.NoError(t, err)
 	defer rt2.Close()
 
-	v2, b2, err := EvalBaseline(ctx, rt2, script, BaselineConfig{Filename: "cache.js", Cache: dirCache})
+	v2, b2, err := Eval(ctx, rt2, script, EvalConfig{Filename: "cache.js", Cache: dirCache})
 	require.NoError(t, err)
 	defer b2.Close()
 
@@ -133,7 +133,7 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 		require.NoError(t, err)
 		defer rt3.Close()
 
-		v3, b3, err := EvalBaseline(ctx, rt3, script, BaselineConfig{Filename: "cache.js", CacheDir: cacheDir})
+		v3, b3, err := Eval(ctx, rt3, script, EvalConfig{Filename: "cache.js", CacheDir: cacheDir})
 		require.NoError(t, err)
 		defer b3.Close()
 		assert.Equal(t, want, v3.Int64())
@@ -144,7 +144,7 @@ func TestBaselineCacheHitMissAndParity(t *testing.T) {
 		require.NoError(t, err)
 		defer rt4.Close()
 
-		v4, b4, err := EvalBaseline(ctx, rt4, script, BaselineConfig{Filename: "cache.js", CacheDir: cacheDir})
+		v4, b4, err := Eval(ctx, rt4, script, EvalConfig{Filename: "cache.js", CacheDir: cacheDir})
 		require.NoError(t, err)
 		defer b4.Close()
 		assert.Equal(t, want, v4.Int64())
@@ -259,13 +259,13 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 	withFalse.opt.SkipPreorder = map[int]bool{2: false}
 	assert.Equal(t, baseKey, baselineCacheKey(&withFalse))
 
-	// End-to-end invalidation across engine StrictInterruption and BaselineConfig flags.
+	// End-to-end invalidation across engine StrictInterruption and EvalConfig flags.
 	ctx := context.Background()
 	cache := newMemBaselineCache()
 
 	const src = `function sq(x) { return x * x; } sq(9);`
 
-	run := func(strictInt bool, cfg BaselineConfig) bool {
+	run := func(strictInt bool, cfg EvalConfig) bool {
 		mode := qngg.InterruptDefault
 		if strictInt {
 			mode = qngg.InterruptStrict
@@ -277,7 +277,7 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 
 		cfg.Cache = cache
 
-		v, b, err := EvalBaseline(ctx, rt, src, cfg)
+		v, b, err := Eval(ctx, rt, src, cfg)
 		require.NoError(t, err)
 		defer b.Close()
 		assert.Equal(t, int64(81), v.Int64())
@@ -286,14 +286,14 @@ func TestBaselineCacheKeyInvalidationDimensions(t *testing.T) {
 		return b.Stats().CacheHit
 	}
 
-	assert.False(t, run(false, BaselineConfig{}))
-	assert.True(t, run(false, BaselineConfig{}))
-	assert.False(t, run(true, BaselineConfig{}), "StrictInterruption=true uses different Wasmtime engine")
-	assert.True(t, run(true, BaselineConfig{}))
-	assert.False(t, run(false, BaselineConfig{DisableInterrupts: true}))
-	assert.True(t, run(false, BaselineConfig{DisableInterrupts: true}))
-	assert.False(t, run(false, BaselineConfig{DisableStackCheck: true}))
-	assert.True(t, run(false, BaselineConfig{DisableStackCheck: true}))
+	assert.False(t, run(false, EvalConfig{}))
+	assert.True(t, run(false, EvalConfig{}))
+	assert.False(t, run(true, EvalConfig{}), "StrictInterruption=true uses different Wasmtime engine")
+	assert.True(t, run(true, EvalConfig{}))
+	assert.False(t, run(false, EvalConfig{DisableInterrupts: true}))
+	assert.True(t, run(false, EvalConfig{DisableInterrupts: true}))
+	assert.False(t, run(false, EvalConfig{DisableStackCheck: true}))
+	assert.True(t, run(false, EvalConfig{DisableStackCheck: true}))
 	assert.Equal(t, 4, cache.len())
 }
 
@@ -309,7 +309,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
+	v, b, err := Eval(ctx, rt, src, EvalConfig{Filename: "corrupt.js", Cache: cache})
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), v.Int64())
 	v.Free()
@@ -345,7 +345,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 			cache.Put(key, badBytes)
 			_ = cache.takeErrors()
 
-			v2, b2, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
+			v2, b2, err := Eval(ctx, rt, src, EvalConfig{Filename: "corrupt.js", Cache: cache})
 			require.NoError(t, err)
 			defer b2.Close()
 
@@ -359,7 +359,7 @@ func TestBaselineCacheCorruptionAndABIMismatchRecovery(t *testing.T) {
 			require.NotEmpty(t, errs)
 			assert.ErrorIs(t, errs[0], errCacheArtifact)
 
-			v3, b3, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "corrupt.js", Cache: cache})
+			v3, b3, err := Eval(ctx, rt, src, EvalConfig{Filename: "corrupt.js", Cache: cache})
 			require.NoError(t, err)
 			defer b3.Close()
 			assert.Equal(t, int64(42), v3.Int64())
@@ -397,7 +397,7 @@ func TestBaselineCacheConcurrency(t *testing.T) {
 			defer rt.Close()
 
 			for range 2 {
-				v, b, err := EvalBaseline(ctx, rt, script, BaselineConfig{Filename: "conc.js", Cache: dirCache})
+				v, b, err := Eval(ctx, rt, script, EvalConfig{Filename: "conc.js", Cache: dirCache})
 				if err != nil {
 					errs <- err
 
@@ -451,7 +451,7 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 				b.Fatal(err)
 			}
 
-			v, binding, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "richards.js", NonStrict: true})
+			v, binding, err := Eval(ctx, rt, src, EvalConfig{Filename: "richards.js", NonStrict: true})
 			if err != nil {
 				rt.Close()
 				b.Fatal(err)
@@ -475,7 +475,7 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		v, binding, err := EvalBaseline(ctx, rtWarm, src, BaselineConfig{Filename: "richards.js", NonStrict: true,
+		v, binding, err := Eval(ctx, rtWarm, src, EvalConfig{Filename: "richards.js", NonStrict: true,
 			Cache: cache,
 		})
 		if err != nil {
@@ -495,7 +495,7 @@ func BenchmarkBaselineCacheHitVsCold(b *testing.B) {
 				b.Fatal(err)
 			}
 
-			v, binding, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "richards.js", NonStrict: true,
+			v, binding, err := Eval(ctx, rt, src, EvalConfig{Filename: "richards.js", NonStrict: true,
 				Cache: cache,
 			})
 			if err != nil {
@@ -520,12 +520,12 @@ func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
 	ctx := context.Background()
 	sharedCache := qngg.NewMemoryCache()
 
-	// 1. EvalBaseline automatically inherits qngg.WithCache(sharedCache).
+	// 1. Eval automatically inherits qngg.WithCache(sharedCache).
 	const baseSrc = `function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } fib(12);`
 
 	rt1, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
 	require.NoError(t, err)
-	v1, b1, err := EvalBaseline(ctx, rt1, baseSrc)
+	v1, b1, err := Eval(ctx, rt1, baseSrc)
 	require.NoError(t, err)
 	assert.Equal(t, int64(144), v1.Int64())
 	assert.False(t, b1.Stats().CacheHit)
@@ -535,10 +535,10 @@ func TestRuntimeWithCacheInheritedByAOT(t *testing.T) {
 
 	rt2, err := qngg.New(qngg.WithCache(sharedCache), qngg.WithLeakCheck())
 	require.NoError(t, err)
-	v2, b2, err := EvalBaseline(ctx, rt2, baseSrc)
+	v2, b2, err := Eval(ctx, rt2, baseSrc)
 	require.NoError(t, err)
 	assert.Equal(t, int64(144), v2.Int64())
-	assert.True(t, b2.Stats().CacheHit, "EvalBaseline should inherit runtime's WithCache")
+	assert.True(t, b2.Stats().CacheHit, "Eval should inherit runtime's WithCache")
 	v2.Free()
 	require.NoError(t, b2.Close())
 	require.NoError(t, rt2.Close())

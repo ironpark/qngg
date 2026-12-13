@@ -135,7 +135,7 @@ func scenarioWarmup(fn func()) {
 }
 
 // qnggScenarioModes are the ways a QNGG user can run the scenario code:
-// interpreted, compiled ahead of time with aot.EvalBaseline, or interpreted
+// interpreted, compiled ahead of time with aot.Eval, or interpreted
 // with automatic tier-up of hot functions (aot.WithAOT).
 var qnggScenarioModes = []string{"qngg", "qngg-aot", "qngg-aot-tierup"}
 
@@ -169,9 +169,9 @@ func qnggScenario(b *testing.B, mode string, setup func(*qngg.Runtime) error, sr
 
 	switch mode {
 	case "qngg-aot":
-		var binding *aot.BaselineBinding
+		var binding *aot.EvalBinding
 
-		v, binding, err = aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: "scenario.js", NonStrict: true})
+		v, binding, err = aot.Eval(ctx, rt, src, aot.EvalConfig{Filename: "scenario.js", NonStrict: true})
 		if err == nil {
 			b.Cleanup(func() { _ = binding.Close() })
 		}

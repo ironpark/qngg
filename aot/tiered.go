@@ -12,15 +12,15 @@ import (
 )
 
 // DefaultTierUpThreshold is the default call count at which a hot JavaScript
-// function automatically compiles to shared-memory Baseline AOT when
+// function automatically compiles to shared-memory AOT (MIR) when
 // TieredConfig.Threshold is zero.
 const DefaultTierUpThreshold uint16 = 50
 
-// TieredConfig configures automatic hot-function Baseline AOT tier-up via
+// TieredConfig configures automatic hot-function AOT tier-up via
 // EnableTierUp.
 type TieredConfig struct {
 	// Threshold is the per-function call count at which QuickJS triggers
-	// automatic Baseline AOT compilation. Zero selects DefaultTierUpThreshold.
+	// automatic AOT compilation. Zero selects DefaultTierUpThreshold.
 	// Values above 0xFFFE are clamped to 0xFFFE by QuickJS.
 	Threshold uint16
 
@@ -86,7 +86,7 @@ type TieredStats struct {
 	// TierUpEvents is the number of hot-function tier-up callbacks handled.
 	TierUpEvents int
 	// CompiledFunctions is the number of JSFunctionBytecode objects compiled
-	// to Baseline AOT and bound to __indirect_function_table slots.
+	// to AOT (MIR O0) and bound to __indirect_function_table slots.
 	CompiledFunctions int
 	// SkippedFunctions is the number of functions left on the QuickJS
 	// interpreter (either unsupported forms or because the table slot cap was
@@ -124,14 +124,14 @@ type TieredStats struct {
 	Tier2Functions int
 }
 
-// TieredController manages automatic hot-function Baseline AOT tier-up on a
+// TieredController manages automatic hot-function AOT tier-up on a
 // qngg.Runtime.
 //
 // While active, ordinary Runtime.Eval / EvalFile / Value.Call executions run
 // cold code directly on the QuickJS bytecode interpreter with zero compilation
 // cost; once any JSFunctionBytecode reaches Threshold calls, QuickJS invokes
 // the host tier-up hook synchronously, compiles the hot function (and any
-// unbound nested closures) to Baseline AOT, installs its slots into
+// unbound nested closures) to AOT (MIR O0), installs its slots into
 // __indirect_function_table, and immediately dispatches the compiled code.
 //
 // A TieredController follows the single-goroutine discipline of its owning
@@ -159,7 +159,7 @@ type TieredController struct {
 	closed        bool
 }
 
-// EnableTierUp enables automatic hot-function Baseline AOT tier-up on rt. At
+// EnableTierUp enables automatic hot-function AOT tier-up on rt. At
 // most one TieredConfig may be supplied.
 //
 // Functions called fewer than Threshold times stay on the QuickJS interpreter

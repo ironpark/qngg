@@ -118,7 +118,7 @@ Vendored libraries ([scenarios/](scenarios)), unmodified from their npm packages
 | [scenarios/marked/marked.umd.js](scenarios/marked/marked.umd.js) | `marked@18.4.1` (`lib/marked.umd.js`) | MIT ([LICENSE](scenarios/marked/LICENSE)) | 59.7 KB |
 | [scenarios/handlebars/handlebars.js](scenarios/handlebars/handlebars.js) | `handlebars@4.7.10` (`dist/handlebars.js`) | MIT ([LICENSE](scenarios/handlebars/LICENSE)) | 215.9 KB |
 
-**`BenchmarkScenario/*`** — steady-state throughput: the code is loaded once, warmed up (≥ 300 ms or 2,000 calls, so V8's JIT and `aot` tier-up settle), and each op is one call from Go. QNGG variants: `qngg` (interpreter), `qngg-aot` (whole script through `aot.EvalBaseline`), `qngg-aot-tierup` (`aot.WithAOT()` hot-function tier-up, which also covers functions created at run time such as Handlebars' compiled templates). Arguments are converted the idiomatic way per engine: directly for QNGG (`Value.CallAs`) and goja (`vm.ToValue`/`ExportTo`), through JSON for v8go.
+**`BenchmarkScenario/*`** — steady-state throughput: the code is loaded once, warmed up (≥ 300 ms or 2,000 calls, so V8's JIT and `aot` tier-up settle), and each op is one call from Go. QNGG variants: `qngg` (interpreter), `qngg-aot` (whole script through `aot.Eval`), `qngg-aot-tierup` (`aot.WithAOT()` hot-function tier-up, which also covers functions created at run time such as Handlebars' compiled templates). Arguments are converted the idiomatic way per engine: directly for QNGG (`Value.CallAs`) and goja (`vm.ToValue`/`ExportTo`), through JSON for v8go.
 
 | Scenario | What one op does |
 | --- | --- |
@@ -136,9 +136,9 @@ Vendored libraries ([scenarios/](scenarios)), unmodified from their npm packages
 | `qngg-program` | as `qngg` but runs a `qngg.Compile`d `*Program` (no parsing) |
 | `qngg-snapshot` | `Snapshot.New` from a snapshot taken after loading the script → call → `Close` |
 | `qngg-pool-reset` | `Pool` of 1 with `WithSnapshotReset`: reuses the runtime but restores its heap per `Do` (isolation without a new runtime) |
-| `qngg-aot` | `aot.EvalBaseline` with no cache: native compilation in every op |
-| `qngg-aot-memcache` | `aot.EvalBaseline` with a warm shared `qngg.NewMemoryCache()` (asserted cache hit) |
-| `qngg-aot-memcache-norejit` | same with `BaselineConfig.DisableRegExpJIT` |
+| `qngg-aot` | `aot.Eval` with no cache: native compilation in every op |
+| `qngg-aot-memcache` | `aot.Eval` with a warm shared `qngg.NewMemoryCache()` (asserted cache hit) |
+| `qngg-aot-memcache-norejit` | same with `EvalConfig.DisableRegExpJIT` |
 | `qngg-process`, `qngg-aot-process` | a new process each op: `WithDisableBuildCache` + a freshly opened warm `qngg.NewDirCache` for QuickJS (and the script's `aot` code) |
 | `goja`, `goja-program` | `goja.New` + `RunString`, or `RunProgram` of a `goja.Compile`d program |
 | `v8go`, `v8go-codecache` | new isolate + context + `RunScript`, or `CompileUnboundScript` with a V8 code cache |
@@ -181,7 +181,7 @@ Takeaways:
 
 - **Host-call/conversion-heavy work** (`RequestHandler`) is where QNGG is closest to V8 (1.6×) and 1.5× faster than goja; `aot` barely matters because the time is in Go↔JS crossings and conversions, not JS code.
 - **Builtin-heavy work** (`JSONRoundTrip`) runs in QuickJS's C `JSON` code, so `aot` barely helps (13%); QNGG runs at goja's speed, V8 is 6.4× faster.
-- **Template rendering**: QNGG is 1.7× faster than goja. `aot` gains ~18%: Handlebars' compiled templates are created with `new Function` after `EvalBaseline` ran, and tier-up compiles them without a large win.
+- **Template rendering**: QNGG is 1.7× faster than goja. `aot` gains ~18%: Handlebars' compiled templates are created with `new Function` after `Eval` ran, and tier-up compiles them without a large win.
 - **Markdown** is regex-bound: interpreted QNGG is 3× faster than goja, and `aot`'s RegExp JIT takes another 32% off. `^`-anchored regexps without the `m` flag only try position 0, so marked's lexer, which re-tests anchored rules against the remaining source, is linear in document size.
 - **Cold start of a mid-size library**: interpreted QNGG gets the first result 1.5× sooner than goja and 1.8× sooner than V8; a `Snapshot` (1.41 ms) or `Pool` with `WithSnapshotReset` (1.37 ms) makes it 5× faster still. For tiny scripts goja's 10 µs beats QNGG's 70 µs (V8: 492 µs), and `Pool` reuse brings QNGG to 11 µs.
 - **`aot` with a warm cache starts almost like the interpreter**: compiling marked takes 545 ms, while a warm `qngg.Cache` cuts that to 10.3 ms (1.5× the interpreter) and a new process with a warm `NewDirCache` to 12.5 ms. Compiled RegExp JIT modules are shared across runtimes and stored in the cache, and cold patterns compile in the background, so the RegExp JIT no longer adds to cold starts (`-norejit` is within noise). Without a cache, prefer the interpreter or snapshots for short-lived runtimes.
@@ -206,7 +206,7 @@ Medians (`-benchtime=500ms -count=3`; Octane `-benchtime=2s`) on an **Apple M5 U
 
 ### Octane 2.0 (Core 8, Dynamic JS)
 
-Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG with inline-property slab allocator, closure fast-shape, & C-level RegExp fast paths (`qngg`), the default `aot` compiler (MIR: O0 for every function, O2 with shape/type speculation, inlining, loop versioning and deopt for every hot one, plus the Teddy SIMD128 RegExp JIT; `qngg-aot` via `aot.EvalBaseline`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-count=3` medians, `aot` `-count=6`, load average 3–9, `ms` or `µs` per full suite iteration):
+Official unmodified [Octane 2.0](https://github.com/chromium/octane) core suites (objects, closures, GC, RegExp, dynamic dispatch), comparing QuickJS-NG with inline-property slab allocator, closure fast-shape, & C-level RegExp fast paths (`qngg`), the default `aot` compiler (MIR: O0 for every function, O2 with shape/type speculation, inlining, loop versioning and deopt for every hot one, plus the Teddy SIMD128 RegExp JIT; `qngg-aot` via `aot.Eval`), `goja`, and `v8go` on an **Apple M5 Ultra** (`darwin/arm64`, `-count=3` medians, `aot` `-count=6`, load average 3–9, `ms` or `µs` per full suite iteration):
 
 | Suite | QNGG | QNGG (`aot`) | goja | v8go | `aot` vs. QNGG | `aot` vs. goja |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -250,7 +250,7 @@ Geometric means: interpreter-only QNGG is **2.83× faster than `goja`** (V8 is ~
 
 ### Tier 2 Wasm SIMD128 Auto-Vectorization (`v128`)
 
-Tier 2 automatically vectorizes unit-stride TypedArray elementwise loops (`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`) and associative integer reductions while preserving **0-ULP bit-identical IEEE-754 parity** with QuickJS-NG (also promoted automatically under `aot.WithAOT()` / `aot.EvalBaseline`; Apple M5 Ultra, `n = 16,384 × 64` reps, `-benchtime=500ms`):
+Tier 2 automatically vectorizes unit-stride TypedArray elementwise loops (`f64x2`, `f32x4`, `i32x4`, `i16x8`, `i8x16`) and associative integer reductions while preserving **0-ULP bit-identical IEEE-754 parity** with QuickJS-NG (also promoted automatically under `aot.WithAOT()` / `aot.Eval`; Apple M5 Ultra, `n = 16,384 × 64` reps, `-benchtime=500ms`):
 
 | Kernel (`go test -run '^$' -bench '^BenchmarkSIMDKernels' ./aot`) | Tier 2 SIMD128 | Throughput | Speedup vs. Scalar Tier 2 |
 | --- | --- | --- | --- |
@@ -284,7 +284,7 @@ First-runtime startup (`BenchmarkQNGGFirstRuntime`):
 - **Interruption**: QNGG's default QuickJS interrupt handler adds virtually zero compute overhead (`qngg` vs. `qngg-nointerrupt` are within noise). `aot` uses Wasmtime epoch interruption by default; the parenthesized numbers show `aot.Config{DisableInterruption: true}`, where the biggest difference appears in tight loops (`FloatMath100k`, `Sieve100k`).
 - **`v8go` conversions**: `v8go` has no reflection-based Go struct/map converter, so `BenchmarkConvert/v8go` marshals/unmarshals through JSON (`encoding/json` + `v8.JSONParse` / `v8.JSONStringify`), which is the idiomatic `v8go` pattern.
 - **Octane 2.0 scripts**: [octane/](octane) contains unmodified upstream scripts from [chromium/octane](https://github.com/chromium/octane) (see [octane/LICENSE](octane/LICENSE)). Each suite runs `BenchmarkSuite.ResetRNG()` and `Setup()` before timing, one full iteration of the suite's benchmark function(s) per `b.Loop()`, and `TearDown()` in cleanup to verify invariants. Because QNGG's `rt.Eval` enforces strict mode while Octane relies on classic sloppy script semantics (implicit globals and legacy octal escapes in `earley-boyer.js`), `BenchmarkOctane/*/qngg` loads the script via indirect `globalThis.eval` so all three engines execute identical non-strict code.
-- **Web Tooling Benchmark**: one op is one call of the unmodified upstream workload's `fn` (one Benchmark.js "run"), driven by [webtooling/driver.js](webtooling/driver.js) instead of Benchmark.js, after one untimed warm-up run (the first run fills inline caches and triggers `qngg-aot` speculative recompilation, which made it several times slower than later runs). The bundles are loaded the same way as Octane (sloppy mode; indirect `globalThis.eval` for `qngg`, `aot.EvalBaseline` with `NonStrict` and raised `CompileLimits` for `qngg-aot`) with a 256 KiB QuickJS stack, since esprima's parser overflows the 96 KiB default. `tearDown` verifies a summary of the first result (token/AST node counts, hashes of the generated code) against the Node.js reference and that the last result matches it. `babel` (`@babel/standalone` 7.0.0-beta.32) re-inserts its cached helpers on each run, so its output and run time grow slowly (~0.3% per run) as in upstream; only its first result is verified.
+- **Web Tooling Benchmark**: one op is one call of the unmodified upstream workload's `fn` (one Benchmark.js "run"), driven by [webtooling/driver.js](webtooling/driver.js) instead of Benchmark.js, after one untimed warm-up run (the first run fills inline caches and triggers `qngg-aot` speculative recompilation, which made it several times slower than later runs). The bundles are loaded the same way as Octane (sloppy mode; indirect `globalThis.eval` for `qngg`, `aot.Eval` with `NonStrict` and raised `CompileLimits` for `qngg-aot`) with a 256 KiB QuickJS stack, since esprima's parser overflows the 96 KiB default. `tearDown` verifies a summary of the first result (token/AST node counts, hashes of the generated code) against the Node.js reference and that the last result matches it. `babel` (`@babel/standalone` 7.0.0-beta.32) re-inserts its cached helpers on each run, so its output and run time grow slowly (~0.3% per run) as in upstream; only its first result is verified.
 - **Memory metrics**: Go's `-benchmem` counts only Go heap allocations and does not include V8's C++ heap or QNGG/AOT WebAssembly linear memory.
 
 ## Other Benchmarks in This Repository

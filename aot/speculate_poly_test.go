@@ -62,7 +62,7 @@ func TestSpeculatePolymorphic4WayInliningAndSubclassLayouts(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "poly4.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "poly4.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -215,7 +215,7 @@ func TestSpeculateDirectAndDelegatedConstructorsParityAndInvalidation(t *testing
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "ctor.js", NonStrict: true,
+	va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{Filename: "ctor.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -345,7 +345,7 @@ func TestSpeculateMutableArgsAndGCStability(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "mutarg.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "mutarg.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -400,7 +400,7 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 		require.NoError(t, err)
 		defer rt1.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt1, script, aot.BaselineConfig{Filename: "snap_ctor.js", NonStrict: true,
+		v, binding, err := aot.Eval(ctx, rt1, script, aot.EvalConfig{Filename: "snap_ctor.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
@@ -514,7 +514,7 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 		require.NoError(t, err)
 		defer rtAOT.Close()
 
-		va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "inlined_ctor_err.js", NonStrict: true,
+		va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{Filename: "inlined_ctor_err.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
@@ -567,7 +567,7 @@ func TestCtorCacheSafetyRegressions(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "setproto.js", NonStrict: true,
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "setproto.js", NonStrict: true,
 			SpeculateThreshold: 8,
 		})
 		require.NoError(t, err)
@@ -614,7 +614,7 @@ func TestSpeculateAsyncBatchPolyInlineAndCtorVerifyLiveTargets(t *testing.T) {
 
 	// Threshold 32 (> syncSpeculateThresholdCutoff) exercises async batched
 	// compilation + verifyLiveTargets across polymorphic arms AND inlined ctorBCs.
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "async_poly_ctor.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "async_poly_ctor.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)

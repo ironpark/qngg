@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func evalDiffParity(t *testing.T, script string, filename string) (string, aot.BaselineStats) {
+func evalDiffParity(t *testing.T, script string, filename string) (string, aot.EvalStats) {
 	t.Helper()
 
 	return evalDiffParityThreshold(t, script, filename, 8)
@@ -22,7 +22,7 @@ func evalDiffParityThreshold(
 	script string,
 	filename string,
 	threshold uint32,
-) (string, aot.BaselineStats) {
+) (string, aot.EvalStats) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -42,7 +42,7 @@ func evalDiffParityThreshold(
 	rtAOT, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
+	va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: threshold,
@@ -427,7 +427,7 @@ func TestSpeculateEscapeRefcountedFieldsEscapingAndGCParity(t *testing.T) {
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "escape_rc_gc.js",
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -763,7 +763,7 @@ func TestSpeculateEscapeDeoptAndMaterializationEdgeCases(t *testing.T) {
 		v1, err := rtAOT.Eval(ctx, setup)
 		require.NoError(t, err)
 		v1.Free()
-		va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
+		va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{
 			Filename:           "patched_apply.js",
 			NonStrict:          true,
 			SpeculateThreshold: 8,
@@ -930,7 +930,7 @@ func TestSpeculateEscapeAsyncRayTraceParity(t *testing.T) {
 
 	// Threshold 32 (> syncSpeculateThresholdCutoff=16) exercises the full async
 	// coalescing worker + verifyLiveTargets (both CtorBC and delegated InitBC).
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
+	va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{
 		Filename:           "escape_async_raytrace.js",
 		NonStrict:          true,
 		SpeculateThreshold: 32,

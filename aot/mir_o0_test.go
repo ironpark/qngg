@@ -126,7 +126,7 @@ func TestMIRO0LoopFallback(t *testing.T) {
 				}
 			}
 			defer func() { mirTrace = nil }()
-			v, b, err := EvalBaseline(t.Context(), rt, tc.src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
+			v, b, err := Eval(t.Context(), rt, tc.src, EvalConfig{NonStrict: true, DisableSpeculate: true})
 			require.NoError(t, err)
 			actual := v.String()
 			v.Free()
@@ -230,7 +230,7 @@ func runO0Case(t *testing.T, src string, compiled bool, skip string) string {
 	}
 
 	before := mirCounters.MIRFuncs
-	v, b, err := EvalBaseline(t.Context(), rt, src, BaselineConfig{NonStrict: true, DisableSpeculate: true})
+	v, b, err := Eval(t.Context(), rt, src, EvalConfig{NonStrict: true, DisableSpeculate: true})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, b.Close()) }()
 	defer v.Free()
@@ -266,7 +266,7 @@ func TestMIRO0GridLoops(t *testing.T) {
 			}
 			defer func() { mirTrace = nil; mirCompiled = nil }()
 
-			_, st, _, _ := runTier2PlainParity(t, tier2PlainPrelude+tc.body, "grid.js", BaselineConfig{DisableSpeculate: true})
+			_, st, _, _ := runTier2PlainParity(t, tier2PlainPrelude+tc.body, "grid.js", EvalConfig{DisableSpeculate: true})
 			require.Zero(t, st.Tier2Functions)
 			for _, name := range []string{"lin_solve", "advect", "project", "set_bnd"} {
 				f := compiled[name]

@@ -561,7 +561,7 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 	}
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(context.Background(), rt, `
+	v, binding, err := aot.Eval(context.Background(), rt, `
 		var re = /user_(\d+)/g;
 		function findUsers(s) {
 			re.lastIndex = 0;
@@ -572,9 +572,9 @@ func TestRegExpJITSnapshotRestoreAndBaselineIntegration(t *testing.T) {
 		}
 		findUsers("user_1 user_2");
 		findUsers("user_3 user_4");
-	`, aot.BaselineConfig{Filename: "snap.js"})
+	`, aot.EvalConfig{Filename: "snap.js"})
 	if err != nil {
-		t.Fatalf("EvalBaseline: %v", err)
+		t.Fatalf("Eval: %v", err)
 	}
 
 	if v.String() != "3,4" {
@@ -658,7 +658,7 @@ func TestRegExpJITOctaneChecksumAndStats(t *testing.T) {
 	}
 	defer ctrl.Close()
 
-	// Run Octane RegExp via standalone EnableRegExpJIT (EvalBaseline + RegExpJIT
+	// Run Octane RegExp via standalone EnableRegExpJIT (Eval + RegExpJIT
 	// integration is already covered by TestBaselineOctaneParityAndGCLeak/RegExp).
 	wrapped := fmt.Sprintf("(0, eval)(%q)", src)
 

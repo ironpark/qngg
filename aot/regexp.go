@@ -58,7 +58,7 @@ type RegExpConfig struct {
 	Cache Cache
 
 	// CacheDir, if non-empty and Cache is nil, opens a private on-disk
-	// DirCache at CacheDir (see BaselineConfig.CacheDir).
+	// DirCache at CacheDir (see EvalConfig.CacheDir).
 	CacheDir string
 }
 
@@ -103,7 +103,7 @@ type RegExpStats struct {
 //
 // A RegExpController follows the single-goroutine discipline of its owning
 // Runtime. Calling Close disables the RegExp JIT (unless another active owner
-// such as a BaselineBinding is using it), unbinds compiled RegExp slots,
+// such as a EvalBinding is using it), unbinds compiled RegExp slots,
 // recycles their table slots, and releases the runtime's references to their
 // Wasmtime modules. Close is idempotent and safe after Runtime.Close,
 // Runtime.Snapshot, or Runtime.Restore.
@@ -220,7 +220,7 @@ var (
 	regexpManagers   = map[aotbridge.Table]*regexpManager{}
 )
 
-// regexpManagerConfig is what one owner (RegExpController, BaselineBinding,
+// regexpManagerConfig is what one owner (RegExpController, EvalBinding,
 // TieredController) asks of the runtime's shared regexpManager.
 type regexpManagerConfig struct {
 	threshold uint16

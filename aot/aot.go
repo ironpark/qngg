@@ -29,7 +29,7 @@
 //     regular expressions.
 //
 // For lower-level control over shared-memory compilation, see EnableTierUp,
-// EvalBaseline (eager whole-script compilation), and EnableRegExpJIT.
+// Eval (eager whole-script compilation), and EnableRegExpJIT.
 //
 // # Isolated-memory numeric API
 //
@@ -47,7 +47,7 @@
 //
 // # Resources, concurrency, and caching
 //
-// Shared-memory controllers (WithAOT, EnableTierUp, BaselineBinding,
+// Shared-memory controllers (WithAOT, EnableTierUp, EvalBinding,
 // RegExpController) follow the single-goroutine discipline of their owning
 // qngg.Runtime. An isolated-memory Module is immutable and safe for concurrent
 // use, while an Instance belongs to one goroutine at a time (concurrent use

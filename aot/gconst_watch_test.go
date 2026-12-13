@@ -29,7 +29,7 @@ func TestGlobalVarWatchKeepsGlobalShape(t *testing.T) {
 		function writeX(v) { X = v; }
 	`
 
-	v, binding, err := EvalBaseline(ctx, rt, script, BaselineConfig{Filename: "watch.js", NonStrict: true})
+	v, binding, err := Eval(ctx, rt, script, EvalConfig{Filename: "watch.js", NonStrict: true})
 	require.NoError(t, err)
 	v.Free()
 

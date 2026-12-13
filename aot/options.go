@@ -38,7 +38,7 @@ func WithAOT(opts ...Option) qngg.Option {
 }
 
 // WithThreshold sets the per-function call count at which QuickJS triggers
-// automatic Baseline AOT compilation (default DefaultTierUpThreshold).
+// automatic AOT compilation (default DefaultTierUpThreshold).
 func WithThreshold(calls uint16) Option {
 	return func(c *TieredConfig) { c.Threshold = calls }
 }

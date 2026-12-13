@@ -224,7 +224,7 @@ func WithInterruption(mode InterruptionMode) Option {
 
 // WithCache configures a shared Cache for compiled WebAssembly native code.
 // It is used for the QuickJS Wasm module and is automatically inherited by aot
-// compilation (aot.EnableTierUp, aot.EvalBaseline, aot.Load) on this runtime
+// compilation (aot.EnableTierUp, aot.Eval, aot.Load) on this runtime
 // unless overridden in the aot config. Takes precedence over WithCacheDir.
 // Use NewMemoryCache for an in-memory LRU cache or NewDirCache for on-disk
 // persistence.
@@ -515,7 +515,7 @@ type CacheKey [sha256.Size]byte
 // Cache stores and retrieves serialized Wasmtime native-code artifacts across
 // runtimes, Pool workers, or process restarts. The same Cache instance can be
 // passed to qngg.WithCache (covering both qjs.wasm and any aot compilation on
-// that runtime) as well as directly to aot.Config / aot.BaselineConfig /
+// that runtime) as well as directly to aot.Config / aot.EvalConfig /
 // aot.TieredConfig.
 //
 // Security contract: the bytes Get returns are deserialized by Wasmtime into

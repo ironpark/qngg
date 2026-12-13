@@ -37,7 +37,7 @@ func TestProfileEvalBaseline(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, loopJS, aot.BaselineConfig{Filename: "loop.js"})
+	v, binding, err := aot.Eval(ctx, rt, loopJS, aot.EvalConfig{Filename: "loop.js"})
 	require.NoError(t, err)
 	v.Free()
 	t.Cleanup(func() { _ = binding.Close() })
@@ -142,7 +142,7 @@ func TestPerfMapEvalBaseline(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, loopJS, aot.BaselineConfig{Filename: "loop.js"})
+	v, binding, err := aot.Eval(ctx, rt, loopJS, aot.EvalConfig{Filename: "loop.js"})
 	require.NoError(t, err)
 	v.Free()
 	t.Cleanup(func() { _ = binding.Close() })

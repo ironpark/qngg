@@ -183,7 +183,7 @@ func TestBaselineLocalRepParity(t *testing.T) {
 			require.NoError(t, err)
 
 			t.Run("Tier1", func(t *testing.T) {
-				got, st := evalBaselineString(t, script, aot.BaselineConfig{
+				got, st := evalBaselineString(t, script, aot.EvalConfig{
 					Filename: tc.name + ".js", NonStrict: true, DisableSpeculate: true,
 				})
 				assert.Equal(t, want, got)
@@ -191,7 +191,7 @@ func TestBaselineLocalRepParity(t *testing.T) {
 			})
 
 			t.Run("Tier1.5", func(t *testing.T) {
-				got, st := evalBaselineString(t, script, aot.BaselineConfig{
+				got, st := evalBaselineString(t, script, aot.EvalConfig{
 					Filename: tc.name + ".js", NonStrict: true, SpeculateThreshold: 4, SyncSpeculate: true,
 				})
 				assert.Equal(t, want, got)
@@ -225,14 +225,14 @@ func TestBaselineLocalRepParity(t *testing.T) {
 	}
 }
 
-func evalBaselineString(t *testing.T, script string, cfg aot.BaselineConfig) (string, aot.BaselineStats) {
+func evalBaselineString(t *testing.T, script string, cfg aot.EvalConfig) (string, aot.EvalStats) {
 	t.Helper()
 
 	rt, err := qngg.New()
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := aot.EvalBaseline(context.Background(), rt, script, cfg)
+	v, b, err := aot.Eval(context.Background(), rt, script, cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, b.Close()) }()
 	defer v.Free()

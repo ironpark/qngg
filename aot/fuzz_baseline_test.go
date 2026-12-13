@@ -609,7 +609,7 @@ func emitFuzzArrayTransitionsNaNAliasRABScenario(sb *strings.Builder, c *fuzzCur
 }
 
 // runBaselineDifferential executes src under QuickJS interpreter vs Baseline
-// AOT (either eager EvalBaseline or automatic EnableTierUp), verifies exact
+// AOT (either eager Eval or automatic EnableTierUp), verifies exact
 // output and Error.stack parity across multiple rounds, and checks for
 // refcount/object/string leaks via rt.GC() and rt.MemoryUsage().
 func runBaselineDifferential(t testing.TB, src string, nonStrict, useTierUp bool) {
@@ -740,7 +740,7 @@ func runFuzzBaselineAndCheckLeaks(
 
 		v.Free()
 	} else {
-		v, binding, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{Filename: "fuzz.js", NonStrict: nonStrict})
+		v, binding, err := aot.Eval(ctx, rt, src, aot.EvalConfig{Filename: "fuzz.js", NonStrict: nonStrict})
 		if err != nil {
 			return "EVAL_ERR:" + err.Error()
 		}

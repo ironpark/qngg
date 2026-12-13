@@ -51,7 +51,7 @@ func TestSpeculateGuardedProtoInliningAndNested(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "inline_proto.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "inline_proto.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestSpeculateOwnStaticAndGlobalInlining(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "inline_static_global.js", SpeculateThreshold: 8})
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "inline_static_global.js", SpeculateThreshold: 8})
 	require.NoError(t, err)
 	v.Free()
 	defer func() { require.NoError(t, binding.Close()) }()
@@ -157,7 +157,7 @@ func TestSpeculateDynamicInvalidationAndDeoptSoundness(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "invalidation.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "invalidation.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -288,7 +288,7 @@ func TestSpeculateErrorStackParity(t *testing.T) {
 	require.NoError(t, err)
 	defer rtAOT.Close()
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{Filename: "stack.js", SpeculateThreshold: 8})
+	va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{Filename: "stack.js", SpeculateThreshold: 8})
 	require.NoError(t, err)
 	got := va.String()
 	va.Free()
@@ -322,7 +322,7 @@ func TestSpeculateGCShapeStabilityAndProtoFreeABA(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "gc_shape.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "gc_shape.js", NonStrict: true,
 		SpeculateThreshold: 8,
 	})
 	require.NoError(t, err)
@@ -392,7 +392,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "dis.js", DisableSpeculate: true,
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "dis.js", DisableSpeculate: true,
 			SpeculateThreshold: 4,
 		})
 		require.NoError(t, err)
@@ -453,7 +453,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "snap.js", SpeculateThreshold: 4})
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "snap.js", SpeculateThreshold: 4})
 		require.NoError(t, err)
 		v.Free()
 
@@ -497,7 +497,7 @@ func TestSpeculateLifecycleDisableTierUpSnapshotAndCap(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "cap.js", SpeculateThreshold: 4})
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "cap.js", SpeculateThreshold: 4})
 		require.NoError(t, err)
 		v.Free()
 		defer func() { require.NoError(t, binding.Close()) }()
@@ -550,7 +550,7 @@ func TestSpeculateAsyncBatchCoalescingAndDirectCall(t *testing.T) {
 
 	// Threshold 32 (> syncSpeculateThresholdCutoff) exercises the async
 	// background coalescing worker and batched multi-function module compilation.
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "async_batch.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "async_batch.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)
@@ -656,7 +656,7 @@ func TestSpeculateAsyncBatchDeoptInvalidationAndStackParity(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "deopt_batch.js", NonStrict: true,
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "deopt_batch.js", NonStrict: true,
 		SpeculateThreshold: 32,
 	})
 	require.NoError(t, err)
@@ -760,7 +760,7 @@ func TestSpeculateAsyncBatchCloseAndSnapshotRaceFree(t *testing.T) {
 		rt, err := qngg.New()
 		require.NoError(t, err)
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "race.js", NonStrict: true,
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "race.js", NonStrict: true,
 			SpeculateThreshold: 32,
 		})
 		require.NoError(t, err)
@@ -811,7 +811,7 @@ func TestSpeculateSyncFlagOverride(t *testing.T) {
 		require.NoError(t, err)
 		defer rt.Close()
 
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{Filename: "sync_flag.js", NonStrict: true,
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{Filename: "sync_flag.js", NonStrict: true,
 			SpeculateThreshold: 32,
 			SyncSpeculate:      true,
 		})
@@ -890,7 +890,7 @@ func TestSpeculateInlineGetLengthExtendedArray(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "inline_len.js",
 		NonStrict:          true,
 		SpeculateThreshold: 8,
@@ -940,7 +940,7 @@ func TestSpeculateInlineStringLengthAndEquality(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+	v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 		Filename:           "inline_unified.js",
 		SpeculateThreshold: 8,
 		SyncSpeculate:      true,

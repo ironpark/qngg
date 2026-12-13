@@ -134,7 +134,7 @@ func restartCase(t *testing.T, setup string, calls ...string) {
 	rt, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	v, b, err := EvalBaseline(ctx, rt, setup, BaselineConfig{
+	v, b, err := Eval(ctx, rt, setup, EvalConfig{
 		NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 	})
 	require.NoError(t, err)
@@ -249,7 +249,7 @@ for (let i = 0; i < 40; i++) r += f(v, ` + c.warm + `);
 			rt, err := qngg.New(qngg.WithLeakCheck())
 			require.NoError(t, err)
 
-			v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+			v, b, err := Eval(ctx, rt, src, EvalConfig{
 				NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 			})
 			require.NoError(t, err)

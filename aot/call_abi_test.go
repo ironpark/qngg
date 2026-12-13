@@ -57,12 +57,12 @@ func runCallABICase(t *testing.T, tc callABICase) {
 
 	configs := []struct {
 		name  string
-		cfg   aot.BaselineConfig
+		cfg   aot.EvalConfig
 		async bool
 	}{
-		{"tier1", aot.BaselineConfig{DisableSpeculate: true}, false},
-		{"tier1.5-sync", aot.BaselineConfig{SpeculateThreshold: 4, SyncSpeculate: true}, false},
-		{"tier1.5-batch", aot.BaselineConfig{SpeculateThreshold: 20}, true},
+		{"tier1", aot.EvalConfig{DisableSpeculate: true}, false},
+		{"tier1.5-sync", aot.EvalConfig{SpeculateThreshold: 4, SyncSpeculate: true}, false},
+		{"tier1.5-batch", aot.EvalConfig{SpeculateThreshold: 20}, true},
 	}
 
 	for _, c := range configs {
@@ -75,7 +75,7 @@ func runCallABICase(t *testing.T, tc callABICase) {
 			cfg.Filename = tc.name + ".js"
 			cfg.NonStrict = tc.nonStrict
 
-			v, binding, err := aot.EvalBaseline(ctx, rt, tc.src, cfg)
+			v, binding, err := aot.Eval(ctx, rt, tc.src, cfg)
 			require.NoError(t, err)
 			v.Free()
 			defer func() { require.NoError(t, binding.Close()) }()

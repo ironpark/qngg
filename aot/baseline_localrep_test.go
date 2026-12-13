@@ -149,10 +149,10 @@ func TestBaselineLocalRepStoreConsistency(t *testing.T) {
 
 	configs := []struct {
 		name string
-		cfg  aot.BaselineConfig
+		cfg  aot.EvalConfig
 	}{
-		{"tier1", aot.BaselineConfig{NonStrict: true, DisableSpeculate: true}},
-		{"tier1.5", aot.BaselineConfig{NonStrict: true, SpeculateThreshold: 4, SyncSpeculate: true}},
+		{"tier1", aot.EvalConfig{NonStrict: true, DisableSpeculate: true}},
+		{"tier1.5", aot.EvalConfig{NonStrict: true, SpeculateThreshold: 4, SyncSpeculate: true}},
 	}
 
 	for _, tc := range localRepStoreCases {
@@ -179,7 +179,7 @@ func TestBaselineLocalRepStoreConsistency(t *testing.T) {
 					cfg := c.cfg
 					cfg.Filename = tc.name + ".js"
 
-					v, binding, err := aot.EvalBaseline(ctx, rt, tc.src, cfg)
+					v, binding, err := aot.Eval(ctx, rt, tc.src, cfg)
 					require.NoError(t, err)
 					v.Free()
 					defer func() { require.NoError(t, binding.Close()) }()

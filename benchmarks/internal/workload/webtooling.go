@@ -10,7 +10,7 @@ import (
 )
 
 // WebTooling lists the 18 V8 Web Tooling Benchmark workloads, evaluated under
-// AOT (aot.EvalBaseline) as BenchmarkWebTooling/*/qngg-aot does. An iteration
+// AOT (aot.Eval) as BenchmarkWebTooling/*/qngg-aot does. An iteration
 // is one run of the workload. The bundles are built by
 // scripts/fetch-web-tooling.sh; Start fails if they are missing.
 func WebTooling() []Workload {
@@ -28,7 +28,7 @@ func WebTooling() []Workload {
 
 				opts = append([]qngg.Option{qngg.WithMaxStackSize(webtooling.StackSize)}, opts...)
 
-				return startScript(ctx, src, aot.BaselineConfig{
+				return startScript(ctx, src, aot.EvalConfig{
 					Filename:  name + ".js",
 					NonStrict: true,
 					Limits:    webtooling.AOTLimits,

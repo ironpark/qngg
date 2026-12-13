@@ -385,7 +385,7 @@ var tier2PlainCases = []tier2PlainCase{
 	`},
 }
 
-func runTier2PlainParity(t *testing.T, src, filename string, cfg BaselineConfig) (string, BaselineStats, uint64, uint64) {
+func runTier2PlainParity(t *testing.T, src, filename string, cfg EvalConfig) (string, EvalStats, uint64, uint64) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -406,7 +406,7 @@ func runTier2PlainParity(t *testing.T, src, filename string, cfg BaselineConfig)
 	cfg.Filename = filename
 	cfg.NonStrict = true
 
-	va, b, err := EvalBaseline(ctx, rt, src, cfg)
+	va, b, err := Eval(ctx, rt, src, cfg)
 	require.NoError(t, err)
 
 	got := va.String()
@@ -430,7 +430,7 @@ func TestTier2PlainArrays(t *testing.T) {
 			t.Parallel()
 
 			for _, spec := range []bool{false, true} {
-				cfg := BaselineConfig{DisableSpeculate: !spec}
+				cfg := EvalConfig{DisableSpeculate: !spec}
 				if spec {
 					cfg.SpeculateThreshold = 2
 					cfg.SyncSpeculate = true
@@ -527,7 +527,7 @@ func TestTier2PlainEntryRangeGuard(t *testing.T) {
 					show(d);
 				`
 
-				_, _, native, declines := runTier2PlainParity(t, src, "erg_"+kernel+".js", BaselineConfig{})
+				_, _, native, declines := runTier2PlainParity(t, src, "erg_"+kernel+".js", EvalConfig{})
 				if kernel == "gatherNaN" {
 					assert.Positive(t, declines, "index -3 for NaN")
 
@@ -575,7 +575,7 @@ func TestTier2PlainEntryRangeGuard(t *testing.T) {
 					[r, show(a), show(b)].join('|');
 				`
 
-				_, _, native, declines := runTier2PlainParity(t, src, "erg_"+tc.name+".js", BaselineConfig{})
+				_, _, native, declines := runTier2PlainParity(t, src, "erg_"+tc.name+".js", EvalConfig{})
 				if short {
 					assert.Positive(t, declines, "short array: the guard must decline")
 				} else {
@@ -618,7 +618,7 @@ func TestTier2KernelTransitions(t *testing.T) {
  scale(b,2); save(b);
  log.join("|");
  `
-	_, _, native, declines := runTier2PlainParity(t, src, "transitions.js", BaselineConfig{})
+	_, _, native, declines := runTier2PlainParity(t, src, "transitions.js", EvalConfig{})
 	assert.Equal(t, uint64(3), native)
 	assert.Equal(t, uint64(4), declines)
 }

@@ -1,5 +1,5 @@
 // Command octane-profile profiles the Octane 2.0 suites running under AOT
-// (aot.EvalBaseline) with qngg's guest profiler. For a full report, with
+// (aot.Eval) with qngg's guest profiler. For a full report, with
 // native samples and overhead, use scripts/profile-report.sh instead.
 //
 // For every selected suite it warms the suite up until its AOT code settles,

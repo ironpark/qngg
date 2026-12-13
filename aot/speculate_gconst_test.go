@@ -53,7 +53,7 @@ func gconstEval(
 	}
 
 	if useAOT {
-		v, binding, err := aot.EvalBaseline(ctx, rt, script, aot.BaselineConfig{
+		v, binding, err := aot.Eval(ctx, rt, script, aot.EvalConfig{
 			Filename:           "gconst.js",
 			NonStrict:          !strict,
 			SpeculateThreshold: 4,

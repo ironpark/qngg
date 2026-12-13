@@ -8,7 +8,7 @@ import (
 	"github.com/ironpark/qngg/aot"
 )
 
-func evalInlinePathParity(t *testing.T, script, filename string) aot.BaselineStats {
+func evalInlinePathParity(t *testing.T, script, filename string) aot.EvalStats {
 	t.Helper()
 
 	want, _ := evalDiffParity(t, script, filename)

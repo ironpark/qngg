@@ -119,7 +119,7 @@ func o2FastStress(t *testing.T, name, src, want string) uint64 {
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 
-		v, b, err := EvalBaseline(ctx, rt, defs+"\n"+call+";0", BaselineConfig{
+		v, b, err := Eval(ctx, rt, defs+"\n"+call+";0", EvalConfig{
 			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 		})
 		require.NoError(t, err)
@@ -192,9 +192,9 @@ func TestMIRO2FastEntryInterrupt(t *testing.T) {
 
 		before := o2Snapshot()
 
-		v, b, err := EvalBaseline(context.Background(), rt, `
+		v, b, err := Eval(context.Background(), rt, `
 function slowFib(n) { return n <= 1 ? n : slowFib(n - 1) + slowFib(n - 2); }
-for (let i = 0; i < 20; i++) slowFib(12);`, BaselineConfig{
+for (let i = 0; i < 20; i++) slowFib(12);`, EvalConfig{
 			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
 		})
 		require.NoError(t, err)
@@ -279,7 +279,7 @@ var a = new A(), total = 0, j = 0;
 
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, bind, err := EvalBaseline(ctx, rt, src, BaselineConfig{NonStrict: true, SpeculateThreshold: 64})
+		v, bind, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 64})
 		require.NoError(t, err)
 		v.Free()
 

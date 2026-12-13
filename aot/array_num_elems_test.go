@@ -97,7 +97,7 @@ func (p *numElemsProbe) state(v *qngg.Value) numElemsState {
 // numElemsCasesJS builds `cases`: name -> [array, expectation]. "num" arrays
 // must keep the bit (it is never lost on number-only paths); every other
 // array is only checked for soundness (a fast array with the bit holds only
-// numbers). The hot functions run compiled under EvalBaseline (Tier 1 inline
+// numbers). The hot functions run compiled under Eval (Tier 1 inline
 // stores, the append and push helpers, versioned-loop stores and inlined
 // method stores) before they store a non-number.
 const numElemsCasesJS = `
@@ -326,7 +326,7 @@ func TestArrayNumElemsBit(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := aot.EvalBaseline(ctx, rt, numElemsCasesJS, aot.BaselineConfig{
+		v, b, err := aot.Eval(ctx, rt, numElemsCasesJS, aot.EvalConfig{
 			Filename:           "num_elems_aot.js",
 			SpeculateThreshold: 8,
 			SyncSpeculate:      true,

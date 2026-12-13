@@ -31,7 +31,7 @@ func evalEpochCellParity(t *testing.T, script, filename string, requireInline bo
 	rtAOT, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	va, binding, err := aot.EvalBaseline(ctx, rtAOT, script, aot.BaselineConfig{
+	va, binding, err := aot.Eval(ctx, rtAOT, script, aot.EvalConfig{
 		Filename:           filename,
 		NonStrict:          true,
 		SpeculateThreshold: 8,

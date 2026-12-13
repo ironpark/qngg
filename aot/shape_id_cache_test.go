@@ -122,7 +122,7 @@ func TestShapeIDStableAcrossRebuild(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "shape_id_stable.js", DisableSpeculate: true})
+	v, b, err := Eval(ctx, rt, src, EvalConfig{Filename: "shape_id_stable.js", DisableSpeculate: true})
 	require.NoError(t, err)
 	v.Free()
 
@@ -173,7 +173,7 @@ func TestShapeIDNotReusedAcrossPrototypes(t *testing.T) {
 	require.NoError(t, err)
 	defer rt.Close()
 
-	v, b, err := EvalBaseline(ctx, rt, src, BaselineConfig{Filename: "shape_id_proto.js", DisableSpeculate: true})
+	v, b, err := Eval(ctx, rt, src, EvalConfig{Filename: "shape_id_proto.js", DisableSpeculate: true})
 	require.NoError(t, err)
 	v.Free()
 

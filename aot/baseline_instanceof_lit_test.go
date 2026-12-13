@@ -24,9 +24,9 @@ func evalParityJSON(t *testing.T, src string) {
 		var val *qngg.Value
 
 		if useAOT {
-			var b *aot.BaselineBinding
+			var b *aot.EvalBinding
 
-			val, b, err = aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{
+			val, b, err = aot.Eval(ctx, rt, src, aot.EvalConfig{
 				NonStrict: true,
 			})
 			require.NoError(t, err)
@@ -486,7 +486,7 @@ func TestBaselineInstanceofAndObjLitGCChurn(t *testing.T) {
 		step(20);
 	`
 
-	val, b, err := aot.EvalBaseline(ctx, rt, src, aot.BaselineConfig{NonStrict: true})
+	val, b, err := aot.Eval(ctx, rt, src, aot.EvalConfig{NonStrict: true})
 	require.NoError(t, err)
 	defer b.Close()
 

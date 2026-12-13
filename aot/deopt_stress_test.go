@@ -32,7 +32,7 @@ const deoptTestFile = "deopt.js"
 func deoptStressRun(
 	t *testing.T,
 	script string,
-	cfg aot.BaselineConfig,
+	cfg aot.EvalConfig,
 	seed uint64,
 	rate float64,
 	fireAt uint64,
@@ -52,7 +52,7 @@ func deoptStressRun(
 
 	var got string
 
-	val, binding, err := aot.EvalBaseline(ctx, rt, script, cfg)
+	val, binding, err := aot.Eval(ctx, rt, script, cfg)
 	if err != nil {
 		got = "error: " + strings.TrimPrefix(err.Error(), "aot: baseline eval: ")
 	} else {
@@ -121,7 +121,7 @@ func assertDeoptHeap(t *testing.T, want, got map[string]uint64, what string) boo
 }
 
 // deoptInterpRun evaluates script on the interpreter.
-func deoptInterpRun(t *testing.T, script string, cfg aot.BaselineConfig) string {
+func deoptInterpRun(t *testing.T, script string, cfg aot.EvalConfig) string {
 	t.Helper()
 
 	rt, err := qngg.New(qngg.WithLeakCheck())
@@ -159,7 +159,7 @@ func addDeoptStats(dst, src map[string]uint64) {
 
 // deoptSweep checks script with a deopt at each of its stress checks (at
 // most maxRuns of them, evenly spread) and returns the summed counters.
-func deoptSweep(t *testing.T, script string, cfg aot.BaselineConfig, maxRuns int) map[string]uint64 {
+func deoptSweep(t *testing.T, script string, cfg aot.EvalConfig, maxRuns int) map[string]uint64 {
 	t.Helper()
 
 	want := deoptInterpRun(t, script, cfg)
@@ -200,7 +200,7 @@ func deoptSweep(t *testing.T, script string, cfg aot.BaselineConfig, maxRuns int
 
 // deoptRandom checks script under random deopts for each seed and returns
 // the summed counters.
-func deoptRandom(t *testing.T, script string, cfg aot.BaselineConfig, seeds int, rate float64) map[string]uint64 {
+func deoptRandom(t *testing.T, script string, cfg aot.EvalConfig, seeds int, rate float64) map[string]uint64 {
 	t.Helper()
 
 	want := deoptInterpRun(t, script, cfg)
@@ -222,7 +222,7 @@ func deoptRandom(t *testing.T, script string, cfg aot.BaselineConfig, seeds int,
 	return total
 }
 
-var sloppy = aot.BaselineConfig{NonStrict: true}
+var sloppy = aot.EvalConfig{NonStrict: true}
 
 func TestDeoptStressCapturedVars(t *testing.T) {
 	t.Parallel()
@@ -369,7 +369,7 @@ function Plain(v) { this.v = v; }
 const b = new B(2);
 [b.x, b.y, b.nt, b.m(), JSON.stringify(new C()), new D().x, new E(4).x, new Plain(8).v].join(";")
 `
-	st := deoptSweep(t, script, aot.BaselineConfig{}, 0)
+	st := deoptSweep(t, script, aot.EvalConfig{}, 0)
 	assert.NotZero(t, st["ctor_before_super"])
 	assert.NotZero(t, st["ctor_after_super"])
 	assert.NotZero(t, st["ctor"])
@@ -475,7 +475,7 @@ function nt() { return new.target === undefined ? "call" : "new"; }
 function Ctor(a) { this.a = a; this.k = nt(); }
 [strictThis(), strictThis.call(3), nt(), new Ctor(2).a, new Ctor(2).k].join(";")
 `
-	deoptSweep(t, strictScript, aot.BaselineConfig{}, 0)
+	deoptSweep(t, strictScript, aot.EvalConfig{}, 0)
 }
 
 func TestDeoptStressFastABI(t *testing.T) {
@@ -603,7 +603,7 @@ function spin(n) { let s = 0; for (let i = 0; i < n; i++) { s += i; if (i === 50
 function loop() { const o = { v: 0 }; const f = () => o.v++; for (;;) { try { f(); spin(1e9); } finally { o.v--; } } }
 loop()
 `
-	_, _, evalErr := aot.EvalBaseline(ctx, rt, script, sloppy)
+	_, _, evalErr := aot.Eval(ctx, rt, script, sloppy)
 	require.Error(t, evalErr)
 	assert.Contains(t, evalErr.Error(), "interrupted")
 	require.NoError(t, err)
@@ -712,7 +712,7 @@ let s = 0;
 for (let i = 0; i < ` + strconv.Itoa(calls) + `; i++) s = f(s);
 s`
 
-	val, b, err := aot.EvalBaseline(context.Background(), rt, script, aot.BaselineConfig{NonStrict: true, Filename: deoptTestFile})
+	val, b, err := aot.Eval(context.Background(), rt, script, aot.EvalConfig{NonStrict: true, Filename: deoptTestFile})
 	require.NoError(t, err)
 	assert.Equal(t, strconv.Itoa(calls), val.String())
 	val.Free()

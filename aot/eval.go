@@ -20,16 +20,16 @@ const (
 	wasmtimeStage    = "wasmtime"
 )
 
-// BaselineConfig configures general-purpose shared-memory Baseline AOT
+// EvalConfig configures general-purpose shared-memory AOT (MIR)
 // compilation and evaluation (Tier 1).
-type BaselineConfig struct {
+type EvalConfig struct {
 	// Filename sets the source filename used for stack traces and relative
-	// imports in EvalBaseline. When empty, scripts default to "<eval>" and
+	// imports in Eval. When empty, scripts default to "<eval>" and
 	// modules default to "<module>".
 	Filename string
 
 	// AsModule compiles and evaluates the script as an ES module
-	// (qngg.WithModule). Ignored by EvalBaselineBytecode, where the bytecode
+	// (qngg.WithModule). Ignored by EvalBytecode, where the bytecode
 	// image itself records whether it is a module.
 	AsModule bool
 
@@ -102,17 +102,17 @@ type BaselineConfig struct {
 	Limits CompileLimits
 }
 
-// BaselineSkip describes one function in a script or module that Baseline AOT
+// EvalSkip describes one function in a script or module that AOT
 // left on the QuickJS bytecode interpreter.
-type BaselineSkip struct {
+type EvalSkip struct {
 	Name   string
 	PC     int
 	Reason string
 }
 
-// BaselineStats reports what Baseline AOT compiled and installed for a script
+// EvalStats reports what AOT compiled and installed for a script
 // or module.
-type BaselineStats struct {
+type EvalStats struct {
 	// CompiledFunctions is the number of JSFunctionBytecode objects compiled
 	// to Wasm and bound to __indirect_function_table slots.
 	CompiledFunctions int
@@ -124,7 +124,7 @@ type BaselineStats struct {
 	// bound functions.
 	ICSites int
 	// CacheHit reports whether the native Wasmtime module was deserialized
-	// from BaselineConfig.Cache.
+	// from EvalConfig.Cache.
 	CacheHit bool
 	// SpeculatedFunctions is the number of hot functions upgraded to MIR O2
 	// speculative code using live IC feedback.
@@ -149,16 +149,16 @@ type BaselineStats struct {
 	Tier2Functions int
 }
 
-// BaselineBinding owns the __indirect_function_table slots and QuickJS
-// bytecode bindings installed by EvalBaseline, EvalBaselineFile, or
-// EvalBaselineBytecode.
+// EvalBinding owns the __indirect_function_table slots and QuickJS
+// bytecode bindings installed by Eval, EvalFile, or
+// EvalBytecode.
 //
-// A BaselineBinding follows the single-goroutine discipline of its owning
+// A EvalBinding follows the single-goroutine discipline of its owning
 // Runtime. Calling Close safely unbinds all still-live functions of this
 // script (reverting them to the QuickJS interpreter) and recycles their table
 // slots. Close is idempotent and safe after Runtime.Close, Runtime.Snapshot,
 // or Runtime.Restore.
-type BaselineBinding struct {
+type EvalBinding struct {
 	host       aotbridge.Host
 	mod        *wasmtime.Module
 	slots      []uint32
@@ -170,33 +170,33 @@ type BaselineBinding struct {
 	specMods   []*wasmtime.Module
 	specSlots  []uint32
 	gen        uint64
-	stats      BaselineStats
-	skips      []BaselineSkip
+	stats      EvalStats
+	skips      []EvalSkip
 	closed     bool
 }
 
-// EvalBaseline compiles src with QuickJS, translates all eligible functions in
+// Eval compiles src with QuickJS, translates all eligible functions in
 // the script or module (including nested functions, closures, methods, and
 // constructors) into a single shared-memory WebAssembly module linked against
 // qjs.wasm, binds their __indirect_function_table slots, and evaluates the
-// script in rt. At most one BaselineConfig may be supplied.
+// script in rt. At most one EvalConfig may be supplied.
 //
-// Unlike Load (Tier 2), EvalBaseline accelerates arbitrary dynamic JavaScript
+// Unlike Load (Tier 2), Eval accelerates arbitrary dynamic JavaScript
 // transparently without JavaScript wrapper functions. Unsupported functions
 // (such as generators, async functions, direct eval, or with) and functions
 // beyond the runtime's MaxAOTTableSlots cap seamlessly stay on the QuickJS
 // interpreter.
-func EvalBaseline(
+func Eval(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	src string,
-	cfg ...BaselineConfig,
-) (*qngg.Value, *BaselineBinding, error) {
+	cfg ...EvalConfig,
+) (*qngg.Value, *EvalBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
 	}
 
-	c, err := oneBaselineConfig(cfg)
+	c, err := oneEvalConfig(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -223,19 +223,19 @@ func EvalBaseline(
 	return evalLoadedBaseline(ctx, host, loaded, nil, c)
 }
 
-// EvalBaselineFile is like EvalBaseline for the file at path (in WithFS or
-// relative to WithDir). At most one BaselineConfig may be supplied.
-func EvalBaselineFile(
+// EvalFile is like Eval for the file at path (in WithFS or
+// relative to WithDir). At most one EvalConfig may be supplied.
+func EvalFile(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	path string,
-	cfg ...BaselineConfig,
-) (*qngg.Value, *BaselineBinding, error) {
+	cfg ...EvalConfig,
+) (*qngg.Value, *EvalBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
 	}
 
-	c, err := oneBaselineConfig(cfg)
+	c, err := oneEvalConfig(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -253,19 +253,19 @@ func EvalBaselineFile(
 	return evalLoadedBaseline(ctx, host, loaded, nil, c)
 }
 
-// EvalBaselineBytecode is like EvalBaseline for serialized QuickJS bytecode
-// produced by Program.Bytes. At most one BaselineConfig may be supplied.
-func EvalBaselineBytecode(
+// EvalBytecode is like Eval for serialized QuickJS bytecode
+// produced by Program.Bytes. At most one EvalConfig may be supplied.
+func EvalBytecode(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	bytecode []byte,
-	cfg ...BaselineConfig,
-) (*qngg.Value, *BaselineBinding, error) {
+	cfg ...EvalConfig,
+) (*qngg.Value, *EvalBinding, error) {
 	if rt == nil {
 		return nil, nil, errors.New("aot: nil runtime")
 	}
 
-	c, err := oneBaselineConfig(cfg)
+	c, err := oneEvalConfig(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -283,36 +283,36 @@ func EvalBaselineBytecode(
 	return evalLoadedBaseline(ctx, host, loaded, bytecode, c)
 }
 
-// EvalBaselineProgram is like EvalBaseline for a precompiled *qngg.Program.
-// At most one BaselineConfig may be supplied.
-func EvalBaselineProgram(
+// EvalProgram is like Eval for a precompiled *qngg.Program.
+// At most one EvalConfig may be supplied.
+func EvalProgram(
 	ctx context.Context,
 	rt *qngg.Runtime,
 	prog *qngg.Program,
-	cfg ...BaselineConfig,
-) (*qngg.Value, *BaselineBinding, error) {
+	cfg ...EvalConfig,
+) (*qngg.Value, *EvalBinding, error) {
 	if prog == nil {
 		return nil, nil, errors.New("aot: nil program")
 	}
 
-	return EvalBaselineBytecode(ctx, rt, prog.Bytes(), cfg...)
+	return EvalBytecode(ctx, rt, prog.Bytes(), cfg...)
 }
 
-func oneBaselineConfig(cfg []BaselineConfig) (BaselineConfig, error) {
+func oneEvalConfig(cfg []EvalConfig) (EvalConfig, error) {
 	switch len(cfg) {
 	case 0:
-		return BaselineConfig{}, nil
+		return EvalConfig{}, nil
 	case 1:
 		return cfg[0], nil
 	default:
-		return BaselineConfig{}, errors.New("aot: more than one BaselineConfig")
+		return EvalConfig{}, errors.New("aot: more than one EvalConfig")
 	}
 }
 
 // Stats returns compilation and binding counts for this binding.
-func (b *BaselineBinding) Stats() BaselineStats {
+func (b *EvalBinding) Stats() EvalStats {
 	if b == nil {
-		return BaselineStats{}
+		return EvalStats{}
 	}
 
 	return b.stats
@@ -320,7 +320,7 @@ func (b *BaselineBinding) Stats() BaselineStats {
 
 // Skipped returns every function of the script or module that stayed on the
 // QuickJS interpreter.
-func (b *BaselineBinding) Skipped() []BaselineSkip {
+func (b *EvalBinding) Skipped() []EvalSkip {
 	if b == nil {
 		return nil
 	}
@@ -331,7 +331,7 @@ func (b *BaselineBinding) Skipped() []BaselineSkip {
 // Close unbinds all still-live functions installed by this binding, recycles
 // their __indirect_function_table slots, and releases the compiled Wasmtime
 // module. Close is idempotent.
-func (b *BaselineBinding) Close() error {
+func (b *EvalBinding) Close() error {
 	if b == nil || b.closed {
 		return nil
 	}
@@ -384,13 +384,13 @@ func (b *BaselineBinding) Close() error {
 	return nil
 }
 
-func (b *BaselineBinding) addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64) {
+func (b *EvalBinding) addSpecModule(mod *wasmtime.Module, slots []uint32, gen uint64) {
 	b.specMods = append(b.specMods, mod)
 	b.specSlots = append(b.specSlots, slots...)
 	b.gen = gen
 }
 
-func (b *BaselineBinding) recordSpecFunc(st specFuncStats) {
+func (b *EvalBinding) recordSpecFunc(st specFuncStats) {
 	b.stats.SpeculatedFunctions++
 	b.stats.InlinedCallSites += st.inlined
 	b.stats.SpecUnboxedFields += st.unboxed
@@ -398,9 +398,9 @@ func (b *BaselineBinding) recordSpecFunc(st specFuncStats) {
 	b.stats.ShapeChecksReused += st.shapeReuse
 }
 
-func (b *BaselineBinding) isClosed() bool { return b == nil || b.closed }
+func (b *EvalBinding) isClosed() bool { return b == nil || b.closed }
 
-func baselineScriptFlags(cfg BaselineConfig) aotbridge.ScriptFlags {
+func baselineScriptFlags(cfg EvalConfig) aotbridge.ScriptFlags {
 	if cfg.AsModule {
 		return aotbridge.ScriptModule
 	}
@@ -422,8 +422,8 @@ func evalLoadedBaseline(
 	host aotbridge.Host,
 	loaded aotbridge.LoadedScript,
 	preEncodedBC []byte,
-	cfg BaselineConfig,
-) (*qngg.Value, *BaselineBinding, error) {
+	cfg EvalConfig,
+) (*qngg.Value, *EvalBinding, error) {
 	defer loaded.Free()
 
 	bcBytes := preEncodedBC
@@ -457,8 +457,8 @@ func compileAndBindBaseline(
 	host aotbridge.Host,
 	loaded aotbridge.LoadedScript,
 	bcBytes []byte,
-	cfg BaselineConfig,
-) (*BaselineBinding, error) {
+	cfg EvalConfig,
+) (*EvalBinding, error) {
 	cache, err := resolveBaselineCache(cfg.Cache, cfg.CacheDir, host)
 	if err != nil {
 		return nil, err
@@ -511,7 +511,7 @@ func compileAndBindBaseline(
 		t2Hit = false
 	}
 
-	binding := newBaselineBinding(host, regexpMgr, &meta, hit, len(t2Bind) > 0, t2Hit, mod != nil)
+	binding := newEvalBinding(host, regexpMgr, &meta, hit, len(t2Bind) > 0, t2Hit, mod != nil)
 
 	avail := host.Table().Available()
 	if len(t2Bind) > avail {
@@ -602,7 +602,7 @@ func compileAndBindBaseline(
 func bindTier2OverBaseline(
 	host aotbridge.Host,
 	abiOffsets aotbridge.ABIOffsets,
-	binding *BaselineBinding,
+	binding *EvalBinding,
 	t2Bind []tier2CompiledFunc,
 	toBind []rtmod.CompiledFunc,
 	bcPtrs []uint32,
@@ -663,7 +663,7 @@ func prepareBaselineTier2(
 	abiOffsets aotbridge.ABIOffsets,
 	engineProfile string,
 	bcBytes []byte,
-	cfg BaselineConfig,
+	cfg EvalConfig,
 	opt *rtmod.Options,
 ) (*tier2Compiled, []tier2CompiledFunc, bool) {
 	avail := host.Table().Available()
@@ -713,15 +713,15 @@ func canEnableTier2PlainArrays(a aotbridge.ABIOffsets) bool {
 		a.BytecodeAOTSpecBudget != 0 && a.ObjFuncBytecode != 0 && a.ClassArray != 0 && a.ObjProp != 0
 }
 
-func newBaselineBinding(
+func newEvalBinding(
 	host aotbridge.Host,
 	regexpMgr *regexpManager,
 	meta *baselineCacheMeta,
 	baseHit, hasTier2, tier2Hit, hasBaseMod bool,
-) *BaselineBinding {
-	skips := make([]BaselineSkip, len(meta.Skipped))
+) *EvalBinding {
+	skips := make([]EvalSkip, len(meta.Skipped))
 	for i, s := range meta.Skipped {
-		skips[i] = BaselineSkip{Name: s.Name, PC: s.PC, Reason: s.Reason}
+		skips[i] = EvalSkip{Name: s.Name, PC: s.PC, Reason: s.Reason}
 	}
 
 	cacheHit := baseHit
@@ -734,11 +734,11 @@ func newBaselineBinding(
 		}
 	}
 
-	binding := &BaselineBinding{
+	binding := &EvalBinding{
 		host:      host,
 		regexpMgr: regexpMgr,
 		skips:     skips,
-		stats: BaselineStats{
+		stats: EvalStats{
 			SkippedFunctions: len(skips),
 			CacheHit:         cacheHit,
 		},
@@ -778,7 +778,7 @@ func resolveBaselineBytecodeTree(
 
 func bindTier2ToBinding(
 	host aotbridge.Host,
-	binding *BaselineBinding,
+	binding *EvalBinding,
 	t2 *tier2Compiled,
 	t2Bind []tier2CompiledFunc,
 	bcPtrs []uint32,
@@ -819,7 +819,7 @@ func bindTier2ToBinding(
 
 func bindBaselineToBinding(
 	host aotbridge.Host,
-	binding *BaselineBinding,
+	binding *EvalBinding,
 	mod *wasmtime.Module,
 	toBind []rtmod.CompiledFunc,
 	bcPtrs []uint32,
@@ -900,13 +900,13 @@ func instantiateAndInstallBaseline(
 	return slots, gen, nil
 }
 
-func capBaselineFuncs(binding *BaselineBinding, funcs []rtmod.CompiledFunc, avail int) []rtmod.CompiledFunc {
+func capBaselineFuncs(binding *EvalBinding, funcs []rtmod.CompiledFunc, avail int) []rtmod.CompiledFunc {
 	if len(funcs) <= avail {
 		return funcs
 	}
 
 	for _, cf := range funcs[avail:] {
-		binding.skips = append(binding.skips, BaselineSkip{
+		binding.skips = append(binding.skips, EvalSkip{
 			Name:   cf.Name,
 			PC:     -1,
 			Reason: "table slot cap reached",
@@ -980,7 +980,7 @@ func canEnableBaselineSpeculate(abiOffsets aotbridge.ABIOffsets) bool {
 func initBaselineSpeculate(
 	host aotbridge.Host,
 	abiOffsets aotbridge.ABIOffsets,
-	cfg BaselineConfig,
+	cfg EvalConfig,
 	opt *rtmod.Options,
 ) (*rtabi.ABI, *specManager) {
 	if !opt.EnableSpeculate {
@@ -1006,7 +1006,7 @@ func initBaselineSpeculate(
 	return &abi, mgr
 }
 
-func initBaselineRegExp(host aotbridge.Host, cfg BaselineConfig, cache Cache) *regexpManager {
+func initBaselineRegExp(host aotbridge.Host, cfg EvalConfig, cache Cache) *regexpManager {
 	if cfg.DisableRegExpJIT {
 		return nil
 	}

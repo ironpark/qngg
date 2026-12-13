@@ -42,7 +42,7 @@ func TestBaselineLoopVerInterruptParity(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rt.Close()) }()
 
-			v, b, err := aot.EvalBaseline(context.Background(), rt, src, aot.BaselineConfig{
+			v, b, err := aot.Eval(context.Background(), rt, src, aot.EvalConfig{
 				Filename: "loopver_interrupt.js",
 			})
 			require.NoError(t, err)
@@ -242,7 +242,7 @@ func TestBaselineLoopVerPhaseC1EndToEndWithLeakCheck(t *testing.T) {
 	aotRT, err := qngg.New(qngg.WithLeakCheck())
 	require.NoError(t, err)
 
-	aotVal, b, err := aot.EvalBaseline(context.Background(), aotRT, src, aot.BaselineConfig{
+	aotVal, b, err := aot.Eval(context.Background(), aotRT, src, aot.EvalConfig{
 		Filename:           "phase_c1_e2e.js",
 		SpeculateThreshold: 8,
 		SyncSpeculate:      true,

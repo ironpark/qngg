@@ -10,7 +10,7 @@ import (
 )
 
 // Octane lists the 8 Octane 2.0 core suites, evaluated under AOT
-// (aot.EvalBaseline). An iteration runs every benchmark of the suite once.
+// (aot.Eval). An iteration runs every benchmark of the suite once.
 func Octane() []Workload {
 	suites := octane.Suites()
 	out := make([]Workload, len(suites))
@@ -29,19 +29,19 @@ func Octane() []Workload {
 }
 
 func startOctane(ctx context.Context, s octane.Suite, opts []qngg.Option) (*scriptSession, error) {
-	return startScript(ctx, s.Source, aot.BaselineConfig{Filename: s.Name + ".js", NonStrict: true}, opts)
+	return startScript(ctx, s.Source, aot.EvalConfig{Filename: s.Name + ".js", NonStrict: true}, opts)
 }
 
 // scriptSession is a script evaluated under AOT that defines the global
 // functions run (one iteration) and tearDown (verification).
 type scriptSession struct {
 	rt       *qngg.Runtime
-	binding  *aot.BaselineBinding
+	binding  *aot.EvalBinding
 	run      *qngg.Value
 	tearDown *qngg.Value
 }
 
-func startScript(ctx context.Context, src string, cfg aot.BaselineConfig, opts []qngg.Option) (*scriptSession, error) {
+func startScript(ctx context.Context, src string, cfg aot.EvalConfig, opts []qngg.Option) (*scriptSession, error) {
 	rt, err := qngg.New(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new runtime: %w", err)
@@ -49,7 +49,7 @@ func startScript(ctx context.Context, src string, cfg aot.BaselineConfig, opts [
 
 	sess := &scriptSession{rt: rt}
 
-	v, binding, err := aot.EvalBaseline(ctx, rt, src, cfg)
+	v, binding, err := aot.Eval(ctx, rt, src, cfg)
 	if err != nil {
 		sess.Close()
 

@@ -79,19 +79,19 @@ func TestTier2AutoTypedArraySIMDAndUnroll(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rtRef.Close())
 
-	t.Run("EvalBaseline", func(t *testing.T) {
+	t.Run("Eval", func(t *testing.T) {
 		t.Parallel()
 
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, tier2TypedArraySrc, BaselineConfig{Filename: "t2_base.js"})
+		v, b, err := Eval(ctx, rt, tier2TypedArraySrc, EvalConfig{Filename: "t2_base.js"})
 		require.NoError(t, err)
 		got := v.Float64()
 		v.Free()
 
-		assert.Equal(t, math.Float64bits(want), math.Float64bits(got), "EvalBaseline Tier 2 SIMD must be bit-exact")
+		assert.Equal(t, math.Float64bits(want), math.Float64bits(got), "Eval Tier 2 SIMD must be bit-exact")
 		assert.GreaterOrEqual(t, b.Stats().Tier2Functions, 4, "expected saxpy, add, sum, dot to promote to Tier 2")
 		assert.GreaterOrEqual(t, b.Stats().CompiledFunctions, 5)
 
@@ -179,7 +179,7 @@ func TestTier2AutoFastMathAndExactBitIdentical(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, tier2TrigSrc, BaselineConfig{Filename: "trig_exact.js", FastMath: false})
+		v, b, err := Eval(ctx, rt, tier2TrigSrc, EvalConfig{Filename: "trig_exact.js", FastMath: false})
 		require.NoError(t, err)
 		got := v.Float64()
 		v.Free()
@@ -196,7 +196,7 @@ func TestTier2AutoFastMathAndExactBitIdentical(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, tier2TrigSrc, BaselineConfig{Filename: "trig_fast.js", FastMath: true})
+		v, b, err := Eval(ctx, rt, tier2TrigSrc, EvalConfig{Filename: "trig_fast.js", FastMath: true})
 		require.NoError(t, err)
 		got := v.Float64()
 		v.Free()
@@ -382,14 +382,14 @@ func TestTier2AutoGuardMissAndAliasingFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rtRef.Close())
 
-	t.Run("EvalBaseline", func(t *testing.T) {
+	t.Run("Eval", func(t *testing.T) {
 		t.Parallel()
 
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, script, BaselineConfig{Filename: "guard_base.js"})
+		v, b, err := Eval(ctx, rt, script, EvalConfig{Filename: "guard_base.js"})
 		require.NoError(t, err)
 		got := v.String()
 		v.Free()
@@ -561,14 +561,14 @@ func TestTier2AutoClosureReads(t *testing.T) {
 		assert.Contains(t, noTA, "early")
 	})
 
-	t.Run("EvalBaseline", func(t *testing.T) {
+	t.Run("Eval", func(t *testing.T) {
 		t.Parallel()
 
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, tier2ClosureReadSrc, BaselineConfig{Filename: "closure_base.js"})
+		v, b, err := Eval(ctx, rt, tier2ClosureReadSrc, EvalConfig{Filename: "closure_base.js"})
 		require.NoError(t, err)
 		got := v.String()
 		v.Free()
@@ -605,7 +605,7 @@ func TestTier2AutoClosureReads(t *testing.T) {
 }
 
 // tier2Counters reads the shared Tier 2 module's guard counters.
-func (b *BaselineBinding) tier2Counters() (native, declines, deopts uint64) {
+func (b *EvalBinding) tier2Counters() (native, declines, deopts uint64) {
 	if b.tier2Inst == nil {
 		return 0, 0, 0
 	}
@@ -623,13 +623,13 @@ func TestTier2AutoCacheKeySeparationAndCorruption(t *testing.T) {
 	ctx := context.Background()
 	cache := newMemBaselineCache()
 
-	// 1. Verify FastMath=false and FastMath=true never collide in EvalBaseline.
-	runBase := func(fastMath bool) (float64, BaselineStats) {
+	// 1. Verify FastMath=false and FastMath=true never collide in Eval.
+	runBase := func(fastMath bool) (float64, EvalStats) {
 		rt, err := qngg.New(qngg.WithLeakCheck())
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, tier2TrigSrc, BaselineConfig{
+		v, b, err := Eval(ctx, rt, tier2TrigSrc, EvalConfig{
 			Filename: "cache_sep.js",
 			Cache:    cache,
 			FastMath: fastMath,
@@ -756,14 +756,14 @@ func TestTier2AutoInterruptionAndSnapshotRestore(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rt.Close()) }()
 
-			v, b, err := EvalBaseline(context.Background(), rt, `
+			v, b, err := Eval(context.Background(), rt, `
 				function spinSum(n) {
 					let s = 0;
 					for (let i = 0; i < n; i++) s += i;
 					return s;
 				}
 				spinSum(10);
-			`, BaselineConfig{Filename: "spin_t2.js"})
+			`, EvalConfig{Filename: "spin_t2.js"})
 			require.NoError(t, err)
 			assert.Equal(t, int64(45), v.Int64())
 			v.Free()
@@ -817,7 +817,7 @@ func TestTier2AutoInterruptionAndSnapshotRestore(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, rt.Close()) }()
 
-		v, b, err := EvalBaseline(ctx, rt, `
+		v, b, err := Eval(ctx, rt, `
 			function f64_sum(arr) {
 				let s = 0;
 				for (let i = 0; i < arr.length; i++) s += arr[i];
@@ -825,7 +825,7 @@ func TestTier2AutoInterruptionAndSnapshotRestore(t *testing.T) {
 			}
 			globalThis.f64_sum = f64_sum;
 			f64_sum(new Float64Array([1, 2, 3, 4]));
-		`, BaselineConfig{Filename: "snap_t2.js"})
+		`, EvalConfig{Filename: "snap_t2.js"})
 		require.NoError(t, err)
 		assert.Equal(t, 10.0, v.Float64())
 		v.Free()
@@ -959,7 +959,7 @@ func BenchmarkTier2AutoSIMD(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		v, binding, err := EvalBaseline(ctx, rt, src, BaselineConfig{
+		v, binding, err := Eval(ctx, rt, src, EvalConfig{
 			Filename:          "simd.js",
 			DisableInterrupts: true,
 		})
@@ -1070,7 +1070,7 @@ func BenchmarkTier2AutoFastMath(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		v, binding, err := EvalBaseline(ctx, rt, trig100k, BaselineConfig{
+		v, binding, err := Eval(ctx, rt, trig100k, EvalConfig{
 			Filename:          "trig.js",
 			DisableInterrupts: true,
 			FastMath:          false,
@@ -1090,7 +1090,7 @@ func BenchmarkTier2AutoFastMath(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		v, binding, err := EvalBaseline(ctx, rt, trig100k, BaselineConfig{
+		v, binding, err := Eval(ctx, rt, trig100k, EvalConfig{
 			Filename:          "trig.js",
 			DisableInterrupts: true,
 			FastMath:          true,
@@ -1154,7 +1154,7 @@ func TestTier2CompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 	res, err := unit.Compile(synth, unit.Options{})
 	require.NoError(t, err)
 
-	// The EvalBaseline configuration: plain Array variants and Tier 1
+	// The Eval configuration: plain Array variants and Tier 1
 	// fallback.
 	plainIdx := wasmgen.PlainArrayIndices(res.Module)
 	specs, _ := selectTier2Specs(res, byBindName, tier2SelectOptions{
