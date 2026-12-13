@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -154,4 +155,52 @@ func inlineSitesForTest(fn *qjsbc.Func, fb *Feedback) (inlineSummary, error) {
 	abi := rtabi.DefaultABI()
 	sites, _ := prepareSpecInlinesWithABI(cfg, fb, &abi)
 	return inlineSummary{len(sites), collectInlinedBCs(sites)}, nil
+}
+
+func validateInlineTarget(target *InlineTarget, depth, maxDepth int) (*preparedInline, bool) {
+	return validateInlineTargetWithABI(target, depth, maxDepth, nil)
+}
+
+// collectInlinedBCs gathers all unique CalleeBC pointers referenced by prep
+// (including nested depth-2 callees) for C aot_inlined marking.
+func collectInlinedBCs(inlines map[int]*preparedInline) []uint32 {
+	seen := make(map[uint32]bool)
+
+	var out []uint32
+
+	var walk func(p *preparedInline)
+
+	walk = func(p *preparedInline) {
+		if len(p.polyArms) > 0 {
+			for _, arm := range p.polyArms {
+				walk(arm)
+			}
+
+			return
+		}
+
+		if p.target.CalleeBC != 0 && !seen[p.target.CalleeBC] {
+			seen[p.target.CalleeBC] = true
+			out = append(out, p.target.CalleeBC)
+		}
+
+		for _, bc := range p.ctorBCs {
+			if bc != 0 && !seen[bc] {
+				seen[bc] = true
+				out = append(out, bc)
+			}
+		}
+
+		for _, n := range p.nestedInlines {
+			walk(n)
+		}
+	}
+
+	for _, p := range inlines {
+		walk(p)
+	}
+
+	slices.Sort(out)
+
+	return out
 }
