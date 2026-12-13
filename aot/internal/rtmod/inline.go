@@ -374,7 +374,7 @@ func IsInlineEligible(fn *qjsbc.Func) bool {
 		return false
 	}
 
-	if reason, _ := unsupportedReason(fn); reason != "" {
+	if reason, _ := UnsupportedReason(fn); reason != "" {
 		return false
 	}
 
@@ -893,7 +893,7 @@ func detectInlineThisLoc(cfg *funcCFG) int {
 
 	k := int(cfg.insts[b0.start+1].inst.A)
 	for i := b0.start + 2; i < len(cfg.insts); i++ {
-		if isWriteToLocal(cfg.insts[i].inst, false, k) {
+		if isWriteToLocal(cfg.insts[i].inst, k) {
 			return -1
 		}
 	}

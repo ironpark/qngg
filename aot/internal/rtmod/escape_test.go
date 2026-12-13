@@ -1,7 +1,6 @@
 package rtmod
 
 import (
-	"sync"
 	"testing"
 
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
@@ -21,8 +20,6 @@ const (
 	testAtomLim qjsbc.AtomID = 205
 	testAtomOut qjsbc.AtomID = 206
 )
-
-var escapeInitWasmtimeOnce sync.Once
 
 func makeVec3CtorFn() *qjsbc.Func {
 	return &qjsbc.Func{

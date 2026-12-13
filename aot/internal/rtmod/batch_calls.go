@@ -3,6 +3,8 @@ package rtmod
 import (
 	"slices"
 
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
+
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
@@ -19,9 +21,10 @@ import (
 // helper. The callees' bytecodes are pinned (SpecBatchFuncOutput.
 // InlinedCalleeBCs).
 type BatchCalls struct {
-	fc *funcCompiler // the module, ABI and batch context the helpers use
-	// self is the bytecode of the function being compiled.
-	self uint32
+	mod      *wasmmod.Module
+	abi      *rtabi.ABI
+	batchCtx *batchCompileCtx
+	opt      Options
 	// bcs are the pinned callee bytecodes; bcSet the same as a set.
 	bcs   []uint32
 	bcSet map[uint32]bool
@@ -44,12 +47,9 @@ func (bc *BatchCalls) NoteSpecialized(inlined, intrinsics int) {
 	bc.inlined, bc.intrinsics = inlined, intrinsics
 }
 
-func newBatchCalls(mod *wasmModule, abi *rtabi.ABI, bctx *batchCompileCtx, self uint32, opt Options) *BatchCalls {
+func newBatchCalls(mod *wasmmod.Module, abi *rtabi.ABI, bctx *batchCompileCtx, opt Options) *BatchCalls {
 	return &BatchCalls{
-		fc: &funcCompiler{
-			mod: mod, abi: abi, batchCtx: bctx, curBC: self, opt: opt, lazyFrameHelper: &bctx.lazyFrameHelper,
-		},
-		self:  self,
+		mod: mod, abi: abi, batchCtx: bctx, opt: opt,
 		bcSet: map[uint32]bool{},
 	}
 }
@@ -117,8 +117,7 @@ func (bc *BatchCalls) SetFastTargets(targets map[uint32]FastTarget) {
 // DirectCall returns the extra helper calling targets (1..4 arms) with
 // argc arguments, or ok false when no target can be called directly.
 func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx uint32, ok bool) {
-	fc := bc.fc
-	if fc.batchCtx == nil || !fc.abi.HasDirectCall() || fc.abi.OffRTProtoEpoch == 0 {
+	if bc.batchCtx == nil || !bc.abi.HasDirectCall() || bc.abi.OffRTProtoEpoch == 0 {
 		return 0, false
 	}
 
@@ -135,7 +134,7 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 			continue
 		}
 
-		arm, ok := fc.resolveBatchDirectArm(dt)
+		arm, ok := bc.resolveBatchDirectArm(dt)
 		if !ok {
 			t := bc.external[dt.CalleeBC]
 			if t.Cell != 0 && t.Args >= 0 && t.Args <= maxFastABIArgs && dt.Tier1Slot != 0 {
@@ -168,7 +167,7 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 	for _, arm := range slices.Backward(arms) {
 		wf := bc.armHelper(arm, argc, fallback)
 		wf.Debug = "$o2_direct_call"
-		next := fc.mod.AddExtraHelper(wf)
+		next := bc.mod.AddExtraHelper(wf)
 		idx = next
 		fallback = func(c *wasmmod.Code) { c.CallExtraHelper(next) }
 	}
@@ -181,15 +180,14 @@ func (bc *BatchCalls) DirectCall(targets []SpecDirectCallTarget, argc int) (idx 
 // armHelper builds the helper of one target, which calls fallback (with
 // its own parameters on the stack) for any other callee.
 func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback func(*wasmmod.Code)) wasmmod.Func {
-	fc := bc.fc
-	abi := fc.abi
+	abi := bc.abi
 
-	fc.mod.NeedMemory = true
-	fc.mod.NeedSP = true
-	fc.mod.UseRT(rtabi.OnCallException)
+	bc.mod.NeedMemory = true
+	bc.mod.NeedSP = true
+	bc.mod.UseRT(rtabi.OnCallException)
 
 	if dc.target.EpochCell != 0 {
-		fc.mod.UseRT(rtabi.SpecRevalidate)
+		bc.mod.UseRT(rtabi.SpecRevalidate)
 	}
 
 	const (
@@ -214,7 +212,7 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 
 	nparams := uint32(len(params))
 	lPtr, lSlot, lSavedSP, lNewSP, lPrevNT, lRet := nparams, nparams+1, nparams+2, nparams+3, nparams+4, nparams+5
-	locals := []byte{tI32, tI32, tI32, tI32, tI64, tI64}
+	locals := []byte{wasmenc.TypeI32, wasmenc.TypeI32, wasmenc.TypeI32, wasmenc.TypeI32, wasmenc.TypeI64, wasmenc.TypeI64}
 	c := &wasmmod.Code{}
 
 	// pushArg pushes argument i (undefined past argc).
@@ -226,17 +224,17 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 			c.LocalGet(pArgBase + uint32(i))
 		default:
 			c.LocalGet(pArgBase + 1)
-			c.Mem(opI64Load, 3, uint32(i)*8)
+			c.Mem(wasmenc.OpI64Load, 3, uint32(i)*8)
 		}
 	}
 
-	c.Block(tVoid) // $fallback (label 0)
+	c.Block(wasmenc.TypeVoid) // $fallback (label 0)
 
 	if dc.fastCell != 0 && dc.genCell == 0 {
 		spec := fastABISpec{argCount: bc.external[dc.target.CalleeBC].Args, usesIC: true}
 		spec.initParamLayout()
 		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
-	} else if spec, ok := fc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
+	} else if spec, ok := bc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
 		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
 	} else {
 		sfAligned := (abi.SizeofStackFrame + 7) &^ 7
@@ -257,10 +255,10 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 		} else {
 			c.LocalGet(lNewSP)
 			c.LocalGet(pArgBase + 1)
-			c.Mem(opI32Store, 2, abi.OffStackFrameArgBuf)
+			c.Mem(wasmenc.OpI32Store, 2, abi.OffStackFrameArgBuf)
 			c.LocalGet(lNewSP)
 			c.LocalGet(pArgBase)
-			c.Mem(opI32Store16, 1, abi.OffStackFrameArgCount)
+			c.Mem(wasmenc.OpI32Store16, 1, abi.OffStackFrameArgCount)
 		}
 
 		emitBatchDirectCallLinkAndInvoke(
@@ -296,17 +294,16 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 }
 
 // fastCall emits the guards and the call of a target's fast-ABI entry
-// (baseline's emitFastDirectCallGuards and emitPushFastABIInvokeArgs),
 // returning its result; a guard miss branches to label 0.
 func (bc *BatchCalls) fastCall(
 	c *wasmmod.Code, dc resolvedBatchDirectCall, spec fastABISpec,
 	pCtx, pCallerRT, pFn, pThis, lSlot uint32, pushArg func(int),
 ) {
-	abi := bc.fc.abi
+	abi := bc.abi
 
 	c.LocalGet(pFn)
 	c.U64Const(dc.target.ExpectedFunc)
-	c.Op(opI64Ne)
+	c.Op(wasmenc.OpI64Ne)
 	c.BrIf(0)
 
 	t := &dc.target
@@ -320,25 +317,25 @@ func (bc *BatchCalls) fastCall(
 	}
 
 	c.I32Const(int32(t.CalleeBC))
-	c.Mem(opI32Load, 2, abi.OffFuncBCAOTSlot)
+	c.Mem(wasmenc.OpI32Load, 2, abi.OffFuncBCAOTSlot)
 
 	if dc.isCompanion {
-		c.Op(opI32Eqz)
+		c.Op(wasmenc.OpI32Eqz)
 		c.BrIf(0)
 	} else {
 		c.LocalTee(lSlot)
-		c.Op(opI32Eqz)
+		c.Op(wasmenc.OpI32Eqz)
 		c.LocalGet(lSlot)
 		c.I32Const(int32(dc.tier1Slot))
-		c.Op(opI32Eq)
-		c.Op(opI32Or)
+		c.Op(wasmenc.OpI32Eq)
+		c.Op(wasmenc.OpI32Or)
 		c.BrIf(0)
 	}
 
 	c.I32Const(int32(t.CalleeBC))
-	c.Mem(opI32Load, 2, abi.OffFuncBCRealm)
+	c.Mem(wasmenc.OpI32Load, 2, abi.OffFuncBCRealm)
 	c.LocalGet(pCtx)
-	c.Op(opI32Ne)
+	c.Op(wasmenc.OpI32Ne)
 	c.BrIf(0)
 
 	push := func() {
@@ -350,7 +347,7 @@ func (bc *BatchCalls) fastCall(
 			pushArg(0)
 			pushArg(1)
 			c.I32Const(int32(t.CalleeBC))
-			c.Mem(opI32Load, 2, abi.OffFuncBCAOTIC)
+			c.Mem(wasmenc.OpI32Load, 2, abi.OffFuncBCAOTIC)
 
 			for i := 2; i < spec.argCount; i++ {
 				pushArg(i)
@@ -365,18 +362,18 @@ func (bc *BatchCalls) fastCall(
 	if !viaCell {
 		push()
 		c.CallExtraHelper(spec.extraIdx)
-		c.Op(opReturn)
+		c.Op(wasmenc.OpReturn)
 
 		return
 	}
 
 	if dc.genCell != 0 {
 		c.I32Const(int32(dc.genCell))
-		c.Mem(opI32Load, 2, 0)
-		c.If(tVoid)
+		c.Mem(wasmenc.OpI32Load, 2, 0)
+		c.If(wasmenc.TypeVoid)
 		push()
 		c.CallExtraHelper(spec.extraIdx)
-		c.Op(opReturn)
+		c.Op(wasmenc.OpReturn)
 		c.End()
 	}
 
@@ -387,32 +384,30 @@ func (bc *BatchCalls) fastCall(
 // interrupt handler when it runs out, returning JS_EXCEPTION if it
 // interrupts: a direct call bypasses JS_CallInternal's poll, and the
 // callee (a std-ABI body) polls only at loop backedges, so recursion would
-// not be interruptible (fast-ABI bodies poll on entry,
-// emitFastABINonLeafInterruptCheck).
+// not be interruptible. Non-leaf fast entries poll on entry.
 func (bc *BatchCalls) interruptPoll(c *wasmmod.Code, pCtx uint32) {
-	fc := bc.fc
-	if fc.opt.DisableInterrupts {
+	if bc.opt.DisableInterrupts {
 		return
 	}
 
-	fc.mod.UseRT(rtabi.PollInterrupt)
+	bc.mod.UseRT(rtabi.PollInterrupt)
 
 	c.LocalGet(pCtx)
 	c.LocalGet(pCtx)
-	c.Mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
+	c.Mem(wasmenc.OpI32Load, 2, bc.abi.OffCtxInterruptCounter)
 	c.I32Const(1)
-	c.Op(opI32Sub)
-	c.Mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
+	c.Op(wasmenc.OpI32Sub)
+	c.Mem(wasmenc.OpI32Store, 2, bc.abi.OffCtxInterruptCounter)
 	c.LocalGet(pCtx)
-	c.Mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
+	c.Mem(wasmenc.OpI32Load, 2, bc.abi.OffCtxInterruptCounter)
 	c.I32Const(0)
-	c.Op(opI32LeS)
-	c.If(tVoid)
+	c.Op(wasmenc.OpI32LeS)
+	c.If(wasmenc.TypeVoid)
 	c.LocalGet(pCtx)
 	c.CallRT(rtabi.PollInterrupt)
-	c.If(tVoid)
+	c.If(wasmenc.TypeVoid)
 	c.U64Const(rtabi.JSException)
-	c.Op(opReturn)
+	c.Op(wasmenc.OpReturn)
 	c.End()
 	c.End()
 }

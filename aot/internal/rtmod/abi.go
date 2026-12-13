@@ -1,5 +1,5 @@
-// Package rtmod assembles MIR modules, plans inline and direct call sites,
-// and emits internal generic fast-call helpers for O2 batches.
+// Package rtmod owns the runtime ABI manifest, bytecode prefilter,
+// ordered MIR module assembly and binding metadata.
 package rtmod
 
 import (

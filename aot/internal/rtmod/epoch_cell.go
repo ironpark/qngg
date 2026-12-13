@@ -2,6 +2,7 @@ package rtmod
 
 import (
 	"github.com/ironpark/qngg/aot/internal/rtabi"
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
 
@@ -68,27 +69,27 @@ func emitEpochGuardCode(
 	bailDepth uint32,
 ) {
 	c.LocalGet(rtLocal)
-	c.Mem(opI32Load, 2, abi.OffRTProtoEpoch)
+	c.Mem(wasmenc.OpI32Load, 2, abi.OffRTProtoEpoch)
 
 	if g.cell == 0 {
 		c.I32Const(int32(g.baked))
-		c.Op(opI32Ne)
+		c.Op(wasmenc.OpI32Ne)
 		c.BrIf(bailDepth)
 
 		return
 	}
 
 	c.I32Const(int32(g.cell))
-	c.Mem(opI32Load, 2, 0)
-	c.Op(opI32Ne)
-	c.If(tVoid) // cold: the epoch moved since the cell was last valid
+	c.Mem(wasmenc.OpI32Load, 2, 0)
+	c.Op(wasmenc.OpI32Ne)
+	c.If(wasmenc.TypeVoid) // cold: the epoch moved since the cell was last valid
 
 	// Revalidation already failed at this epoch: bail without calling C.
 	c.LocalGet(rtLocal)
-	c.Mem(opI32Load, 2, abi.OffRTProtoEpoch)
+	c.Mem(wasmenc.OpI32Load, 2, abi.OffRTProtoEpoch)
 	c.I32Const(int32(g.cell))
-	c.Mem(opI32Load, 2, 4)
-	c.Op(opI32Eq)
+	c.Mem(wasmenc.OpI32Load, 2, 4)
+	c.Op(wasmenc.OpI32Eq)
 	c.BrIf(bailDepth + 1)
 
 	c.LocalGet(ctxLocal)
@@ -115,7 +116,7 @@ func emitEpochGuardCode(
 	c.U64Const(g.expected)
 	c.I32Const(int32(g.calleeBC))
 	c.CallRT(rtabi.SpecRevalidate)
-	c.Op(opI32Eqz)
+	c.Op(wasmenc.OpI32Eqz)
 	c.BrIf(bailDepth + 1)
 	c.End()
 }

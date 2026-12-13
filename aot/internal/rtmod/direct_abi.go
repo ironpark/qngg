@@ -1,8 +1,6 @@
 package rtmod
 
 import (
-	"fmt"
-
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
@@ -20,11 +18,9 @@ const (
 type fastABISpec struct {
 	eligible    bool
 	argCount    int
-	usesIC      bool                   // cfg.icCount > 0 (body references paramICData = local 5)
+	usesIC      bool                   // cfg.icCount > 0
 	isLeaf      bool                   // contains no JS call / ctor / apply / iterator-call ops
-	canThrow    bool                   // body may throw, call JS, poll interrupts, or box sloppy `this`
-	strict      bool                   // fn.Strict
-	extraIdx    uint32                 // index in wasmModule.ExtraHelpers for fn_fast
+	extraIdx    uint32                 // index in wasmmod.Module.ExtraHelpers for fn_fast
 	bcPtr       uint32                 // live JSFunctionBytecode* (non-zero in MIR O2 batch, 0 in Tier 1)
 	paramCount  uint32                 // total Wasm parameter count of fn_fast
 	argParamIdx [maxFastABIArgs]uint32 // Wasm local index of formal parameter i
@@ -32,7 +28,7 @@ type fastABISpec struct {
 }
 
 // lazyFrameHelperCache tracks the single shared $lazy_frame_enter extra helper
-// emitted per wasmModule on demand.
+// emitted per wasmmod.Module on demand.
 type lazyFrameHelperCache struct {
 	created  bool
 	extraIdx uint32
@@ -55,7 +51,6 @@ func analyzeFastABI(cfg *funcCFG, abi *rtabi.ABI, bcPtr uint32) fastABISpec {
 	}
 
 	isLeaf := true
-	canThrow := false
 
 	for i := range cfg.insts {
 		ci := &cfg.insts[i]
@@ -70,21 +65,7 @@ func analyzeFastABI(cfg *funcCFG, abi *rtabi.ABI, bcPtr uint32) fastABISpec {
 
 		if isFastABICallOp(op) {
 			isLeaf = false
-			canThrow = true
 		}
-
-		if opRCContract(ci).canThrow {
-			canThrow = true
-		}
-
-		if !fn.Strict && op == qjsbc.OpPushThis {
-			canThrow = true
-		}
-	}
-
-	// Any loop backedge may poll ctx->interrupt_counter and throw ErrInterrupted.
-	if !canThrow && cfgHasBackedge(cfg) {
-		canThrow = true
 	}
 
 	spec := fastABISpec{
@@ -92,8 +73,6 @@ func analyzeFastABI(cfg *funcCFG, abi *rtabi.ABI, bcPtr uint32) fastABISpec {
 		argCount: fn.ArgCount,
 		usesIC:   cfg.icCount > 0,
 		isLeaf:   isLeaf,
-		canThrow: canThrow,
-		strict:   fn.Strict,
 		bcPtr:    bcPtr,
 	}
 
@@ -134,30 +113,7 @@ func isFastABICallOp(op qjsbc.Op) bool {
 	}
 }
 
-func cfgHasBackedge(cfg *funcCFG) bool {
-	for _, b := range cfg.blocks {
-		for _, succ := range b.succs {
-			if succ.id <= b.id {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// initParamLayout computes the exact Wasm parameter indices for fn_fast while
-// preserving the compiler-wide local invariants:
-//
-//   - local 0 = paramCtx (i32)
-//   - local 1 = paramFuncObj (i64)
-//   - local 2 = paramThisVal (i64)
-//   - local 5 = paramICData (i32) whenever usesIC is true
-//
-// For argCount <= 2, params are (ctx, funcObj, thisVal, arg0..arg{K-1}) (3..5
-// params total, fitting entirely in hardware argument registers) and local 5 is
-// declared as a regular local initialized in the prologue when usesIC is true.
-// For argCount >= 3 with usesIC, icData occupies parameter 5 so arg2+ sit at 6+.
+// With three or more arguments and an IC, parameter 5 holds icData.
 func (s *fastABISpec) initParamLayout() {
 	if s.argCount >= 3 && s.usesIC {
 		s.icInParam5 = true
@@ -198,558 +154,19 @@ func (s *fastABISpec) wasmSig() rtabi.FuncSig {
 	return rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}}
 }
 
-func (fc *funcCompiler) getOrCreateLazyFrameHelper() uint32 {
+func (bc *BatchCalls) getOrCreateLazyFrameHelper() uint32 {
 	helper := func() wasmmod.Func {
-		wf := wasmmod.BuildLazyFrameEnter(&fc.mod.Module, fc.abi)
+		wf := wasmmod.BuildLazyFrameEnter(bc.mod, bc.abi)
 		wf.Debug = "$lazy_frame_enter"
 
 		return wf
 	}
 
-	cache := fc.lazyFrameHelper
-	if cache == nil {
-		// Defensive fallback if no shared cache was attached.
-		return fc.mod.AddExtraHelper(helper())
-	}
-
+	cache := &bc.batchCtx.lazyFrameHelper
 	if !cache.created {
-		cache.extraIdx = fc.mod.AddExtraHelper(helper())
+		cache.extraIdx = bc.mod.AddExtraHelper(helper())
 		cache.created = true
 	}
 
 	return cache.extraIdx
-}
-
-// blockHasNonInlinedCall reports whether b executes a JS call that is neither
-// inlined nor lowered to a non-call intrinsic. A block only branches at its
-// end, so such a call runs whenever b is entered (or b throws before it).
-func (fc *funcCompiler) blockHasNonInlinedCall(b *cfgBlock) bool {
-	for i := b.start; i < b.end; i++ {
-		if !isFastABICallOp(fc.cfg.insts[i].inst.Op) {
-			continue
-		}
-
-		return true
-	}
-
-	return false
-}
-
-// nonInlinedCallPostDominatesEntry reports whether every path from the entry
-// to a return (throws are cold and do not count) passes through a block that makes a non-inlined JS call, so the
-// JSStackFrame is materialized on every normally completing call and eager
-// packed initialization in the prologue is strictly cheaper than lazy
-// materialization through $lazy_frame_enter at the first call site.
-func (fc *funcCompiler) nonInlinedCallPostDominatesEntry() bool {
-	blocks := fc.cfg.blocks
-	if len(blocks) == 0 {
-		return false
-	}
-
-	seen := make([]bool, len(blocks))
-	work := []*cfgBlock{blocks[0]}
-	seen[0] = true
-
-	for len(work) > 0 {
-		b := work[len(work)-1]
-		work = work[:len(work)-1]
-
-		if fc.blockHasNonInlinedCall(b) {
-			continue
-		}
-
-		if len(b.allSuccs) == 0 {
-			if b.end > b.start {
-				switch fc.cfg.insts[b.end-1].inst.Op {
-				case qjsbc.OpThrow, qjsbc.OpThrowError:
-					// Cold exit: lazy materialization would happen there anyway.
-					continue
-				}
-			}
-
-			// Reached a return without a call on the way.
-			return false
-		}
-
-		for _, succ := range b.allSuccs {
-			if !seen[succ.id] {
-				seen[succ.id] = true
-				work = append(work, succ)
-			}
-		}
-	}
-
-	return true
-}
-
-func (fc *funcCompiler) emitEagerFastFrameInit() {
-	fc.mod.NeedMemory = true
-	fc.c.LocalGet(fc.lazyBaseSP)
-	fc.c.LocalSet(fc.fnStackFrame)
-
-	if fc.abi.HasPackedStackFrameLayout() {
-		wasmmod.EmitPackedStackFrame(fc.c, fc.abi, fc.fnStackFrame, wasmmod.PackedSFSource{
-			PushPrevFrame: func() {
-				fc.c.LocalGet(fc.fnRT)
-				fc.c.Mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
-				fc.c.Op(opI64ExtendI32U)
-			},
-			PushCurFunc: func() {
-				fc.c.LocalGet(paramFuncObj)
-			},
-			PushCurPC: func() {
-				fc.c.LocalGet(fc.fnBCBuf)
-				fc.c.I32Const(1)
-				fc.c.Op(opI32Add)
-				fc.c.I32Const(0)
-				fc.c.LocalGet(fc.fnBCBuf)
-				fc.c.Op(opSelect)
-				fc.c.Op(opI64ExtendI32U)
-			},
-			PushStrict: func() {
-				if fc.fn.Strict {
-					fc.c.I64Const(int64(fc.abi.MaskStackFrameIsStrict))
-				} else {
-					fc.c.I64Const(0)
-				}
-			},
-		})
-	} else {
-		var off uint32
-		for ; off+8 <= fc.abi.SizeofStackFrame; off += 8 {
-			if off == fc.abi.OffStackFrameCurFunc {
-				continue
-			}
-
-			fc.c.LocalGet(fc.fnStackFrame)
-			fc.c.I64Const(0)
-			fc.c.Mem(opI64Store, 3, off)
-		}
-
-		if off+4 <= fc.abi.SizeofStackFrame {
-			fc.c.LocalGet(fc.fnStackFrame)
-			fc.c.I32Const(0)
-			fc.c.Mem(opI32Store, 2, off)
-		}
-
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffRTCurStackFrame)
-		fc.c.Mem(opI32Store, 2, fc.abi.OffStackFramePrevFrame)
-
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.LocalGet(paramFuncObj)
-		fc.c.Mem(opI64Store, 3, fc.abi.OffStackFrameCurFunc)
-
-		fc.c.LocalGet(fc.fnBCBuf)
-		fc.c.If(tVoid)
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.LocalGet(fc.fnBCBuf)
-		fc.c.I32Const(1)
-		fc.c.Op(opI32Add)
-		fc.c.Mem(opI32Store, 2, fc.abi.OffStackFrameCurPC)
-		fc.c.End()
-
-		if fc.fn.Strict {
-			fc.c.LocalGet(fc.fnStackFrame)
-			fc.c.I32Const(int32(fc.abi.MaskStackFrameIsStrict))
-			fc.c.Mem(opI32Store8, 0, fc.abi.OffStackFrameIsStrictByte)
-		}
-	}
-
-	// Link rt->current_stack_frame = sf.
-	fc.c.LocalGet(fc.fnRT)
-	fc.c.LocalGet(fc.fnStackFrame)
-	fc.c.Mem(opI32Store, 2, fc.abi.OffRTCurStackFrame)
-}
-
-// emitFastABIPrologue emits the lightweight prologue for a fast-ABI internal
-// entrypoint: no arg_buf memory loads, no eager JSStackFrame setup, constant
-// CalleeBC propagation, and single-check recursion stack reservation only for
-// non-leaf functions.
-func (fc *funcCompiler) emitFastABIPrologue() {
-	spec := fc.fastABI
-
-	if fc.needRT {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(paramCtx)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffCtxRuntime)
-		fc.c.LocalSet(fc.fnRT)
-	}
-
-	if !spec.isLeaf && !fc.opt.DisableInterrupts {
-		fc.emitFastABINonLeafInterruptCheck()
-	}
-
-	if !fc.opt.DisableStackCheck && !spec.isLeaf {
-		fc.emitFastABINonLeafStackGuard()
-	}
-
-	fc.emitFastABIProloguePtrs()
-
-	if fc.needIntCountdown {
-		fc.c.I32Const(interruptCoarsenStride)
-		fc.c.LocalSet(fc.intCountdown)
-	}
-
-	if fc.eagerFastFrame {
-		fc.emitEagerFastFrameInit()
-	}
-
-	// Non-captured locals of boxed representation start as JS_UNDEFINED.
-	for i := range fc.fn.VarCount {
-		if _, isCap := fc.locVarRef[i]; !isCap {
-			if rep := fc.varRepOf(i); rep == repAny || rep == repNonRC {
-				fc.c.U64Const(rtabi.JSUndefined)
-				fc.c.LocalSet(fc.varLocal[i])
-			}
-		}
-	}
-
-	// Read-only formal args borrow the Wasm parameter directly (zero dup, zero
-	// free). Mutable formal args dup RC values in place on their Wasm parameter.
-	for i := range fc.fn.ArgCount {
-		if !fc.argReadOnly[i] {
-			fc.emitDupIfRC(fc.argLocal[i])
-		}
-	}
-}
-
-func (fc *funcCompiler) emitFastABIProloguePtrs() {
-	spec := fc.fastABI
-	loadBCBuf := fc.needBCBuf && (!fc.lazyFrame || fc.needBCBufForAtoms)
-	loadIC := spec.usesIC && !spec.icInParam5
-
-	if spec.bcPtr != 0 {
-		fc.emitFastABIPrologueConstBC(spec.bcPtr, loadBCBuf, loadIC)
-	} else {
-		fc.emitFastABIPrologueDynamicBC(loadBCBuf, loadIC)
-	}
-
-	if fc.needOuterVRs {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(paramFuncObj)
-		fc.c.Op(opI32WrapI64)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncVarRefs)
-		fc.c.LocalSet(fc.outerVarRefs)
-	}
-}
-
-func (fc *funcCompiler) emitFastABIPrologueConstBC(bcPtr uint32, loadBCBuf, loadIC bool) {
-	if fc.needBytecode {
-		fc.c.I32Const(int32(bcPtr))
-		fc.c.LocalSet(fc.fnBytecode)
-	}
-
-	if fc.needCPool {
-		fc.mod.NeedMemory = true
-		fc.c.I32Const(int32(bcPtr))
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
-		fc.c.LocalSet(fc.fnCPool)
-	}
-
-	if loadBCBuf {
-		fc.mod.NeedMemory = true
-		fc.c.I32Const(int32(bcPtr))
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-		fc.c.LocalSet(fc.fnBCBuf)
-	}
-
-	if loadIC {
-		fc.mod.NeedMemory = true
-		fc.c.I32Const(int32(bcPtr))
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCAOTIC)
-		fc.c.LocalSet(paramICData)
-	}
-}
-
-func (fc *funcCompiler) emitFastABIPrologueDynamicBC(loadBCBuf, loadIC bool) {
-	if fc.needBytecode || loadIC {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(paramFuncObj)
-		fc.c.Op(opI32WrapI64)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
-		fc.c.LocalSet(fc.fnBytecode)
-	}
-
-	if fc.needCPool {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(fc.fnBytecode)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCCPool)
-		fc.c.LocalSet(fc.fnCPool)
-	}
-
-	if loadBCBuf {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(fc.fnBytecode)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-		fc.c.LocalSet(fc.fnBCBuf)
-	}
-
-	if loadIC {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(fc.fnBytecode)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCAOTIC)
-		fc.c.LocalSet(paramICData)
-	}
-}
-
-func (fc *funcCompiler) emitFastABINonLeafInterruptCheck() {
-	fc.mod.NeedMemory = true
-	fc.mod.UseRT(rtabi.PollInterrupt)
-
-	fc.c.LocalGet(paramCtx)
-	fc.c.LocalGet(paramCtx)
-	fc.c.Mem(opI32Load, 2, fc.abi.OffCtxInterruptCounter)
-	fc.c.I32Const(1)
-	fc.c.Op(opI32Sub)
-	fc.c.LocalTee(fc.tmpI0)
-	fc.c.Mem(opI32Store, 2, fc.abi.OffCtxInterruptCounter)
-
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.I32Const(0)
-	fc.c.Op(opI32LeS)
-	fc.c.If(tVoid)
-	fc.c.LocalGet(paramCtx)
-	fc.c.CallRT(rtabi.PollInterrupt)
-	fc.c.If(tVoid)
-	fc.c.U64Const(rtabi.JSException)
-	fc.c.Op(opReturn)
-	fc.c.End()
-	fc.c.End()
-}
-
-func (fc *funcCompiler) emitFastABINonLeafStackGuard() {
-	fc.mod.UseRT(rtabi.CheckStack)
-
-	if !fc.lazyReserveSP {
-		fc.c.LocalGet(paramCtx)
-		fc.c.CallRT(rtabi.CheckStack)
-		fc.c.If(tVoid)
-		fc.c.U64Const(rtabi.JSException)
-		fc.c.Op(opReturn)
-		fc.c.End()
-
-		return
-	}
-
-	fc.mod.NeedSP = true
-	fc.mod.NeedMemory = true
-
-	step := wasmmod.FastABIStackStepSize(fc.abi)
-
-	// savedSP = global 0; newSP = savedSP - step.
-	fc.c.GlobalGet(0)
-	fc.c.LocalTee(fc.lazyBaseSP) // temporarily holds savedSP
-	fc.c.I32Const(int32(step))
-	fc.c.Op(opI32Sub)
-	fc.c.LocalTee(fc.tmpI0) // newSP
-	fc.c.LocalGet(fc.fnRT)
-	fc.c.Mem(opI32Load, 2, fc.abi.OffRTStackLimit)
-	fc.c.Op(opI32LtU)
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.LocalGet(fc.lazyBaseSP)
-	fc.c.Op(opI32GeU)
-	fc.c.Op(opI32Or)
-	fc.c.If(tVoid)
-
-	// Cold overflow path: lower SP to newSP (if no unsigned underflow) so
-	// qjs_rt_check_stack observes the limit breach and throws RangeError.
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.LocalGet(fc.lazyBaseSP)
-	fc.c.Op(opI32LtU)
-	fc.c.If(tVoid)
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.GlobalSet(0)
-	fc.c.End()
-
-	fc.c.LocalGet(paramCtx)
-	fc.c.CallRT(rtabi.CheckStack)
-	fc.c.If(tVoid)
-	fc.c.LocalGet(fc.lazyBaseSP)
-	fc.c.GlobalSet(0)
-	fc.c.U64Const(rtabi.JSException)
-	fc.c.Op(opReturn)
-	fc.c.End()
-	fc.c.End()
-
-	// Commit newSP to __stack_pointer and store newSP in lazyBaseSP.
-	fc.c.LocalGet(fc.tmpI0)
-	fc.c.LocalTee(fc.lazyBaseSP)
-	fc.c.GlobalSet(0)
-}
-
-// emitLazyUpdateCurPC lazily materializes the JSStackFrame on the first slow
-// path or call inside a fast-ABI function, and updates sf->cur_pc on subsequent
-// slow paths. Clobbers zero scratch locals (fc.tmp*).
-func (fc *funcCompiler) emitLazyUpdateCurPC() {
-	helperIdx := fc.getOrCreateLazyFrameHelper()
-	fc.mod.NeedMemory = true
-
-	fc.c.LocalGet(fc.fnStackFrame)
-	fc.c.Op(opI32Eqz)
-	fc.c.If(tVoid)
-
-	// Load fnBCBuf lazily on the cold first-materialization path if it was not
-	// already loaded in the prologue for file-local atoms.
-	if !fc.needBCBufForAtoms {
-		if fc.fastABI.bcPtr != 0 {
-			fc.c.I32Const(int32(fc.fastABI.bcPtr))
-			fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-			fc.c.LocalSet(fc.fnBCBuf)
-		} else {
-			fc.c.LocalGet(paramFuncObj)
-			fc.c.Op(opI32WrapI64)
-			fc.c.Mem(opI32Load, 2, fc.abi.OffObjFuncBytecode)
-			fc.c.Mem(opI32Load, 2, fc.abi.OffFuncBCByteCodeBuf)
-			fc.c.LocalSet(fc.fnBCBuf)
-		}
-	}
-
-	fc.c.LocalGet(fc.fnRT)
-	fc.c.LocalGet(paramFuncObj)
-	fc.c.LocalGet(fc.fnBCBuf)
-	fc.c.I32Const(int32(fc.curPC + 1))
-
-	if fc.fn.Strict {
-		fc.c.I32Const(1)
-	} else {
-		fc.c.I32Const(0)
-	}
-
-	if fc.lazyReserveSP {
-		fc.c.LocalGet(fc.lazyBaseSP)
-	} else {
-		fc.c.I32Const(0)
-	}
-
-	fc.c.CallExtraHelper(helperIdx)
-	fc.c.LocalSet(fc.fnStackFrame)
-
-	fc.c.Else()
-
-	fc.c.LocalGet(fc.fnStackFrame)
-	fc.c.LocalGet(fc.fnBCBuf)
-	fc.c.I32Const(int32(fc.curPC + 1))
-	fc.c.Op(opI32Add)
-	fc.c.Mem(opI32Store, 2, fc.abi.OffStackFrameCurPC)
-
-	fc.c.End()
-}
-
-// emitLazyFrameEpilogue unlinks any lazily materialized JSStackFrame and
-// restores __stack_pointer before returning from a fast-ABI function.
-func (fc *funcCompiler) emitLazyFrameEpilogue(isException bool) {
-	if fc.fastABI == nil {
-		return
-	}
-
-	if fc.eagerFastFrame {
-		fc.mod.NeedMemory = true
-		fc.mod.NeedSP = true
-
-		if isException {
-			fc.mod.UseRT(rtabi.OnCallException)
-			fc.c.LocalGet(paramCtx)
-			fc.c.CallRT(rtabi.OnCallException)
-		}
-
-		// rt->current_stack_frame = sf->prev_frame
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffStackFramePrevFrame)
-		fc.c.Mem(opI32Store, 2, fc.abi.OffRTCurStackFrame)
-
-		// Restore __stack_pointer = lazyBaseSP + stackStep.
-		fc.c.LocalGet(fc.lazyBaseSP)
-		fc.c.I32Const(int32(wasmmod.FastABIStackStepSize(fc.abi)))
-		fc.c.Op(opI32Add)
-		fc.c.GlobalSet(0)
-
-		return
-	}
-
-	if fc.lazyFrame {
-		fc.mod.NeedMemory = true
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.If(tVoid)
-
-		if isException {
-			fc.mod.UseRT(rtabi.OnCallException)
-			fc.c.LocalGet(paramCtx)
-			fc.c.CallRT(rtabi.OnCallException)
-		}
-
-		// rt->current_stack_frame = sf->prev_frame
-		fc.c.LocalGet(fc.fnRT)
-		fc.c.LocalGet(fc.fnStackFrame)
-		fc.c.Mem(opI32Load, 2, fc.abi.OffStackFramePrevFrame)
-		fc.c.Mem(opI32Store, 2, fc.abi.OffRTCurStackFrame)
-
-		if !fc.lazyReserveSP {
-			fc.mod.NeedSP = true
-			fc.c.LocalGet(fc.fnStackFrame)
-			fc.c.I32Const(int32(wasmmod.FastABILeafFrameSize(fc.abi)))
-			fc.c.Op(opI32Add)
-			fc.c.GlobalSet(0)
-		}
-
-		fc.c.End()
-	}
-
-	if fc.lazyReserveSP {
-		fc.mod.NeedSP = true
-		fc.c.LocalGet(fc.lazyBaseSP)
-		fc.c.I32Const(int32(wasmmod.FastABIStackStepSize(fc.abi)))
-		fc.c.Op(opI32Add)
-		fc.c.GlobalSet(0)
-	}
-}
-
-func compileFuncFastABI(
-	mod *wasmModule,
-	cfg *funcCFG,
-	abi *rtabi.ABI,
-	opt Options,
-	batchCtx *batchCompileCtx,
-	fastSpec fastABISpec,
-	lazyCache *lazyFrameHelperCache,
-) (wasmmod.Func, error) {
-	fc := &funcCompiler{
-		mod:        mod,
-		cfg:        cfg,
-		fn:         cfg.fn,
-		abi:        abi,
-		opt:        opt,
-		c:          &wasmmod.Code{},
-		paramCount: fastSpec.paramCount,
-	}
-	fc.argVarRef = make(map[int]int)
-	fc.locVarRef = make(map[int]int)
-	fc.curBC = fastSpec.bcPtr
-	fc.fastABI = &fastSpec
-	fc.lazyFrameHelper = lazyCache
-	fc.batchCtx = batchCtx
-
-	fc.analyzePrologueNeeds()
-	fc.assignLocals()
-
-	if len(fc.locals)+int(fc.paramCount) > maxBaselineLocals {
-		return wasmmod.Func{}, fmt.Errorf(
-			"%w: allocated %d locals exceeding %d", errFuncTooLarge, len(fc.locals)+int(fc.paramCount), maxBaselineLocals,
-		)
-	}
-
-	fc.emitFastABIPrologue()
-	fc.emitBodyAndEpilogue()
-
-	if err := fc.checkSSACost(); err != nil {
-		return wasmmod.Func{}, err
-	}
-
-	return wasmmod.Func{
-		Sig:    fastSpec.wasmSig(),
-		Locals: fc.locals,
-		Body:   fc.c,
-	}, nil
 }

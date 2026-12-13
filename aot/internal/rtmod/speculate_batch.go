@@ -142,7 +142,7 @@ func CompileSpeculativeBatch(items []SpecBatchItem, abi rtabi.ABI, generic Gener
 			continue
 		}
 
-		if reason, _ := unsupportedReason(it.Func); reason != "" {
+		if reason, _ := UnsupportedReason(it.Func); reason != "" {
 			continue
 		}
 
@@ -254,7 +254,7 @@ func collectNonInlinedDirectCallBCs(prepared []preparedBatchItem, abi *rtabi.ABI
 
 func registerBatchFastTargets(
 	bctx *batchCompileCtx,
-	mod *wasmModule,
+	mod *wasmmod.Module,
 	prepared []preparedBatchItem,
 	targetedBCs map[uint32]bool,
 	abi *rtabi.ABI,
@@ -307,7 +307,7 @@ func registerBatchFastTargets(
 
 func registerCompanionFastTarget(
 	bctx *batchCompileCtx,
-	mod *wasmModule,
+	mod *wasmmod.Module,
 	idx int,
 	p preparedBatchItem,
 	targetedBCs map[uint32]bool,
@@ -355,7 +355,7 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 	}
 
 	targetedBCs := collectNonInlinedDirectCallBCs(prepared, abi)
-	mod := &wasmModule{}
+	mod := &wasmmod.Module{}
 	fastTargets := registerBatchFastTargets(bctx, mod, prepared, targetedBCs, abi)
 
 	out := &SpecBatchOutput{
@@ -370,9 +370,9 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 
 		exportName := fmt.Sprintf("f%d", len(mod.Funcs))
 
-		calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
+		calls := newBatchCalls(mod, abi, bctx, p.item.Opt)
 
-		wf, ok := p.item.Alt(&mod.Module, exportName, calls)
+		wf, ok := p.item.Alt(mod, exportName, calls)
 		if !ok {
 			return nil, idx
 		}
@@ -397,8 +397,8 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 		}
 
 		p := prepared[ft.prepIdx]
-		calls := newBatchCalls(mod, abi, bctx, p.item.BC, p.item.Opt)
-		wfFast, ok := generic(&mod.Module, abi, p.item.Func, p.item.Opt, calls.altFastEntry(ft.spec))
+		calls := newBatchCalls(mod, abi, bctx, p.item.Opt)
+		wfFast, ok := generic(mod, abi, p.item.Func, p.item.Opt, calls.altFastEntry(ft.spec))
 		if !ok {
 			return nil, ft.prepIdx
 		}
@@ -418,19 +418,19 @@ func compilePreparedSpecBatch(prepared []preparedBatchItem, abi *rtabi.ABI, gene
 	return out, -1
 }
 
-func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolvedBatchDirectCall, bool) {
-	isComp := fc.batchCtx.bcIsCompanion[dt.CalleeBC]
+func (bc *BatchCalls) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolvedBatchDirectCall, bool) {
+	isComp := bc.batchCtx.bcIsCompanion[dt.CalleeBC]
 
 	var targetFuncIdx uint32
 
 	if isComp {
-		if spec, ok := fc.batchCtx.bcToFastABI[dt.CalleeBC]; !ok || !spec.eligible {
+		if spec, ok := bc.batchCtx.bcToFastABI[dt.CalleeBC]; !ok || !spec.eligible {
 			return resolvedBatchDirectCall{}, false
 		}
 	} else {
 		var ok bool
 
-		targetFuncIdx, ok = fc.batchCtx.bcToFuncIdx[dt.CalleeBC]
+		targetFuncIdx, ok = bc.batchCtx.bcToFuncIdx[dt.CalleeBC]
 		if !ok {
 			return resolvedBatchDirectCall{}, false
 		}
@@ -438,7 +438,7 @@ func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolved
 
 	tier1Slot := dt.Tier1Slot
 	if tier1Slot == 0 {
-		tier1Slot = fc.batchCtx.bcToTier1Slot[dt.CalleeBC]
+		tier1Slot = bc.batchCtx.bcToTier1Slot[dt.CalleeBC]
 	}
 
 	if tier1Slot == 0 {
@@ -449,10 +449,10 @@ func (fc *funcCompiler) resolveBatchDirectArm(dt SpecDirectCallTarget) (resolved
 		targetFuncIdx: targetFuncIdx,
 		target:        dt,
 		tier1Slot:     tier1Slot,
-		strict:        fc.batchCtx.bcToStrict[dt.CalleeBC],
+		strict:        bc.batchCtx.bcToStrict[dt.CalleeBC],
 		isCompanion:   isComp,
-		genCell:       fc.batchCtx.bcToGenCell[dt.CalleeBC],
-		fastCell:      fc.batchCtx.bcToFastCell[dt.CalleeBC],
+		genCell:       bc.batchCtx.bcToGenCell[dt.CalleeBC],
+		fastCell:      bc.batchCtx.bcToFastCell[dt.CalleeBC],
 	}, true
 }
 

@@ -431,7 +431,7 @@ func verifyFreshObjUses(prep *preparedInline, fb *SpecFeedback, info *inlineFres
 			}
 
 			in := cfg.insts[i].inst
-			if isWriteToLocal(in, false, info.locIdx) {
+			if isWriteToLocal(in, info.locIdx) {
 				return false
 			}
 

@@ -512,3 +512,27 @@ func opRCContract(ci *cfgInst) rcContract {
 		return rcContract{canThrow: true}
 	}
 }
+
+// ownState describes the static reference-count ownership state of one value
+// slot during abstract verification.
+type ownState uint8
+
+const (
+	ownEmpty ownState = iota // slot is dead / not holding a live reference
+	ownOwned                 // slot holds one owned JSValue (must be freed or moved)
+)
+
+// rcContract describes the reference-count ownership behavior of one runtime
+// helper or instruction on exception unwind.
+type rcContract struct {
+	// popOwned is the number of owned stack operands consumed (popped) by the
+	// operation. On error (JS_EXCEPTION), these consumed operands are ALREADY
+	// freed by the callee unless keepOnError > 0.
+	popOwned int
+	// keepOnError is the number of leading popped operands that are NOT freed
+	// by the helper on exception (e.g. borrowed obj in get_field / get_array_el
+	// which remains on the stack for the unwind path to free).
+	keepOnError int
+	// canThrow indicates whether the operation can produce JS_EXCEPTION.
+	canThrow bool
+}

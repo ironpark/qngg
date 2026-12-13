@@ -27,7 +27,7 @@ func InlinedCalls(fn *qjsbc.Func, fb *SpecFeedback, abi *rtabi.ABI) map[int]Inli
 		return nil
 	}
 
-	if reason, _ := unsupportedReason(fn); reason != "" {
+	if reason, _ := UnsupportedReason(fn); reason != "" {
 		return nil
 	}
 

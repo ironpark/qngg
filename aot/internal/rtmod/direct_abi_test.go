@@ -1,46 +1,13 @@
 package rtmod
 
 import (
-	"sync"
 	"testing"
 
-	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/qjsbc"
 	"github.com/ironpark/qngg/aot/internal/rtabi"
-	"github.com/ironpark/qngg/internal/wasmengine"
-	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-var (
-	initWasmtimeOnce sync.Once
-	initWasmtimeErr  error
-)
-
-func validateWasmModule(t *testing.T, wasmBytes []byte) {
-	t.Helper()
-	require.NotEmpty(t, wasmBytes)
-
-	initWasmtimeOnce.Do(func() {
-		rt, err := qngg.New()
-		if err != nil {
-			initWasmtimeErr = err
-
-			return
-		}
-
-		rt.Close()
-	})
-	require.NoError(t, initWasmtimeErr)
-
-	engine := wasmengine.NewEngine()
-	defer engine.Close()
-
-	mod, err := wasmtime.NewModule(engine, wasmBytes)
-	require.NoError(t, err, "generated Wasm must pass Wasmtime/Cranelift validation")
-	mod.Close()
-}
 
 func TestAnalyzeFastABIEligibility(t *testing.T) {
 	t.Parallel()
@@ -66,7 +33,6 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 		assert.True(t, spec.eligible)
 		assert.Equal(t, 2, spec.argCount)
 		assert.True(t, spec.isLeaf)
-		assert.False(t, spec.canThrow)
 		assert.False(t, spec.usesIC)
 		assert.Equal(t, uint32(5), spec.paramCount)
 	})
@@ -92,7 +58,6 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 		spec := analyzeFastABI(cfg, &abi, 0x2000)
 		assert.True(t, spec.eligible)
 		assert.True(t, spec.isLeaf)
-		assert.True(t, spec.canThrow)
 		assert.True(t, spec.usesIC)
 		assert.False(t, spec.icInParam5)
 		assert.Equal(t, uint32(4), spec.paramCount)
@@ -119,7 +84,6 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 		spec := analyzeFastABI(cfg, &abi, 0)
 		assert.True(t, spec.eligible)
 		assert.False(t, spec.isLeaf)
-		assert.True(t, spec.canThrow)
 	})
 
 	t.Run("ineligible cases", func(t *testing.T) {
@@ -218,79 +182,6 @@ func TestAnalyzeFastABIEligibility(t *testing.T) {
 	})
 }
 
-func TestFastABIParamLayoutAndWasmValidation(t *testing.T) {
-	t.Parallel()
-
-	abi := rtabi.DefaultABI()
-	opt := Options{
-		EnableArrayFastPath: true,
-		EnableICFastPath:    true,
-	}
-
-	for argCount := 0; argCount <= maxFastABIArgs; argCount++ {
-		for _, withIC := range []bool{false, true} {
-			// Build a callee with `argCount` params, optional IC site, and a
-			// loop so it is not inlined and lowers via intra-batch fast ABI.
-			insts := []qjsbc.Inst{
-				{Op: qjsbc.OpPushI32, A: 0, PC: 0},
-				{Op: qjsbc.OpPutLoc, A: 0, PC: 5},
-			}
-			pc := 7
-
-			if withIC {
-				insts = append(insts,
-					qjsbc.Inst{Op: qjsbc.OpPushThis, PC: pc},
-					qjsbc.Inst{Op: qjsbc.OpGetField, Atom: 50, PC: pc + 1},
-					qjsbc.Inst{Op: qjsbc.OpDrop, PC: pc + 6},
-				)
-				pc += 7
-			}
-
-			for a := range argCount {
-				insts = append(insts,
-					qjsbc.Inst{Op: qjsbc.OpGetLoc, A: 0, PC: pc},
-					qjsbc.Inst{Op: qjsbc.OpGetArg, A: int32(a), PC: pc + 2},
-					qjsbc.Inst{Op: qjsbc.OpAdd, PC: pc + 4},
-					qjsbc.Inst{Op: qjsbc.OpPutLoc, A: 0, PC: pc + 5},
-				)
-				pc += 7
-			}
-
-			// Loop backedge so callee is non-inlineable.
-			loopHead := len(insts)
-			insts = append(insts,
-				qjsbc.Inst{Op: qjsbc.OpGetLoc, A: 0, PC: pc},
-				qjsbc.Inst{Op: qjsbc.OpPushI32, A: 0, PC: pc + 2},
-				qjsbc.Inst{Op: qjsbc.OpLt, PC: pc + 7},
-				qjsbc.Inst{Op: qjsbc.OpIfFalse, Target: loopHead + 6, PC: pc + 8},
-				qjsbc.Inst{Op: qjsbc.OpIncLoc, A: 0, PC: pc + 13},
-				qjsbc.Inst{Op: qjsbc.OpGoto, Target: loopHead, PC: pc + 16},
-				qjsbc.Inst{Op: qjsbc.OpGetLoc, A: 0, PC: pc + 21},
-				qjsbc.Inst{Op: qjsbc.OpReturn, PC: pc + 23},
-			)
-
-			callee := &qjsbc.Func{
-				Kind:     qjsbc.FuncNormal,
-				ArgCount: argCount,
-				VarCount: 1,
-				Strict:   true,
-				Insts:    insts,
-			}
-
-			// Test exact, missing (if argCount > 0), and extra argument call sites.
-			cfg, err := buildCFG(callee)
-			require.NoError(t, err)
-			spec := analyzeFastABI(cfg, &abi, 0x2000)
-			require.True(t, spec.eligible)
-			mod := &wasmModule{}
-			wf, err := compileFuncFastABI(mod, cfg, &abi, opt, &batchCompileCtx{}, spec, &lazyFrameHelperCache{})
-			require.NoError(t, err)
-			mod.AddExtraHelper(wf)
-			data, _, _ := mod.Encode()
-			validateWasmModule(t, data)
-		}
-	}
-}
 func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	t.Parallel()
 
@@ -305,28 +196,4 @@ func TestPackedStackFrameLayoutCheck(t *testing.T) {
 	badOverlap := abi
 	badOverlap.OffStackFrameArgBuf = badOverlap.OffStackFramePrevFrame
 	assert.False(t, badOverlap.HasPackedStackFrameLayout())
-
-	// Non-packed fallback must still produce valid Wasm.
-	fn := &qjsbc.Func{
-		Kind:     qjsbc.FuncNormal,
-		ArgCount: 1,
-		Strict:   true,
-		Insts: []qjsbc.Inst{
-			{Op: qjsbc.OpGetVar, Atom: 40, PC: 0},
-			{Op: qjsbc.OpGetArg, A: 0, PC: 5},
-			{Op: qjsbc.OpCall, A: 1, PC: 7},
-			{Op: qjsbc.OpReturn, PC: 10},
-		},
-	}
-	cfg, err := buildCFG(fn)
-	require.NoError(t, err)
-
-	mod := &wasmModule{}
-	badLayout := abi
-	badLayout.OffStackFrameCurFunc = 4 // misaligned -> forces fallback loop
-	wf, err := compileFuncFastABI(mod, cfg, &badLayout, Options{EnableICFastPath: true}, &batchCompileCtx{}, analyzeFastABI(cfg, &badLayout, 0x2000), &lazyFrameHelperCache{})
-	require.NoError(t, err)
-	mod.AddExtraHelper(wf)
-	wasmBytes, _, _ := mod.Encode()
-	validateWasmModule(t, wasmBytes)
 }

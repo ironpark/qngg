@@ -3,6 +3,8 @@ package rtmod
 import (
 	"strconv"
 
+	"github.com/ironpark/qngg/aot/internal/wasmenc"
+
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 	"github.com/ironpark/qngg/aot/internal/wasmmod"
 )
@@ -35,9 +37,9 @@ type AltFastEntry struct {
 func (bc *BatchCalls) altFastEntry(spec fastABISpec) AltFastEntry {
 	e := AltFastEntry{
 		ExtraIdx:  spec.extraIdx,
-		Tier1Slot: bc.fc.batchCtx.bcToTier1Slot[spec.bcPtr], GenCell: bc.fc.batchCtx.bcToGenCell[spec.bcPtr],
+		Tier1Slot: bc.batchCtx.bcToTier1Slot[spec.bcPtr], GenCell: bc.batchCtx.bcToGenCell[spec.bcPtr],
 		ICParam: -1, Sig: spec.wasmSig(), BC: spec.bcPtr, Leaf: spec.isLeaf,
-		LazyFrameEnter: bc.fc.getOrCreateLazyFrameHelper(), StackStep: wasmmod.FastABIStackStepSize(bc.fc.abi),
+		LazyFrameEnter: bc.getOrCreateLazyFrameHelper(), StackStep: wasmmod.FastABIStackStepSize(bc.abi),
 	}
 
 	e.ArgParams = append(e.ArgParams, spec.argParamIdx[:spec.argCount]...)
@@ -57,12 +59,11 @@ func emitGenCellGuard(c *wasmmod.Code, cell, missDepth uint32) {
 	}
 
 	c.I32Const(int32(cell))
-	c.Mem(opI32Load, 2, 0)
-	c.Op(opI32Eqz)
+	c.Mem(wasmenc.OpI32Load, 2, 0)
+	c.Op(wasmenc.OpI32Eqz)
 	c.BrIf(missDepth)
 }
 
-// O2 entries can throw through deoptimization even for a leaf body.
 func memberFastSpec(p preparedBatchItem, abi *rtabi.ABI) fastABISpec {
 	switch {
 	case p.item.Opt.DisableFastABI:
@@ -71,10 +72,7 @@ func memberFastSpec(p preparedBatchItem, abi *rtabi.ABI) fastABISpec {
 		return fastABISpec{}
 	}
 
-	spec := analyzeFastABI(p.cfg, abi, p.item.BC)
-	spec.canThrow = true
-
-	return spec
+	return analyzeFastABI(p.cfg, abi, p.item.BC)
 }
 
 // compileAltFast compiles the fast-ABI entry of prepared member p (at
@@ -82,7 +80,7 @@ func memberFastSpec(p preparedBatchItem, abi *rtabi.ABI) fastABISpec {
 // through its AltFast hook, if the batch gave it one. It returns the
 // entry's export name, if it exports it for the fast cell.
 func compileAltFast(
-	mod *wasmModule, p preparedBatchItem, idx int, fastTargets []preparedFastTarget, calls *BatchCalls, exportName string,
+	mod *wasmmod.Module, p preparedBatchItem, idx int, fastTargets []preparedFastTarget, calls *BatchCalls, exportName string,
 ) string {
 	if p.item.AltFast == nil {
 		return ""
@@ -94,7 +92,7 @@ func compileAltFast(
 			continue
 		}
 
-		wf, ok := p.item.AltFast(&mod.Module, calls, calls.altFastEntry(ft.spec))
+		wf, ok := p.item.AltFast(mod, calls, calls.altFastEntry(ft.spec))
 		if !ok {
 			return ""
 		}
@@ -142,19 +140,19 @@ func (bc *BatchCalls) emitFastCellCall(
 	cell := int32(dc.fastCell)
 
 	c.I32Const(cell)
-	c.Mem(opI32Load, 2, 0)
+	c.Mem(wasmenc.OpI32Load, 2, 0)
 	c.LocalGet(lSlot)
-	c.Op(opI32Ne)
+	c.Op(wasmenc.OpI32Ne)
 	c.BrIf(0)
 
 	c.I32Const(cell)
-	c.Mem(opI32Load, 2, 4)
+	c.Mem(wasmenc.OpI32Load, 2, 4)
 	c.LocalTee(lSlot)
-	c.Op(opI32Eqz)
+	c.Op(wasmenc.OpI32Eqz)
 	c.BrIf(0)
 
 	push()
 	c.LocalGet(lSlot)
-	c.CallIndirect(bc.fc.mod.IndirectType(spec.wasmSig()), 0)
-	c.Op(opReturn)
+	c.CallIndirect(bc.mod.IndirectType(spec.wasmSig()), 0)
+	c.Op(wasmenc.OpReturn)
 }

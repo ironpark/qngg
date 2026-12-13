@@ -147,7 +147,7 @@ func InspectCtorChains(fn *qjsbc.Func) map[int][]int {
 		return nil
 	}
 
-	if reason, _ := unsupportedReason(fn); reason != "" {
+	if reason, _ := UnsupportedReason(fn); reason != "" {
 		return nil
 	}
 

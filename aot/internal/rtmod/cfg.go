@@ -9,47 +9,10 @@ import (
 	"github.com/ironpark/qngg/aot/internal/rtabi"
 )
 
-// Limits on baseline compilation of a single function. Functions exceeding
-// these fall back cleanly to the QuickJS interpreter.
 const (
-	maxBaselineLocals = 45_000
-	maxGosubDepth     = 6
-	maxGosubInsts     = 65_536
-
-	// maxBaselineInsts caps the QuickJS bytecode instructions of a function.
-	// Wasmtime compiles each function in one piece, and Cranelift's time and
-	// memory grow faster than linearly with function size: a 39,416-instruction
-	// webpack module factory in prettier took 57 s to compile (mostly in
-	// register allocation), coffeescript's 38,404-instruction Jison parser
-	// tables 40 s, and an 88,166-instruction function over 37 GB. Such
-	// functions are module factories and generated tables that run once, so
-	// the interpreter loses nothing on them.
-	maxBaselineInsts = 32_768
-
-	// maxBaselineSSACost caps ssaCost, the emitted Wasm locals times the
-	// structured control constructs of a function. Cranelift turns Wasm
-	// locals into SSA values while translating: when a local is first read
-	// after many joins, it adds a block parameter at each one (removed again
-	// when redundant, but still allocated), so the IR grows with
-	// locals x joins before optimization even starts. A minified module
-	// factory in prettier with 3,224 captured variables, then one Wasm local
-	// each, and 32,032 control constructs made 40 million SSA values and took
-	// 6.4 GB to compile; one allocation of over 2 GiB in Cranelift's e-graph
-	// pass aborted the process where the allocator refuses such sizes. The
-	// prettier functions above this limit took 12 s or more and 6 to 37 GB
-	// each; those below it at most 2 s and 2 GB. Captured variables of a
-	// function with many no longer have locals (see maxVarRefLocals): that
-	// factory now costs 339 x 26,350 (8.9 million) and compiles in about 3 s
-	// and 1.8 GB, like a babel function of the same cost with 1,233 plain
-	// locals, so the limit stays. The one Web Tooling function still above
-	// it is in prettier: 2,663 locals, mostly plain variables, x 27,042.
-	maxBaselineSSACost = 1 << 24
+	maxGosubDepth = 6
+	maxGosubInsts = 65_536
 )
-
-// errFuncTooLarge marks a function whose emitted Wasm exceeds a
-// per-function limit. Compile leaves such a function on the interpreter
-// instead of failing, and the speculative batch compiler drops it.
-var errFuncTooLarge = errors.New("function too large")
 
 // catchFrame describes one active JS_TAG_CATCH_OFFSET marker on the operand
 // stack: either a try/catch handler (isIter == false) or a for..of iterator
@@ -74,8 +37,6 @@ type cfgInst struct {
 	catches    []catchFrame // active catch/iterator frames before this instruction
 	nipSlot    int          // for OpNipCatch: target catchFrame.slot
 	icIndex    int          // for IC ops: 0-based index, -1 otherwise
-	litFields  []int        // for fused OpObject: indices of its K OpDefineField insts
-	litSlotIdx int          // for fused OpDefineField: property slot index 0..K-1, -1 otherwise
 }
 
 // cfgBlock is one reachable basic block of a compiled function.
@@ -85,18 +46,11 @@ type cfgBlock struct {
 	entryDepth   int
 	entryCatches []catchFrame
 
-	succs        []*cfgBlock // normal control-flow successors ([taken, fallthrough] for branch)
-	catchSuccs   []*cfgBlock // catch handler blocks reachable on exception from this block
-	allSuccs     []*cfgBlock // deduplicated union of succs and catchSuccs
-	preds        []*cfgBlock // predecessors in the full CFG (normal + catch)
-	isCatchEntry bool
+	succs      []*cfgBlock // normal control-flow successors ([taken, fallthrough] for branch)
+	catchSuccs []*cfgBlock // catch handler blocks reachable on exception from this block
+	allSuccs   []*cfgBlock // deduplicated union of succs and catchSuccs
+	preds      []*cfgBlock // predecessors in the full CFG (normal + catch)
 
-	// Ramsey Beyond-Relooper structural analysis fields.
-	header    bool
-	fwdPreds  int
-	idom      int
-	domKids   []int
-	mergeKids []int // merge-node dominator children in descending ID order
 }
 
 // funcCFG holds the analyzed control-flow graph of one function.
@@ -110,92 +64,12 @@ type funcCFG struct {
 	hasCatches   bool
 	hasIterClose bool
 	reducible    bool
-	needSP       bool
-
-	// gosubRets[i], when gosubRets is non-nil, lists the finally return
-	// addresses on the operand stack before insts[i] (see gosubRet). Only
-	// the deopt stress mode reads it.
-	gosubRets [][]gosubRet
-}
-
-// gosubRet is one finally block return address that the interpreter's
-// OpGosub would have pushed: the cloned stream pushes a placeholder 0 in its
-// place (see eliminateGosub).
-type gosubRet struct {
-	push  int // index of the placeholder's push instruction
-	slot  int // operand stack slot (the push's depth; -1 if unknown)
-	retPC int // bytecode offset the interpreter's OpRet returns to
-}
-
-// unsupportedReason reports why fn cannot be compiled by baseline, or "" if
-// all opcodes and function flags are supported.
-func unsupportedReason(fn *qjsbc.Func) (string, int) {
-	if fn.Kind != qjsbc.FuncNormal {
-		return fmt.Sprintf("non-normal function kind %d", fn.Kind), -1
-	}
-
-	if len(fn.Insts) == 0 {
-		return "empty bytecode", -1
-	}
-
-	if fn.VarRefCount > 0 && len(fn.VarDefs) != fn.ArgCount+fn.VarCount {
-		return "captured var_refs without vardefs metadata", -1
-	}
-
-	// Reserve headroom for params (6), internal pointers, and scratch locals.
-	estLocals := fn.ArgCount + fn.VarCount + fn.StackSize + 32
-	if !spillVarRefs(fn) {
-		estLocals += fn.VarRefCount
-	}
-
-	if estLocals > maxBaselineLocals {
-		return fmt.Sprintf("local count %d exceeds limit %d", estLocals, maxBaselineLocals), -1
-	}
-
-	if len(fn.Insts) > maxBaselineInsts {
-		return fmt.Sprintf("%d bytecode instructions exceed limit %d", len(fn.Insts), maxBaselineInsts), -1
-	}
-
-	for _, in := range fn.Insts {
-		if !isSupportedOp(in.Op) {
-			return fmt.Sprintf("unsupported opcode %s", in.Op), in.PC
-		}
-	}
-
-	return "", -1
-}
-
-// isSupportedOp reports whether op is lowered by the baseline compiler.
-func isSupportedOp(op qjsbc.Op) bool {
-	switch op {
-	case qjsbc.OpInvalid,
-		qjsbc.OpEval, qjsbc.OpApplyEval,
-		qjsbc.OpImport,
-		qjsbc.OpWithGetVar, qjsbc.OpWithPutVar, qjsbc.OpWithDeleteVar,
-		qjsbc.OpWithMakeRef, qjsbc.OpWithGetRef, qjsbc.OpWithGetRefUndef,
-		qjsbc.OpForAwaitOfStart,
-		qjsbc.OpInitialYield, qjsbc.OpYield, qjsbc.OpYieldStar, qjsbc.OpAsyncYieldStar,
-		qjsbc.OpAwait, qjsbc.OpReturnAsync,
-		qjsbc.OpUsingDisposeInit, qjsbc.OpUsingDispose, qjsbc.OpUsingDisposeAsync,
-		qjsbc.OpUsingDisposeMerge, qjsbc.OpUsingDisposeEnd, qjsbc.OpUsingCheck:
-		return false
-	default:
-		return true
-	}
 }
 
 // buildCFG specializes any OpGosub/OpRet subroutines, builds basic blocks,
-// computes static stack depths and active catch stacks, and runs dominator and
-// loop analysis for structured Wasm emission.
+// and computes stack depths and IC indices for O2 feedback.
 func buildCFG(fn *qjsbc.Func) (*funcCFG, error) {
-	return buildCFGOpts(fn, false)
-}
-
-// buildCFGOpts is buildCFG; deoptStress leaves out the object literal
-// fusion, whose intermediate states differ from the interpreter's, and
-// records the finally return addresses (funcCFG.gosubRets).
-func buildCFGOpts(fn *qjsbc.Func, deoptStress bool) (*funcCFG, error) {
-	rawInsts, rets, err := eliminateGosub(fn.Insts)
+	rawInsts, err := eliminateGosub(fn.Insts)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +87,6 @@ func buildCFGOpts(fn *qjsbc.Func, deoptStress bool) (*funcCFG, error) {
 			afterDepth: -1,
 			nipSlot:    -1,
 			icIndex:    -1,
-			litSlotIdx: -1,
 		}
 	}
 
@@ -225,27 +98,8 @@ func buildCFGOpts(fn *qjsbc.Func, deoptStress bool) (*funcCFG, error) {
 		return nil, err
 	}
 
-	if deoptStress && rets != nil {
-		// The cloner's stack positions are not exact (after OpNipCatch):
-		// take each return address's slot from its push's depth.
-		for _, rs := range rets {
-			for k := range rs {
-				rs[k].slot = -1
-				if p := rs[k].push; p >= 0 && p < len(cfg.insts) && cfg.insts[p].inst.Op == qjsbc.OpPushI32 {
-					rs[k].slot = cfg.insts[p].depth
-				}
-			}
-		}
-
-		cfg.gosubRets = rets
-	}
-
 	cfg.splitAndOrderBlocks()
-
-	if !deoptStress {
-		cfg.analyzeObjLiterals()
-	}
-
+	cfg.analyzeObjLiterals()
 	cfg.analyzeStandaloneCallSites()
 	cfg.analyzeStructure()
 
@@ -260,9 +114,6 @@ type gosubKey struct {
 	stackPos int
 	ret      [maxGosubDepth]int
 	retSlot  [maxGosubDepth]int
-	// push is the output index of each return address's push (for
-	// funcCFG.gosubRets). The other fields determine it.
-	push [maxGosubDepth]int
 }
 
 type gosubFixup struct {
@@ -275,17 +126,14 @@ type gosubCloner struct {
 	limit   int
 	indexOf map[gosubKey]int
 	out     []qjsbc.Inst
-	outRets [][]gosubRet // per out instruction: the return stack it was cloned for
 	queue   []gosubKey
 	fixups  []gosubFixup
 }
 
 // eliminateGosub clones OpGosub/OpRet finally subroutines per return stack so
 // every resulting instruction has a unique static operand-stack depth. If the
-// function uses no OpGosub/OpRet, it returns insts unchanged. It also returns
-// for each resulting instruction the finally return addresses on the operand
-// stack before it (nil if the function uses no OpGosub/OpRet).
-func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, [][]gosubRet, error) {
+// function uses no OpGosub/OpRet, it returns insts unchanged.
+func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, error) {
 	hasGosub := false
 
 	for _, in := range insts {
@@ -297,7 +145,7 @@ func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, [][]gosubRet, error) {
 	}
 
 	if !hasGosub {
-		return insts, nil, nil
+		return insts, nil
 	}
 
 	cl := &gosubCloner{
@@ -307,39 +155,7 @@ func eliminateGosub(insts []qjsbc.Inst) ([]qjsbc.Inst, [][]gosubRet, error) {
 		queue:   []gosubKey{{idx: 0}},
 	}
 
-	out, err := cl.run()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	for len(cl.outRets) < len(out) {
-		cl.outRets = append(cl.outRets, nil)
-	}
-
-	return out, cl.outRets, nil
-}
-
-// noteRets records the return stack of key k for every instruction appended
-// to cl.out since index from.
-func (cl *gosubCloner) noteRets(from int, k gosubKey) {
-	var rets []gosubRet
-
-	for d := range k.gDepth {
-		ret := k.ret[d]
-		if ret < 0 || ret >= len(cl.insts) {
-			continue
-		}
-
-		rets = append(rets, gosubRet{push: k.push[d], retPC: cl.insts[ret].PC})
-	}
-
-	for len(cl.outRets) < len(cl.out) {
-		if len(cl.outRets) >= from {
-			cl.outRets = append(cl.outRets, rets)
-		} else {
-			cl.outRets = append(cl.outRets, nil)
-		}
-	}
+	return cl.run()
 }
 
 func (cl *gosubCloner) enqueue(k gosubKey) error {
@@ -401,14 +217,11 @@ func (cl *gosubCloner) traceChunk(cur gosubKey) error {
 
 		cl.indexOf[cur] = len(cl.out)
 		in := cl.insts[cur.idx]
-		from := len(cl.out)
 
 		done, next, err := cl.stepInst(cur, in)
 		if err != nil {
 			return err
 		}
-
-		cl.noteRets(from, cur)
 
 		if done {
 			return nil
@@ -430,7 +243,6 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		next := cur
 		next.ret[next.gDepth] = cur.idx + 1
 		next.retSlot[next.gDepth] = cur.stackPos
-		next.push[next.gDepth] = len(cl.out)
 		next.gDepth++
 		next.stackPos++
 		next.idx = in.Target
@@ -449,7 +261,6 @@ func (cl *gosubCloner) stepInst(cur gosubKey, in qjsbc.Inst) (bool, gosubKey, er
 		retKey.stackPos = retKey.retSlot[retKey.gDepth]
 		retKey.ret[retKey.gDepth] = 0
 		retKey.retSlot[retKey.gDepth] = 0
-		retKey.push[retKey.gDepth] = 0
 
 		cl.out = append(cl.out, qjsbc.Inst{Op: qjsbc.OpDrop, PC: in.PC, Target: -1})
 
@@ -511,7 +322,6 @@ func advanceGosubStackPos(cur gosubKey, in qjsbc.Inst) gosubKey {
 		cur.gDepth--
 		cur.ret[cur.gDepth] = 0
 		cur.retSlot[cur.gDepth] = 0
-		cur.push[cur.gDepth] = 0
 	}
 
 	cur.stackPos = cur.stackPos - pop + push
@@ -654,26 +464,6 @@ func (c *funcCFG) scanReachableFeatures() {
 			c.icCount++
 		}
 
-		if opNeedsSP(ci.inst) {
-			c.needSP = true
-		}
-	}
-}
-
-func opNeedsSP(in qjsbc.Inst) bool {
-	switch in.Op {
-	case qjsbc.OpCall, qjsbc.OpTailCall, qjsbc.OpCallMethod, qjsbc.OpTailCallMethod:
-		return in.A >= 4
-	case qjsbc.OpCallConstructor, qjsbc.OpArrayFrom:
-		return in.A >= 1
-	case qjsbc.OpPostInc, qjsbc.OpPostDec,
-		qjsbc.OpMakeVarRef, qjsbc.OpMakeLocRef, qjsbc.OpMakeArgRef, qjsbc.OpMakeVarRefRef,
-		qjsbc.OpAppend, qjsbc.OpDefineClass, qjsbc.OpDefineClassComputed,
-		qjsbc.OpForInNext, qjsbc.OpForOfStart, qjsbc.OpForOfNext,
-		qjsbc.OpIteratorGetValueDone, qjsbc.OpIteratorCall:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -996,17 +786,16 @@ func opStackDelta(in qjsbc.Inst, depth int, catches []catchFrame) (int, int, err
 // splitAndOrderBlocks partitions reachable instructions into basic blocks,
 // links normal and catch edges, and numbers reachable blocks in reverse postorder.
 func (c *funcCFG) splitAndOrderBlocks() {
-	leader, catchTarget := c.findBlockLeaders()
-	rawBlocks, rawAt := c.createRawBlocks(leader, catchTarget)
+	leader := c.findBlockLeaders()
+	rawBlocks, rawAt := c.createRawBlocks(leader)
 	c.linkBlockEdges(rawBlocks, rawAt)
 	c.orderBlocksRPO(rawBlocks, rawAt)
 	c.resolveAllCatchBlocks()
 }
 
-func (c *funcCFG) findBlockLeaders() (leader, catchTarget []bool) {
+func (c *funcCFG) findBlockLeaders() (leader []bool) {
 	n := len(c.insts)
 	leader = make([]bool, n)
-	catchTarget = make([]bool, n)
 	leader[0] = true
 
 	markNext := func(i int) {
@@ -1023,13 +812,8 @@ func (c *funcCFG) findBlockLeaders() (leader, catchTarget []bool) {
 		in := c.insts[i].inst
 
 		switch in.Op {
-		case qjsbc.OpGoto, qjsbc.OpIfFalse, qjsbc.OpIfTrue:
+		case qjsbc.OpGoto, qjsbc.OpIfFalse, qjsbc.OpIfTrue, qjsbc.OpCatch:
 			leader[in.Target] = true
-
-			markNext(i)
-		case qjsbc.OpCatch:
-			leader[in.Target] = true
-			catchTarget[in.Target] = true
 
 			markNext(i)
 		case qjsbc.OpReturn, qjsbc.OpReturnUndef, qjsbc.OpTailCall, qjsbc.OpTailCallMethod,
@@ -1038,10 +822,10 @@ func (c *funcCFG) findBlockLeaders() (leader, catchTarget []bool) {
 		}
 	}
 
-	return leader, catchTarget
+	return leader
 }
 
-func (c *funcCFG) createRawBlocks(leader, catchTarget []bool) ([]*cfgBlock, []int) {
+func (c *funcCFG) createRawBlocks(leader []bool) ([]*cfgBlock, []int) {
 	n := len(c.insts)
 	rawBlocks := make([]*cfgBlock, 0, 16)
 	rawAt := make([]int, n)
@@ -1068,7 +852,6 @@ func (c *funcCFG) createRawBlocks(leader, catchTarget []bool) ([]*cfgBlock, []in
 			end:          end,
 			entryDepth:   c.insts[i].depth,
 			entryCatches: c.insts[i].catches,
-			isCatchEntry: catchTarget[i],
 		}
 		rawAt[i] = len(rawBlocks)
 		rawBlocks = append(rawBlocks, b)
@@ -1196,28 +979,9 @@ func (c *funcCFG) resolveAllCatchBlocks() {
 	}
 }
 
-// analyzeStructure computes dominators, checks reducibility, and builds Ramsey
-// Beyond-Relooper merge children for structured Wasm emission.
+// Inline eligibility requires a reducible graph.
 func (c *funcCFG) analyzeStructure() {
-	idom := c.computeDominators()
-
-	for i, b := range c.blocks {
-		b.idom = idom[i]
-		if i > 0 {
-			c.blocks[idom[i]].domKids = append(c.blocks[idom[i]].domKids, i)
-		}
-	}
-
-	c.reducible = c.classifyEdges(idom)
-
-	for _, b := range c.blocks {
-		for _, kid := range slices.Backward(b.domKids) {
-			kb := c.blocks[kid]
-			if kb.fwdPreds >= 2 || kb.isCatchEntry {
-				b.mergeKids = append(b.mergeKids, kid)
-			}
-		}
-	}
+	c.reducible = c.classifyEdges(c.computeDominators())
 }
 
 func (c *funcCFG) computeDominators() []int {
@@ -1295,14 +1059,8 @@ func (c *funcCFG) classifyEdges(idom []int) bool {
 
 	for _, b := range c.blocks {
 		for _, p := range b.preds {
-			if p.id < b.id {
-				b.fwdPreds++
-			} else {
-				if !dominates(b.id, p.id) {
-					reducible = false
-				}
-
-				b.header = true
+			if p.id >= b.id && !dominates(b.id, p.id) {
+				return false
 			}
 		}
 
@@ -1322,8 +1080,7 @@ const maxFusedObjLitProps = 8
 // analyzeObjLiterals identifies same-block OpObject + OpDefineField sequences
 // whose object slot is never read, duplicated, or escaped between OpObject and
 // its static non-index distinct OpDefineField initializers. Each matched site
-// allocates one IC slot on OpObject and tags its fields with their final
-// property slot indices 0..K-1.
+// allocates one IC slot on OpObject to match MIR site numbering.
 func (c *funcCFG) analyzeObjLiterals() {
 	for _, b := range c.blocks {
 		for i := b.start; i < b.end; i++ {
@@ -1336,14 +1093,9 @@ func (c *funcCFG) analyzeObjLiterals() {
 				continue
 			}
 
-			c.insts[i].litFields = fields
 			c.insts[i].icIndex = c.icCount
 			c.icCount++
-			c.needSP = true
 
-			for slotIdx, fIdx := range fields {
-				c.insts[fIdx].litSlotIdx = slotIdx
-			}
 		}
 	}
 }

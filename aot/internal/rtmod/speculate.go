@@ -170,7 +170,7 @@ type FuncSiteMap struct {
 
 // InspectFuncSites builds the CFG for fn and returns its IC site map.
 func InspectFuncSites(fn *qjsbc.Func) (*FuncSiteMap, error) {
-	if reason, _ := unsupportedReason(fn); reason != "" {
+	if reason, _ := UnsupportedReason(fn); reason != "" {
 		return nil, errors.New(reason)
 	}
 
@@ -275,7 +275,7 @@ func findPairedMethodCall(cfg *funcCFG, b *cfgBlock, gf2Idx int) (int, int, bool
 			}
 		}
 
-		if isUnsafeBorrowBarrier(ck.inst.Op) {
+		if isCallPairingBarrier(ck.inst.Op) {
 			return -1, 0, false
 		}
 
@@ -310,7 +310,7 @@ func findPairedCallForSlot(cfg *funcCFG, b *cfgBlock, lookupIdx, fnSlot int) (in
 			}
 		}
 
-		if isUnsafeBorrowBarrier(ck.inst.Op) {
+		if isCallPairingBarrier(ck.inst.Op) {
 			return -1, 0, false
 		}
 
@@ -329,4 +329,29 @@ func findPairedCallForSlot(cfg *funcCFG, b *cfgBlock, lookupIdx, fnSlot int) (in
 // Returns the ordered IC indices [GetVar, GetField*, GetField2], or nil.
 func traceGlobalReceiverChain(cfg *funcCFG, b *cfgBlock, gf2Idx int) []int {
 	return traceGlobalChainBackward(cfg, b, gf2Idx-1, cfg.insts[gf2Idx].depth-1, cfg.insts[gf2Idx].icIndex)
+}
+
+func isWriteToLocal(in qjsbc.Inst, idx int) bool {
+	if int(in.A) != idx {
+		return false
+	}
+
+	switch in.Op {
+	case qjsbc.OpPutLoc, qjsbc.OpSetLoc, qjsbc.OpPutLocCheck, qjsbc.OpPutLocCheckInit,
+		qjsbc.OpIncLoc, qjsbc.OpDecLoc, qjsbc.OpAddLoc, qjsbc.OpSetLocUninitialized:
+		return true
+	default:
+		return false
+	}
+}
+
+func isCallPairingBarrier(op qjsbc.Op) bool {
+	switch op {
+	case qjsbc.OpCatch, qjsbc.OpNipCatch, qjsbc.OpForOfStart, qjsbc.OpForOfNext,
+		qjsbc.OpIteratorClose, qjsbc.OpIteratorNext, qjsbc.OpIteratorCall,
+		qjsbc.OpCopyDataProperties, qjsbc.OpGoto, qjsbc.OpIfFalse, qjsbc.OpIfTrue:
+		return true
+	default:
+		return isTerminatorOp(op)
+	}
 }
