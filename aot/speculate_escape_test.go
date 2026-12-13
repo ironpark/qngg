@@ -61,6 +61,14 @@ func evalDiffParityThreshold(
 	return got, st
 }
 
+// TestSpeculateEscapeRayTraceVerifyAll runs the RayTrace parity test with a
+// verify after every pass. The checkpoint check walked back from a caller's
+// deopt into an inlined callee's op that had the same pc number.
+func TestSpeculateEscapeRayTraceVerifyAll(t *testing.T) {
+	t.Setenv("QNGG_MIR_VERIFY", "all")
+	TestSpeculateEscapeColorAndVectorRayTraceParity(t)
+}
+
 func TestSpeculateEscapeColorAndVectorRayTraceParity(t *testing.T) {
 	const script = `
 		var Class = {

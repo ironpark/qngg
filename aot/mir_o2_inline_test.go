@@ -412,6 +412,18 @@ func TestMIRO2InlineDeoptStress(t *testing.T) {
 	})
 }
 
+// TestMIRO2InlineVerifyAll runs the inline and escape stress tests with a
+// verify after every pass. An inlined callee's unused argument count was
+// copied into the caller as a parameter op outside the entry block, so the
+// verifier rejected every inlining caller and nothing was inlined.
+func TestMIRO2InlineVerifyAll(t *testing.T) {
+	t.Setenv("QNGG_MIR_VERIFY", "all")
+
+	t.Run("inline", TestMIRO2InlineDeoptStress)
+	t.Run("escape", TestMIRO2EscapeDeoptStress)
+	t.Run("loops", TestMIRO2LoopsInlinedDeoptStress)
+}
+
 // o2InlineRejects are callers whose callees O2 must not inline, and whose
 // results must still match the interpreter's: callees using arguments
 // (mapped and unmapped) and constructors. (A throwing callee is inlined,

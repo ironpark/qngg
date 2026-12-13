@@ -1083,7 +1083,10 @@ func (vf *verifier) writeBefore(b *Block, i int, pc int32) *Value {
 	walk = func(b *Block, i int) *Value {
 		for k := i - 1; k >= 0; k-- {
 			u := b.Insts[k]
-			if u.PC != pc {
+			// An op with an inlined callee's state belongs to the call,
+			// not to the caller's instruction at pc: the callee's pcs
+			// number its own bytecode.
+			if u.PC != pc || (u.State != nil && u.State.Outer != nil) {
 				return nil
 			}
 

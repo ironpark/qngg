@@ -317,6 +317,10 @@ func spliceArm(
 
 	sp.vm[cf.Params[mir.ParamNewTarget]] = undef
 	sp.vm[cf.Params[mir.ParamFuncObj]] = fn
+	// The argument count is a constant at the call. inlinableValue only
+	// admits an unused one; mapping it keeps a parameter op out of the
+	// caller's non-entry blocks, which the verifier rejects.
+	sp.vm[cf.Params[mir.ParamArgCount]] = blk.NewValue(mir.OpConstInt32, int64(len(args)))
 
 	for i, p := range cf.Params[mir.ParamArg0:] {
 		sp.vm[p] = undef
