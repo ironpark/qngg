@@ -733,7 +733,7 @@ func runtimeFromCaller(caller *wasmtime.Caller) *Runtime {
 //	void jsReleaseProxy(uint32_t id);
 //	int jsHostWait(int timeout_ms);
 //	int jsHostPending(void);
-//	JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len,
+//	JSValue jsHostTransform(void **map, const char *name, size_t name_len,
 //	                        const char *src, size_t src_len);
 //	JSValue jsHostLoadModule(JSContext *ctx, const char *name, size_t name_len, int is_json);
 func defineProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
@@ -835,10 +835,10 @@ func defineProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
 }
 
 func defineModuleProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {
-	defineFourArg := func(
+	defineFiveArg := func(
 		name string,
 		ty *wasmtime.FuncType,
-		call func(rt *Runtime, a, b, c, d uint32) (uint64, error),
+		call func(rt *Runtime, arg, a, b, c, d uint32) (uint64, error),
 	) error {
 		handler := func(caller *wasmtime.Caller, vals []wasmtime.ValRaw) *wasmtime.Trap {
 			rt := runtimeFromCaller(caller)
@@ -846,7 +846,7 @@ func defineModuleProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error 
 				return wasmtime.NewTrap("qjs runtime has been released")
 			}
 
-			res, err := call(rt, uint32(vals[1].I32()), uint32(vals[2].I32()),
+			res, err := call(rt, uint32(vals[0].I32()), uint32(vals[1].I32()), uint32(vals[2].I32()),
 				uint32(vals[3].I32()), uint32(vals[4].I32()))
 			if err != nil {
 				return wasmtime.NewTrap(err.Error())
@@ -864,7 +864,7 @@ func defineModuleProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error 
 		return nil
 	}
 
-	if err := defineFourArg("jsHostTransform", tys.transform, (*Runtime).hostTransform); err != nil {
+	if err := defineFiveArg("jsHostTransform", tys.transform, (*Runtime).hostTransform); err != nil {
 		return err
 	}
 
@@ -888,7 +888,7 @@ func defineModuleProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error 
 		return fmt.Errorf("failed to define jsHostLoadModule: %w", err)
 	}
 
-	return defineFourArg("jsHostNormalizeModule", tys.normalizeModule, (*Runtime).hostNormalizeModule)
+	return defineFiveArg("jsHostNormalizeModule", tys.normalizeModule, (*Runtime).hostNormalizeModule)
 }
 
 func defineAOTProxyFuncs(linker *wasmtime.Linker, tys *proxyFuncTypes) error {

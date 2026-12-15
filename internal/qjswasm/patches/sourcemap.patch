@@ -1,0 +1,181 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -633,6 +633,7 @@
+     void *user_opaque;
+     JSShape *func_shape;       /* shape for non-constructor bytecode functions */
+     JSShape *func_proto_shape; /* shape for constructor bytecode functions */
++    struct QNGGSourceMap *pending_source_map;
+ };
+
+ typedef union JSFloat64Union {
+@@ -23199,6 +23200,7 @@
+     int jump_size;
+     int jump_count;
+
++    const struct QNGGSourceMap *source_map;
+     SourceLocSlot *source_loc_slots;
+     int source_loc_size;
+     int source_loc_count;
+@@ -23403,6 +23405,49 @@
+     }
+ }
+
++extern void qngg_free_source_map(void *map);
++
++/* One-based positions, serialized by internal/sourcemap. A segment with
++   original_line == 0 ends a mapped range. */
++struct QNGGSourceMap {
++    uint32_t count;
++    struct QNGGSegment {
++        uint32_t line, column, original_line, original_column;
++    } segments[];
++};
++
++static void qngg_map_position(const struct QNGGSourceMap *map, int *line, int *column)
++{
++    if (!map || *line < 1 || *column < 1)
++        return;
++    uint32_t lo = 0, hi = map->count;
++    while (lo < hi) {
++        uint32_t mid = (lo + hi) / 2;
++        const struct QNGGSegment *p = &map->segments[mid];
++        if (p->line < (uint32_t)*line ||
++            (p->line == (uint32_t)*line && p->column <= (uint32_t)*column))
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    if (lo) {
++        const struct QNGGSegment *p = &map->segments[lo - 1];
++        if (p->line == (uint32_t)*line && p->original_line) {
++            *line = p->original_line;
++            *column = p->original_column;
++        }
++    }
++}
++
++static void qngg_parse_backtrace(JSParseState *s, int column, int flags)
++{
++    int line = s->token.line_num;
++    if (s->cur_func)
++        qngg_map_position(s->cur_func->source_map, &line, &column);
++    build_backtrace(s->ctx, s->ctx->rt->current_exception, JS_UNDEFINED,
++                    s->filename, line, column, flags);
++}
++
+ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT const char *fmt, ...)
+ {
+     JSContext *ctx = s->ctx;
+@@ -23419,8 +23464,7 @@
+     int err_col_num = s->token.col_num;
+     if (s->token.ptr && s->token.ptr >= s->token.line_start)
+         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
+-    build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
+-                    s->token.line_num, err_col_num, backtrace_flags);
++    qngg_parse_backtrace(s, err_col_num, backtrace_flags);
+     return -1;
+ }
+
+@@ -27979,11 +28023,7 @@
+                 backtrace_flags = 0;
+                 if (s->cur_func && s->cur_func->backtrace_barrier)
+                     backtrace_flags = JS_BACKTRACE_FLAG_SINGLE_LEVEL;
+-                build_backtrace(s->ctx, s->ctx->rt->current_exception, JS_UNDEFINED,
+-                                s->filename,
+-                                s->token.line_num,
+-                                s->token.col_num,
+-                                backtrace_flags);
++                qngg_parse_backtrace(s, s->token.col_num, backtrace_flags);
+                 return -1;
+             }
+             ret = emit_push_const(s, str, 0);
+@@ -33897,6 +33937,8 @@
+
+     /* insert in parent list */
+     fd->parent = parent;
++    if (parent)
++        fd->source_map = parent->source_map;
+     fd->parent_cpool_idx = -1;
+     if (parent) {
+         list_add_tail(&fd->link, &parent->child_list);
+@@ -36532,6 +36574,7 @@
+
+ static void compute_pc2line_info(JSFunctionDef *s)
+ {
++    qngg_map_position(s->source_map, &s->line_num, &s->col_num);
+     if (s->source_loc_slots) {
+         int last_line_num = s->line_num;
+         int last_col_num = s->col_num;
+@@ -36552,6 +36595,7 @@
+             if (diff_pc < 0)
+                 continue;
+
++            qngg_map_position(s->source_map, &line_num, &col_num);
+             diff_line = line_num - last_line_num;
+             diff_col = col_num - last_col_num;
+             if (diff_line == 0 && diff_col == 0)
+@@ -39155,6 +39199,8 @@
+     JSModuleDef *m;
+     bool is_strict_mode;
+
++    struct QNGGSourceMap *map = ctx->pending_source_map;
++    ctx->pending_source_map = NULL;
+     js_parse_init(ctx, s, input, input_len, filename, line);
+     skip_shebang(&s->buf_ptr, s->buf_end);
+
+@@ -39178,10 +39224,10 @@
+         if (eval_type == JS_EVAL_TYPE_MODULE) {
+             JSAtom module_name = JS_NewAtom(ctx, filename);
+             if (module_name == JS_ATOM_NULL)
+-                return JS_EXCEPTION;
++                goto fail1;
+             m = js_new_module_def(ctx, module_name);
+             if (!m)
+-                return JS_EXCEPTION;
++                goto fail1;
+             is_strict_mode = true;
+         }
+     }
+@@ -39189,6 +39235,7 @@
+     if (!fd)
+         goto fail1;
+     s->cur_func = fd;
++    fd->source_map = map;
+     fd->eval_type = eval_type;
+     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
+     fd->backtrace_barrier = ((flags & JS_EVAL_FLAG_BACKTRACE_BARRIER) != 0);
+@@ -39233,6 +39280,8 @@
+
+     /* create the function object and all the enclosed functions */
+     fun_obj = js_create_function(ctx, fd);
++    qngg_free_source_map(map);
++    map = NULL;
+     if (JS_IsException(fun_obj))
+         goto fail1;
+     /* Could add a flag to avoid resolution if necessary */
+@@ -39249,6 +39298,7 @@
+     }
+     return ret_val;
+  fail1:
++    qngg_free_source_map(map);
+     if (m) {
+         // modules that were resolved while this one was being resolved
+         // (import cycles) may point to it
+@@ -39346,6 +39396,17 @@
+     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, &options);
+ }
+
++/* The parser consumes the map before any nested eval or module load. */
++JSValue QNGG_EvalMapped(JSContext *ctx, const char *input, size_t len,
++                        const char *filename, int flags, void *map)
++{
++    ctx->pending_source_map = map;
++    JSValue value = JS_Eval(ctx, input, len, filename, flags);
++    qngg_free_source_map(ctx->pending_source_map); /* eval disabled */
++    ctx->pending_source_map = NULL;
++    return value;
++}
++
+ JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len, JSEvalOptions *options)
+ {
+     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, options);

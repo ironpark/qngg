@@ -12,8 +12,10 @@
 // error does not stop the code from running, but a syntax error does. Run
 // tsc to check types.
 //
-// Error locations refer to the compiled JavaScript, whose lines can differ
-// from those of the TypeScript code.
+// Transform emits an inline source map. By default, QNGG records original
+// TypeScript locations in bytecode and reports them in JavaScript stacks
+// and qngg.Error.Stack. Use qngg.WithSourceMaps(false) at compilation time
+// for generated locations. Transpile returns plain JavaScript without a map.
 package typescript
 
 import (
@@ -29,10 +31,10 @@ import (
 	"github.com/ironpark/qngg"
 )
 
-// Transform compiles code whose name ends in .ts or .mts with Transpile,
-// and returns other code unchanged. It is meant for Config.Transform.
+// Transform compiles .ts and .mts files to JavaScript with inline source
+// maps and returns other code unchanged. Pass it to qngg.WithTransform.
 //
-// It keeps the JavaScript of the last 256 files it compiled, so that
+// It caches up to 256 files (32 MiB of input and output combined) so that
 // runtimes loading the same code, such as those of a Pool, compile it once.
 func Transform(name, src string) (string, error) {
 	if !IsTypeScript(name) {
@@ -44,7 +46,7 @@ func Transform(name, src string) (string, error) {
 		return js, nil
 	}
 
-	js, err := Transpile(name, src)
+	js, err := transpile(name, src, core.TSTrue)
 	if err == nil {
 		cache.add(key, js)
 	}
@@ -59,6 +61,7 @@ var cache = newLRU(256)
 type lru struct {
 	mu      sync.Mutex
 	size    int
+	bytes   int
 	entries map[string]*list.Element
 	order   *list.List // of *lruEntry, most recent first
 }
@@ -97,13 +100,20 @@ func (c *lru) add(key, value string) {
 		return
 	}
 
+	const maxBytes = 32 << 20
+	if len(key)+len(value) > maxBytes {
+		return
+	}
+
+	c.bytes += len(key) + len(value)
 	c.entries[key] = c.order.PushFront(&lruEntry{key: key, value: value})
 
-	if c.order.Len() > c.size {
+	for c.order.Len() > c.size || c.bytes > maxBytes {
 		oldest := c.order.Back()
 		c.order.Remove(oldest)
 
 		if entry, ok := oldest.Value.(*lruEntry); ok {
+			c.bytes -= len(entry.key) + len(entry.value)
 			delete(c.entries, entry.key)
 		}
 	}
@@ -124,12 +134,17 @@ func IsTypeScript(name string) bool {
 // is a module: .mts code always is, and .ts code when it imports or exports.
 // Syntax errors are returned as an *qngg.Error named "SyntaxError".
 func Transpile(name, src string) (string, error) {
+	return transpile(name, src, core.TSUnknown)
+}
+
+func transpile(name, src string, inlineMap core.Tristate) (string, error) {
 	out, err := exits.Transpile(context.Background(), src,
 		exits.WithTranspileFileName(name),
 		exits.WithTranspileDiagnostics(true),
 		exits.WithTranspileCompilerOptions(&core.CompilerOptions{
-			Target: core.ScriptTargetES2023,
-			Module: core.ModuleKindESNext,
+			Target:          core.ScriptTargetES2023,
+			InlineSourceMap: inlineMap,
+			Module:          core.ModuleKindESNext,
 		}))
 	if err != nil {
 		return "", fmt.Errorf("typescript: %s: %w", name, err)

@@ -51,6 +51,7 @@ type runtimeConfig struct {
 	writableCWD       bool
 	fs                FS
 	writableFS        bool
+	disableSourceMaps bool
 	transform         func(name, src string) (string, error)
 	moduleLoader      func(ctx context.Context, name string) (string, error)
 	stdout            io.Writer
@@ -168,6 +169,13 @@ func WithWritableFS(fsys FS) Option {
 		c.fs = fsys
 		c.writableFS = true
 	}
+}
+
+// WithSourceMaps controls whether the compiler uses single-source inline
+// v3 maps for error locations. The default is true. Already compiled
+// functions, including Programs and snapshots, keep their recorded locations.
+func WithSourceMaps(enabled bool) Option {
+	return func(c *runtimeConfig) { c.disableSourceMaps = !enabled }
 }
 
 // WithTransform installs a source transform called before compilation for

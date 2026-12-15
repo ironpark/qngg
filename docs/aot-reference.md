@@ -147,6 +147,8 @@ for _, s := range mod.Skipped() {
 
 ## Native-Code Cache
 
+QNGG removes the inline source map emitted by `typescript.Transform` before compiling JavaScript. QuickJS records the mapped positions in its bytecode, then releases the map. Repeated compilation of the same input can reuse cached code. Changing source positions or switching `qngg.WithSourceMaps` can change the bytecode and cause a miss in caches keyed on bytecode. Native frames without QuickJS locations remain unchanged.
+
 `Config.Cache` stores the native code that Wasmtime generates, so that later processes skip Cranelift compilation:
 
 ```go

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ironpark/qngg"
+	"github.com/ironpark/qngg/internal/sourcemap"
 )
 
 const stateSymbolName = "qngg.registry.state"
@@ -602,7 +603,13 @@ func (m *ModuleSystem) execCJSModule(ctx context.Context, id, code string) (*qng
 	}
 	defer modRequire.Free()
 
-	wrapped := "(function(exports, require, module, __filename, __dirname) {" + stripBOMAndShebang(code) + "\n})"
+	// Keep the directive outside the function so Eval can consume it.
+	body, _ := sourcemap.Split(code)
+
+	wrapped := "(function(exports, require, module, __filename, __dirname) {" + stripBOMAndShebang(body) + "\n})"
+	if len(body) != len(code) {
+		wrapped += "\n" + code[len(body):]
+	}
 
 	wrapperFn, err := m.rt.Eval(ctx, wrapped, qngg.WithFilename(id))
 	if err != nil {

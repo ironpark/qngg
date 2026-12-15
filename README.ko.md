@@ -263,6 +263,8 @@ msg, _ := pool.DoAs[string](ctx, func(ctx context.Context, rt *qngg.Runtime) (st
 - **내장 ES 모듈**: `rt.LoadModule(ctx, "math.js", src)` 또는 `qngg.WithModuleLoader(fn)`로 모듈을 제공하고 `qngg.WithModule()`(상대 경로는 `WithFilename`)로 평가합니다. 파일 실행은 `WithDir`/`WithFS` 기반 `EvalFile`/`EvalFileAs`/`LoadModuleFile`을 사용하세요.
 - **통합 CJS + ESM 레지스트리 (`github.com/ironpark/qngg/registry`)**: `io/fs.FS`, 커스텀 로더, Node 스타일 경로 해석(`node_modules`, `package.json` `exports`/`main`), 네이티브 Go 모듈을 지원하며 CommonJS `require()`와 네이티브 QuickJS ES `import`가 같은 모듈 그래프를 공유합니다(누수 0; `Snapshot()` 전 `ms.Detach()` 호출).
 - **선택적 TypeScript (`github.com/ironpark/qngg/typescript`)**: TypeScript 7의 Go 포트([exits](https://github.com/ironpark/exits)) + LRU 캐시. `qngg.WithTransform(typescript.Transform)`(또는 `registry.WithTransformer`)로 연결합니다. 타입 제거 전용이며 import할 때만 바이너리가 ~19 MB 증가합니다.
+  - `typescript.Transform`은 인라인 소스 맵을 생성합니다. JavaScript 스택과 Go의 `qngg.Error.Stack`에는 QuickJS 구문 오류를 포함해 원본 파일명과 행·열이 표시됩니다. `typescript.Transpile`은 기존처럼 JavaScript 코드만 반환합니다.
+  - QNGG는 컴파일할 때 단일 원본 v3 맵을 적용합니다. 파일명이 같아도 함수별 위치가 `Program.Bytes`, 스냅샷, 풀 재사용 시 유지됩니다. 마지막 줄의 `//# sourceMappingURL=data:application/json;base64,...` 주석을 읽고 호출자가 지정한 파일명을 사용합니다. 외부 URL은 읽지 않으며 맵이 잘못됐거나 크기 제한(Base64 데이터와 디코딩한 표 각각 4 MiB)을 넘으면 생성된 코드의 위치를 표시합니다.
 - **선택적 WebAssembly JS API (`github.com/ironpark/qngg/webassembly`)**: 브라우저·Node와 호환되는 `globalThis.WebAssembly`(`Module`, `Instance`, `Memory`, `Table`, `Global`, `validate`, 병렬 비동기 `compile`/`instantiate`, `compileStreaming`/`instantiateStreaming`)를 내장 Wasmtime JIT로 제공합니다. 런타임별 격리 `Store` 리소스 상한, `try/catch`로 가로챌 수 없는 `context.Context` 인터럽트, 선택적 샌드박스 WASI(`WithWASI`), `.wasm` ESM/CJS `import`(`Transform`/`ChainTransform`)를 지원하며 `webassembly.WithWebAssembly(...)`로 연결합니다.
 - **가상 파일시스템 (`WithFS` / `WithWritableFS`)**: 임의의 `qngg.FS`를 `/`에 마운트합니다([afero](https://github.com/spf13/afero) 백엔드는 `qngg.AdaptFS(afero.NewMemMapFs())`로 래핑). 기본 읽기 전용이며 심볼릭 링크는 거부됩니다.
 
@@ -351,6 +353,7 @@ defer binding.Close()
 | `WithDir(dir)` / `WithWritableDir(dir)` | 호스트 디렉터리를 `"/"`로 마운트 (읽기 전용 / 쓰기 허용; `WithFS`와 상호 배타) |
 | `WithFS(fsys)` / `WithWritableFS(fsys)` | 가상 `qngg.FS`를 `"/"`로 마운트 (`afero.Fs`는 `AdaptFS`로 감싸기) |
 | `WithTransform(fn)` | 컴파일 전 소스 변환 (예: `typescript.Transform`) |
+| `WithSourceMaps(enabled)` | 컴파일할 때 인라인 소스 맵 적용(기본값 `true`). `false`이면 생성된 코드의 위치를 사용합니다. 기존 바이트코드의 위치는 유지됩니다. |
 | `WithModuleLoader(fn)` | 커스텀 ES 모듈 로더 (`fs.ErrNotExist` 시 `WithFS`/`WithDir`로 폴백) |
 | `WithStdout(w)` / `WithStderr(w)` | `console` 및 `std.out`/`std.err` 출력 대상 지정 (기본값: 버림) |
 | `WithConsoleHandler(fn)` | 구조화된 JS `console.{log,info,warn,error,debug}` 콜백 |

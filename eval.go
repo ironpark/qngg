@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+
+	"github.com/ironpark/qngg/internal/sourcemap"
 )
 
 // QuickJS eval flags.
@@ -438,22 +440,39 @@ func (r *Runtime) withEvalOptions(
 // instead, or an exception.
 //
 // An error is only returned when the runtime was interrupted.
-func (r *Runtime) hostTransform(name, nameLen, src, srcLen uint32) (uint64, error) {
+func (r *Runtime) hostTransform(mapOut, name, nameLen, src, srcLen uint32) (uint64, error) {
 	if err := r.interruptErr(); err != nil {
 		return 0, err
 	}
 
 	// The runtime's own setup code and internal helpers are not transformed.
 	transform := r.config.transform
-	if transform == nil || r.jsCtx == 0 || r.internalEval {
+	if r.jsCtx == 0 || r.internalEval {
 		return jsUndefined, nil
 	}
 
-	in := string(r.view(src, srcLen))
+	buf := r.view(src, srcLen)
+	if transform == nil && !bytes.Contains(buf, []byte(sourcemap.Directive)) {
+		return jsUndefined, nil
+	}
 
-	out, err := runTransform(transform, string(r.view(name, nameLen)), in)
-	if err != nil {
-		return r.throw(err), nil
+	in := string(buf)
+	out := in
+
+	if transform != nil {
+		var err error
+
+		out, err = runTransform(transform, string(r.view(name, nameLen)), in)
+		if err != nil {
+			return r.throw(err), nil
+		}
+	}
+
+	// Keep the directive out of QuickJS source strings. The compiler
+	// consumes the table before resolving imports or running code.
+	out, payload := sourcemap.Split(out)
+	if !r.config.disableSourceMaps && payload != "" {
+		r.writeSourceMap(mapOut, sourcemap.Decode(out, payload))
 	}
 
 	if out == in {
@@ -461,6 +480,22 @@ func (r *Runtime) hostTransform(name, nameLen, src, srcLen uint32) (uint64, erro
 	}
 
 	return r.NewString(out).take(), nil
+}
+
+// writeSourceMap transfers a malloc-owned table to eval_source in eval.c.
+// If allocation fails, QuickJS can still compile with generated locations.
+func (r *Runtime) writeSourceMap(mapOut uint32, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+
+	ptr := uint32(r.malloc(uint64(len(data))))
+	if ptr == 0 {
+		return
+	}
+
+	copy(r.view(ptr, uint32(len(data))), data)
+	binary.LittleEndian.PutUint32(r.view(mapOut, 4), ptr)
 }
 
 // runTransform calls transform, turning a panic into an error.
@@ -553,7 +588,7 @@ func runDynamicModuleLoader(
 // the importer's base name and imported specifier to
 // Runtime.SetModuleNormalizer and returns undefined to fall back to QuickJS's
 // default normalization, a normalized JS string, or an exception.
-func (r *Runtime) hostNormalizeModule(base, baseLen, name, nameLen uint32) (uint64, error) {
+func (r *Runtime) hostNormalizeModule(_ uint32, base, baseLen, name, nameLen uint32) (uint64, error) {
 	if err := r.interruptErr(); err != nil {
 		return 0, err
 	}

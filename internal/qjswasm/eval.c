@@ -5,12 +5,21 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
+JSValue QNGG_EvalMapped(JSContext *ctx, const char *input, size_t len,
+                        const char *filename, int flags, void *map);
+
+/* Maps come from the host via wasm malloc, outside QuickJS's allocator. */
+void qngg_free_source_map(void *map)
+{
+    free(map);
+}
+
 #ifdef __wasm__
 /* Passes the source code of the file or eval `name` to Config.Transform.
  * Returns undefined to keep the source, the string of the code to compile
  * instead, or an exception. */
 __attribute__((import_module("env"), import_name("jsHostTransform"))) extern JSValue jsHostTransform(
-    JSContext *ctx, const char *name, size_t name_len, const char *src, size_t src_len);
+    void **map, const char *name, size_t name_len, const char *src, size_t src_len);
 /* Passes the module name to Config.ModuleLoader / Runtime.SetModuleLoader.
  * is_json is 1 when imported with `{ type: "json" }`, 0 for code modules.
  * Returns undefined to fall back to the filesystem loader, a string of the
@@ -23,7 +32,7 @@ __attribute__((import_module("env"), import_name("jsHostLoadModule"))) extern JS
 __attribute__((import_module("env"), import_name("jsHostNormalizeModule"))) extern JSValue jsHostNormalizeModule(
     JSContext *ctx, const char *base_name, size_t base_len, const char *name, size_t name_len);
 #else
-static JSValue jsHostTransform(JSContext *ctx, const char *name, size_t name_len, const char *src,
+static JSValue jsHostTransform(void **map, const char *name, size_t name_len, const char *src,
                                size_t src_len)
 {
     return JS_UNDEFINED;
@@ -39,25 +48,29 @@ static JSValue jsHostNormalizeModule(JSContext *ctx, const char *base_name, size
 }
 #endif
 
-/* Transforms the source code at *src of the file or eval `name` with
- * Config.Transform. Returns 0 if the code is kept, and 1 if *src and *len
- * now point to the code to compile instead, which the caller frees with
- * JS_FreeCString. Returns -1 with an exception pending on failure. */
-static int transform_source(JSContext *ctx, const char *name, const char **src, size_t *len)
+/* The host may return replacement code and a malloc-owned source map.
+ * QNGG_EvalMapped consumes the map even when compilation fails. */
+static JSValue eval_source(JSContext *ctx, const char *name, const char *src, size_t len, int flags)
 {
-    JSValue code = jsHostTransform(ctx, name, strlen(name), *src, *len);
-    if (JS_IsException(code))
-        return -1;
+    void *map = NULL;
+    JSValue code = jsHostTransform(&map, name, strlen(name), src, len);
+    if (JS_IsException(code)) {
+        free(map);
+        return JS_EXCEPTION;
+    }
     if (JS_IsUndefined(code))
-        return 0;
+        return QNGG_EvalMapped(ctx, src, len, name, flags, map);
 
-    const char *str = JS_ToCStringLen(ctx, len, code);
+    const char *str = JS_ToCStringLen(ctx, &len, code);
     JS_FreeValue(ctx, code);
-    if (!str)
-        return -1;
+    if (!str) {
+        free(map);
+        return JS_EXCEPTION;
+    }
 
-    *src = str;
-    return 1;
+    JSValue result = QNGG_EvalMapped(ctx, str, len, name, flags, map);
+    JS_FreeCString(ctx, str);
+    return result;
 }
 
 /* Detect and load source code from a file or memory.
@@ -143,15 +156,7 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags)
     }
     else
     {
-        const char *src = (const char *)buf;
-        size_t src_len = buf_len;
-        int transformed = transform_source(ctx, opts.filename, &src, &src_len);
-        if (transformed < 0)
-            module_val = JS_EXCEPTION;
-        else
-            module_val = JS_Eval(ctx, src, src_len, opts.filename, flags);
-        if (transformed > 0)
-            JS_FreeCString(ctx, src);
+        module_val = eval_source(ctx, opts.filename, (const char *)buf, buf_len, flags);
 
         if (JS_IsException(module_val))
         {
@@ -381,12 +386,8 @@ char *QJS_ModuleNormalize(JSContext *ctx, const char *base_name, const char *nam
 static JSModuleDef *compile_module_code(JSContext *ctx, const char *module_name,
                                         const char *src, size_t src_len, bool is_file)
 {
-    int transformed = transform_source(ctx, module_name, &src, &src_len);
-    JSValue val = JS_EXCEPTION;
-    if (transformed >= 0)
-        val = JS_Eval(ctx, src, src_len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (transformed > 0)
-        JS_FreeCString(ctx, src);
+    JSValue val = eval_source(ctx, module_name, src, src_len,
+                              JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
 
     if (JS_IsException(val))
         return NULL;
