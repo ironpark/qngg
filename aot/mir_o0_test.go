@@ -296,3 +296,26 @@ func TestMIRO0GridLoops(t *testing.T) {
 		})
 	}
 }
+
+// TestMIRO0BorrowedCallOperands exercises a local object passed twice,
+// a consuming builtin fallback and a re-entrant call that clears the
+// closure slot from which the argument was read.
+func TestMIRO0BorrowedCallOperands(t *testing.T) {
+	const src = `
+function inspect(a, b) { return a === b && arguments[0] === a; }
+function invoke(f) {
+  const o = { x: 41 };
+  return [f(o, o), o.x];
+}
+function run() {
+  let slot = { x: 42 };
+  function clear() { slot = null; }
+  function read(o) { clear(); throw o; }
+  function forward() { return read(slot); }
+  let caught;
+  try { forward(); } catch (e) { caught = e.x; }
+  return [invoke(inspect), invoke(Object.is), caught, slot].join();
+}
+run()`
+	require.Equal(t, runO0Case(t, src, false, ""), runO0Case(t, src, true, ""))
+}

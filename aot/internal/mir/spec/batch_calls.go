@@ -17,7 +17,7 @@ import (
 // the targets (function identity, its epoch cell, its compiled code still
 // installed, its realm) and calls the target's code in the module: its
 // fast-ABI entry when it has one, its export otherwise; any other callee
-// goes to the next target's helper and, after the last, to the generic
+// tries the next arm and, after the last, goes to the generic
 // helper. The callees' bytecodes are pinned (BatchFuncOutput.
 // InlinedCalleeBCs).
 type BatchCalls struct {
@@ -160,35 +160,21 @@ func (bc *BatchCalls) DirectCall(targets []DirectCallTarget, argc int) (idx uint
 		return 0, false
 	}
 
-	hid := wasmmod.DirectCallHelperID(argc)
-	fallback := func(c *wasmmod.Code) { c.CallHelper(hid) }
-
-	// Build the chain from its end: each arm falls back to the next.
-	for _, arm := range slices.Backward(arms) {
-		wf := bc.armHelper(arm, argc, fallback)
-		wf.Debug = "$o2_direct_call"
-		next := bc.mod.AddExtraHelper(wf)
-		idx = next
-		fallback = func(c *wasmmod.Code) { c.CallExtraHelper(next) }
-	}
-
+	wf := bc.directHelper(arms, argc)
+	wf.Debug = "$o2_direct_call"
+	idx = bc.mod.AddExtraHelper(wf)
 	bc.sites++
 
 	return idx, true
 }
 
-// armHelper builds the helper of one target, which calls fallback (with
-// its own parameters on the stack) for any other callee.
-func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback func(*wasmmod.Code)) wasmmod.Func {
+// directHelper keeps the parameters in one Wasm frame across guard misses.
+func (bc *BatchCalls) directHelper(arms []resolvedBatchDirectCall, argc int) wasmmod.Func {
 	abi := bc.abi
 
 	bc.mod.NeedMemory = true
 	bc.mod.NeedSP = true
 	bc.mod.UseRT(rtabi.OnCallException)
-
-	if dc.target.EpochCell != 0 {
-		bc.mod.UseRT(rtabi.SpecRevalidate)
-	}
 
 	const (
 		pCtx      uint32 = 0
@@ -228,63 +214,69 @@ func (bc *BatchCalls) armHelper(dc resolvedBatchDirectCall, argc int, fallback f
 		}
 	}
 
-	c.Block(wasmenc.TypeVoid) // $fallback (label 0)
+	sfAligned := (abi.SizeofStackFrame + 7) &^ 7
 
-	if dc.fastCell != 0 && dc.genCell == 0 {
-		spec := fastABISpec{argCount: bc.external[dc.target.CalleeBC].Args, usesIC: true}
-		spec.initParamLayout()
-		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
-	} else if spec, ok := bc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
-		bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
-	} else {
-		sfAligned := (abi.SizeofStackFrame + 7) &^ 7
-
-		frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
-		if fixed {
-			frameBytes = max((sfAligned+uint32(argc)*8+15)&^15, 96)
-		}
-
-		emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
-		bc.interruptPoll(c, pCtx)
-		emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
-
-		if fixed {
-			if argc > 0 {
-				wasmmod.EmitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
-			}
-		} else {
-			c.LocalGet(lNewSP)
-			c.LocalGet(pArgBase + 1)
-			c.Mem(wasmenc.OpI32Store, 2, abi.OffStackFrameArgBuf)
-			c.LocalGet(lNewSP)
-			c.LocalGet(pArgBase)
-			c.Mem(wasmenc.OpI32Store16, 1, abi.OffStackFrameArgCount)
-		}
-
-		emitBatchDirectCallLinkAndInvoke(
-			c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
-			func() {
-				switch {
-				case !fixed:
-					c.LocalGet(pArgBase)
-					c.LocalGet(pArgBase + 1)
-				case argc > 0:
-					c.I32Const(int32(argc))
-					c.LocalGet(lPtr)
-				default:
-					c.I32Const(0)
-					c.I32Const(0)
-				}
-			})
+	frameBytes := max((abi.SizeofStackFrame+15)&^15, 96)
+	if fixed {
+		frameBytes = max((sfAligned+uint32(argc)*8+15)&^15, 96)
 	}
 
-	c.End() // $fallback
+	for _, dc := range arms {
+		if dc.target.EpochCell != 0 {
+			bc.mod.UseRT(rtabi.SpecRevalidate)
+		}
+
+		c.Block(wasmenc.TypeVoid) // guard failure continues with the next arm
+
+		if dc.fastCell != 0 && dc.genCell == 0 {
+			spec := fastABISpec{argCount: bc.external[dc.target.CalleeBC].Args, usesIC: true}
+			spec.initParamLayout()
+			bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
+		} else if spec, ok := bc.batchCtx.bcToFastABI[dc.target.CalleeBC]; ok && spec.eligible {
+			bc.fastCall(c, dc, spec, pCtx, pCallerRT, pFn, pThis, lSlot, pushArg)
+		} else {
+			emitBatchDirectCallGuards(c, abi, dc, pCtx, pCallerRT, pFn, lSlot, lSavedSP, lNewSP, frameBytes)
+			bc.interruptPoll(c, pCtx)
+			emitBatchDirectCallSetupFrame(c, abi, dc, pCallerSF, pFn, lPtr, lNewSP)
+
+			if fixed {
+				if argc > 0 {
+					wasmmod.EmitDirectCallStoreArgs(c, abi, lNewSP, lPtr, sfAligned, pArgBase, argc)
+				}
+			} else {
+				c.LocalGet(lNewSP)
+				c.LocalGet(pArgBase + 1)
+				c.Mem(wasmenc.OpI32Store, 2, abi.OffStackFrameArgBuf)
+				c.LocalGet(lNewSP)
+				c.LocalGet(pArgBase)
+				c.Mem(wasmenc.OpI32Store16, 1, abi.OffStackFrameArgCount)
+			}
+
+			emitBatchDirectCallLinkAndInvoke(
+				c, abi, dc, pCtx, pCallerSF, pCallerRT, pFn, pThis, lSavedSP, lNewSP, lPrevNT, lRet,
+				func() {
+					switch {
+					case !fixed:
+						c.LocalGet(pArgBase)
+						c.LocalGet(pArgBase + 1)
+					case argc > 0:
+						c.I32Const(int32(argc))
+						c.LocalGet(lPtr)
+					default:
+						c.I32Const(0)
+						c.I32Const(0)
+					}
+				})
+		}
+
+		c.End()
+	}
 
 	for i := range nparams {
 		c.LocalGet(i)
 	}
 
-	fallback(c)
+	c.CallHelper(wasmmod.DirectCallHelperID(argc))
 
 	return wasmmod.Func{
 		Sig:    rtabi.FuncSig{Params: params, Results: []rtabi.ValType{rtabi.I64}},

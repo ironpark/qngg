@@ -1099,8 +1099,7 @@ func (g *gen) callN(v, fn, this *mir.Value, args []*mir.Value) {
 	g.directArgc[min(n, 4)] = true
 	g.needSP, g.needMemory = true, true
 
-	g.entryFrame()
-
+	// prep and tailCall already materialized the caller frame via curPC.
 	pushHead := func() {
 		c.LocalGet(paramCtx)
 		c.LocalGet(g.fnStackFrame)
@@ -1566,11 +1565,14 @@ func (g *gen) tailCall(b *mir.Block) {
 }
 
 // borrowCallArg recognizes an RC copy made just for a call. A frame
-// reference is stable across the direct helper, which borrows everything.
+// reference or an owned source stays live across the borrowing helper.
+// Even when the call also consumes the source, it releases it only after
+// the helper returns. A heap borrow could be invalidated by the callee.
 // Only the consuming slow path needs the copy. Require adjacency (apart
 // from other copies) so no exception exit has to unwind the deferred Dup.
 func borrowCallArg(b *mir.Block, i int, v *mir.Value) bool {
-	if v.Args[0].Info().ResOwn != mir.ResBorrowFrame || v.NumUses() != 1 {
+	own := v.Args[0].Info().ResOwn
+	if (own != mir.ResBorrowFrame && own != mir.ResOwned) || v.NumUses() != 1 {
 		return false
 	}
 

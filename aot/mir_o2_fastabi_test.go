@@ -22,6 +22,31 @@ import (
 // whose this is not an object, exceptions through the entries (their
 // backtrace), stack overflow.
 var o2FastCases = map[string]string{
+	"changing-target": `
+function left(o, depth) {
+  if (depth) return left(o, depth - 1) + 1;
+  if (o.fail) throw new Error("left");
+  return o.x;
+}
+function right(o, depth) { return depth ? right(o, depth - 1) + 2 : o.x; }
+function dispatch(f, n) {
+  const o = { x: n, fail: n === 198 };
+  return f(o, 6) + o.x;
+}
+function t() {
+  const targets = [left, right];
+  let sum = 0, trace = "";
+  for (let i = 0; i < 240; i++) {
+    if (i === 200) targets[0] = function replacement(o) { return arguments[0] === o ? -o.x : 999; };
+    try { sum += dispatch(targets[i & 1], i); }
+    catch (e) {
+      const stack = String(e.stack);
+      trace = e.message + ":" + (stack.split("at left").length - 1) + ":" + stack.includes("at dispatch");
+    }
+  }
+  return sum + ":" + trace;
+}
+t()`,
 	"fib": `
 function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 function t() { let s = 0; for (let i = 0; i < 30; i++) s += fib(i % 15); return s; }
@@ -184,40 +209,47 @@ func mirDeoptStat(t *testing.T, host aotbridge.Host, name string) uint64 {
 // entry of O2 code polls interrupts: no loop, no call through
 // JS_CallInternal.
 func TestMIRO2FastEntryInterrupt(t *testing.T) {
-	withO2(func() {
-		rt, err := qngg.New()
-		require.NoError(t, err)
+	for _, name := range []string{"slowFib", "drive"} {
+		t.Run(name, func(t *testing.T) {
+			withO2(func() {
+				rt, err := qngg.New()
+				require.NoError(t, err)
 
-		defer func() { require.NoError(t, rt.Close()) }()
+				defer func() { require.NoError(t, rt.Close()) }()
 
-		before := o2Snapshot()
+				before := o2Snapshot()
 
-		v, b, err := Eval(context.Background(), rt, `
+				v, b, err := Eval(context.Background(), rt, `
 function slowFib(n) { return n <= 1 ? n : slowFib(n - 1) + slowFib(n - 2); }
-for (let i = 0; i < 20; i++) slowFib(12);`, EvalConfig{
-			NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+function other(n) { return n <= 1 ? n : other(n - 1) + other(n - 2); }
+function invoke(f, n) { return f(n) + 1; }
+function drive(n) { return invoke(slowFib, n); }
+for (let i = 0; i < 40; i++) invoke(i & 1 ? slowFib : other, 12);`, EvalConfig{
+					NonStrict: true, SpeculateThreshold: 8, SyncSpeculate: true,
+				})
+				require.NoError(t, err)
+				v.Free()
+
+				defer func() { require.NoError(t, b.Close()) }()
+
+				after := o2Snapshot()
+				require.Positive(t, after.FastEntries-before.FastEntries, "no fast-ABI entry of O2 code")
+
+				fn, err := rt.Get(name)
+				require.NoError(t, err)
+
+				defer fn.Free()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+				defer cancel()
+
+				start := time.Now()
+				_, err = fn.Call(ctx, nil, 45)
+				require.ErrorIs(t, err, qngg.ErrInterrupted)
+				assert.Less(t, time.Since(start), time.Second, "recursive O2 code must interrupt promptly")
+			})
 		})
-		require.NoError(t, err)
-		v.Free()
-
-		defer func() { require.NoError(t, b.Close()) }()
-
-		after := o2Snapshot()
-		require.Positive(t, after.FastEntries-before.FastEntries, "no fast-ABI entry of O2 code")
-
-		fn, err := rt.Get("slowFib")
-		require.NoError(t, err)
-
-		defer fn.Free()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
-
-		start := time.Now()
-		_, err = fn.Call(ctx, nil, 45)
-		require.ErrorIs(t, err, qngg.ErrInterrupted)
-		assert.Less(t, time.Since(start), time.Second, "recursive O2 code must interrupt promptly")
-	})
+	}
 }
 
 // o2FastCellAt returns the fast cell of rt's O2 function at source line
