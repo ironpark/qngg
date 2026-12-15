@@ -287,6 +287,23 @@ rt, _ := qngg.New(registry.WithRegistry(reg))
 defer rt.Close()
 ```
 
+### TypeScript declarations for Go bindings
+
+Use `github.com/ironpark/qngg/typescript/dts` to describe the values passed to `rt.Set` and the exports of native registry modules. Include the generated file in your TypeScript project for autocomplete and type checking with `tsc`.
+
+```go
+var b dts.Builder
+b.Global("greet", func(name string) string { return "Hello " + name })
+b.Module("env", map[string]any{"version": "1.0.0"})
+src, err := b.Render()
+if err != nil {
+    return err
+}
+return os.WriteFile("host.d.ts", []byte(src), 0o644)
+```
+
+Reuse the runtime's field mapper in `b.FieldNameMapper` if configured. Pass `qngg.Async(fn)` to emit a Promise-returning signature. The builder does not register values or run module loaders.
+
 ## Precompiled Programs and AOT
 
 ### Precompiled `*Program` (Skip Parsing)

@@ -287,6 +287,23 @@ rt, _ := qngg.New(registry.WithRegistry(reg))
 defer rt.Close()
 ```
 
+### Go 바인딩의 TypeScript 선언 생성
+
+`github.com/ironpark/qngg/typescript/dts`로 `rt.Set`에 전달한 값과 네이티브 모듈의 내보내기 항목을 선언합니다. 생성한 파일을 TypeScript 프로젝트에 포함하면 에디터 자동 완성과 `tsc` 타입 검사를 사용할 수 있습니다.
+
+```go
+var b dts.Builder
+b.Global("greet", func(name string) string { return "Hello " + name })
+b.Module("env", map[string]any{"version": "1.0.0"})
+src, err := b.Render()
+if err != nil {
+    return err
+}
+return os.WriteFile("host.d.ts", []byte(src), 0o644)
+```
+
+런타임에서 필드 이름 매퍼를 설정했다면 `b.FieldNameMapper`에도 같은 매퍼를 지정하세요. `qngg.Async(fn)`을 넘기면 Promise를 반환하는 함수로 선언됩니다. 빌더는 런타임에 값을 등록하거나 모듈 로더를 실행하지 않습니다.
+
 ## 사전 컴파일 `*Program`과 AOT
 
 ### 사전 컴파일 `*Program` (파싱 생략)

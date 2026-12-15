@@ -280,6 +280,9 @@ type AsyncFunc struct {
 	fn any
 }
 
+// Type returns the type of the wrapped Go function, or nil for a zero AsyncFunc.
+func (a AsyncFunc) Type() reflect.Type { return reflect.TypeOf(a.fn) }
+
 // Async wraps fn, a Go function, so that JavaScript does not wait for it:
 // ToValue and Set convert the result to a JavaScript function whose calls
 // return a promise and run fn on a goroutine of its own. The promise
