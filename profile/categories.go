@@ -7,13 +7,13 @@ import (
 
 // Category names used by DefaultRules.
 const (
-	CatAOTTier1     = "AOT code: Tier 1"
-	CatAOTSpec      = "AOT code: Tier 1.5 (spec)"
+	CatAOTTier1     = "AOT code: MIR O0"
+	CatAOTSpec      = "AOT code: MIR O2"
 	CatTier2        = "AOT code: Tier 2"
 	CatAOTShared    = "AOT code: shared"
 	CatRegExpJIT    = "RegExp JIT"
 	CatLibm         = "libm"
-	CatInterpreter  = "QuickJS interpreter"
+	CatInterpreter  = "QuickJS calls / closures / interpreter"
 	CatAOTRuntime   = "AOT runtime helpers (C)"
 	CatGC           = "GC / refcount"
 	CatAllocator    = "allocator"

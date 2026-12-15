@@ -67,7 +67,9 @@ Every phase of every workload runs in a fresh child process.
   makes ms/iter and overhead numbers noisy, but percentages less so.
 - **Summary.** One row per workload with its native self time per category
   group: compiled JS (all AOT tiers), regexp, AOT runtime helpers, property
-  access, GC/refcounting, allocator, strings, builtins, interpreter, and host.
+  access, GC/refcounting, allocator, strings, builtins, calls/closures/interpreter, and host.
+  The calls category includes dispatch to compiled functions and C builtins.
+  Its self time alone cannot identify time interpreting bytecode.
   It also shows the top native function and the share of busy samples on
   threads without wasm.
 - **Overhead.** The cost of `WithPerfMap` should be zero; it only writes the
@@ -148,7 +150,7 @@ on their own; for macOS `sample`, package `profile` resolves the addresses.
 ## Dumping AOT modules
 
 Set `QNGG_AOT_DUMP` to an existing directory to keep every module the AOT
-pipeline compiles (baseline, shared, Tier 1.5 speculation and Tier 2). Each
+pipeline compiles (MIR O0, shared, MIR O2 and Tier 2). Each
 module is written as `<pid>-<seq>.wasm` (the emitted Wasm),
 `<pid>-<seq>.cwasm` (Wasmtime's compiled form) and `<pid>-<seq>.txt` (module
 kind, the number of imported functions, and one line per function with its
