@@ -25,7 +25,6 @@ import (
 
 	"github.com/ironpark/exits"
 	"github.com/ironpark/exits/ts/core"
-	"github.com/ironpark/exits/ts/diagnostics"
 
 	"github.com/ironpark/qngg"
 )
@@ -136,14 +135,14 @@ func Transpile(name, src string) (string, error) {
 		return "", fmt.Errorf("typescript: %s: %w", name, err)
 	}
 
+	diags := make([]exits.Diagnostic, len(out.Diagnostics))
+	for i, d := range out.Diagnostics {
+		diags[i] = exits.FormatDiagnostic(d)
+	}
+
 	var errs []string
 
-	for _, d := range out.Diagnostics {
-		if d.Category() != diagnostics.CategoryError {
-			continue
-		}
-
-		diag := exits.FormatDiagnostic(d)
+	for _, diag := range exits.ErrorsOnly(diags) {
 		if diag.Line > 0 {
 			errs = append(errs, fmt.Sprintf("%s:%d:%d: %s (TS%d)", name, diag.Line, diag.Column, diag.Message, diag.Code))
 		} else {
