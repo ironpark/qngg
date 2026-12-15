@@ -102,6 +102,61 @@ func TestBaselineMegamorphicPropertyCache(t *testing.T) {
 		strict bool
 	}{
 		{
+			name: "RepeatedReadsAfterSaturation",
+			n:    24,
+			gc:   2,
+			src: `
+				function read(o) { return o.x; }
+				const warm = Array.from({length: 8}, (_, i) => ({["p" + i]: i, x: i}));
+				function step(i) {
+					const out = warm.map(read);
+					let calls = 0;
+					function repeat(o) {
+						for (let k = 0; k < 8; k++) out.push(read(o));
+					}
+					const base = {x: i};
+					const mid = Object.create(base);
+					const o = Object.create(mid);
+					o.y = i + 1;
+					repeat(o);
+					base.x = "new" + i;
+					repeat(o);
+					Object.defineProperty(mid, "x", {
+						configurable: true,
+						get() { return this.y + ++calls; },
+						set(v) { this.y = v; }
+					});
+					o.x = 42;
+					repeat(o);
+					delete mid.x;
+					repeat(o);
+					delete base.x;
+					repeat(o);
+					base.x = 17;
+					repeat(o);
+					o.x = 23;
+					repeat(o);
+					delete o.x;
+					repeat(o);
+					Object.setPrototypeOf(mid, new Proxy(base, {
+						get(target, key, receiver) { return receiver.y + ++calls; }
+					}));
+					repeat(o);
+					Object.setPrototypeOf(o, {x: 91});
+					repeat(o);
+					String.prototype.x = i;
+					repeat("abc");
+					Object.defineProperty(String.prototype, "x", {
+						configurable: true, get() { return this.length + ++calls; }
+					});
+					repeat("abc");
+					delete String.prototype.x;
+					repeat("abc");
+					return JSON.stringify([out, calls]);
+				}
+			`,
+		},
+		{
 			name: "OwnHitsAndWrites",
 			n:    40,
 			src: `

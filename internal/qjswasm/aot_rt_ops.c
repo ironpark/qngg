@@ -420,6 +420,21 @@ static inline void qjs_get_ic_fill(JSRuntime *rt, uint32_t ic, uint32_t sid,
                                    JSObject *holder, JSObject *orig_p,
                                    uint32_t slot_off, JSValueConst val)
 {
+    QJSAOTPropIC *site = (QJSAOTPropIC *)(uintptr_t)ic;
+    /* Keep way zero megamorphic for speculation. MIR still probes the
+     * other three ways, so reuse them for recurring receiver shapes.
+     * Map each shape to one way so an expired prototype hit
+     * is refreshed in place. No value hints are consumed at such sites. */
+    if (site->e[0].shape_id == QJS_AOT_IC_MEGAMORPHIC) {
+        if (sid != 0 && sid != QJS_AOT_IC_MEGAMORPHIC) {
+            QJSAOTPropICEntry *e = &site->e[1 + sid % (QJS_AOT_IC_WAYS - 1)];
+            e->shape_id = sid;
+            e->slot_offset = slot_off;
+            e->proto_epoch = holder == orig_p ? 0 : qjs_aot_proto_fill_epoch(rt);
+            e->holder_ptr = holder == orig_p ? 0 : (uint32_t)(uintptr_t)holder;
+        }
+        return;
+    }
     if (holder == orig_p) {
         uint32_t val_hint = 4u;
         int vtag = JS_VALUE_GET_TAG(val);
@@ -427,10 +442,10 @@ static inline void qjs_get_ic_fill(JSRuntime *rt, uint32_t ic, uint32_t sid,
             val_hint = 1u;
         else if (JS_TAG_IS_FLOAT64(vtag))
             val_hint = 2u;
-        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic, sid, slot_off,
+        qjs_aot_ic_fill(site, sid, slot_off,
                         val_hint, 0);
     } else {
-        qjs_aot_ic_fill((QJSAOTPropIC *)(uintptr_t)ic, sid, slot_off,
+        qjs_aot_ic_fill(site, sid, slot_off,
                         qjs_aot_proto_fill_epoch(rt),
                         (uint32_t)(uintptr_t)holder);
     }

@@ -217,3 +217,64 @@ func TestShapeIDNotReusedAcrossPrototypes(t *testing.T) {
 
 	t.Logf("prototype addresses reused in %d of 60 rounds", reused)
 }
+
+// TestMegamorphicReadWays checks the local hit path independently of the
+// parity tests, which also pass if every saturated read goes through C.
+func TestMegamorphicReadWays(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rt, err := qngg.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	v, b, err := Eval(ctx, rt, `
+		function own(o) { return o.x; }
+		function inherited(o) { return o.x; }
+		function warm() {
+			const base = { x: 3 };
+			for (let i = 0; i < 8; i++) {
+				const o = Object.create(base);
+				o["p" + i] = i;
+				inherited(o);
+				o.x = i;
+				own(o);
+			}
+		}
+	`, EvalConfig{DisableSpeculate: true})
+	require.NoError(t, err)
+	v.Free()
+
+	defer func() { require.NoError(t, b.Close()) }()
+
+	warm, err := rt.Get("warm")
+	require.NoError(t, err)
+	defer warm.Free()
+
+	r, err := warm.Call(ctx, nil)
+	require.NoError(t, err)
+	r.Free()
+
+	for _, name := range []string{"own", "inherited"} {
+		entries := firstICSite(t, rt, name).entries(t)
+		require.Len(t, entries, 4)
+		require.Equal(t, uint32(0xffffffff), entries[0].shapeID)
+
+		found := false
+
+		for _, e := range entries[1:] {
+			if e.shapeID == 0xffffffff {
+				continue
+			}
+
+			found = true
+			require.Equal(t, name == "inherited", e.holderPtr != 0)
+
+			if e.holderPtr != 0 {
+				require.NotZero(t, e.protoEpoch)
+			}
+		}
+
+		require.True(t, found, "%s retained no data way", name)
+	}
+}
