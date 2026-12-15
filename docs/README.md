@@ -16,7 +16,7 @@
 |---|---|
 | [aot.md](aot.md) | AOT compiler architecture and source layout |
 | [mir-plan.md](mir-plan.md) | MIR design and the M0–M7 migration record (complete) |
-| [perf-v3-roadmap.md](perf-v3-roadmap.md) | Current performance roadmap. P0 is done. |
+| [perf-v3-roadmap.md](perf-v3-roadmap.md) | Current performance roadmap. P0 and P1 are done. |
 | [backlog.md](backlog.md) | Proposed work not yet scheduled |
 
 ## Research notes
@@ -28,6 +28,6 @@
 | [mir-milestones.md](research/mir-milestones.md) | Per-milestone MIR migration results, M0–M7b |
 | [perf-v3-octane.md](research/perf-v3-octane.md) | Octane profile behind the v3 roadmap |
 | [perf-v3-webtooling.md](research/perf-v3-webtooling.md) | Web Tooling profile behind the v3 roadmap |
-| [perf-v3-p0.md](research/perf-v3-p0.md) | Results for each v3 P0 item |
+| [perf-v3-p0.md](research/perf-v3-p0.md), [perf-v3-p1.md](research/perf-v3-p1.md) | Results for each v3 P0 and P1 item |
 
 Superseded baseline-era plans and surveys were removed. They remain in git history before `80bb750`.

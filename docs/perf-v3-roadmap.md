@@ -66,7 +66,30 @@ P0 5개는 모두 병합했다.
 | 4 | **dense 배열 `slice`/`concat` 일괄 복사.** CoffeeScript 파서 스택 slice가 포함 기준 42.5%다. | CoffeeScript 10–21% | M | species·hole·예외 정리. C 경로부터 시작 |
 | 5 | **0인자 `new Array()` 특화** (O0에서도 적용) | DeltaBlue 3–6% | M | cross-realm·subclass 가드 |
 
-### P1 — 공통 런타임 비용 (공수가 크고 효과가 넓은 것)
+### P1 — 공통 런타임 비용 (완료, `581d7b4`)
+
+P1 4개를 모두 병합했다.
+
+**합친 효과:** v0.13.0 대비 4쌍 교차 측정의 중앙값이다. 1분 부하는 5.6–5.9였다.
+
+| 범위 | 변화 |
+|---|---|
+| Octane 기하평균 | **−6.5%** |
+| Web Tooling 기하평균 | **−6.8%** |
+
+- **크게 줄어든 항목:** RayTrace −16.1%, Acorn −14.4%, Esprima −14.3%, Splay −14.2%, source-map −12.4%, DeltaBlue −10.7%, Richards −7.2%
+- **변화가 없는 항목:** Crypto, EarleyBoyer, CoffeeScript는 ±1% 안이다.
+
+| 항목 | 결과 | 단독 측정 |
+|---|---|---|
+| 6 | 생성자와 리터럴의 짧은 shape를 런타임당 최대 256개까지 GC 전까지 유지해 전이 해시 테이블을 재사용한다. C만 바뀌었다. | RayTrace −14.7%, Esprima −13.4%, Acorn −12.7%, DeltaBlue −8.5% |
+| 7 | megamorphic 읽기 사이트에서 남는 IC 세 칸에 shape별 own 데이터를 캐시한다. C만 바뀌었다. | PostCSS −6.1%, Bublé −5.6%, TS −5.5%. babylon은 +1.5%일 수 있다. |
+| 8 | O2 호출 arm을 공유하고, frame 재검사를 없애고, 인접 owned Dup을 미룬다. mir-v23. | Richards −7.0%. WT 타깃은 효과가 없다. |
+| 9 | 인라인 2속성 객체의 해제를 단축하고, 숫자 배열의 해제 순회를 생략하고, 짧은 Latin-1 연결의 복사를 줄인다. C만 바뀌었다. | Splay −4.3~−6.3%. EarleyBoyer와 RayTrace는 효과가 없다. |
+
+세부 수치는 [perf-v3-p1](research/perf-v3-p1.md)에 있다.
+
+원래 계획은 아래와 같다.
 
 | # | 작업 | 효과 | 공수 |
 |---|---|---|---|
