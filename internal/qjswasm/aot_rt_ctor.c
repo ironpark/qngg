@@ -195,6 +195,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_new_shape_obj(JSContext *ctx,
             return JS_EXCEPTION;
         }
     }
+    qjs_keep_shape(rt, JS_VALUE_GET_OBJ(obj)->shape);
     return obj;
 }
 
@@ -261,6 +262,7 @@ QJS_AOT_EXPORT JSValue qjs_rt_new_lit_obj(JSContext *ctx,
             return JS_EXCEPTION;
         }
     }
+    qjs_keep_shape(rt, JS_VALUE_GET_OBJ(obj)->shape);
     return obj;
 }
 

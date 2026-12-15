@@ -675,6 +675,8 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                                !__JS_AtomIsTaggedInt(atom)) &&
                 likely(qjs_proto_chain_allows_create(p->shape->proto, atom))) {
                 JSShape *old_sh = p->shape;
+                if (old_sh->prop_count == 0)
+                    qjs_keep_shape(ctx->rt, old_sh);
                 JSShape *new_sh = find_hashed_shape_prop(ctx->rt, old_sh, atom, JS_PROP_C_W_E);
                 if (likely(new_sh != NULL && new_sh->deleted_prop_count == 0)) {
                     if (new_sh->prop_size > old_sh->prop_size) {
@@ -706,6 +708,7 @@ QJS_AOT_EXPORT int32_t qjs_rt_put_field_ic(JSContext *ctx, JSValue obj,
                         return -1;
                     }
                     npr->u.value = val;
+                    qjs_keep_shape(ctx->rt, p->shape);
                     JS_FreeValue(ctx, obj);
                     return 0;
                 }

@@ -136,7 +136,7 @@
  typedef struct JSCallSiteData {
      JSValue filename;
      JSValue func;
-@@ -1282,6 +1360,81 @@ static JSValue JS_CallInternal(JSContext *ctx, JSValue
+@@ -1282,6 +1360,82 @@ static JSValue JS_CallInternal(JSContext *ctx, JSValue
  static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                 JSValueConst this_obj, JSValueConst new_target,
                                 int argc, JSValueConst *argv, int flags);
@@ -154,6 +154,7 @@
 +static void qjs_cache_freed_shape_id(JSRuntime *rt, const JSShape *sh);
 +static void qjs_invalidate_shape_id_proto(JSRuntime *rt, JSObject *proto);
 +static void qjs_invalidate_shape_id_atom(JSRuntime *rt, uint32_t atom);
++static void qjs_drop_shapes(JSRuntime *rt);
 +static void qjs_free_shape_id_cache(JSRuntime *rt);
 +static void qjs_free_regexp_cache(JSRuntime *rt);
 +static void qjs_regexp_invalidate_bc(JSRuntime *rt, const uint8_t *bc_buf);
@@ -835,6 +836,13 @@
      case JS_TAG_FUNCTION_BYTECODE:
          {
              JSGCObjectHeader *p = JS_VALUE_GET_PTR(v);
+@@ -7681,5 +8133,6 @@
+ void JS_RunGC(JSRuntime *rt)
+ {
++    qjs_drop_shapes(rt);
+     /* decrement the reference of the children of each object. mark =
+        1 after this pass. */
+     gc_decref(rt);
 @@ -7689,6 +8141,9 @@ void JS_RunGC(JSRuntime *rt)
  
      /* free the GC objects in a cycle */

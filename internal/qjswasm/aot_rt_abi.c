@@ -139,9 +139,26 @@ typedef struct QJSShapeIDCache {
      * shape_id hashing here (qjs_shape_id_hint). Only a hint: the entry is
      * checked on use. */
     uint16_t by_id[QJS_SHAPE_ID_CACHE_TOTAL];
+    JSShape *shapes[256];
     QJSShapeIDCacheEntry e[QJS_SHAPE_ID_CACHE_TOTAL];
 } QJSShapeIDCache;
 
+
+/* Keep short-lived constructor prefixes and literal layouts in QuickJS's
+ * shape table. Sharing forces copy-on-write on the next append. Release
+ * every reference before cycle detection, including at runtime teardown,
+ * so neither prototype graphs nor their cycles become permanent roots. */
+static void qjs_drop_shapes(JSRuntime *rt)
+{
+    QJSShapeIDCache *c = rt->aot_shape_id_cache;
+    if (!c)
+        return;
+    for (size_t i = 0; i < countof(c->shapes); i++) {
+        JSShape *sh = c->shapes[i];
+        c->shapes[i] = NULL;
+        js_free_shape_null(rt, sh);
+    }
+}
 
 static inline uint32_t qjs_shape_id_proto_bit(uint32_t proto)
 {
@@ -261,6 +278,20 @@ static bool qjs_shape_id_props_cacheable(JSRuntime *rt,
             return false;
     }
     return true;
+}
+
+static inline void qjs_keep_shape(JSRuntime *rt, JSShape *sh)
+{
+    QJSShapeIDCache *c = rt->aot_shape_id_cache;
+    if (!c || !sh->is_hashed || sh->prop_count > QJS_INLINE_PROP_MAX ||
+        !qjs_shape_id_props_cacheable(rt, get_shape_prop(sh), sh->prop_count))
+        return;
+    JSShape **slot = &c->shapes[sh->hash & (countof(c->shapes) - 1)];
+    JSShape *old = *slot;
+    if (old != sh) {
+        *slot = js_dup_shape(sh);
+        js_free_shape_null(rt, old);
+    }
 }
 
 static bool qjs_shape_id_entry_matches(const QJSShapeIDCacheEntry *e,

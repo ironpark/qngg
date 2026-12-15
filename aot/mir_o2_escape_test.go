@@ -322,6 +322,12 @@ func runEscapeStress(t *testing.T, name string, seed, fireAt uint64, knobs uint3
 	require.NoError(t, err)
 	v.Free()
 
+	// Drop shapes retained during warmup so replacing Pt.prototype can
+	// still release the original prototype while the object is virtual.
+	if name == "protodrop" {
+		rt.GC()
+	}
+
 	host, err := aotbridge.HostFor(rt)
 	require.NoError(t, err)
 
