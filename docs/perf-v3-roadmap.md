@@ -1,0 +1,65 @@
+# QNGG 성능 로드맵 v3 (MIR 이후)
+
+- **기준 커밋:** `80bb750`
+- **파이프라인:** MIR O0 + strict O2. baseline과 Tier 1.5는 삭제되었다.
+- **근거 자료:**
+  - [Octane 프로파일](research/perf-v3-octane.md)
+  - [Web Tooling 프로파일](research/perf-v3-webtooling.md)
+- [v2 로드맵](perf-v2-roadmap.md)은 삭제된 baseline 기준이라 이 문서로 대체한다.
+- **예상치 읽는 법:**
+  - % 수치는 해당 suite/로드의 실행 시간 단축 추정이다.
+  - 실측값은 **실측**으로 표시한 것뿐이다. 나머지는 A/B 실험 전 가설이며 서로 겹친다.
+
+## 요약
+
+- **WT의 시간 분포:**
+  - 생성 코드(O0 23% + O2 13%)보다 C 쪽이 크다. 도우미·속성 처리 24%, GC·할당 15%다.
+  - 그래서 코드 품질만 2배로 올려도 1.22배에 그친다.
+  - 큰 개선은 객체·속성·호출 런타임 비용을 줄이거나, 로드별 병리적 경로를 고쳐야 나온다. 병리적 경로의 예는 Prettier 슬롯 소진·RegExp 재컴파일, CoffeeScript slice다.
+- **Octane의 상태:**
+  - Richards·Crypto는 이미 O2가 지배적이다.
+  - 남은 기회는 크게 둘이다.
+    - 객체 생성·shape 전이: DeltaBlue, RayTrace
+    - O2가 설치되지 않거나 적용되지 못하는 함수:
+      - EarleyBoyer: 설치 검증 실패
+      - RayTrace: IC 152개로 상한 초과
+      - Splay: 무효화 후 O0에 머묾
+- **v2 항목 재검증:** `instanceof`와 `string.length`는 이미 인라인되어 해결된 것으로 본다(fallback 0.1–0.5%). 객체 리터럴 fusion과 기본 내장 intrinsic도 이미 존재한다.
+
+## 우선순위
+
+### P0 — 작고 근거가 확실한 것
+
+| # | 작업 | 효과 | 공수 | 비고 |
+|---|---|---|---|---|
+| 1 | **AOT 테이블 슬롯 여유 확보.** Prettier는 16,384슬롯을 소진해 580개 함수가 빠지고 O2가 0이다. 기본값 상향, 또는 번들 크기에 맞춘 자동 산정이 필요하다. | Prettier **−11.3% 실측** (32,768 옵션) | S | 메모리 증가, 정규식 JIT과 테이블 공유 |
+| 2 | **EarleyBoyer O2 설치 실패 진단.** 상위 3개 함수(guest 78.5%)는 O2 ready 상태까지 가지만 `installReadyEntry` live 검증에서 떨어진다. 먼저 실패 분기를 계측하고, 그다음 재시도·불안정 대상 제거를 넣는다. | EarleyBoyer 8–16% | M | 정상 동작이 아닐 가능성이 있어 버그 수정 성격이다 |
+| 3 | **동일 패턴 RegExp 컴파일 캐시.** Prettier L21662가 같은 패턴으로 매번 `new RegExp`를 만든다(`js_compile_regexp` 포함 25%). | Prettier 8–15% | M | lastIndex·객체 동일성 분리, 캐시 상한 |
+| 4 | **dense 배열 `slice`/`concat` 일괄 복사.** CoffeeScript 파서 스택 slice가 포함 기준 42.5%다. | CoffeeScript 10–21% | M | species·hole·예외 정리. C 경로부터 시작 |
+| 5 | **0인자 `new Array()` 특화** (O0에서도 적용) | DeltaBlue 3–6% | M | cross-realm·subclass 가드 |
+
+### P1 — 공통 런타임 비용 (공수가 크고 효과가 넓은 것)
+
+| # | 작업 | 효과 | 공수 |
+|---|---|---|---|
+| 6 | **객체 생성·초기 shape 전이 캐시와 공간 예약.** 생성자 prefix와 literal의 최종 shape를 재사용한다. Octane #1과 WT #5를 통합한 항목이다. | DeltaBlue 5–9%, RayTrace 4–8%, Acorn·Espree 2–3%, Esprima 2–4% | L |
+| 7 | **속성 읽기 IC 실패 분류와 안정 실패 캐시.** 실패를 own/proto/부재/epoch로 나눈다. | Bublé 4–6%, PostCSS·Babel·Prepack 2–3% | M |
+| 8 | **호출 비용 축소.** `$call1/2` 전달·참조계수 비용, 안정 2-대상 fast ABI, 중복 frame 설정 제거. Octane #4와 WT #2를 통합한 항목이다. | Richards 5–9%, TS 2–4%, 기타 1–3% | L |
+| 9 | **일반 객체 해제와 배열 리터럴 경량화** | Splay 4–7%, EarleyBoyer 1–3% | L |
+
+### P2 — O2 적용 범위 확장과 개별 경로
+
+| # | 작업 | 효과 | 공수 |
+|---|---|---|---|
+| 10 | IC가 많은 뜨거운 함수에 제한적 O2 시도 (`rayTrace` 152 IC) | RayTrace 2–6% | M |
+| 11 | 대형 함수 부분 특수화, 일반 사본에 피드백 전달 (Babylon `processComment` 10.3%, `parseExprAtom`, PostCSS `nextToken`) | 0.6–2% | L |
+| 12 | `am3` 배열 확장 시 빠른 루프 유지 | Crypto 5–10% | L |
+| 13 | RegExp `exec` 호출·결과 생성 경량화 | Octane RegExp 4–8% | L |
+| 14 | 캡처가 적은 클로저 생성·해제 경량화 | Terser·Uglify·TS 1–3% | L |
+| 15 | Splay `splay_` 반복 무효화 후 O0 잔류 해소 (#6 후속) | 미산정 | M |
+
+## 진행 원칙
+
+- **각 항목의 첫 단계:** 계측으로 가정을 확인한다. 예: IC 실패 분포, slice 재사용률, 설치 실패 분기.
+- **구현 후 A/B 게이트:** 부하 < 12에서 Octane, WT, babylon을 측정한다.
+- **동시 진행:** P0의 1–5는 서로 독립이라 병렬로 진행할 수 있다.
