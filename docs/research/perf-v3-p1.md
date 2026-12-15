@@ -474,9 +474,11 @@ objects during cycle removal (77,688).
 | RayTrace | separate | 9+ | 0, 0, 20 |
 
 In a separate 5s native Splay profile (3,520 Wasm samples), resolving
-the closest QuickJS caller in sample's tree via the perf map placed 71
-_platform_memmove samples under JS_ConcatString2, seven under
-JS_NewArrayFrom and five elsewhere. The temporary probe counted 563,200
+the closest QuickJS caller with ParseMacSample and the perf map gave
+156 _platform_memmove and 65 wasmtime_builtin_memory_copy self samples
+(6.28% combined). JS_ConcatString2 accounted for 123 + 48 and
+JS_NewArrayFrom for 26 + 15. The remaining nine were in js_realloc_rt,
+JS_ToStringInternal and qjs_rt_put_field_ic. The temporary probe counted 563,200
 copies of each operand in JS_ConcatString1 (22,399,872 bytes combined)
 and 281,602 copies in JS_NewArrayFrom (22,528,024 bytes). Each leaf
 concatenates twice and creates a ten-number array. These variable-size

@@ -516,6 +516,42 @@
          goto fail;
      }
      r = js_malloc(ctx, sizeof(*r));
+@@ -5610,6 +5610,23 @@
+ /* flat string concatenation - used by rope when concatenating short strings */
+ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2);
+-
++
++/* Avoid a Wasm memory.copy call for short Latin-1 operands. The output
++   is fresh. Overlapping end stores copy the same bytes and stay in bounds. */
++static inline void qjs_concat_copy(uint8_t *dst, const uint8_t *src, uint32_t n)
++{
++    if (n >= 16 && n <= 48) {
++        memcpy(dst, src, 16);
++        if (n > 32)
++            memcpy(dst + 16, src + 16, 16);
++        memcpy(dst + (n - 16), src + (n - 16), 16);
++    } else if (n >= 8 && n < 16) {
++        memcpy(dst, src, 8);
++        memcpy(dst + (n - 8), src + (n - 8), 8);
++    } else {
++        memcpy(dst, src, n);
++    }
++}
++
+ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
+ {
+     JSString *p;
+@@ -5624,8 +5641,8 @@
+     if (!p)
+         return JS_EXCEPTION;
+     if (!is_wide_char) {
+-        memcpy(str8(p), str8(p1), p1->len);
+-        memcpy(str8(p) + p1->len, str8(p2), p2->len);
++        qjs_concat_copy(str8(p), str8(p1), p1->len);
++        qjs_concat_copy(str8(p) + p1->len, str8(p2), p2->len);
+         str8(p)[len] = '\0';
+     } else {
+         copy_str16(str16(p), p1, 0, p1->len);
 @@ -5895,8 +6186,10 @@ static inline JSShape *js_new_shape_nohash(JSContext *
      sh = get_shape_from_alloc(sh_alloc, hash_size);
      JS_REF_COUNT(sh) = 1;
@@ -664,15 +700,24 @@
              p->u.array.u.values = NULL;
              p->u.array.count = 0;
              p->u.array.u1.size = 0;
-@@ -6603,6 +6914,7 @@ JSValue JS_NewArrayFrom(JSContext *ctx, int count, con
+@@ -6603,6 +6914,15 @@ JSValue JS_NewArrayFrom(JSContext *ctx, int count, con
          p->u.array.count = count;
          p->prop[0].u.value = js_int32(count);
-         memcpy(p->u.array.u.values, values, count * sizeof(*values));
-+        qjs_array_rescan_num(p);
+-        memcpy(p->u.array.u.values, values, count * sizeof(*values));
++        if (count <= 16) {
++            /* Transfer ownership and classify the fresh array in one pass. */
++            for (i = 0; i < count; i++) {
++                p->u.array.u.values[i] = values[i];
++                qjs_array_note_store(p, values[i]);
++            }
++        } else {
++            memcpy(p->u.array.u.values, values, count * sizeof(*values));
++            qjs_array_rescan_num(p);
++        }
      }
      return obj;
  exception:
-@@ -7246,7 +7558,120 @@ static void free_object(JSRuntime *rt, JSObject *p)
+@@ -7246,7 +7558,130 @@ static void free_object(JSRuntime *rt, JSObject *p)
      JSClassFinalizer *finalizer;
      JSShape *sh;
      JSShapeProperty *pr;
@@ -684,6 +729,16 @@
 +            p->free_mark = 1;
 +            sh = p->shape;
 +            pr = get_shape_prop(sh);
++            /* Pairs and binary tree nodes. Keep nested releases on the
++               normal zero-refcount work list, including aliased children. */
++            if (sh->prop_count == 2 && js_obj_has_inline_prop(p) &&
++                ((pr[0].flags | pr[1].flags) & JS_PROP_TMASK) == JS_PROP_NORMAL) {
++                JS_FreeValueRT(rt, p->prop[0].u.value);
++                JS_FreeValueRT(rt, p->prop[1].u.value);
++                js_free_shape(rt, sh);
++                js_free_rt(rt, p);
++                return;
++            }
 +            for (i = 0; i < sh->prop_count; i++) {
 +                if (likely((pr->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)) {
 +                    JSValue val = p->prop[i].u.value;
@@ -719,7 +774,7 @@
 +                js_free_rt(rt, p->prop);
 +            js_free_shape(rt, sh);
 +            if (p->u.array.u.values) {
-+                uint32_t j, n = p->u.array.count;
++                uint32_t j, n = p->aot_num_elems ? 0 : p->u.array.count;
 +                JSValue *vals = p->u.array.u.values;
 +                for (j = 0; j < n; j++) {
 +                    JSValue val = vals[j];
