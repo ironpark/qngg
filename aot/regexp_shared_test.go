@@ -319,3 +319,16 @@ func TestRegExpCompilerVersionMatchesCodegenFingerprint(t *testing.T) {
 		"RegExp Wasm codegen changed without bumping regexpjit.CompilerVersion (%s); bump CompilerVersion and update wantDigest to %s",
 		regexpjit.CompilerVersion, gotDigest)
 }
+
+// The JIT counts executions by bytecode pointer. Two short-lived objects
+// can only reach threshold two if the compile cache kept the bytecode alive.
+func TestRegExpCompileCacheSharesJITCount(t *testing.T) {
+	rt, ctrl := newRegExpTestRuntime(t, RegExpConfig{Threshold: 2, SyncCompile: true})
+	defer closeRegExpTestRuntime(t, rt, ctrl)
+
+	evalRegExpScript(t, rt, `new RegExp("cache_[a-z]+", "gi").test("cache_one")`)
+	require.Zero(t, ctrl.Stats().CompiledPatterns)
+	rt.GC()
+	evalRegExpScript(t, rt, `new RegExp("cache_[a-z]+", "ig").test("cache_two")`)
+	require.Equal(t, 1, ctrl.Stats().CompiledPatterns)
+}

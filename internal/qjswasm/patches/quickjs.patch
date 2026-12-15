@@ -9,7 +9,7 @@
      _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
  } JSArenaState;
  
-@@ -427,6 +429,17 @@ struct JSRuntime {
+@@ -427,6 +429,25 @@ struct JSRuntime {
      void *user_opaque;
      void *libc_opaque;
      JSRuntimeFinalizerState *finalizers;
@@ -24,6 +24,14 @@
 +    uint32_t *aot_regexp_stack;
 +    void *regexp_proto_cache;
 +    void *aot_gconst; /* QJSAOTGConstTable: Tier 1.5 global constant guard cells */
++    /* Last small regexp compiled. Copy the encoded key so a slice cannot
++       pin its parent. Only the immutable bytecode string is shared. */
++    struct {
++        JSValue bytecode;
++        int flags;
++        size_t len;
++        char source[256];
++    } regexp_compile_cache;
  };
  
  typedef struct JSStackFrame {
@@ -449,11 +457,12 @@
              js_free_rt(rt, strv(str));
              break;
          }
-@@ -2702,6 +2980,9 @@ void JS_FreeRuntime(JSRuntime *rt)
+@@ -2702,6 +2980,10 @@ void JS_FreeRuntime(JSRuntime *rt)
      init_list_head(&rt->job_list);
  
      JS_RunGC(rt);
 +    qjs_free_shape_id_cache(rt);
++    JS_FreeValueRT(rt, rt->regexp_compile_cache.bytecode);
 +    qjs_free_regexp_cache(rt);
 +    qjs_free_gconst(rt);
  
@@ -1301,6 +1310,43 @@
          splitter = JS_GetProperty(ctx, separator, JS_ATOM_Symbol_split);
          if (JS_IsException(splitter))
              return JS_EXCEPTION;
+@@ -49629,10 +50242,18 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+                            !(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)));
+     if (!str)
+         return JS_EXCEPTION;
++    JSRuntime *rt = ctx->rt;
++    if (JS_IsString(rt->regexp_compile_cache.bytecode) &&
++        rt->regexp_compile_cache.flags == re_flags &&
++        rt->regexp_compile_cache.len == len &&
++        !memcmp(rt->regexp_compile_cache.source, str, len)) {
++        JS_FreeCString(ctx, str);
++        return js_dup(rt->regexp_compile_cache.bytecode);
++    }
+     re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
+                                   sizeof(error_msg), str, len, re_flags, ctx);
+-    JS_FreeCString(ctx, str);
+     if (!re_bytecode_buf) {
++        JS_FreeCString(ctx, str);
+         JS_ThrowSyntaxError(ctx, "%s", error_msg);
+         return JS_EXCEPTION;
+     }
+@@ -49645,6 +50266,16 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+         JSString *p = JS_VALUE_GET_STRING(ret);
+         p->kind = JS_STRING_KIND_INDIRECT;
+         p->len = re_bytecode_len;
++        if (len <= sizeof(rt->regexp_compile_cache.source) &&
++            re_bytecode_len <= 4096 &&
++            js_malloc_usable_size(ctx, re_bytecode_buf) <= 4096) {
++            JS_FreeValue(ctx, rt->regexp_compile_cache.bytecode);
++            rt->regexp_compile_cache.bytecode = js_dup(ret);
++            rt->regexp_compile_cache.flags = re_flags;
++            rt->regexp_compile_cache.len = len;
++            memcpy(rt->regexp_compile_cache.source, str, len);
++        }
+     }
++    JS_FreeCString(ctx, str);
+     return ret;
+ }
 @@ -50101,6 +50705,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueC
      JSValue indices, indices_groups;
      uint8_t *re_bytecode;
