@@ -266,3 +266,57 @@ The Linux rebuild, Go build, Windows vet, benchmark vet, formatting,
 golangci-lint (zero issues) and uncached full Go tests passed. Also ran
 the new tests, baseline megamorphic cache and property IC parity, O2
 generic megamorphic and shape ID rebuild tests with QNGG_MIR_VERIFY=all.
+
+## P1 #8. Compiled calls
+
+### Before implementation
+
+At 1d629e4 a temporary Go overlay added Wasm counters to MIR callN,
+the generic helpers, batch arms and fast entries. Each fresh runtime
+warmed up for 3,000 Richards iterations or five Web Tooling iterations,
+cleared counters and ran one more iteration, then verified tearDown.
+These are dynamic work counts. They cannot divide native cycles among
+overlapping operations. Instrumentation affects asynchronous installation.
+The earlier native samples put Richards direct and lazy helpers at 15.0%
+and 3.8%, and TypeScript and babel-minify generic helpers at 12.5% and 9.7%.
+
+Each generated call site kept two distinct bytecode function object
+addresses and marked a third as 3+. Counts include separate compiled
+copies, exclude inlines and may merge recycled addresses. Other includes
+builtins and all other non-bytecode objects, counted per invocation.
+The first three columns give sites / invocations.
+
+| Workload | One | Two | 3+ | Other | Calls with 1 / 2 args |
+|---|---:|---:|---:|---:|---:|
+| Richards | 23 / 13241 | 0 / 0 | 1 / 6573 | 0 | 10903 / 2322 |
+| typescript | 3891 / 2084723 | 1869 / 448659 | 241 / 176030 | 651849 | 1924450 / 611391 |
+| babel-minify | 2203 / 1950637 | 9 / 801 | 51 / 122938 | 315711 | 1168512 / 403053 |
+| source-map | 121 / 2377208 | 6 / 886452 | 6 / 10272 | 1154138 | 1907563 / 1693667 |
+
+| Workload | O2 arm checks / fast hits | Generic checks / linked frames | Fixed argv stores | Lazy links | Fast interrupt debits / polls | Spec budget checks / callbacks | Declines to C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Richards | 28826 / 19804 | 10 / 10 | 12 | 12389 | 17796 / 1 | 13 / 0 | 0 |
+| typescript | 0 / 0 | 3361261 / 2664649 | 2730102 | 0 | 0 / 0 | 1917751 / 111 | 696612 |
+| babel-minify | 701535 / 638774 | 1751313 / 1376269 | 1306237 | 607730 | 581970 / 59 | 1141060 / 78 | 375044 |
+| source-map | 67373 / 67373 | 4360697 / 3098189 | 5839542 | 67373 | 67373 / 5 | 969089 / 141 | 1262508 |
+
+Each generic success sets up a packed frame, saves new.target, checks
+the exception sentinel on return (zero taken), restores the frame and SP.
+The caller tests for decline and releases owned operands on success.
+No batch standard-ABI arm hit. Interrupt counts cover fast entry only.
+Richards ran 19,815 curPC frame checks and 19,817 entryFrame checks.
+callN immediately follows a frame-observing operation or tail PC update.
+The 9,022 extra arm checks each transfer control to another helper.
+
+| Workload | Successful argument slots | Already borrowed | RC-valued slots left to release | Adjacent owned Dups / RC-valued |
+|---|---:|---:|---:|---:|
+| Richards | 15594 | 2578 | 7756 | 8 / 8 |
+| typescript | 2862819 | 1021718 | 798236 | 367032 / 249138 |
+| babel-minify | 2076157 | 656398 | 1093712 | 471646 / 461378 |
+| source-map | 6282872 | 1194574 | 2417401 | 2327555 / 1557946 |
+
+Last column counts potential pairs across all paths including function
+and receiver, before knowing whether the helper succeeds. Try deferring
+these copies until decline, combining O2 arms in one helper and dropping
+the redundant frame test. Two-target coverage varies sharply and existing
+O2 already supports four arms. Leave target checks and budgets intact.
