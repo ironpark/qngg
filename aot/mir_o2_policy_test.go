@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ironpark/qngg"
 	"github.com/ironpark/qngg/aot/internal/mir/codegen"
@@ -634,10 +635,11 @@ t()`
 
 func TestMIRO2RetryInstall(t *testing.T) {
 	e := o2EntryState{ready: true}
-	assert.False(t, e.retryInstall(), "first speculative load")
-	e.recompiles = 1
+	assert.True(t, e.retryInstall(), "first speculative load")
+	e.recompiles++
+	assert.False(t, e.retryInstall(), "shared cap with replacements")
 
-	e.ready = false
+	e = o2EntryState{recompiles: 1}
 	assert.False(t, e.retryInstall(), "non-O2 result")
 	e.ready = true
 	assert.True(t, e.retryInstall())
@@ -697,4 +699,71 @@ func TestMIRO2SpeculateThreshold(t *testing.T) {
 		assert.Equal(t, uint32(256), speculateThreshold(256, false))
 
 	})
+}
+
+// Change an unrelated prototype after the snapshot but before the first
+// asynchronous install. The stale code must never become live.
+func TestMIRO2FirstInstallEpoch(t *testing.T) {
+	const src = `
+function recur(n) { return n ? 1 + recur(n-1) : 0 }
+function run(n) { let sum=0; for(let i=0;i<n;i++) sum+=recur(3); return sum }
+`
+	ctx := context.Background()
+	rt, err := qngg.New(qngg.WithLeakCheck())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rt.Close()) }()
+
+	v, b, err := Eval(ctx, rt, src, EvalConfig{NonStrict: true, SpeculateThreshold: 32})
+	require.NoError(t, err)
+	v.Free()
+	defer func() { require.NoError(t, b.Close()) }()
+
+	run := func(js, want string) {
+		t.Helper()
+		v, err := rt.Eval(ctx, js, qngg.WithNonStrict())
+		require.NoError(t, err)
+		defer v.Free()
+		require.Equal(t, want, v.String())
+	}
+
+	var e *specEntry
+	for _, entry := range b.specMgr.bySlot {
+		if entry.fn().Line == 2 {
+			e = entry
+			break
+		}
+	}
+	require.NotNil(t, e)
+
+	waitReady := func() {
+		t.Helper()
+		require.Equal(t, specQueued, e.state)
+		select {
+		case batch := <-b.specMgr.readyCh:
+			b.specMgr.applyBatchResult(batch)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for recursive function")
+		}
+		require.Equal(t, specReady, e.state)
+		require.NotEmpty(t, e.readyChecks)
+	}
+
+	// Four recursive entries per iteration. Stop exactly at each budget
+	// boundary so the worker cannot win a race to install the result.
+	run("run(8)", "24")
+	waitReady()
+	oldSlot := e.specSlot
+	require.NotZero(t, oldSlot)
+
+	run("Object.prototype.extra=1; run(4)", "12")
+	require.False(t, e.o2.live)
+	require.Equal(t, specIdle, e.state)
+
+	run("run(1024)", "3072")
+	waitReady()
+	require.NotEqual(t, oldSlot, e.specSlot)
+	run("run(4)", "12")
+	require.True(t, e.o2.live)
+	run("run(8)", "24")
+	require.Zero(t, e.o2.recompiles)
 }

@@ -72,7 +72,7 @@ type o2EntryState struct {
 	// unstable: an invalidation came from megamorphic sites only, and O2
 	// compiled the function again with them slow (o2KeepUnstable).
 	unstable bool
-	// retriedInstall limits retries after a replacement failed live checks.
+	// retriedInstall allows one retry across first install and replacements.
 	retriedInstall bool
 }
 

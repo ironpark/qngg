@@ -630,18 +630,30 @@ func (m *specManager) o2GiveUp(entry *specEntry) {
 	}
 }
 
-// retryInstall gives a hot O2 replacement one more chance if the
+// retryInstall gives a hot O2 function one more chance if the
 // asynchronous result failed live checks (e.g. the prototype epoch
 // changed during compilation). Never reuse its targets or generation.
 // The higher budget limits duplicate compilation of cold functions.
 func (e *o2EntryState) retryInstall() bool {
-	if !e.ready || e.recompiles == 0 || e.retriedInstall {
+	if !e.ready || e.retriedInstall {
 		return false
 	}
 
 	e.retriedInstall = true
 
 	return true
+}
+
+// A first install can race startup epoch changes across multiple hot
+// batches. Wait for 128 thresholds of activity before resampling, unless
+// another hot caller promotes this direct target first. Fresh call ICs
+// already exclude stale epochs and megamorphic closure sites.
+func (p o2Policy) installRetryBudget(threshold uint32, recompiles int) uint32 {
+	if recompiles == 0 && p.backoff {
+		return uint32(min(uint64(threshold)*128, 1<<30))
+	}
+
+	return p.o2Rearm(threshold, o2MaxRecompiles+1)
 }
 
 const o2MinRemoved = 2

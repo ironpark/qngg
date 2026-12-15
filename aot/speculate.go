@@ -549,8 +549,7 @@ func (m *specManager) installReadyEntry(ctxPtr, bcPtr uint32, entry *specEntry) 
 		m.o2Unverified(entry)
 
 		if entry.o2.retryInstall() {
-			// Back off to 32 times the threshold (8,192 calls by default).
-			budget := m.knobs.o2Policy.o2Rearm(m.threshold, o2MaxRecompiles+1)
+			budget := m.knobs.o2Policy.installRetryBudget(m.threshold, entry.o2.recompiles)
 			if m.writeU32(bcPtr+m.abi.OffFuncBCAOTSpecBudget, budget) {
 				entry.state = specIdle
 			}
