@@ -487,3 +487,102 @@ and source counts cannot apportion the entire earlier 6.1 points.
 Try specializing the existing plain release branch for two data slots,
 using the numeric array invariant at release and avoiding short bulk
 copies on construction and concatenation.
+
+### Changes and risks
+
+431c986 specializes the existing plain-object branch for exactly two
+inline normal properties, including refs to the same child. It keeps
+the existing prototype, pin, weak-link and GC-phase exclusions, unlinks
+the object and sets free_mark as before. Both slots go through
+JS_FreeValueRT in order, so the iterative zero-refcount list still
+handles nested destruction. Shape release is unchanged, including the
+extra references from #6. No change to cycle removal, descriptor
+fallback, allocator accounting or object layout.
+
+Fast array release skips the element walk when aot_num_elems proves
+all elements are numbers. This relies on the same store invariant as
+generated numeric element writes. A missed transition could leak a
+reference. JS_NewArrayFrom copies and classifies up to 16 elements in
+one pass after successful allocation. It still consumes the arguments
+on failure. Flat Latin-1 concatenation into fresh storage uses fixed
+8- or 16-byte copies for operands of 8–48 bytes. End stores may overlap
+within the destination but never read or write past either range.
+Other lengths use memcpy as before.
+
+Tests cover a 100,000-link chain, aliased children, a cycle, WeakMap,
+WeakRef and FinalizationRegistry observation, numeric-to-object array
+stores, mixed literals, short string boundaries and recovery after
+heap exhaustion. The Linux build adds 686 bytes to qjs.wasm and leaves
+qjs.symbols byte-identical. No MIR output or ABI change (mir-v23).
+
+A second 5s native Splay profile found 12 copy samples among 3,552
+Wasm samples (0.34%), none under the two targeted callers. This
+checks the attribution only. The second profile ran during verification
+with two Go and Rayon threads each, so compare elapsed time using the
+paired runs below.
+
+### Paired elapsed time
+
+A is 5f63109 and B is the runtime in 431c986. Apple M5 Ultra, Web
+Tooling 4a12828c6a1eed02a70c011bd080445dd319a05f. Ran go test -c
+binaries from benchmarks with GOMAXPROCS=3 and RAYON_NUM_THREADS=3.
+Each side ran in a fresh process in order AB BA AB BA AB per group.
+The target group used 2s per workload separately for qngg-aot and
+qngg. The other five Octane cases ran as one group at 500ms each.
+Web Tooling used 500ms per workload, one workload per process with
+up to two different workloads running concurrently. Some non-target
+Octane runs overlapped verification and profiling. Rejected any process
+reaching one-minute load 8 at launch, one-second samples or exit.
+Times are medians. Changes are B/A minus one, with geometric means
+of workload ratios for the full AOT suites.
+
+Retained one-minute loads were 3.46–4.74 on AOT targets, 2.97–3.68
+on interpreter targets, 3.33–7.80 on remaining Octane workloads and
+4.26–7.67 on Web Tooling. Four processes were discarded and repeated.
+
+| Engine | Workload | A ns/op | B ns/op | Change | Paired changes (%) |
+|---|---|---:|---:|---:|---|
+| qngg-aot | RayTrace | 4,812,583 | 4,855,905 | +0.90% | -0.3, +2.2, +0.0, +3.1, +1.3 |
+| qngg-aot | EarleyBoyer | 19,823,932 | 20,043,992 | +1.11% | +0.9, -1.2, +1.5, -1.4, +2.6 |
+| qngg-aot | Splay | 632,386 | 592,462 | -6.31% | -6.3, -7.8, -7.7, -4.5, -3.9 |
+| qngg | RayTrace | 29,122,753 | 28,847,140 | -0.95% | +0.6, +0.0, -0.5, -1.3, -0.3 |
+| qngg | EarleyBoyer | 82,243,586 | 82,964,647 | +0.88% | +2.3, +0.9, -0.8, -0.7, +0.4 |
+| qngg | Splay | 1,448,780 | 1,429,273 | -1.35% | +3.7, -2.0, -0.9, -2.1, -5.5 |
+| qngg-aot | Richards | 354,146 | 362,348 | +2.32% | +0.8, +2.8, +4.2, -2.0, +1.6 |
+| qngg-aot | DeltaBlue | 843,770 | 814,064 | -3.52% | -3.7, -0.3, -1.9, -2.3, -0.8 |
+| qngg-aot | Crypto | 5,788,558 | 5,860,798 | +1.25% | +3.4, +1.7, +17.2, +0.2, -3.3 |
+| qngg-aot | RegExp | 15,440,015 | 15,659,713 | +1.42% | -1.2, +4.8, +2.5, -3.2, +0.9 |
+| qngg-aot | NavierStokes | 2,547,568 | 2,540,037 | -0.30% | -1.3, +2.0, -0.2, -1.0, -0.7 |
+| qngg-aot | acorn | 339,645,792 | 344,559,146 | +1.45% | +5.2, -0.4, +6.0, -5.9, +2.0 |
+| qngg-aot | babel-minify | 162,861,344 | 168,438,180 | +3.42% | +7.9, +2.8, -2.3, -1.6, +2.2 |
+| qngg-aot | babel | 179,783,292 | 178,393,167 | -0.77% | +5.6, -3.8, -0.2, +3.7, -3.2 |
+| qngg-aot | babylon | 279,470,000 | 279,368,417 | -0.04% | -2.8, -0.2, +1.4, -0.5, -0.2 |
+| qngg-aot | buble | 190,230,347 | 196,598,417 | +3.35% | +0.8, +3.0, +7.0, -0.1, +6.2 |
+| qngg-aot | chai | 140,716,375 | 138,292,792 | -1.72% | -1.2, -2.3, -7.7, -0.8, -1.5 |
+| qngg-aot | coffeescript | 265,799,688 | 268,708,562 | +1.09% | +1.1, +2.2, +2.5, -1.8, -3.0 |
+| qngg-aot | espree | 362,611,896 | 367,418,334 | +1.33% | -0.7, +3.1, -1.1, +1.1, +6.2 |
+| qngg-aot | esprima | 291,598,042 | 292,555,020 | +0.33% | -1.1, -1.1, +0.3, -0.3, -1.9 |
+| qngg-aot | jshint | 198,517,556 | 196,931,903 | -0.80% | +3.1, -1.1, -2.5, -1.2, -0.2 |
+| qngg-aot | lebab | 221,452,695 | 218,941,972 | -1.13% | -0.1, -2.3, -1.9, -0.4, -2.7 |
+| qngg-aot | postcss | 213,276,208 | 211,299,931 | -0.93% | -0.8, -0.8, +1.2, -2.6, -8.0 |
+| qngg-aot | prepack | 183,440,958 | 181,371,389 | -1.13% | +2.4, -2.9, +2.9, -1.0, -4.8 |
+| qngg-aot | prettier | 238,211,153 | 242,906,139 | +1.97% | -2.2, +2.5, -2.9, +3.2, +3.8 |
+| qngg-aot | source-map | 188,734,264 | 184,465,444 | -2.26% | -1.3, -3.3, -0.2, +0.3, +0.8 |
+| qngg-aot | terser | 81,829,137 | 82,101,643 | +0.33% | -0.8, -2.1, +0.1, -1.3, +1.9 |
+| qngg-aot | typescript | 135,097,062 | 137,931,792 | +2.10% | +0.5, +3.0, +2.8, -3.7, -1.0 |
+| qngg-aot | uglify-js | 318,129,062 | 314,003,771 | -1.30% | -0.7, -3.3, -0.9, +1.4, -5.9 |
+
+Splay improved in all five AOT pairs (6.31% by medians) and four
+interpreter pairs (1.35%). The smaller interpreter result is uncertain.
+EarleyBoyer and RayTrace showed no convincing gain. The combined
+change cannot isolate pair release from the string and array work.
+The full AOT time geomean decreased 0.43% on Octane and increased
+0.28% on Web Tooling. Richards and Bublé slowed in four pairs each.
+The largest median slowdown was babel-minify (+3.42%, three slower
+pairs). Short regression windows, load changes and concurrent runs
+limit precision. Keep the repeatable Splay win and stop here.
+
+Go build, Windows vet, benchmark vet, golangci-lint (zero issues),
+gofmt and uncached full tests passed. QNGG_MIR_VERIFY=all passed
+the payload tests, array numeric bit, slab allocation, initial shapes,
+baseline array and object literal GC stress and refcounted escape parity.
