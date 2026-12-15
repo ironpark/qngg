@@ -285,8 +285,8 @@ func WithSnapshot(snap *Snapshot) Option {
 }
 
 // WithMaxAOTTableSlots limits the number of dynamic __indirect_function_table
-// slots that shared-memory AOT modules may allocate in this runtime. Zero
-// selects the default (16,384 slots); negative values fail New.
+// slots shared by AOT code and the RegExp JIT in this runtime. Zero
+// selects the default (32,768 slots); negative values fail New.
 func WithMaxAOTTableSlots(slots int) Option {
 	return func(c *runtimeConfig) { c.maxAOTTableSlots = slots }
 }

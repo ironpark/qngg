@@ -22,7 +22,8 @@ import (
 const (
 	// DefaultMaxTableSlots is the default per-runtime limit on dynamically
 	// allocated __indirect_function_table slots for shared-memory AOT code.
-	DefaultMaxTableSlots = 16384
+	// The table grows on demand, so unused headroom costs no table entries.
+	DefaultMaxTableSlots = 32768
 
 	// QJSImportModule is the Wasmtime linker module name under which qjs.wasm
 	// exports (memory and qjs_rt_* slow paths) are exposed to AOT modules.

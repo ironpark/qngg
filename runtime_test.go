@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	wasmtime "github.com/ironpark/wasmtime-pure-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +31,32 @@ func evalInt(t *testing.T, rt *Runtime, code string) int32 {
 	require.NoError(t, err)
 	defer val.Free()
 	return val.Int32()
+}
+
+func TestAOTTableGrowsOnDemand(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(WithMaxAOTTableSlots(0))
+	require.NoError(t, err)
+	defer rt.Close()
+
+	table := aotTable{rt: rt}
+	assert.Equal(t, 32768, table.Available())
+	wasmTable, err := rt.ensureAOTTable()
+	require.NoError(t, err)
+	base := wasmTable.Size(rt.store)
+
+	fn := rt.instance.GetFunc(rt.store, "QJS_GetABIOffsets")
+	require.NotNil(t, fn)
+	slots, gen, err := table.InstallFuncs([]*wasmtime.Func{fn})
+	require.NoError(t, err)
+	assert.Equal(t, base+1, wasmTable.Size(rt.store))
+	table.FreeSlots(slots, gen)
+
+	slots, gen, err = table.InstallFuncs([]*wasmtime.Func{fn})
+	require.NoError(t, err)
+	assert.Equal(t, base+1, wasmTable.Size(rt.store))
+	table.FreeSlots(slots, gen)
 }
 
 func TestRuntime(t *testing.T) {

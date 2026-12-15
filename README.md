@@ -346,7 +346,7 @@ Pass any combination of `qngg.Option` to `qngg.New(opts...)`, `snap.New(opts...)
 | `WithSnapshot(snap)` | Restore initialized JS state from a `Runtime.Snapshot` |
 | `WithExtension(fn)` | Compose lifecycle extensions (`aot.WithAOT()`, `registry.WithRegistry(reg)`, `webassembly.WithWebAssembly()`, or custom) with auto-cleanup & `Restore` re-attach |
 | `WithLeakCheck()` | Track `*Value` allocation stacks and report leaks on `Close()` |
-| `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 16,384) |
+| `WithMaxAOTTableSlots(n)` | Cap dynamic `__indirect_function_table` slots for shared-memory AOT (default 32,768) |
 
 ## Architecture and Security
 

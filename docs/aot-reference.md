@@ -6,6 +6,8 @@ This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the
 
 `WithAOT` and `EnableTierUp` compile hot functions with MIR O0. `Eval` and its file, bytecode and program variants compile eligible functions eagerly. MIR O2 uses inline cache feedback to specialize hot functions. A declined specialization leaves O0 installed.
 
+`qngg.WithMaxAOTTableSlots(n)` sets the per-runtime limit on dynamic function table slots shared by eager AOT, tier-up, O2 and the RegExp JIT. The table grows on demand. Omitting the option or passing zero now allows 32,768 slots. Pass `16384` to keep the previous limit. Positive values set an exact cap and negative values fail runtime creation. When the table fills, additional functions can stay interpreted and existing O0 code can keep running without O2. The RegExp JIT also has its own limit (512 slots by default).
+
 **Migrating from v0.11:** remove `WithLegacyBaseline()` from option lists and `LegacyBaseline` from `TieredConfig` and `EvalConfig` literals. The compiler ignores `QNGG_AOT_MIR` and `QNGG_MIR_O2_ALL`. Use `aot.WithAOT(aot.WithDisableSpeculate())` or set `DisableSpeculate: true` in either config for O0 without O2. Automatic Tier 2 remains independent. The first run populates a new native-code cache namespace.
 
 **Renamed after v0.12.0:** the eager API no longer carries the removed baseline compiler's name. The old names remain as deprecated aliases.

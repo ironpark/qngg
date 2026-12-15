@@ -346,7 +346,7 @@ defer binding.Close()
 | `WithSnapshot(snap)` | `Runtime.Snapshot`에서 초기화된 JS 상태 복원 |
 | `WithExtension(fn)` | 라이프사이클 확장 조립 (`aot.WithAOT()`, `registry.WithRegistry(reg)`, `webassembly.WithWebAssembly()`, 커스텀 확장 — 자동 정리·`Restore` 재연결) |
 | `WithLeakCheck()` | `*Value` 생성 스택을 기록해 `Close()` 시 누수 보고 |
-| `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 16,384) |
+| `WithMaxAOTTableSlots(n)` | 공유 메모리 AOT용 동적 `__indirect_function_table` 슬롯 상한 (기본 32,768) |
 
 ## 아키텍처와 보안
 
