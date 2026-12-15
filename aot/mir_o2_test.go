@@ -23,6 +23,32 @@ import (
 // prototype changes, getters, deletes, writes to watched globals) and
 // returns a string the interpreter must reproduce.
 var o2Cases = map[string]string{
+	"empty-array-ctor": `
+function make(r) { const a = new Array(); r.push(a.length, a.marker); return a; }
+class Sub extends Array { constructor() { super(); } }
+function Other() { this.rebound = true; }
+function t() {
+  const r = [], original = Array, proto = Array.prototype;
+  for (let i = 0; i < 40; i++) {
+    const a = make(r);
+    r.push(Array.isArray(a), a.length, Object.getPrototypeOf(a) === proto);
+    a.push(i);
+  }
+  proto.marker = 42;
+  proto.constructor = Other;
+  r.push(make(r).marker, make(r).constructor === Other);
+  const sub = new Sub(), alt = Reflect.construct(Array, [], Other);
+  r.push(Array.isArray(sub), Object.getPrototypeOf(sub) === Sub.prototype,
+         Array.isArray(alt), Object.getPrototypeOf(alt) === Other.prototype);
+  r.push(new Array(3).length, new Array("x")[0], new Array(1, 2)[1]);
+  globalThis.Array = Other;
+  r.push(make(r).rebound, new original().marker);
+  globalThis.Array = original;
+  proto.constructor = original;
+  delete proto.marker;
+  return r.join();
+}
+t()`,
 	"own-poly": `
 function P(x, y) { this.x = x; this.y = y; }
 function Q(y, x) { this.y = y; this.x = x; }

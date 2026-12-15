@@ -805,6 +805,12 @@ QJS_AOT_EXPORT JSValue qjs_rt_call_ctor(JSContext *ctx, JSValue fn,
 
     JSValue ret;
     if (likely(fn == new_target && JS_VALUE_GET_TAG(fn) == JS_TAG_OBJECT)) {
+        /* This realm's intrinsic Array has a fixed .prototype, also used
+         * by JS_NewArray. Keep the constructor entry interrupt check. */
+        if (argc == 0 && !direct_fill_only && fn == ctx->array_ctor) {
+            ret = js_poll_interrupts(ctx) ? JS_EXCEPTION : JS_NewArray(ctx);
+            goto done;
+        }
         JSObject *p = JS_VALUE_GET_OBJ(fn);
         if (likely(p->class_id == JS_CLASS_BYTECODE_FUNCTION &&
                    p->is_constructor && !p->is_exotic)) {
