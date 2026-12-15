@@ -431,3 +431,57 @@ Keep the change for the consistent Richards result. These paired
 measurements cover the combined change and cannot isolate the effect
 of borrowing alone. Neither suite shows a clear overall speedup.
 Stop here given the small Web Tooling effect.
+
+## P1 #9. Object release and array literals
+
+### Before implementation
+
+At 5f63109, temporary C counters in free_object and at copy sites,
+qngg-aot, one 10x benchmark runtime per target including setup and
+tearDown, GOMAXPROCS=3, RAYON_NUM_THREADS=3, launch load 3.81.
+An overlay called QJS_Free at Close to print counters at entry to
+JS_FreeRuntime, before runtime destruction. Exclude unrelated runtimes.
+Other classes in each row include one C function, one promise and one
+each of its resolving and rejecting functions.
+
+| Workload | Object | Array | Bytecode function | Mapped arguments | Other |
+|---|---:|---:|---:|---:|---|
+| Splay | 583199 | 281601 | 4 | 0 | 4 |
+| EarleyBoyer | 2651054 | 1892 | 40796 | 58412 | 4 + 10 boxed strings |
+| RayTrace | 655799 | 30 | 3 | 1 | 4 + 12 for-in iterators |
+
+Plain objects by storage, property count and number of refcounted
+values. All had normal descriptors. Only EarleyBoyer freed plain
+objects during cycle removal (77,688).
+
+| Workload | Storage | Properties | Objects by RC count (0, 1, 2, ...) |
+|---|---|---:|---|
+| Splay | inline | 1 | 0, 1 |
+| Splay | inline | 2 | 0, 0, 554400 |
+| Splay | separate | 4 | 3, 3466, 21897, 3432 |
+| EarleyBoyer | inline | 0 | 2 |
+| EarleyBoyer | inline | 1 | 0, 7 |
+| EarleyBoyer | inline | 2 | 356, 1143738, 1506951 |
+| RayTrace | inline | 1 | 0, 22334 |
+| RayTrace | inline | 2 | 0, 9070, 33280 |
+| RayTrace | inline | 3 | 503221, 0, 47 |
+| RayTrace | inline | 5 | 0, 19 |
+| RayTrace | separate | 3 | 2, 24240, 53703, 1 |
+| RayTrace | separate | 4 | 0, 0, 0, 0, 10 |
+| RayTrace | separate | 5 | 0, 1, 0, 0, 0, 20 |
+| RayTrace | separate | 6 | 0, 0, 0, 1, 780 |
+| RayTrace | separate | 7 | 0, 0, 10, 0, 9040 |
+| RayTrace | separate | 9+ | 0, 0, 20 |
+
+In a separate 5s native Splay profile (3,520 Wasm samples), resolving
+the closest QuickJS caller in sample's tree via the perf map placed 71
+_platform_memmove samples under JS_ConcatString2, seven under
+JS_NewArrayFrom and five elsewhere. The temporary probe counted 563,200
+copies of each operand in JS_ConcatString1 (22,399,872 bytes combined)
+and 281,602 copies in JS_NewArrayFrom (22,528,024 bytes). Each leaf
+concatenates twice and creates a ten-number array. These variable-size
+copies lower to Wasm memory.copy within the guest heap. Sample counts
+and source counts cannot apportion the entire earlier 6.1 points.
+Try specializing the existing plain release branch for two data slots,
+using the numeric array invariant at release and avoiding short bulk
+copies on construction and concatenation.
