@@ -35,7 +35,7 @@ QNGG is a cgo-free, WebAssembly-sandboxed ES2023 JavaScript (and optional TypeSc
 | Per-runtime memory & stack limits | ✅ (Wasm isolation) | ✅ | ❌ |
 | Interrupt `for (;;) {}` via `context.Context` | ✅ | Manual `Terminate` | Manual `Interrupt` |
 | Isolated heap snapshot reset | ✅ (**~31 µs**) | ❌ | ❌ |
-| Dynamic JS speed (Octane 2.0, vs. `goja`) | `3.2×` (**`20.0×`** with `aot`) | **`~154×`** (V8 JIT) | `1×` (baseline) |
+| Dynamic JS speed (Octane 2.0, vs. `goja`) | `3.3×` (**`21.8×`** with `aot`) | **`~153×`** (V8 JIT) | `1×` (baseline) |
 | Startup latency | ~48 µs (`~31 µs` restore) | ~510 µs | **~1.3 µs** |
 | Minimum Go version | Go 1.27+ | Go 1.19+ | Go 1.26+ |
 
@@ -116,9 +116,9 @@ func main() {
 
 ### Trade-offs
 
-- **QNGG**: no cgo, per-runtime Wasm isolation, memory limits, `~48 µs` startup / `~31 µs` snapshot resets, and low JS→Go call overhead (`12×` faster than `v8go`). Runs Octane 2.0 **~3.2×** faster than `goja` interpreted and **~20.0×** faster with [`aot`](#precompiled-programs-and-aot) (**6.17×** over QuickJS-NG), while Tier 2 AOT + 4× unrolling + SIMD128 matches or beats V8 on numeric/TypedArray kernels with 0-ULP QuickJS parity (and beats V8 `2.3×` on `Trig100k` with opt-in `aot.WithFastMath()`).
-- **v8go**: V8's optimizing JIT is still **~8× faster** than QNGG `aot` on general dynamic JS (Octane 2.0) and **~2.5× faster** on exact 0-ULP `Trig100k`, at the cost of cgo, prebuilt V8 binaries per platform, slower startup (`~510 µs`), and higher Go↔V8 call overhead.
-- **goja**: pure Go with near-zero startup (**1.3 µs** vs. 48 µs) and direct Go heap interop, at the cost of ~20× slower Octane 2.0 execution and no per-script memory limits.
+- **QNGG**: no cgo, per-runtime Wasm isolation, memory limits, `~48 µs` startup / `~31 µs` snapshot resets, and low JS→Go call overhead (`12×` faster than `v8go`). Runs Octane 2.0 **~3.3×** faster than `goja` interpreted and **~21.8×** faster with [`aot`](#precompiled-programs-and-aot) (**6.55×** over QuickJS-NG), while Tier 2 AOT + 4× unrolling + SIMD128 matches or beats V8 on numeric/TypedArray kernels with 0-ULP QuickJS parity (and beats V8 `2.3×` on `Trig100k` with opt-in `aot.WithFastMath()`).
+- **v8go**: V8's optimizing JIT is still **~7× faster** than QNGG `aot` on general dynamic JS (Octane 2.0) and **~2.5× faster** on exact 0-ULP `Trig100k`, at the cost of cgo, prebuilt V8 binaries per platform, slower startup (`~510 µs`), and higher Go↔V8 call overhead.
+- **goja**: pure Go with near-zero startup (**1.3 µs** vs. 48 µs) and direct Go heap interop, at the cost of ~22× slower Octane 2.0 execution and no per-script memory limits.
 
 > Full benchmark tables and reproduction steps: [benchmarks/README.md](benchmarks/README.md).
 
@@ -321,7 +321,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 Compiles QuickJS-NG bytecode directly to native code on Wasmtime Cranelift with `CGO_ENABLED=0` and bit-identical QuickJS semantics:
 
-- **MIR O0 + O2 — General dynamic JS** (`aot.WithAOT`, `aot.Eval`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~6.2× over QuickJS-NG (**20.0×** over `goja` on Octane 2.0) and automatically promotes eligible numeric/TypedArray loops to Tier 2 SIMD128. Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
+- **MIR O0 + O2 — General dynamic JS** (`aot.WithAOT`, `aot.Eval`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): accelerates arbitrary JS (objects, closures, classes, arrays, RegExp) ~6.6× over QuickJS-NG (**21.8×** over `goja` on Octane 2.0) and automatically promotes eligible numeric/TypedArray loops to Tier 2 SIMD128. Pass `aot.WithAOT()` directly to `qngg.New` (or `qngg.WithRuntimeOptions` in a `Pool`) — zero separate `Close()`, automatic re-attach after `Restore`, and automatic inheritance of `qngg.WithCache`.
 - **Tier 2 — Numeric & TypedArray kernels** (`aot.Load`, `aot.Compile`): unboxed `f64`/`i32` + automatic Wasm SIMD128 (`v128`) vectorization — **15×–71×** scalar speedup and up to **79×** extra SIMD speedup on TypedArray loops, with zero-copy shared-memory JS dispatch or direct allocation-free Go `Func.CallFloat64` calls.
 
 ```go
