@@ -35,7 +35,7 @@ QNGG는 [QuickJS-NG](https://github.com/quickjs-ng/quickjs)와 [Wasmtime](https:
 | 런타임별 메모리·스택 상한 | ✅ (Wasm 격리) | ✅ | ❌ |
 | `context.Context`로 `for (;;) {}` 중단 | ✅ | 수동 `Terminate` | 수동 `Interrupt` |
 | 격리 힙 스냅샷 리셋 | ✅ (**~31 µs**) | ❌ | ❌ |
-| 동적 JS 속도 (Octane 2.0, `goja` 기준) | `3.2×` (`aot` 적용 시 **`19.1×`**) | **`~154×`** (V8 JIT) | `1×` (기준) |
+| 동적 JS 속도 (Octane 2.0, `goja` 기준) | `3.2×` (`aot` 적용 시 **`20.0×`**) | **`~154×`** (V8 JIT) | `1×` (기준) |
 | 기동 지연 | ~48 µs (`~31 µs` 복원) | ~510 µs | **~1.3 µs** |
 | 최소 Go 버전 | Go 1.27+ | Go 1.19+ | Go 1.26+ |
 
@@ -116,9 +116,9 @@ func main() {
 
 ### 트레이드오프
 
-- **QNGG**: cgo 없이 런타임별 Wasm 격리·메모리 상한·`~48 µs` 기동/`~31 µs` 스냅샷 리셋·빠른 JS→Go 호출(`v8go` 대비 `12×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#사전-컴파일-program과-aot) 적용 시 **약 19.1배**(QuickJS-NG 대비 **5.91배**) 빠르며, Tier 2 AOT + 4× 언롤링 + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다(`aot.WithFastMath()` 사용 시 `Trig100k`도 V8 대비 `2.3×`).
+- **QNGG**: cgo 없이 런타임별 Wasm 격리·메모리 상한·`~48 µs` 기동/`~31 µs` 스냅샷 리셋·빠른 JS→Go 호출(`v8go` 대비 `12×`)을 제공합니다. Octane 2.0 기준 인터프리터로 `goja`보다 **약 3.2배**, [`aot`](#사전-컴파일-program과-aot) 적용 시 **약 20.0배**(QuickJS-NG 대비 **6.17배**) 빠르며, Tier 2 AOT + 4× 언롤링 + SIMD128은 0-ULP QuickJS 동등성을 유지하며 수치·TypedArray 커널에서 V8과 대등하거나 앞섭니다(`aot.WithFastMath()` 사용 시 `Trig100k`도 V8 대비 `2.3×`).
 - **v8go**: V8 최적화 JIT 덕분에 범용 동적 JS(Octane 2.0)에서는 QNGG `aot`보다 여전히 **약 8배**, 정확 0-ULP `Trig100k`에서는 **약 2.5배** 빠르지만, cgo·플랫폼별 V8 바이너리·느린 기동(`~510 µs`)·높은 Go↔V8 호출 비용이 따릅니다.
-- **goja**: 순수 Go로 기동 속도(**1.3 µs** vs 48 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 실행이 약 19.1배 느리고 스크립트별 메모리 상한이 없습니다.
+- **goja**: 순수 Go로 기동 속도(**1.3 µs** vs 48 µs)와 Go 힙 직접 연동이 가장 가볍지만, Octane 2.0 실행이 약 20배 느리고 스크립트별 메모리 상한이 없습니다.
 
 > 상세 벤치마크 수치와 재현 방법: [benchmarks/README.md](benchmarks/README.md)
 
@@ -302,7 +302,7 @@ n, _ := rt.RunAs[int32](ctx, prog) // 6765
 
 QuickJS-NG 바이트코드를 `CGO_ENABLED=0` 환경에서 Wasmtime Cranelift 네이티브 코드로 직접 컴파일하며 QuickJS와 비트 일치하는 결과를 보장합니다:
 
-- **MIR O0 + O2 — 범용 동적 JS** (`aot.WithAOT`, `aot.Eval`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~5.9배(Octane 2.0 기준 `goja` 대비 **19.1배**) 가속하며 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
+- **MIR O0 + O2 — 범용 동적 JS** (`aot.WithAOT`, `aot.Eval`, `aot.EnableTierUp`, `aot.EnableRegExpJIT`): 객체·클로저·클래스·배열·정규식을 포함한 일반 JS를 QuickJS-NG 대비 ~6.2배(Octane 2.0 기준 `goja` 대비 **20.0배**) 가속하며 적격 수치·TypedArray 루프는 Tier 2 SIMD128로 자동 승격합니다. `qngg.New`나 `Pool`의 `WithRuntimeOptions`에 `aot.WithAOT()`만 넘기면 별도 `Close()` 없이 `rt.Close()` 시 자동 정리되고 `Restore` 후 자동 재연결되며 `qngg.WithCache`를 자동 상속합니다.
 - **Tier 2 — 수치·TypedArray 커널** (`aot.Load`, `aot.Compile`): 언박싱 `f64`/`i32` + 자동 Wasm SIMD128(`v128`) 벡터화로 스칼라 **15배~71배**, TypedArray 루프 최대 **79배** 추가 SIMD 가속을 제공합니다(공유 메모리 제로카피 JS 디스패치 또는 무할당 Go `Func.CallFloat64` 직접 호출).
 
 ```go
