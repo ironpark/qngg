@@ -21,17 +21,13 @@
 
 ## Research notes
 
-Measurements behind design decisions live in [research/](research):
+[research/](research) holds the measurements behind design decisions:
 
-- **`mir-inventory-*`, `mir-m0*`:** pre-MIR surveys and spikes.
-- **`mir-m4*` through `mir-m7b`:** per-milestone results for the MIR migration.
-- **`perf-v3-octane`, `perf-v3-webtooling`:** profiles behind the v3 roadmap.
-- **Other `perf-v3-*` notes:** results for each item.
+| Document | Contents |
+|---|---|
+| [mir-milestones.md](research/mir-milestones.md) | Per-milestone MIR migration results, M0–M7b |
+| [perf-v3-octane.md](research/perf-v3-octane.md) | Octane profile behind the v3 roadmap |
+| [perf-v3-webtooling.md](research/perf-v3-webtooling.md) | Web Tooling profile behind the v3 roadmap |
+| [perf-v3-p0.md](research/perf-v3-p0.md) | Results for each v3 P0 item |
 
-## Archive
-
-[archive/](archive) holds superseded plans:
-
-- **[aot-v2-plan.md](archive/aot-v2-plan.md):** the original shared-memory baseline compiler. MIR replaced it.
-- **[perf-v2-roadmap.md](archive/perf-v2-roadmap.md):** the baseline-era roadmap.
-- **[webassembly-plan.md](archive/webassembly-plan.md):** design of the `webassembly` package, now implemented.
+Superseded baseline-era plans and surveys were removed. They remain in git history before `80bb750`.

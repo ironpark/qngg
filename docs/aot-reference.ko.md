@@ -1,6 +1,6 @@
 # AOT 레퍼런스
 
-[README](../README.ko.md#aot-컴파일)의 개요에서 다루지 않는 `github.com/ironpark/qngg/aot` 패키지의 상세 레퍼런스입니다. 컴파일러 내부 구조는 [aot.md](aot.md)(영문)를 참고하세요. 예제는 README AOT 개요의 스크립트 `src`(`factorial`, `normalize`, `label`)와 런타임 `rt`를 사용합니다.
+[README](../README.ko.md#순수-go-2단계-aot-githubcomironparkqnggaot)의 개요에서 다루지 않는 `github.com/ironpark/qngg/aot` 패키지의 상세 레퍼런스입니다. 컴파일러 내부 구조는 [aot.md](aot.md)(영문)를 참고하세요. 예제는 README AOT 개요의 스크립트 `src`(`factorial`, `normalize`, `label`)와 런타임 `rt`를 사용합니다.
 
 ## 일반 JavaScript
 

@@ -5,7 +5,7 @@
 - **근거 자료:**
   - [Octane 프로파일](research/perf-v3-octane.md)
   - [Web Tooling 프로파일](research/perf-v3-webtooling.md)
-- [v2 로드맵](archive/perf-v2-roadmap.md)은 삭제된 baseline 기준이라 이 문서로 대체한다.
+- 삭제된 baseline 기준의 v2 로드맵을 대체한다. v2는 `80bb750` 이전 git 기록에 있다.
 - **예상치 읽는 법:**
   - % 수치는 해당 suite/로드의 실행 시간 단축 추정이다.
   - 실측값은 **실측**으로 표시한 것뿐이다. 나머지는 A/B 실험 전 가설이며 서로 겹친다.
@@ -50,11 +50,11 @@ P0 5개는 모두 병합했다.
 
 | 항목 | 결과 | 기록 |
 |---|---|---|
-| 1 | 기본 상한 32,768. 테이블은 필요한 만큼만 늘어난다. Prettier 누락 함수 584→4, O2 설치 0→75 | [perf-v3-aot-slots](research/perf-v3-aot-slots.md) |
-| 2 | 원인은 컴파일 중 `proto_epoch` 변화였다(126→129). 첫 설치 실패 후 임계값의 128배 뒤에 재시도한다 | [perf-v3-earleyboyer](research/perf-v3-earleyboyer.md) |
-| 3 | 런타임마다 마지막 컴파일 결과 1개를 재사용한다. Prettier 적중률 99.99% | [perf-v3-regexp](research/perf-v3-regexp.md) |
-| 4 | 기본 Array species일 때 memcpy로 일괄 복사한다 | [perf-v3-array-copy](research/perf-v3-array-copy.md) |
-| 5 | `qjs_rt_call_ctor`에서 같은 realm의 원래 `Array`를 0인자로 호출하면 `JS_NewArray`를 쓴다 | [perf-v3-empty-array](research/perf-v3-empty-array.md) |
+| 1 | 기본 상한 32,768. 테이블은 필요한 만큼만 늘어난다. Prettier 누락 함수 584→4, O2 설치 0→75 | [perf-v3-aot-slots](research/perf-v3-p0.md#aot-table-headroom) |
+| 2 | 원인은 컴파일 중 `proto_epoch` 변화였다(126→129). 첫 설치 실패 후 임계값의 128배 뒤에 재시도한다 | [perf-v3-earleyboyer](research/perf-v3-p0.md#earleyboyer-first-o2-installation) |
+| 3 | 런타임마다 마지막 컴파일 결과 1개를 재사용한다. Prettier 적중률 99.99% | [perf-v3-regexp](research/perf-v3-p0.md#p0-3--regexp-compile-reuse) |
+| 4 | 기본 Array species일 때 memcpy로 일괄 복사한다 | [perf-v3-array-copy](research/perf-v3-p0.md#dense-array-slice-and-concat) |
+| 5 | `qjs_rt_call_ctor`에서 같은 realm의 원래 `Array`를 0인자로 호출하면 `JS_NewArray`를 쓴다 | [perf-v3-empty-array](research/perf-v3-p0.md#zero-argument-array-construction-in-aot) |
 
 원래 계획은 아래와 같다.
 

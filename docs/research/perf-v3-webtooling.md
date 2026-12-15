@@ -112,7 +112,7 @@ macOS `sample`에서 Wasm 프레임이 있는 활성 표본 N개 중 최하위 �
 | Esprima 330 | getNextToken L22303 O0 귀속 15.9%, 다른 로드에선 O2 설치. parsePrimaryExpression L17967 2.1%는 403/108로 일반 IC 제한 초과 | new_lit_obj 포함 14.5%, add_shape_property 포함 8.8%, G+A 14.4%. O2 설치 시점에 민감 |
 | Babylon 256 | processComment L16334 470/163은 자체 승격 불가지만 spec fast ABI 사본으로 10.3%(코드 자기 4.9%). parseExprAtom L18897 605/168 O0 2.4% | Node L17970 7.8% 수익성 거절. getTokenFromCode L17089 505/106은 직접 대상 예외로 O2 설치. readWord1도 설치됨 |
 
-[Babylon M4p](mir-m4p.md)의 일반 사본과 크기 제한은 여전히 중요하다. standalone IC epoch 불일치는 이번 PC 표본으로 재확인할 수 없다. 재사용 전에 대상·epoch를 다시 검증해야 한다. 그 밖에 Babel `isType` L27972 13.3%, PostCSS `each` L24749 15.9%에서 수익성 거절을 봤다. PostCSS `nextToken` 12.6%(822/53), TypeScript `scan` 7.0%(1,479/105), JSHint L8641 6.1%(450/132)는 크기 제한 밖이다. Bublé `addUneditedChunk` L10566 8.4%, Uglify-JS `next`·`token` 각 4.3%는 무효화 후 포기했다.
+[Babylon M4p](mir-milestones.md#m4p--strict-o2에서-첫-호출자와-다른-배치의-fast-entry)의 일반 사본과 크기 제한은 여전히 중요하다. standalone IC epoch 불일치는 이번 PC 표본으로 재확인할 수 없다. 재사용 전에 대상·epoch를 다시 검증해야 한다. 그 밖에 Babel `isType` L27972 13.3%, PostCSS `each` L24749 15.9%에서 수익성 거절을 봤다. PostCSS `nextToken` 12.6%(822/53), TypeScript `scan` 7.0%(1,479/105), JSHint L8641 6.1%(450/132)는 크기 제한 밖이다. Bublé `addUneditedChunk` L10566 8.4%, Uglify-JS `next`·`token` 각 4.3%는 무효화 후 포기했다.
 
 ### 슬롯만 늘린 Prettier 확인 실험
 

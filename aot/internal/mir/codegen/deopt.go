@@ -57,7 +57,7 @@ import (
 // subset where packing measured +33% and +41%, leaving out the spill
 // altogether, a lower bound for a cold stub per state called with
 // return_call (the guard would still pass the live values to the stub),
-// measured +16% and +19%; stubs were not built (docs/research/mir-m0.md
+// measured +16% and +19%; stubs were not built (docs/research/mir-milestones.md
 // E7).
 
 // MeasureStripDeoptExits, when set, makes every deopt exit (and its

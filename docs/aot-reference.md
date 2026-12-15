@@ -1,6 +1,6 @@
 # AOT Reference
 
-This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#aot-compilation). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` (`factorial`, `normalize`, `label`) and runtime `rt` from the README's AOT overview.
+This is the reference for the `github.com/ironpark/qngg/aot` package, beyond the overview in the [README](../README.md#pure-go-2-tier-aot-githubcomironparkqnggaot). For the compiler's internals, see [aot.md](aot.md). The examples use the script `src` (`factorial`, `normalize`, `label`) and runtime `rt` from the README's AOT overview.
 
 ## General JavaScript
 
