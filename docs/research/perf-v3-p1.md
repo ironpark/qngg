@@ -127,3 +127,59 @@ The Linux build, Go build, Windows vet, benchmark vet, formatting,
 golangci-lint (zero issues) and uncached full Go tests passed. Also ran
 the initial-shape, baseline shape, slab allocation, MIR O2 escape and
 inline verification tests under QNGG_MIR_VERIFY=all.
+
+## P1 #7. Property reads after IC saturation
+
+### Before implementation
+
+At ae66003 a temporary MIR and C probe counted reads by IC address in
+one fresh qngg-aot process per workload (5x, including setup and teardown,
+GOMAXPROCS=2, RAYON_NUM_THREADS=2, load 6.22–7.95). The probe tagged
+inline successes and counted the actual branches in qjs_rt_get_field_ic.
+This covers the general field and length IC paths. Specialized O2 loads,
+computed element operations and interpreter reads bypassing them are out
+of scope. Addresses can be reused and null ICs share one bucket. Probing
+can affect asynchronous compilation timing. No probe timings are used.
+
+| Load | Sites | Inline length | First way | Ways 2–4 | Mega absent | Mega getter | Mega data | Real misses |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| buble | 4970 | 7131871 | 20358751 | 13182128 | 355805 | 962 | 2409493 | 17329824 |
+| postcss | 4548 | 10650277 | 29021279 | 3842763 | 2243308 | 5488 | 2513050 | 21711940 |
+| babel | 10991 | 58538934 | 90584092 | 5587745 | 3428027 | 87632 | 16438 | 15728812 |
+| prepack | 12254 | 9775807 | 25940912 | 7956985 | 1258394 | 238550 | 545842 | 6315252 |
+| typescript | 12073 | 5547456 | 16914877 | 649275 | 1077694 | 10783 | 584506 | 9062631 |
+
+Real misses split by lookup outcome. Fallback includes exotic receivers
+and special descriptors passed to JS_GetPropertyInternal. One site for
+atom 51 accounts for 2,407,652 such calls on every load.
+
+| Load | Own data | Prototype data | Absent | Accessor | Primitive | Fallback |
+|---|---:|---:|---:|---:|---:|---:|
+| buble | 14234776 | 532640 | 151203 | 39 | 353 | 2410813 |
+| postcss | 19274941 | 16102 | 2216 | 69 | 574 | 2418038 |
+| babel | 8424156 | 3946 | 13626 | 4874091 | 2114 | 2410879 |
+| prepack | 3120536 | 9433 | 16094 | 666868 | 93189 | 2409132 |
+| typescript | 6626155 | 2022 | 17247 | 154 | 5978 | 2411075 |
+
+Overlapping diagnostics on C entries, including mega hits. Stale means
+a matching local shape with an expired holder epoch. Change and repeat
+compare successive C entries at that address. Repeat requires both the
+same shape and epoch. Primitives share a synthetic ID for this comparison.
+Changes include normal polymorphism and cannot distinguish invalidations
+from different receivers.
+
+| Load | C entries | Saturated | Stale | Shape changed | Repeat | Array length/index |
+|---|---:|---:|---:|---:|---:|---:|
+| buble | 20096084 | 17481034 | 2369 | 5230696 | 14858370 | 23 |
+| postcss | 26473786 | 23141085 | 1958 | 8883628 | 17583406 | 150897 |
+| babel | 19260909 | 8807058 | 5524 | 4215523 | 15028706 | 138 |
+| prepack | 8358038 | 3733087 | 8271 | 1768353 | 6565667 | 0 |
+| typescript | 10735614 | 7718744 | 3227 | 3869263 | 6848150 | 0 |
+
+Own data dominates real misses across the five loads. Two Bublé sites
+each had 401,878 own misses and 401,868 repeats. Two PostCSS sites each
+had 2,345,128 own misses and 1,325,915 repeats. After the fifth shape
+all four ways become permanent sentinels, even when one shape dominates
+the next phase. Try retaining local data hits after saturation. Keep the
+first sentinel for O2 feedback. Leave getters, absent results, primitives
+and epoch policy alone.
