@@ -183,3 +183,86 @@ all four ways become permanent sentinels, even when one shape dominates
 the next phase. Try retaining local data hits after saturation. Keep the
 first sentinel for O2 feedback. Leave getters, absent results, primitives
 and epoch policy alone.
+
+### Decision and guards
+
+In 2a203da the first entry stays megamorphic, so speculation still
+classifies the whole site as megamorphic. The existing generated lookup
+continues comparing the other three shape IDs. On subsequent cacheable
+object data reads, fill way 1 + (shape ID modulo 3). A stale prototype
+entry is refreshed in the same way. Collisions evict another shape, and
+unpredictable reads may pay for extra stores without getting hits.
+
+The slot holds an offset. Each hit loads the current value from the
+receiver or the prototype holder. The existing epoch check precedes any
+holder dereference. The change adds no roots or allocation, and leaves
+shape and epoch resets, getter calls, proxy fallback, primitive lookup,
+negative caching and put sites unchanged. The MIR output and ABI are
+unchanged (mir-v22). The Linux build added 68 bytes to qjs.wasm and
+produced the same qjs.symbols.
+
+TestMegamorphicReadWays checks the sentinel and the populated own and
+prototype entries. RepeatedReadsAfterSaturation compares both compilation
+settings against the interpreter across GC, prototype replacement,
+descriptor changes, deletion, absent-to-present transitions, shadowing,
+accessors, a proxy in the chain and changes to String.prototype.
+
+### Paired timings
+
+A is ae66003 and B is 2a203da. Ran go test -c binaries from benchmarks
+on Apple M5 Ultra with the same Web Tooling revision as #6. Each side
+ran in a fresh process with GOMAXPROCS=3 and RAYON_NUM_THREADS=2,
+-test.run=^$ and qngg-aot only. Order was AB BA AB BA AB per workload
+(Octane ran as a group). The five targets used 2s and the remaining
+workloads 500ms. Time change is B median divided by A median minus one.
+Suite results use the geometric mean of those ratios. The load filter
+rejected runs reaching 8 at any one-second sample.
+
+Retained one-minute load ranges were 3.29–7.10 for the five targets,
+3.78–7.67 for Octane and 2.81–7.57 for the other Web Tooling loads.
+All 190 retained processes passed, yielding 260 results.
+
+| Workload | A ns/op | B ns/op | Time change | Paired time changes (%) |
+|---|---:|---:|---:|---|
+| babel | 183,532,531 | 189,676,958 | +3.35% | +6.6, +4.1, -8.9, +16.1, -12.9 |
+| buble | 194,072,073 | 183,307,354 | -5.55% | -4.6, -7.9, -13.4, -9.8, -8.9 |
+| postcss | 226,167,167 | 212,463,854 | -6.06% | -3.1, -6.9, -6.0, -18.3, -6.0 |
+| prepack | 188,699,778 | 186,074,392 | -1.39% | -11.3, -1.1, -5.5, -3.5, +9.8 |
+| typescript | 142,292,686 | 134,540,794 | -5.45% | +0.3, -2.9, -4.6, -5.4, -6.0 |
+| Richards | 383,255 | 387,945 | +1.22% | -0.7, +1.8, -0.4, -0.0, +2.7 |
+| DeltaBlue | 828,383 | 848,767 | +2.46% | -2.6, +5.2, -0.2, +2.2, +3.7 |
+| Crypto | 5,768,085 | 5,820,235 | +0.90% | -3.1, +5.3, +0.3, +1.5, +0.5 |
+| RayTrace | 5,213,980 | 5,194,231 | -0.38% | -3.4, +4.6, -1.0, +4.4, -17.7 |
+| EarleyBoyer | 21,105,071 | 21,556,484 | +2.14% | -1.1, +5.5, -1.0, -2.4, +4.1 |
+| RegExp | 15,152,058 | 15,044,231 | -0.71% | +7.0, +6.8, -9.4, -0.8, -3.9 |
+| Splay | 677,049 | 669,284 | -1.15% | -1.0, +2.3, -20.0, +3.5, -7.4 |
+| NavierStokes | 2,526,717 | 2,512,365 | -0.57% | +0.0, -0.2, -52.3, -0.4, -3.3 |
+| acorn | 347,192,167 | 348,084,521 | +0.26% | -0.2, +2.6, +0.3, -3.7, -1.0 |
+| babel-minify | 168,363,097 | 162,704,531 | -3.36% | -6.0, -4.2, +5.6, -1.1, -7.5 |
+| babylon | 282,588,354 | 290,910,125 | +2.94% | +1.5, -1.3, +1.5, +24.3, +6.8 |
+| chai | 137,173,781 | 138,589,354 | +1.03% | +2.1, +1.6, -0.5, -1.0, +2.1 |
+| coffeescript | 264,159,084 | 263,507,604 | -0.25% | -2.6, -1.7, -0.2, +0.5, -1.5 |
+| espree | 355,740,000 | 357,861,792 | +0.60% | -4.2, +3.6, +1.0, -0.5, +1.4 |
+| esprima | 302,290,104 | 302,752,542 | +0.15% | -0.1, +1.1, -1.4, +0.8, +0.2 |
+| jshint | 193,449,208 | 196,044,000 | +1.34% | +1.3, +4.7, -0.4, +1.3, -7.3 |
+| lebab | 218,991,292 | 220,020,833 | +0.47% | +1.7, -0.4, -6.1, +1.0, +0.4 |
+| prettier | 235,426,222 | 240,512,708 | +2.16% | +2.5, -14.8, -1.4, +1.5, +0.8 |
+| source-map | 187,417,486 | 188,157,306 | +0.39% | -3.2, +2.6, +1.1, -1.0, +3.3 |
+| terser | 83,462,589 | 81,523,054 | -2.32% | -0.4, -12.4, -31.8, +0.5, -3.4 |
+| uglify-js | 320,152,520 | 322,506,375 | +0.74% | +5.6, +1.4, -3.0, +3.3, -3.0 |
+
+The five targets took 3.08% less time by geometric mean. Bublé and
+PostCSS improved in all five pairs. TypeScript and Prepack improved
+in four, with a smaller median gain for Prepack. Babel was 3.35% slower
+by medians with large swings in both directions. The full Web Tooling
+geomean fell 0.65% and Octane rose 0.48%. Babylon was slower in four
+pairs and merits watching. Even with the load filter there were large
+outliers, including a 52% paired change on NavierStokes. Five pairs and
+short regression windows give limited precision. Keep the small change
+for the repeatable target gains and stop here. Neither suite shows a
+clear overall improvement.
+
+The Linux rebuild, Go build, Windows vet, benchmark vet, formatting,
+golangci-lint (zero issues) and uncached full Go tests passed. Also ran
+the new tests, baseline megamorphic cache and property IC parity, O2
+generic megamorphic and shape ID rebuild tests with QNGG_MIR_VERIFY=all.
