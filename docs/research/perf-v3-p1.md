@@ -320,3 +320,114 @@ and receiver, before knowing whether the helper succeeds. Try deferring
 these copies until decline, combining O2 arms in one helper and dropping
 the redundant frame test. Two-target coverage varies sharply and existing
 O2 already supports four arms. Leave target checks and budgets intact.
+
+### Changes and checks
+
+460ad6a emits a single O2 helper per site. Each arm branches to the
+next on a miss. All existing identity, epoch, generation, slot, realm
+and fast-cell tests run in their original order. After the last miss,
+the ordinary helper still handles the call. Both prep (frame-observing
+call op) and tailCall set curPC before callN, so it can use the frame
+directly. Lazy linking, interrupt and stack checks are unchanged.
+
+The O0 and O2 call lowering now also defers a single-use Dup of an
+owned value in the adjacent run of copies. The owner survives until
+after the borrowing helper returns, even if it is another operand of
+the call. On decline, make all deferred copies before the consuming
+runtime call. Heap borrows, including captured variables that a
+re-entrant call can overwrite, remain excluded. The optimization relies
+on the RC pass maintaining that ownership and the direct helper keeping
+its borrowing contract. No C or ABI change. Cache version mir-v23.
+
+The new O0 case covers aliasing, arguments, Object.is fallback and a
+throw after overwriting a captured slot. The fast-entry suite now also
+alternates recursive callees, checks exception stack depth and caller,
+then replaces one target. The same case runs with forced deopts. The
+interrupt test exercises both recursion and a warmed dispatch site.
+QNGG_MIR_VERIFY=all passed on those tests, direct calls, recompile,
+the codegen fingerprint and the four-seed deopt stress corpus.
+Go build, Windows vet, benchmark vet, golangci-lint (zero issues),
+gofmt and uncached full Go tests passed.
+
+### Paired elapsed time
+
+A is 1d629e4 and B is the code in 460ad6a. Apple M5 Ultra, Web Tooling
+4a12828c6a1eed02a70c011bd080445dd319a05f. Fresh benchmark test processes
+from benchmarks, qngg-aot, GOMAXPROCS=3 and RAYON_NUM_THREADS=3,
+AB BA AB BA AB. The four targets used 2s, the other workloads 500ms.
+The seven other Octane cases ran together. Rejected any process reaching
+one-minute load 8 at launch, one-second samples or exit. Some early
+Web Tooling runs overlapped limited-parallelism verification. Times are
+medians, change is B/A minus one, suite changes use geometric means of
+the ratios. Five pairs and short regression runs limit precision.
+
+Retained one-minute loads were 3.97–4.34 for Richards, 3.97–7.87
+for the three Web Tooling targets, 1.78–5.75 for the other Octane
+cases and 2.09–7.34 for the other Web Tooling cases.
+
+| Workload | A ns/op | B ns/op | Time change | Paired time changes (%) |
+|---|---:|---:|---:|---|
+| Richards | 370,466 | 345,595 | -6.71% | -6.8, -9.2, -5.8, -5.5, -6.7 |
+| babel-minify | 169,405,576 | 168,571,417 | -0.49% | +5.0, -3.4, -0.7, +3.6, +2.5 |
+| source-map | 179,474,901 | 179,483,827 | +0.00% | -1.7, -2.7, +1.7, +2.5, +0.8 |
+| typescript | 142,160,072 | 140,353,158 | -1.27% | +0.1, -3.5, -1.1, -0.5, -1.9 |
+| DeltaBlue | 775,288 | 784,093 | +1.14% | -1.7, +3.8, +1.1, -0.9, -1.8 |
+| Crypto | 5,640,060 | 5,663,937 | +0.42% | -2.2, -0.5, +0.3, +0.4, +1.4 |
+| RayTrace | 4,919,935 | 4,844,562 | -1.53% | -12.9, +4.6, -0.7, +8.9, -2.4 |
+| EarleyBoyer | 20,589,398 | 20,624,127 | +0.17% | -1.3, +0.1, -1.6, +2.3, +1.2 |
+| RegExp | 14,466,224 | 14,840,868 | +2.59% | +1.0, +6.7, -0.1, -0.4, +2.7 |
+| Splay | 618,129 | 663,491 | +7.34% | -6.2, +7.3, +3.3, -4.9, +13.6 |
+| NavierStokes | 2,457,628 | 2,484,352 | +1.09% | +0.1, +3.3, +1.2, +0.2, +0.6 |
+| acorn | 329,482,750 | 331,744,250 | +0.69% | +5.2, -3.5, -0.8, +1.4, -0.6 |
+| babel | 181,831,250 | 175,815,583 | -3.31% | +2.5, -3.9, -1.3, -2.5, -4.0 |
+| babylon | 271,449,646 | 271,590,771 | +0.05% | -0.4, -1.0, -4.8, +0.5, +0.7 |
+| buble | 185,361,792 | 188,702,986 | +1.80% | +0.9, -1.1, +7.4, +1.3, +3.9 |
+| chai | 135,600,083 | 136,550,344 | +0.70% | -0.3, +1.4, -0.5, +0.6, +0.7 |
+| coffeescript | 256,712,438 | 259,241,896 | +0.99% | -0.8, -0.9, -1.5, +0.7, +2.2 |
+| espree | 356,442,833 | 365,221,042 | +2.46% | +1.9, +3.0, +1.0, +11.0, -2.1 |
+| esprima | 282,291,458 | 286,819,104 | +1.60% | +7.3, +0.7, -0.8, +4.8, -1.0 |
+| jshint | 187,803,139 | 187,625,083 | -0.09% | -0.3, +0.2, +0.1, -3.3, +3.5 |
+| lebab | 216,804,111 | 217,605,125 | +0.37% | -0.5, +1.6, -1.2, +1.9, -2.1 |
+| postcss | 212,532,028 | 207,338,819 | -2.44% | +1.9, -2.9, -2.0, -2.4, -2.7 |
+| prepack | 181,985,292 | 184,741,681 | +1.51% | -1.3, +4.2, +0.0, +0.2, +2.8 |
+| prettier | 240,626,180 | 233,217,042 | -3.08% | +0.9, -4.3, -0.9, -1.1, -4.6 |
+| terser | 80,245,625 | 80,843,054 | +0.74% | +0.5, +1.3, -0.1, +4.1, -3.5 |
+| uglify-js | 313,639,354 | 309,940,250 | -1.18% | -0.1, -2.1, -1.6, +0.6, -3.1 |
+
+Richards improved in all five pairs. TypeScript improved in four,
+but the effect was small. The three Web Tooling targets together took
+0.59% less time by geometric mean. Differences on babel-minify and
+source-map were smaller than the run-to-run variation. The full
+Web Tooling geomean fell 0.07% and Octane rose 0.49%. Espree was
+slower in four pairs. Splay had the largest median regression, with
+large swings both ways. NavierStokes slowed in all five short pairs.
+
+Separate 2s checks with the same order and load 5.47–6.62, excluded
+from the suite means, put NavierStokes at 2,556,406 → 2,557,342 ns/op
+(+0.04%). Splay was 697,333 → 713,307 (+2.29%). Four pairs slowed
+by 2.9–5.1% and one sped up by 36.4%. Treat Splay as a possible
+regression even with that outlier.
+
+### Compilation cost
+
+A separate overlay timed wasmtime.NewModule in the AOT host and
+asynchronous O2 worker and counted the input Wasm bytes. Same process
+order and thread limits, one-minute loads 3.62–7.39. Each process
+evaluated once, ran 3,001 Richards or six Web Tooling iterations and
+checked tearDown. Each cell is the median of five per-process totals
+for A → B. Host includes initial compilation and any other modules
+using that path. Worker totals vary with asynchronous batch membership
+and how many compilations finish. Durations measure elapsed compilation
+time and can overlap execution.
+
+| Workload | Host bytes | Host ms | O2 worker bytes | O2 worker ms |
+|---|---:|---:|---:|---:|
+| Richards | 276566 → 275929 | 41.78 → 41.54 | 182737 → 181891 | 29.52 → 29.34 |
+| typescript | 61013864 → 60542030 | 9505.98 → 9397.76 | 1656675 → 1636450 | 352.96 → 351.80 |
+| babel-minify | 27435825 → 27314204 | 4355.85 → 4388.86 | 2843563 → 2591154 | 550.67 → 505.58 |
+| source-map | 5560815 → 5522103 | 945.64 → 911.71 | 425523 → 413884 | 111.32 → 110.67 |
+
+Keep the change for the consistent Richards result. These paired
+measurements cover the combined change and cannot isolate the effect
+of borrowing alone. Neither suite shows a clear overall speedup.
+Stop here given the small Web Tooling effect.
