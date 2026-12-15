@@ -3,11 +3,11 @@
 ## TypeScript AST Type Hints for AOT Optimization
 
 - **Status**: Proposed
-- **Areas**: `typescript`, `aot`, `aot/internal/baseline`, `aot/internal/ir`
+- **Areas**: `typescript`, `aot`, `aot/internal/mir`, `aot/internal/ir`
 
 ### Motivation
 
-`qngg/typescript` already parses and strips TypeScript syntax using TypeScript 7 (`github.com/ironpark/exits`). Today those static type annotations are discarded during transpilation, forcing QuickJS and the AOT pipeline to rediscover numeric types, TypedArray kinds, object layouts, and constant enum values purely through runtime Tier 1 warm-up and IC profiling.
+`qngg/typescript` already parses and strips TypeScript syntax using TypeScript 7 (`github.com/ironpark/exits`). Today those static type annotations are discarded during transpilation, forcing QuickJS and the AOT pipeline to rediscover numeric types, TypedArray kinds, object layouts, and constant enum values purely through runtime warm-up and IC profiling.
 
 ### Proposed Design
 
@@ -18,8 +18,8 @@
      - `const enum` literal values (inlined or exposed as compile-time constants).
    - Map hints to QuickJS function names / source positions so they attach cleanly to decoded `qjsbc.Func` units.
 
-2. **Tier 1 / Tier 1.5 Static Profile Seeding (Safe Deopt Mode)**:
-   - Seed baseline local/argument type inference and speculative unboxing with AST hints while keeping runtime tag/shape deopt guards intact, so TypeScript programs reach peak numeric performance on first execution without waiting for Tier 1.5 warm-up.
+2. **MIR O0 / O2 Static Profile Seeding (Safe Deopt Mode)**:
+   - Seed MIR local/argument type hints and O2 speculative unboxing with AST hints while keeping runtime tag/shape deopt guards intact, so TypeScript programs reach peak numeric performance on first execution without waiting for O2 feedback.
    - Pre-seed fixed-shape constructor layouts from class field declarations to eliminate redundant shape transitions.
 
 3. **Tier 2 / SIMD Entry Promotion**:

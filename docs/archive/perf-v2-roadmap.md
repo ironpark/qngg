@@ -1,6 +1,6 @@
 # QNGG 차세대 성능 최적화 로드맵 (v2 — `fable` · `carbon` · `astra` 종합)
 
-> **대체됨:** 삭제된 baseline 컴파일러 기준 문서다. 현재 로드맵은 [perf-v3-roadmap.md](perf-v3-roadmap.md)를 본다.
+> **대체됨:** 삭제된 baseline 컴파일러 기준 문서다. 현재 로드맵은 [perf-v3-roadmap.md](../perf-v3-roadmap.md)를 본다.
 
 - **기준 커밋**: `88f0b22` (`main`, 9개 1차 최적화 Wave 완료 직후)
 - **검토 참여 모델**:

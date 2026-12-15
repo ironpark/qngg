@@ -192,7 +192,7 @@ I couldn't skim this: the report runs about 2,600 words because each claim carri
 
 A uniform resume signature, the compiled-function signature plus a `statePtr`, reached by `return_call_indirect` (tail calls are on) would drop the optimized frame. The costs are a second cold copy of each function's baseline code and a state-map at every site. Compiling it lazily at deopt time means a synchronous Cranelift compile. A hybrid may work best: interpreter resume now (option b), baseline resume or OSR entry later.
 
-**Prior position.** `docs/perf-v2-roadmap.md:179-181` explicitly recommended *against* mid-function OSR deopt (state-map size, Cranelift time) in favour of the pure-prefix plus loop-versioning model.
+**Prior position.** `docs/archive/perf-v2-roadmap.md:179-181` explicitly recommended *against* mid-function OSR deopt (state-map size, Cranelift time) in favour of the pure-prefix plus loop-versioning model.
 
 ## 6. C-side constraints and blockers for a new tier
 

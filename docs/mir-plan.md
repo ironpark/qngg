@@ -640,5 +640,5 @@ M5~M7(O0가 Tier 1 대체, baseline 삭제)의 착수를 여기서 확정한다.
 - baseline 인벤토리: 진입점과 옵션(`compile.go:23-78`), 함수 종류 거절(`cfg.go:118`), 지원 op 목록(`isSupportedOp`, `cfg.go:154`), 프레임과 RC 모델(`compile.go:207-1100`), 4가지 speculation 실패 메커니즘(`speculate.go:430-619`, `inline_emit.go:782-860`, `loopver_emit.go:225-262`, `aot/speculate_gconst.go`).
 - Tier 2 IR: 동결된 계약(`ir/ir.go:5-10`), 37개 op, `TermBail`은 코드만 가짐(`ir.go:354-407`), pass 관리자 없음, 최적화는 방출 중에 수행(`wasmgen/func.go`, `simd.go`, `unroll.go`, `erg.go`).
 - 런타임: dispatch 훅(`quickjs.patch:1027-1034`), `qjs_aot_dispatch`(`aot_rt_abi.c:643-706`), generator resume 경로(`quickjs.c:18267-18287`), `async_func_init` 레이아웃(`quickjs.c:21336-21376`), 켜진 Wasm 기능(`wasm.go:140-154`: bulk memory, tail call, SIMD; 예외·GC·stack switching 없음).
-- 이전 결정: `docs/perf-v2-roadmap.md` §4.2(함수 중간 deopt 기각)와 그에 대한 이 문서의 답(§6.5).
+- 이전 결정: `docs/archive/perf-v2-roadmap.md` §4.2(함수 중간 deopt 기각)와 그에 대한 이 문서의 답(§6.5).
 - fable 검토에서 확인한 QuickJS 사실: `OP_init_ctor`의 `func_obj` 사용(`quickjs.c:18837`), 진입 poll이 generator 분기보다 앞(`quickjs.c:18263-18267`), 인터프리터 `sf->var_refs[]`는 약한 포인터(`quickjs.c:7083-7085`), for-of unwinding의 `JS_IteratorClose`(`quickjs.c:21114-21125`), 생성자 반환 후처리(`quickjs.c:21285-21290`).

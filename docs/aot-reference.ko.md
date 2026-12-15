@@ -2,6 +2,39 @@
 
 [README](../README.ko.md#aot-컴파일)의 개요에서 다루지 않는 `github.com/ironpark/qngg/aot` 패키지의 상세 레퍼런스입니다. 컴파일러 내부 구조는 [aot.md](aot.md)(영문)를 참고하세요. 예제는 README AOT 개요의 스크립트 `src`(`factorial`, `normalize`, `label`)와 런타임 `rt`를 사용합니다.
 
+## 일반 JavaScript
+
+`WithAOT`와 `EnableTierUp`은 뜨거운 함수를 MIR O0로 컴파일합니다. `Eval`과 그 파일·바이트코드·프로그램 변형은 적격 함수를 즉시 컴파일합니다. MIR O2는 인라인 캐시 피드백으로 뜨거운 함수를 특수화합니다. 특수화가 거절되면 O0 코드가 그대로 남습니다.
+
+`qngg.WithMaxAOTTableSlots(n)`은 런타임별 동적 함수 테이블 슬롯 상한을 정합니다. 이 테이블은 즉시 AOT, tier-up, O2, RegExp JIT가 함께 씁니다.
+
+- **기본값:** 옵션을 생략하거나 0을 넘기면 32,768슬롯까지 허용합니다. 테이블은 필요할 때 늘어납니다.
+- **이전 상한 유지:** `16384`를 넘기면 됩니다.
+- **값의 의미:** 양수는 정확한 상한이고, 음수는 런타임 생성을 실패시킵니다.
+- **테이블이 차면:** 추가 함수는 인터프리터에 남을 수 있습니다. 이미 설치된 O0 코드는 O2 없이 계속 실행됩니다.
+- **RegExp JIT:** 별도 상한이 있습니다(기본 512슬롯).
+
+**v0.11에서 이전하기**
+- 옵션 목록에서 `WithLegacyBaseline()`을 제거합니다.
+- `TieredConfig`와 `EvalConfig` 리터럴에서 `LegacyBaseline`을 제거합니다.
+- 컴파일러는 `QNGG_AOT_MIR`과 `QNGG_MIR_O2_ALL`을 무시합니다.
+- O2 없이 O0만 쓰려면 `aot.WithAOT(aot.WithDisableSpeculate())`를 쓰거나, 두 설정 중 하나에 `DisableSpeculate: true`를 지정합니다.
+- 자동 Tier 2는 이와 별개로 동작합니다.
+- 첫 실행은 새 네이티브 코드 캐시 공간을 채웁니다.
+
+**v0.12.0 이후 이름 변경:** 즉시 컴파일 API에서 삭제된 baseline 컴파일러의 이름을 뺐습니다. 이전 이름은 deprecated 별칭으로 남아 있습니다.
+
+| 이전 이름 | 새 이름 |
+| --- | --- |
+| `EvalBaseline` | `Eval` |
+| `EvalBaselineFile` | `EvalFile` |
+| `EvalBaselineBytecode` | `EvalBytecode` |
+| `EvalBaselineProgram` | `EvalProgram` |
+| `BaselineConfig` | `EvalConfig` |
+| `BaselineBinding` | `EvalBinding` |
+| `BaselineStats` | `EvalStats` |
+| `BaselineSkip` | `EvalSkip` |
+
 ## Go에서 컴파일된 함수 호출
 
 - **인자와 결과**: `Func.Call`은 형식 매개변수마다 `Arg`를 하나씩 받습니다. 숫자는 `aot.Num(x)`, `Float64Array`는 `aot.Float64s(slice)`입니다. 반환값은 `Result`(`Float64()`, `Bool()`, `IsUndefined()`, `Kind()`)입니다. 인자 개수나 종류가 틀리면 `ErrSignatureMismatch`로 실패합니다. `aot.CompileBytecode`는 `Runtime.Compile`이 만든 바이트코드를 런타임 없이 컴파일합니다.
